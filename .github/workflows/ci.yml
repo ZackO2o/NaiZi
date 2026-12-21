@@ -1,5 +1,8 @@
 name: NaiZi-G Quality Gate & Unit Tests
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: ["main"]
@@ -12,6 +15,37 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Secret & Desensitization Security Gate
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          patterns = [
+              (r"ghp_[A-Za-z0-9]{20,}", "github_classic_token"),
+              (r"github_pat_[A-Za-z0-9_]{20,}", "github_fine_grained_token"),
+              (r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----", "private_key"),
+              (r"AKIA[0-9A-Z]{16}", "aws_access_key"),
+              (r"192\.168\.128\.\d+", "internal_mgmt_ip"),
+              (r"192\.168\.11[01]\.\d+", "internal_rdma_ip"),
+              (r"\bdgx1[34]\b", "internal_hostname"),
+          ]
+          hits = []
+          for r, ds, fs in os.walk("."):
+              ds[:] = [d for d in ds if d not in (".git", "target")]
+              for f in fs:
+                  if f.endswith((".png", ".jpg", ".jpeg", ".bin")) or f == "ci.yml":
+                      continue
+                  p = os.path.join(r, f)
+                  txt = open(p, encoding="utf-8", errors="ignore").read()
+                  for pat, tag in patterns:
+                      if re.search(pat, txt):
+                          hits.append((tag, p))
+          if hits:
+              print("SECURITY_GATE_FAILED:", hits)
+              sys.exit(1)
+          print("SECURITY_GATE_PASSED: 0 secrets / 0 internal leaks")
+          PY
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
