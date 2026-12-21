@@ -1,0 +1,78 @@
+name: NaiZi-G Quality Gate & Unit Tests
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  workspace-tests-and-quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Static Engineering Quality Gate
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          base = "crates"
+          n_tests = n_allows = n_unwrap = n_expect = n_panic = 0
+          max_fn = ("", 0)
+          fn_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([a-zA-Z0-9_]+)")
+
+          for r, _, fs in os.walk(base):
+              for f in fs:
+                  if not f.endswith(".rs"):
+                      continue
+                  p = os.path.join(r, f)
+                  txt = open(p, encoding="utf-8").read()
+                  n_tests += len(re.findall(r"#\[(?:tokio::)?test\]", txt))
+                  n_allows += len(re.findall(r"#!?\[allow\(", txt))
+                  if f != "build.rs":
+                      prod = txt.split("#[cfg(test)]")[0]
+                      n_unwrap += len(re.findall(r"\.unwrap\(\)", prod))
+                      n_expect += len(re.findall(r"\.expect\(", prod))
+                      n_panic += len(re.findall(r"\bpanic!\(", prod))
+                  lines = txt.splitlines()
+                  cur = None; depth = 0; start = 0; started = False
+                  for i, ln in enumerate(lines, 1):
+                      s = ln.strip()
+                      if cur is None:
+                          m = fn_re.match(ln)
+                          if m and not s.endswith(";") and "naizi-ffi" not in p:
+                              cur = m.group(1); start = i
+                              depth = ln.count("{") - ln.count("}")
+                              started = "{" in ln
+                              if started and depth <= 0:
+                                  cur = None
+                      else:
+                          if "{" in ln: started = True
+                          if not started and s.endswith(";"):
+                              cur = None
+                              continue
+                          depth += ln.count("{") - ln.count("}")
+                          if started and depth <= 0:
+                              flen = i - start + 1
+                              if flen > max_fn[1]:
+                                  max_fn = (f"{os.path.relpath(p, base)}::{cur}", flen)
+                              cur = None
+
+          print(f"Gate: tests={n_tests} allows={n_allows} prod_unwrap={n_unwrap} prod_expect={n_expect} prod_panic={n_panic} max_fn={max_fn}")
+          assert n_tests >= 105, f"Expected >= 105 tests, found {n_tests}"
+          assert n_allows <= 2, f"Expected <= 2 #[allow], found {n_allows}"
+          assert n_unwrap == 0 and n_expect == 0 and n_panic == 0, "Runtime prod unwrap/expect/panic must be 0"
+          assert max_fn[1] <= 650, f"Longest function exceeded 650 LOC: {max_fn}"
+          print("ALL STATIC QUALITY GATES PASSED!")
+          PY
+
+      - name: Run 107 Workspace Unit & Axum HTTP Integration Tests
+        env:
+          NAIZI_STUB_FFI: "1"
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace

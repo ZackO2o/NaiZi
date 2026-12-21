@@ -1,0 +1,20 @@
+[package]
+name = "naizi-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+
+[[bin]]
+name = "naizi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+naizi-core = { path = "../naizi-core" }
+naizi-engine = { path = "../naizi-engine" }
+naizi-fabric = { path = "../naizi-fabric" }
+naizi-ffi = { path = "../naizi-ffi" }
+naizi-guard = { path = "../naizi-guard" }
+naizi-serve = { path = "../naizi-serve" }
+tokio.workspace = true

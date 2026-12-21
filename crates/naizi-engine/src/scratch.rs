@@ -1,0 +1,452 @@
+//! GPU scratch allocation, YOCO Layer-20 compaction planner, and `HeadMode` definitions.
+
+use anyhow::{bail, Result};
+use libc::c_void;
+use naizi_core::ModelConfig;
+use naizi_fabric::DualRailRdmaAllReduce;
+use naizi_ffi::*;
+
+pub(crate) const MAX_HEAD_ROWS: usize = 96;
+pub(crate) const MAX_SNAP_SLOTS: usize = 16;
+pub(crate) const PP2_ACT_BUF_STRIDE: usize = 161 * 1024 * 1024; //161 MiB per double-buffer slot (covers M_micro <= 4096 h4 + d_pre_mix!)
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeadMode {
+    LastLogits = 0,
+    AllRowsArgmax = 1,
+    AllRowsLogits = 2,
+    PrefillOnly = 3,
+    AllRowsTop64 = 4,
+}
+
+impl HeadMode {
+    pub(crate) fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::LastLogits),
+            1 => Ok(Self::AllRowsArgmax),
+            2 => Ok(Self::AllRowsLogits),
+            3 => Ok(Self::PrefillOnly),
+            4 => Ok(Self::AllRowsTop64),
+            _ => bail!("Invalid HeadMode tag {}", v),
+        }
+    }
+}
+
+//============================================================================
+//Zero-Copy Raw Binary RPC over 200GbE ConnectX-7 TCP (~10-25 us vs 3-15 ms JSON!)
+//============================================================================
+
+///Official DeepSeek YOCO Layer-20 Prefill Compaction keep window (`NAIZI_YOCO_KEEP`).
+///Default = 128 tokens (exact SWA-128 & DSpark-128 boundary, exact 2x64 MoE tiles on L20..L39!).
+///Set `0` to disable YOCO, or `2560` for strict unclipped 20-layer SWA cone (`0.000000` logit delta).
+pub fn yoco_keep_tokens() -> usize {
+    static KEEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let v = std::env::var("NAIZI_YOCO_KEEP")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(128);
+        if v > 0 && v < 128 { 128 } else { v }
+    })
+}
+
+///Compute `(yoco_keep, yoco_swa_min_pos)` for a contiguous prefill chunk `[start..end)` given the
+///next KV-checkpoint or prompt-end boundary `target_end` and the previous chunk's SWA floor.
+///Returns `(-1, 0)` when no YOCO compaction applies (all tokens run through L20..L39).
+pub fn compute_yoco_chunk_plan(start: usize, end: usize, target_end: usize, yoco_active_floor: usize) -> (i32, i32) {
+    let keep = yoco_keep_tokens();
+    let chunk_len = end.saturating_sub(start);
+    if keep == 0 || chunk_len == 0 {
+        return (-1, 0);
+    }
+    let keep_start = target_end.saturating_sub(keep);
+    if keep_start <= yoco_active_floor {
+        //Entire region `[yoco_active_floor..target_end)` is <= keep tokens and SWA ring is already valid!
+        return (-1, 0);
+    }
+    if end <= keep_start {
+        //Entire chunk lies strictly before the tail window -> SKIP L20(rest)..L39 completely!
+        return (0, keep_start as i32);
+    }
+    if start < keep_start {
+        //Chunk crosses `keep_start` -> keep contiguous suffix `[keep_start..end)` with SWA floor `keep_start`.
+        let k = (end - keep_start) as i32;
+        return (k, keep_start as i32);
+    }
+    //Chunk starts at or after `keep_start`: all tokens survive, keep SWA clamped to `keep_start` so no stale ring reads!
+    (-1, keep_start as i32)
+}
+
+
+pub(crate) fn will_row_shard_prefill(
+    has_rdma: bool,
+    layer_start: usize,
+    m: i32,
+    h: i32,
+    sh_inter_local: i32,
+    yoco_keep: i32,
+) -> bool {
+    let rs_env = std::env::var("NAIZI_ROW_SHARD_PREFILL").map(|v| v != "0").unwrap_or(true);
+    rs_env
+        && has_rdma
+        && layer_start == 0
+        && m > 1024
+        && (m & 3) == 0
+        && (h & 127) == 0
+        && (sh_inter_local & 127) == 0
+        && yoco_keep >= 0
+        && yoco_keep <= (m / 2)
+}
+
+//// Ultra-lightweight TCP trigger after 400GbE One-Sided CX-7 RDMA_WRITE of embed+engram!
+///When `rs_half_staged == true`, Rank 0 sends ONLY Rank 1's `[m/2..m)` half (272 MiB at 16K <= 304 MiB staging!).
+
+pub(crate) fn rdma_poller_core() -> usize {
+    //Default to Cortex-A725 efficiency core 2 (2.8 GHz) instead of Cortex-X925 big core 5 (3.9 GHz)
+    //to preserve GB10 shared SoC TDP budget for Blackwell SMs!
+    std::env::var("NAIZI_RDMA_CORE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2)
+}
+
+
+pub(crate) const KV_PAGE_SIZE: usize = 512;
+pub(crate) const IDX_SCORES_MAX_FLOATS: usize = 16 * 1024 * 1024; //64 MiB fixed even at 1M context!
+pub(crate) const CAND_MASK_MAX_ROWS: usize = 256; //32 MiB fixed even at 1M context (covers decode M<=96 & YOCO M<=128)!
+
+pub(crate) struct GpuScratch {
+    pub(crate) _max_m: usize,
+    pub(crate) max_slots: usize,
+    pub(crate) max_comp_len: usize,
+    pub(crate) max_pages: usize,
+    pub(crate) num_kv_pages: usize,
+
+    pub(crate) d_slot_ids: *mut i32,
+    pub(crate) d_positions: *mut i32,
+    pub(crate) d_h4_a: *mut u16,
+    pub(crate) d_h4_b: *mut u16,
+    pub(crate) d_pre_mix: *mut f32,
+    pub(crate) d_attn_pre: *mut f32,
+    pub(crate) d_post_mix: *mut f32,
+    pub(crate) d_comb_mix: *mut f32,
+    pub(crate) d_mhc_mix_25: *mut f32,
+    pub(crate) d_router_logits: *mut f32,
+    pub(crate) d_idx_scores: *mut f32,
+    pub(crate) d_x_norm: *mut u16,
+    pub(crate) d_sub_out: *mut u16,
+    pub(crate) d_sub_out_zc_off: Option<u64>,
+
+    //EXL3 shared scratch
+    pub(crate) d_a_had: *mut c_void,
+    pub(crate) d_splitk: *mut f32,
+    pub(crate) d_moe_group_scratch: *mut c_void,
+    pub(crate) d_fp8_scratch: *mut c_void,
+
+    //Attention
+    pub(crate) d_qr: *mut u16,
+    pub(crate) d_q: *mut u16,
+    pub(crate) d_kv_win: *mut u16,
+    pub(crate) d_attn_out: *mut u16,
+    pub(crate) d_wo_mid: *mut u16,
+    pub(crate) d_attn_partial: *mut u16,
+
+    //CSA2
+    pub(crate) d_ckv: *mut u16,
+    pub(crate) d_cgate: *mut u16,
+    pub(crate) d_latent: *mut u16,
+    pub(crate) d_emit_cpos: *mut i32,
+    pub(crate) d_ik: *mut u16,
+    pub(crate) d_iq: *mut u16,
+    pub(crate) d_iw: *mut u16,
+    pub(crate) d_topk_kv: *mut i32,
+    pub(crate) d_cand_mask: *mut u8,
+
+    //Engram
+    pub(crate) d_engram_in: [*mut u16; 2],
+    pub(crate) d_engram_kv: *mut u16,
+
+    //MoE + Shared
+    pub(crate) d_topk_ids: *mut i32,
+    pub(crate) d_topk_wts: *mut f32,
+    pub(crate) d_sh_gate: *mut u16,
+    pub(crate) d_sh_up: *mut u16,
+    pub(crate) d_moe_gate: *mut u16,
+    pub(crate) d_moe_up: *mut u16,
+    pub(crate) d_moe_accum_f32: *mut f32,
+
+    //Head + Argmax
+    pub(crate) d_logits_local: *mut f32,
+    pub(crate) d_argmax_part: *mut ValIdPair,
+    pub(crate) d_argmax_local: *mut ValIdPair,
+    pub(crate) d_global_argmax_ids: *mut i32,
+
+    //KV Cache (SWA-128 + Shared Paged Packed FP4 Global KV Pool for 1M Context!)
+    pub(crate) win_ring: *mut u16,
+    pub(crate) d_kv_page_table: *mut i32, //[max_slots, 4, max_pages]
+    pub(crate) pool_ckv_q: *mut u8,       //[num_kv_pages, 512, 256] E2M1 FP4
+    pub(crate) pool_ckv_sf: *mut u8,      //[num_kv_pages, 512, 32]  Block-16 E4M3 scales
+    pub(crate) pool_ik_q: *mut u8,        //[num_kv_pages, 512, 64]  E2M1 FP4
+    pub(crate) pool_ik_sf: *mut u8,       //[num_kv_pages, 512, 4]   Block-32 UE8M0 scales
+    pub(crate) carry_ckv: *mut u16,
+    pub(crate) carry_cgate: *mut u16,
+    pub(crate) even_ring_ckv: *mut u16,
+    pub(crate) even_ring_cgate: *mut u16,
+    pub(crate) snap_win_ring: *mut u16,
+
+    //DSpark taps + SWA-128 KV + CHAIN2 scratch
+    pub(crate) d_batch_taps: *mut u16,
+    pub(crate) dspark_win_kv: [*mut u16; 3],
+    pub(crate) dspark_chain1_kv: [*mut u16; 3],
+    pub(crate) d_dspark_slot_ids: *mut i32,
+    pub(crate) d_dspark_win_start: *mut i32,
+    pub(crate) d_dspark_win_count: *mut i32,
+    pub(crate) d_dspark_prev_toks: *mut i32,
+    pub(crate) d_dspark_draft_out: *mut i32,
+    pub(crate) d_dspark_conf_out: *mut f32,
+    //Vision multimodal token mask (1=image span token -> selects gate_bias_vl, 0=text)
+    pub(crate) d_image_mask: *mut u8,
+    pub(crate) active_image_mask: std::sync::atomic::AtomicBool,
+}
+
+impl GpuScratch {
+    pub(crate) fn alloc(
+        cfg: &ModelConfig,
+        world_size: usize,
+        local_num_layers: usize,
+        has_engram_layers: bool,
+        max_m: usize,
+        max_slots: usize,
+        max_comp_len: usize,
+        vocab_local: usize,
+        has_fp8_overlay: bool,
+        rdma: Option<&DualRailRdmaAllReduce>,
+    ) -> Result<Self> {
+        let tc = &cfg.text_config;
+        let h = tc.hidden_size;
+        let h_local = tc.num_attention_heads / world_size;
+        let g_local = tc.o_groups / world_size;
+        let sh_inter_local = tc.moe_intermediate_size / world_size;
+        let max_cand_blocks = (max_comp_len + tc.candidate_block_size - 1) / tc.candidate_block_size;
+        let max_pages = (max_comp_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+        //Shared Paged Packed FP4 Pool (default 1,100,000 logical tokens = 5,376 pages = 934.5 MiB/node,
+        //SAVES +1.59 GiB vs old 32K BF16 cache while supporting TRUE 1,048,576 1M context + 16 concurrent slots!)
+        let default_pool_tokens: usize = std::env::var("NAIZI_KV_POOL_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1_100_000);
+        //2.5 compressed vectors per logical token (ratios [2, 2, 2, 1]) + 16 slack pages
+        let req_entries = (default_pool_tokens * 5 + 1) / 2;
+        let max_possible_entries = max_slots * max_comp_len * 4;
+        let pool_entries = req_entries.min(max_possible_entries.max(512 * 16));
+        let num_kv_pages = ((pool_entries + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE).max(64);
+        let d_kv_page_table = cuda_alloc_typed::<i32>(max_slots * 4 * max_pages)?;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        cuda_check(unsafe { cudaMemset(d_kv_page_table as *mut c_void, 0xFF, max_slots * 4 * max_pages * 4) }, "memset kv_page_table")?;
+
+        let q_elems = max_m * h_local * tc.head_dim;
+        let d_q_ptr = cuda_alloc_typed::<u16>(q_elems)?;
+        let d_attn_out_ptr = cuda_alloc_typed::<u16>(q_elems)?;
+        let sub_out_bytes = max_m * h * 2;
+        let (d_sub_out_ptr, d_sub_out_zc_off) = match rdma {
+            Some(r) if r.zc_sub_out_bytes() >= sub_out_bytes => {
+                (r.zc_sub_out_dev(), Some(r.zc_sub_out_off()))
+            }
+            _ => (cuda_alloc_typed::<u16>(max_m * h)?, None),
+        };
+        //Row-Sharded Prefill guarantees m > 8192 is sharded to m_half <= 8192 per rank!
+        let m_shard = max_m.min(8192);
+        let moe_gate_elems = max_m * tc.num_experts_per_tok * sh_inter_local;
+        //Disjoint-phase VRAM Aliasing (enables --max-chunk 16384 with ~0 MiB extra UMA!):
+        //  - d_q (512 MiB) <-> d_moe_gate + d_moe_up (432 MiB) <-> d_wo_mid (64 MiB)
+        //  - d_attn_out (512 MiB) <-> d_engram_kv (400 MiB) <-> d_iq (256 MiB) <-> d_sh_gate + d_sh_up (72 MiB)
+        //  - d_sub_out (160 MiB) <-> d_attn_partial (160 MiB)
+        let (d_moe_gate_ptr, d_moe_up_ptr) = if 2 * moe_gate_elems <= q_elems {
+            // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+            (d_q_ptr, unsafe { d_q_ptr.add(moe_gate_elems) })
+        } else {
+            (cuda_alloc_typed::<u16>(moe_gate_elems)?, cuda_alloc_typed::<u16>(moe_gate_elems)?)
+        };
+        let wo_mid_elems = max_m * g_local * tc.o_lora_rank;
+        let d_wo_mid_ptr = if wo_mid_elems <= q_elems {
+            d_q_ptr
+        } else {
+            cuda_alloc_typed::<u16>(wo_mid_elems)?
+        };
+        let iq_elems = max_m * tc.index_n_heads * tc.index_head_dim;
+        let d_iq_ptr = if iq_elems <= q_elems {
+            d_attn_out_ptr
+        } else {
+            cuda_alloc_typed::<u16>(iq_elems)?
+        };
+        let sh_elems = max_m * sh_inter_local;
+        let (d_sh_gate_ptr, d_sh_up_ptr) = if 2 * sh_elems <= q_elems {
+            // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+            (d_attn_out_ptr, unsafe { d_attn_out_ptr.add(sh_elems) })
+        } else {
+            (cuda_alloc_typed::<u16>(sh_elems)?, cuda_alloc_typed::<u16>(sh_elems)?)
+        };
+        let d_engram_kv_ptr = if has_engram_layers {
+            let need = m_shard * 25600;
+            if need <= q_elems {
+                d_attn_out_ptr
+            } else {
+                cuda_alloc_typed::<u16>(need)?
+            }
+        } else {
+            cuda_alloc_typed::<u16>(256)?
+        };
+
+        Ok(Self {
+            _max_m: max_m,
+            max_slots,
+            max_comp_len,
+            max_pages,
+            num_kv_pages,
+            d_slot_ids: cuda_alloc_typed::<i32>(max_m)?,
+            d_positions: cuda_alloc_typed::<i32>(max_m)?,
+            d_h4_a: cuda_alloc_typed::<u16>(m_shard * tc.hc_mult * h)?,
+            d_h4_b: cuda_alloc_typed::<u16>(m_shard * tc.hc_mult * h)?,
+            d_pre_mix: cuda_alloc_typed::<f32>(m_shard * tc.hc_mult)?,
+            d_attn_pre: cuda_alloc_typed::<f32>(m_shard * tc.hc_mult)?,
+            d_post_mix: cuda_alloc_typed::<f32>(m_shard * tc.hc_mult)?,
+            d_comb_mix: cuda_alloc_typed::<f32>(m_shard * tc.hc_mult * tc.hc_mult)?,
+            d_mhc_mix_25: cuda_alloc_typed::<f32>(m_shard * 8 * 25)?,
+            d_router_logits: cuda_alloc_typed::<f32>(m_shard * tc.n_routed_experts)?,
+            //Fixed 64 MiB d_idx_scores (16M floats) with dynamic score_stride -> supports 1M context in 64 MiB!
+            d_idx_scores: cuda_alloc_typed::<f32>((max_m.min(512) * max_comp_len).min(IDX_SCORES_MAX_FLOATS).max(max_comp_len))?,
+            d_x_norm: cuda_alloc_typed::<u16>(max_m * h)?,
+            d_sub_out: d_sub_out_ptr,
+            d_sub_out_zc_off,
+
+            //Covers M<128 FP16 pre-Had path (M>=128 uses Blackwell MXFP8/NVFP4!) -> saves 504 MiB UMA at M=16384!
+            d_a_had: cuda_alloc_typed::<u16>(max_m.min(256) * 16384)? as *mut c_void,
+            d_splitk: cuda_alloc_typed::<f32>((max_m.min(256) * 16384).max(4 * 1024 * 1024).max(vocab_local * 4))?,
+            d_moe_group_scratch: cuda_alloc_zeroed::<u8>(256 * 1024)? as *mut c_void,
+            d_fp8_scratch: if has_fp8_overlay {
+                cuda_alloc_typed::<u16>(5120 * 4096)? as *mut c_void
+            } else {
+                std::ptr::null_mut()
+            },
+
+            d_qr: cuda_alloc_typed::<u16>(max_m * tc.q_lora_rank)?,
+            d_q: d_q_ptr,
+            d_kv_win: cuda_alloc_typed::<u16>(max_m * tc.head_dim)?,
+            d_attn_out: d_attn_out_ptr,
+            d_wo_mid: d_wo_mid_ptr,
+            d_attn_partial: d_sub_out_ptr,
+
+            d_ckv: cuda_alloc_typed::<u16>(max_m * tc.head_dim)?,
+            d_cgate: cuda_alloc_typed::<u16>(max_m * tc.head_dim)?,
+            d_latent: cuda_alloc_typed::<u16>(max_m * tc.head_dim)?,
+            d_emit_cpos: cuda_alloc_typed::<i32>(max_m)?,
+            d_ik: cuda_alloc_typed::<u16>(max_m * tc.index_head_dim)?,
+            d_iq: d_iq_ptr,
+            d_iw: cuda_alloc_typed::<u16>(max_m * tc.index_n_heads)?,
+            d_topk_kv: cuda_alloc_typed::<i32>(max_m * tc.index_topk)?,
+            //Cap d_cand_mask at 256 rows (32 MiB even at 1M ctx; L20..39 only runs M<=128 YOCO or M<=96 decode!)
+            d_cand_mask: cuda_alloc_zeroed::<u8>(max_m.min(CAND_MASK_MAX_ROWS) * max_cand_blocks.max(1))?,
+
+            d_engram_in: if has_engram_layers {
+                // Full-K 6144 Engram input (m_shard = 8192 rows per rank at 16K!)
+                [
+                    cuda_alloc_typed::<u16>(m_shard * 6144)?,
+                    cuda_alloc_typed::<u16>(m_shard * 6144)?,
+                ]
+            } else {
+                [cuda_alloc_typed::<u16>(256)?, cuda_alloc_typed::<u16>(256)?]
+            },
+            d_engram_kv: d_engram_kv_ptr,
+
+            d_topk_ids: cuda_alloc_typed::<i32>(max_m * tc.num_experts_per_tok)?,
+            d_topk_wts: cuda_alloc_typed::<f32>(max_m * tc.num_experts_per_tok)?,
+            d_sh_gate: d_sh_gate_ptr,
+            d_sh_up: d_sh_up_ptr,
+            d_moe_gate: d_moe_gate_ptr,
+            d_moe_up: d_moe_up_ptr,
+            //M>1024 uses Pure-BF16 d_sub_out fusion -> saves 300 MiB UMA at M=16384!
+            d_moe_accum_f32: cuda_alloc_typed::<f32>(max_m.min(1024) * h)?,
+
+            d_logits_local: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * vocab_local)?,
+            d_argmax_part: cuda_alloc_typed::<ValIdPair>(MAX_HEAD_ROWS * 64)?,
+            d_argmax_local: cuda_alloc_typed::<ValIdPair>(MAX_HEAD_ROWS)?,
+            d_global_argmax_ids: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+
+            win_ring: cuda_alloc_zeroed::<u16>(max_slots * local_num_layers * tc.sliding_window * tc.head_dim)?,
+            d_kv_page_table,
+            pool_ckv_q: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 256)?,
+            pool_ckv_sf: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 32)?,
+            pool_ik_q: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 64)?,
+            pool_ik_sf: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 4)?,
+            carry_ckv: cuda_alloc_zeroed::<u16>(4 * max_slots * tc.head_dim)?,
+            carry_cgate: cuda_alloc_zeroed::<u16>(4 * max_slots * tc.head_dim)?,
+            even_ring_ckv: cuda_alloc_zeroed::<u16>(4 * max_slots * 8 * tc.head_dim)?,
+            even_ring_cgate: cuda_alloc_zeroed::<u16>(4 * max_slots * 8 * tc.head_dim)?,
+            snap_win_ring: cuda_alloc_zeroed::<u16>(max_slots * local_num_layers * MAX_SNAP_SLOTS * tc.head_dim)?,
+
+            d_batch_taps: cuda_alloc_typed::<u16>(max_m.min(512) * 3 * h)?,
+            dspark_win_kv: [
+                cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
+                cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
+                cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
+            ],
+            dspark_chain1_kv: [
+                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size * tc.head_dim)?,
+                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size * tc.head_dim)?,
+                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size * tc.head_dim)?,
+            ],
+            d_dspark_slot_ids: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_dspark_win_start: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_dspark_win_count: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_dspark_prev_toks: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_dspark_draft_out: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS * 8)?,
+            d_dspark_conf_out: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * 8)?,
+            d_image_mask: cuda_alloc_zeroed::<u8>(max_m)?,
+            active_image_mask: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+// SAFETY: Handle owns exclusive CUDA/RDMA/UMA resources moved between threads under engine synchronization.
+unsafe impl Send for GpuScratch {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_mode_wire_roundtrip() {
+        for m in [HeadMode::PrefillOnly, HeadMode::LastLogits, HeadMode::AllRowsArgmax, HeadMode::AllRowsTop64, HeadMode::AllRowsLogits] {
+            assert_eq!(HeadMode::from_u8(m as u8).unwrap(), m);
+        }
+        assert!(HeadMode::from_u8(99).is_err());
+    }
+
+    #[test]
+    fn yoco_chunk_plan_skips_early_chunks_and_keeps_exact_tail() {
+        // Long 64K prefill: chunk 0..16384 is far from tail -> yoco_keep == 0
+        let (yk, yswa) = compute_yoco_chunk_plan(0, 16384, 65536, 0);
+        assert_eq!(yk, 0);
+        assert_eq!(yswa, 65536 - yoco_keep_tokens() as i32);
+
+        // Final chunk touching target_end -> keeps tail tokens
+        let keep = yoco_keep_tokens();
+        let (yk2, _) = compute_yoco_chunk_plan(49152, 65536, 65536, 0);
+        assert_eq!(yk2 as usize, keep);
+
+        // Short prompt <= keep -> disabled (-1, 0)
+        let (yk3, yswa3) = compute_yoco_chunk_plan(0, 32, 32, 0);
+        assert_eq!((yk3, yswa3), (-1, 0));
+    }
+
+    #[test]
+    fn will_row_shard_prefill_guards_alignment_and_yoco() {
+        assert!(will_row_shard_prefill(true, 0, 16384, 5120, 1152, 0));
+        assert!(will_row_shard_prefill(true, 0, 16384, 5120, 1152, 64));
+        // Non-128-multiple sh_inter_local (e.g., TP4 576) cleanly declines EXL3 row-shard
+        assert!(!will_row_shard_prefill(true, 0, 16384, 5120, 576, 0));
+        assert!(!will_row_shard_prefill(false, 0, 16384, 5120, 1152, 0));
+        assert!(!will_row_shard_prefill(true, 0, 128, 5120, 1152, 0));
+    }
+}

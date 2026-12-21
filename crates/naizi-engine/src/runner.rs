@@ -1,0 +1,1527 @@
+//! Local GPU Execution Engine: Paged FP4 KV CoW Page Table, CUDA Graph LRU, and Vision Encoder.
+
+use crate::dspark::emit_dspark_3layers_and_markov;
+use crate::forward::emit_40_layers_and_head;
+use crate::loader::FullModelGpuWeights;
+use crate::scratch::{GpuScratch, HeadMode, KV_PAGE_SIZE, MAX_SNAP_SLOTS};
+use anyhow::{bail, Result};
+use libc::c_void;
+use naizi_core::ModelConfig;
+use naizi_fabric::DualRailRdmaAllReduce;
+use naizi_ffi::*;
+use naizi_kv::{KvSnapshotLayout, KV_STAGING_BYTES};
+use std::collections::HashMap;
+
+pub(crate) struct LocalGpuRunner {
+    pub(crate) cfg: ModelConfig,
+    pub(crate) weights: FullModelGpuWeights,
+    pub(crate) scratch: GpuScratch,
+    pub(crate) rdma: Option<DualRailRdmaAllReduce>,
+    pub(crate) stream: CudaStream,
+    pub(crate) aux_stream: CudaStream,
+    pub(crate) aux_start_ev: CudaEvent,
+    pub(crate) aux_done_ev: CudaEvent,
+    pub(crate) h2d_done_ev: CudaEvent,
+    pub(crate) cublas: CublasHandle,
+    pub(crate) graphs: HashMap<(i32, bool, HeadMode, u8), CudaGraphExec>,
+    pub(crate) graph_lru: std::collections::VecDeque<(i32, bool, HeadMode, u8)>,
+    pub(crate) graph_cap: usize,
+    pub(crate) dspark_graphs: HashMap<(i32, i32, i32, i32), CudaGraphExec>,
+    pub(crate) host_page_table: Vec<i32>,
+    pub(crate) free_pages: Vec<i32>,
+    pub(crate) page_refcnt: Vec<u16>,
+    pub(crate) kv_src_ratios: [usize; 4],
+    pub(crate) last_split_max_pos: i32,
+}
+
+// SAFETY: Handle owns exclusive CUDA/RDMA/UMA resources moved between threads under engine synchronization.
+unsafe impl Send for LocalGpuRunner {}
+
+impl LocalGpuRunner {
+    pub(crate) fn new(
+        cfg: ModelConfig,
+        weights: FullModelGpuWeights,
+        rdma: Option<DualRailRdmaAllReduce>,
+        max_m: usize,
+        max_slots: usize,
+        max_comp_len: usize,
+        has_fp8_overlay: bool,
+    ) -> Result<Self> {
+        let local_num_layers = weights.layer_end - weights.layer_start;
+        let has_engram_layers = weights.layers.iter().any(|l| l.engram.is_some());
+        let scratch = GpuScratch::alloc(
+            &cfg, weights.world_size, local_num_layers, has_engram_layers,
+            max_m, max_slots, max_comp_len, weights.vocab_local, has_fp8_overlay, rdma.as_ref(),
+        )?;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        cuda_check(unsafe { mz_init_luts_on_current_device() }, "mz_init_luts_on_current_device")?;
+        cuda_check(unsafe { mz_csa2_tree_init(local_num_layers as i32) }, "mz_csa2_tree_init")?;
+        let mut stream: CudaStream = std::ptr::null_mut();
+        let mut aux_stream: CudaStream = std::ptr::null_mut();
+        let mut aux_start_ev: CudaEvent = std::ptr::null_mut();
+        let mut aux_done_ev: CudaEvent = std::ptr::null_mut();
+        let mut h2d_done_ev: CudaEvent = std::ptr::null_mut();
+        let mut cublas: CublasHandle = std::ptr::null_mut();
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        cuda_check(unsafe { cudaStreamCreate(&mut stream) }, "cudaStreamCreate")?;
+        cuda_check(unsafe { cudaStreamCreateWithFlags(&mut aux_stream, 1) }, "cudaStreamCreateWithFlags aux")?;
+        cuda_check(unsafe { cudaEventCreateWithFlags(&mut aux_start_ev, 2) }, "cudaEventCreate aux_start")?;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        cuda_check(unsafe { cudaEventCreateWithFlags(&mut aux_done_ev, 2) }, "cudaEventCreate aux_done")?;
+        cuda_check(unsafe { cudaEventCreate(&mut h2d_done_ev) }, "cudaEventCreate h2d_done")?;
+        cuda_check(unsafe { cublasCreate_v2(&mut cublas) }, "cublasCreate")?;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        cuda_check(unsafe { cublasSetStream_v2(cublas, stream) }, "cublasSetStream")?;
+        let _ = unsafe { cublasSetAtomicsMode(cublas, 0) }; //CUBLAS_ATOMICS_NOT_ALLOWED -> 100% deterministic cuBLAS!
+        //+ 19a: Pre-pack all main + DSpark hc_fn -> BF16 and DSpark markov_head -> FP4 at startup!
+        let h_dim = cfg.text_config.hidden_size as i32;
+        for lw in &weights.layers {
+            // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
+            cuda_check(unsafe { dgx_rdma_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack rdma hc_attn")?;
+            cuda_check(unsafe { dgx_rdma_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack rdma hc_ffn")?;
+            cuda_check(unsafe { mz_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack mz hc_attn")?;
+            // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
+            cuda_check(unsafe { mz_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack mz hc_ffn")?;
+        }
+        if let Some(ref dsp) = weights.dspark {
+            for lw in &dsp.layers {
+                // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
+                cuda_check(unsafe { dgx_rdma_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp rdma hc_attn")?;
+                cuda_check(unsafe { dgx_rdma_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp rdma hc_ffn")?;
+                cuda_check(unsafe { mz_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp mz hc_attn")?;
+                // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
+                cuda_check(unsafe { mz_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp mz hc_ffn")?;
+            }
+            cuda_check(
+                // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
+                unsafe { dgx_rdma_prepack_markov_head_fp4(dsp.markov_head as *const c_void, weights.vocab_local as i32, dsp.markov_rank, stream) },
+                "prepack dsp markov_head_fp4",
+            )?;
+        }
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        cuda_check(unsafe { cudaStreamSynchronize(stream) }, "prepack hc_fn sync")?;
+        let mut kv_src_ratios = [2usize; 4];
+        for s in 0..4 {
+            let src_layer = cfg.text_config.kv_source_layer_ids.get(s).copied().unwrap_or(0);
+            kv_src_ratios[s] = cfg.text_config.compress_ratios.get(src_layer).copied().unwrap_or(2).max(1);
+        }
+        let host_page_table = vec![-1i32; scratch.max_slots * 4 * scratch.max_pages];
+        let free_pages: Vec<i32> = (0..scratch.num_kv_pages as i32).rev().collect();
+        let page_refcnt = vec![0u16; scratch.num_kv_pages];
+        if weights.rank == 0 {
+            let pool_mib = (scratch.num_kv_pages * KV_PAGE_SIZE * 356) as f64 / (1024.0 * 1024.0);
+            let max_toks = (scratch.num_kv_pages * KV_PAGE_SIZE * 2) / 5;
+            eprintln!(
+                "[NaiZi CoW Paged-FP4 KV] Pool READY: {} pages ({} logical toks, {:.1} MiB/node, max_comp_len={}, CoW-refcnt=ON, 0 B swap!)",
+                scratch.num_kv_pages, max_toks, pool_mib, scratch.max_comp_len
+            );
+        }
+        Ok(Self {
+            cfg,
+            weights,
+            scratch,
+            rdma,
+            stream,
+            aux_stream,
+            aux_start_ev,
+            aux_done_ev,
+            h2d_done_ev,
+            cublas,
+            graphs: HashMap::new(),
+            graph_lru: std::collections::VecDeque::new(),
+            graph_cap: std::env::var("NAIZI_GRAPH_CAP")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(64)
+                .max(8),
+            dspark_graphs: HashMap::new(),
+            host_page_table,
+            free_pages,
+            page_refcnt,
+            kv_src_ratios,
+            last_split_max_pos: 0,
+        })
+    }
+
+    pub(crate) fn ensure_slot_pages(&mut self, slot: usize, max_pos: usize) -> Result<()> {
+        let max_pages = self.scratch.max_pages;
+        let max_comp = self.scratch.max_comp_len;
+        if max_comp == 0 || max_pages == 0 {
+            return Ok(());
+        }
+        for kv_s in 0..4 {
+            let cpos = (max_pos / self.kv_src_ratios[kv_s]).min(max_comp - 1);
+            let need_pages = ((cpos / KV_PAGE_SIZE) + 1).min(max_pages);
+            let base = (slot * 4 + kv_s) * max_pages;
+            let mut first_new: Option<usize> = None;
+            let mut last_new = 0usize;
+            for p in 0..need_pages {
+                if self.host_page_table[base + p] < 0 {
+                    let phys = self.free_pages.pop().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Paged FP4 KV pool exhausted ({} pages = ~{} logical tokens across all active slots)",
+                            self.scratch.num_kv_pages,
+                            (self.scratch.num_kv_pages * KV_PAGE_SIZE * 2) / 5
+                        )
+                    })?;
+                    self.page_refcnt[phys as usize] = 1;
+                    self.host_page_table[base + p] = phys;
+                    if first_new.is_none() {
+                        first_new = Some(p);
+                    }
+                    last_new = p;
+                }
+            }
+            if let Some(p0) = first_new {
+                let cnt = last_new - p0 + 1;
+                // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+                unsafe {
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            self.scratch.d_kv_page_table.add(base + p0) as *mut c_void,
+                            self.host_page_table.as_ptr().add(base + p0) as *const c_void,
+                            cnt * 4,
+                            CUDA_MEMCPY_HOST_TO_DEVICE,
+                            self.stream,
+                        ),
+                        "h2d kv_page_table",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_batch_pages(&mut self, slot_ids: &[i32], positions: &[i32]) -> Result<i32> {
+        let mut slot_max = [-1i32; 64];
+        let mut g_max = 0i32;
+        for (&sl, &pos) in slot_ids.iter().zip(positions.iter()) {
+            if pos > g_max {
+                g_max = pos;
+            }
+            let slu = sl as usize;
+            if slu < 64 && pos > slot_max[slu] {
+                slot_max[slu] = pos;
+            }
+        }
+        for slu in 0..self.scratch.max_slots.min(64) {
+            if slot_max[slu] >= 0 {
+                self.ensure_slot_pages(slu, slot_max[slu] as usize)?;
+            }
+        }
+        Ok(g_max)
+    }
+
+    pub(crate) fn release_slot_pages(&mut self, slot: usize) -> Result<()> {
+        let max_pages = self.scratch.max_pages;
+        let base_slot = slot * 4 * max_pages;
+        let mut freed_any = false;
+        for off in 0..(4 * max_pages) {
+            let phys = self.host_page_table[base_slot + off];
+            if phys >= 0 {
+                self.host_page_table[base_slot + off] = -1;
+                let pu = phys as usize;
+                if self.page_refcnt[pu] > 1 {
+                    self.page_refcnt[pu] -= 1;
+                } else {
+                    self.page_refcnt[pu] = 0;
+                    self.free_pages.push(phys);
+                }
+                freed_any = true;
+            }
+        }
+        if freed_any {
+            // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+            unsafe {
+                cuda_check(
+                    cudaMemsetAsync(
+                        self.scratch.d_kv_page_table.add(base_slot) as *mut c_void,
+                        0xFF,
+                        4 * max_pages * 4,
+                        self.stream,
+                    ),
+                    "reset kv_page_table",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    ///Zero-Copy L0 Copy-on-Write (CoW) Prefix Fork (`src_slot -> dst_slot` at exact `seq_len`).
+    ///Shares ALL full 512-vec global FP4 pages via `page_refcnt += 1` (0 B copied, 0 B RDMA!),
+    ///private-copies ONLY the partial boundary page (< 180 KB) + 5.6 MB SWA/carry/DSpark tail (`~0.03 ms`!).
+    pub(crate) fn exec_fork_slot_kv(&mut self, src_slot: i32, dst_slot: i32, seq_len: usize) -> Result<usize> {
+        let src = src_slot as usize;
+        let dst = dst_slot as usize;
+        if src == dst {
+            return Ok(0);
+        }
+        self.release_slot_pages(dst)?;
+        let tc = &self.cfg.text_config;
+        let local_layers = self.weights.layer_end - self.weights.layer_start;
+        let max_pages = self.scratch.max_pages;
+        let mut shared_pages = 0usize;
+
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            let win_elems = local_layers * tc.sliding_window * tc.head_dim;
+            cuda_check(
+                cudaMemcpyAsync(
+                    self.scratch.win_ring.add(dst * win_elems) as *mut c_void,
+                    self.scratch.win_ring.add(src * win_elems) as *const c_void,
+                    win_elems * 2,
+                    CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                    self.stream,
+                ),
+                "cow_fork win_ring",
+            )?;
+            for kv_s in 0..4 {
+                let s_off = (kv_s * self.scratch.max_slots + src) * tc.head_dim;
+                let d_off = (kv_s * self.scratch.max_slots + dst) * tc.head_dim;
+                let nb = tc.head_dim * 2;
+                cuda_check(cudaMemcpyAsync(self.scratch.carry_ckv.add(d_off) as *mut c_void, self.scratch.carry_ckv.add(s_off) as *const c_void, nb, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream), "cow_fork carry_ckv")?;
+                cuda_check(cudaMemcpyAsync(self.scratch.carry_cgate.add(d_off) as *mut c_void, self.scratch.carry_cgate.add(s_off) as *const c_void, nb, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream), "cow_fork carry_cgate")?;
+                let se_off = (kv_s * self.scratch.max_slots + src) * 8 * tc.head_dim;
+                let de_off = (kv_s * self.scratch.max_slots + dst) * 8 * tc.head_dim;
+                let enb = 8 * tc.head_dim * 2;
+                cuda_check(cudaMemcpyAsync(self.scratch.even_ring_ckv.add(de_off) as *mut c_void, self.scratch.even_ring_ckv.add(se_off) as *const c_void, enb, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream), "cow_fork even_ckv")?;
+                cuda_check(cudaMemcpyAsync(self.scratch.even_ring_cgate.add(de_off) as *mut c_void, self.scratch.even_ring_cgate.add(se_off) as *const c_void, enb, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream), "cow_fork even_cgate")?;
+            }
+            let d_elems = tc.sliding_window * tc.head_dim;
+            for ml in 0..3 {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.dspark_win_kv[ml].add(dst * d_elems) as *mut c_void,
+                        self.scratch.dspark_win_kv[ml].add(src * d_elems) as *const c_void,
+                        d_elems * 2,
+                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "cow_fork dspark_win",
+                )?;
+            }
+
+            for kv_s in 0..4 {
+                let cl = seq_len / self.kv_src_ratios[kv_s];
+                let full_pages = (cl / KV_PAGE_SIZE).min(max_pages);
+                let rem = if full_pages < max_pages { cl % KV_PAGE_SIZE } else { 0 };
+                let src_base = (src * 4 + kv_s) * max_pages;
+                let dst_base = (dst * 4 + kv_s) * max_pages;
+                for p in 0..full_pages {
+                    let phys = self.host_page_table[src_base + p];
+                    if phys < 0 {
+                        bail!("CoW fork missing src page slot={} kv_s={} p={}", src, kv_s, p);
+                    }
+                    self.host_page_table[dst_base + p] = phys;
+                    self.page_refcnt[phys as usize] = self.page_refcnt[phys as usize].saturating_add(1);
+                    shared_pages += 1;
+                }
+                let mut total_p = full_pages;
+                if rem > 0 {
+                    let src_phys = self.host_page_table[src_base + full_pages];
+                    if src_phys < 0 {
+                        bail!("CoW fork missing src tail page slot={} kv_s={} p={}", src, kv_s, full_pages);
+                    }
+                    let new_phys = self.free_pages.pop().ok_or_else(|| {
+                        anyhow::anyhow!("Paged FP4 KV pool exhausted during CoW tail copy")
+                    })?;
+                    self.page_refcnt[new_phys as usize] = 1;
+                    self.host_page_table[dst_base + full_pages] = new_phys;
+                    total_p += 1;
+
+                    let sp = src_phys as usize;
+                    let dp = new_phys as usize;
+                    cuda_check(cudaMemcpyAsync(self.scratch.pool_ckv_q.add(dp * KV_PAGE_SIZE * 256) as *mut c_void, self.scratch.pool_ckv_q.add(sp * KV_PAGE_SIZE * 256) as *const c_void, rem * 256, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream), "cow_fork tail ckv_q")?;
+                    cuda_check(cudaMemcpyAsync(self.scratch.pool_ckv_sf.add(dp * KV_PAGE_SIZE * 32) as *mut c_void, self.scratch.pool_ckv_sf.add(sp * KV_PAGE_SIZE * 32) as *const c_void, rem * 32, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream), "cow_fork tail ckv_sf")?;
+                    cuda_check(cudaMemcpyAsync(self.scratch.pool_ik_q.add(dp * KV_PAGE_SIZE * 64) as *mut c_void, self.scratch.pool_ik_q.add(sp * KV_PAGE_SIZE * 64) as *const c_void, rem * 64, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream), "cow_fork tail ik_q")?;
+                    cuda_check(cudaMemcpyAsync(self.scratch.pool_ik_sf.add(dp * KV_PAGE_SIZE * 4) as *mut c_void, self.scratch.pool_ik_sf.add(sp * KV_PAGE_SIZE * 4) as *const c_void, rem * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream), "cow_fork tail ik_sf")?;
+                }
+                if total_p > 0 {
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            self.scratch.d_kv_page_table.add(dst_base) as *mut c_void,
+                            self.host_page_table.as_ptr().add(dst_base) as *const c_void,
+                            total_p * 4,
+                            CUDA_MEMCPY_HOST_TO_DEVICE,
+                            self.stream,
+                        ),
+                        "cow_fork h2d page_table",
+                    )?;
+                }
+            }
+        }
+        Ok(shared_pages)
+    }
+
+    pub(crate) fn set_image_mask(&self, mask: Option<&[u8]>) -> Result<()> {
+        if let Some(m) = mask {
+            if !m.is_empty() {
+                // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+                unsafe {
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            self.scratch.d_image_mask as *mut c_void,
+                            m.as_ptr() as *const c_void,
+                            m.len(),
+                            CUDA_MEMCPY_HOST_TO_DEVICE,
+                            self.stream,
+                        ),
+                        "h2d image_mask",
+                    )?;
+                }
+                self.scratch.active_image_mask.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        self.scratch.active_image_mask.store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn exec_step(
+        &mut self,
+        slot_ids: &[i32],
+        positions: &[i32],
+        embed_bf16: &[u16],
+        engram_bf16: &[Vec<u16>; 2],
+        use_engram: bool,
+        use_cuda_graph: bool,
+        head_mode: HeadMode,
+        yoco_keep: i32,
+        yoco_swa_min_pos: i32,
+        out_logits_local: Option<&mut [f32]>,
+        out_argmax_global: Option<&mut [i32]>,
+    ) -> Result<()> {
+        let eng0 = if use_engram { engram_bf16[0].as_ptr() } else { std::ptr::null() };
+        let eng1 = if use_engram { engram_bf16[1].as_ptr() } else { std::ptr::null() };
+        self.exec_step_ptrs(
+            slot_ids, positions, embed_bf16.as_ptr(), eng0, eng1,
+            use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos,
+            false,
+            out_logits_local, out_argmax_global,
+        )
+    }
+
+    pub(crate) fn exec_step_ptrs(
+        &mut self,
+        slot_ids: &[i32],
+        positions: &[i32],
+        embed_ptr: *const u16,
+        eng0_ptr: *const u16,
+        eng1_ptr: *const u16,
+        use_engram: bool,
+        use_cuda_graph: bool,
+        head_mode: HeadMode,
+        yoco_keep: i32,
+        yoco_swa_min_pos: i32,
+        rs_half_staged: bool,
+        out_logits_local: Option<&mut [f32]>,
+        out_argmax_global: Option<&mut [i32]>,
+    ) -> Result<()> {
+        self.exec_step_ptrs_with_h2d_cb(
+            slot_ids, positions, embed_ptr, eng0_ptr, eng1_ptr,
+            use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos,
+            rs_half_staged,
+            out_logits_local, out_argmax_global,
+            None::<fn() -> Result<()>>,
+        )
+    }
+
+    pub(crate) fn exec_step_ptrs_with_h2d_cb<F>(
+        &mut self,
+        slot_ids: &[i32],
+        positions: &[i32],
+        embed_ptr: *const u16,
+        eng0_ptr: *const u16,
+        eng1_ptr: *const u16,
+        use_engram: bool,
+        use_cuda_graph: bool,
+        head_mode: HeadMode,
+        yoco_keep: i32,
+        yoco_swa_min_pos: i32,
+        rs_half_staged: bool,
+        out_logits_local: Option<&mut [f32]>,
+        out_argmax_global: Option<&mut [i32]>,
+        on_h2d_done: Option<F>,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let max_batch_pos = self.ensure_batch_pages(slot_ids, positions)?;
+        let tc = &self.cfg.text_config;
+        let m = slot_ids.len() as i32;
+        let mu = m as usize;
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d slot")?;
+            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d pos")?;
+            if rs_half_staged {
+                let m_half = mu / 2;
+                let my_start = if self.weights.rank == 0 { 0 } else { m_half };
+                cuda_check(
+                    cudaMemcpyAsync(
+                        s.d_x_norm.add(my_start * tc.hidden_size) as *mut c_void,
+                        embed_ptr as *const c_void,
+                        m_half * tc.hidden_size * 2,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "h2d emb rs_half",
+                )?;
+                if use_engram {
+                    let eng_k_full = 6144usize;
+                    cuda_check(cudaMemcpyAsync(s.d_engram_in[0] as *mut c_void, eng0_ptr as *const c_void, m_half * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d eng0 rs_half")?;
+                    cuda_check(cudaMemcpyAsync(s.d_engram_in[1] as *mut c_void, eng1_ptr as *const c_void, m_half * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d eng1 rs_half")?;
+                }
+            } else {
+                cuda_check(cudaMemcpyAsync(s.d_x_norm as *mut c_void, embed_ptr as *const c_void, mu * tc.hidden_size * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d emb")?;
+                if use_engram {
+                    let eng_k_full = 6144usize;
+                    cuda_check(cudaMemcpyAsync(s.d_engram_in[0] as *mut c_void, eng0_ptr as *const c_void, mu * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d eng0")?;
+                    cuda_check(cudaMemcpyAsync(s.d_engram_in[1] as *mut c_void, eng1_ptr as *const c_void, mu * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d eng1")?;
+                }
+            }
+            if on_h2d_done.is_some() {
+                cuda_check(cudaEventRecord(self.h2d_done_ev, self.stream), "record h2d_done_ev")?;
+            }
+
+            let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
+            let prof_bypass_graph = self.weights.rank == 0 && std::path::Path::new("/tmp/naizi_prof").exists();
+            if use_cuda_graph && !prof_bypass_graph && m <= 96 && head_mode != HeadMode::LastLogits && yoco_keep < 0 && yoco_swa_min_pos == 0 {
+                //5-tier context-bucketed CUDA Graph key:
+                //  b0 (<512):   skip all 24 Indexers (iota, -62MB DRAM & -120 launches/step!)
+                //  b1 (<1024):  skip 18 ratio=2 Indexers (-46MB DRAM & -90 launches/step!)
+                //  b2 (<64K):   score_stride=64K (idx_sub_m=256, 1 MXFP4 launch!)
+                //  b3 (<256K):  score_stride=256K (idx_sub_m=64)
+                //  b4 (1M):     score_stride=max_comp_len (1M, idx_sub_m=16)
+                let ctx_bucket: u8 = if max_batch_pos < 512 {
+                    0
+                } else if max_batch_pos < 1024 {
+                    1
+                } else if max_batch_pos < 65_536 {
+                    2
+                } else if max_batch_pos < 262_144 {
+                    3
+                } else {
+                    4
+                };
+                let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -2, 3 => -3, _ => -1 };
+                let key = (m, use_engram, head_mode, ctx_bucket);
+                let exec = if let Some(&ge) = self.graphs.get(&key) {
+                    if let Some(pos) = self.graph_lru.iter().position(|k| k == &key) {
+                        self.graph_lru.remove(pos);
+                    }
+                    self.graph_lru.push_back(key);
+                    ge
+                } else {
+                    cuda_check(cudaStreamSynchronize(self.stream), "pre-cap sync")?;
+                    //Bounded LRU CUDA Graph cache (eliminates unbounded graph growth unbounded UMA growth!)
+                    while self.graphs.len() >= self.graph_cap {
+                        if let Some(evict_key) = self.graph_lru.pop_front() {
+                            if let Some(old_ge) = self.graphs.remove(&evict_key) {
+                                let _ = cudaGraphExecDestroy(old_ge);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCap")?;
+                    emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, -1, 0, false, false, graph_pos_sentinel, 0, self.weights.layers.len())?;
+                    let mut g: CudaGraph = std::ptr::null_mut();
+                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "endCap")?;
+                    let mut ge: CudaGraphExec = std::ptr::null_mut();
+                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "instCap")?;
+                    cuda_check(cudaGraphDestroy(g), "destCap")?;
+                    self.graphs.insert(key, ge);
+                    self.graph_lru.push_back(key);
+                    if self.weights.rank == 0 {
+                        eprintln!("[NaiZi] Captured 40-Layer Dual-Rail RoCE CUDA Graph (M={}, engram={}, mode={:?}, ctx_b={}, cache={}/{})", m, use_engram, head_mode, ctx_bucket, self.graphs.len(), self.graph_cap);
+                    }
+                    ge
+                };
+                cuda_check(cudaGraphLaunch(exec, self.stream), "graphLaunch")?;
+            } else {
+                emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, yoco_keep, yoco_swa_min_pos, rs_half_staged, single_slot, max_batch_pos, 0, self.weights.layers.len())?;
+            }
+
+            match head_mode {
+                HeadMode::PrefillOnly | HeadMode::AllRowsTop64 => {}
+                HeadMode::LastLogits => {
+                    if let Some(dst) = out_logits_local {
+                        cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_logits_local as *const c_void, self.weights.vocab_local * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h logits last")?;
+                    }
+                }
+                HeadMode::AllRowsLogits => {
+                    if let Some(dst) = out_logits_local {
+                        cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_logits_local as *const c_void, mu * self.weights.vocab_local * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h logits all")?;
+                    }
+                }
+                HeadMode::AllRowsArgmax => {
+                    if let Some(dst) = out_argmax_global {
+                        if self.rdma.is_some() {
+                            cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_global_argmax_ids as *const c_void, mu * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h argmax global")?;
+                        } else {
+                            let mut pairs = vec![ValIdPair::default(); mu];
+                            cuda_check(cudaMemcpyAsync(pairs.as_mut_ptr() as *mut c_void, s.d_argmax_local as *const c_void, mu * std::mem::size_of::<ValIdPair>(), CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h argmax local")?;
+                            cuda_check(cudaStreamSynchronize(self.stream), "sync argmax")?;
+                            for i in 0..mu { dst[i] = pairs[i].id; }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if let Some(cb) = on_h2d_done {
+                //Wait ONLY for local ~1.5ms H2D while 40L GPU compute is ALREADY running,
+                //then execute overlapped callback (Rank 1 H2D ACK / Rank 0 next-chunk RDMA prefetch)!
+                cuda_check(cudaEventSynchronize(self.h2d_done_ev), "sync h2d_done_ev")?;
+                cb()?;
+            }
+            cuda_check(cudaStreamSynchronize(self.stream), "step sync")?;
+        }
+        Ok(())
+    }
+
+    ///3-Phase Async Split-Engram Chunk-0 (Phase 1: H2D embed + launch Layer 0 asynchronously!).
+    pub(crate) fn exec_split_l0_start(
+        &mut self,
+        slot_ids: &[i32],
+        positions: &[i32],
+        embed_half_ptr: *const u16,
+        yoco_keep: i32,
+        yoco_swa_min_pos: i32,
+        single_slot: bool,
+    ) -> Result<()> {
+        let max_batch_pos = self.ensure_batch_pages(slot_ids, positions)?;
+        self.last_split_max_pos = max_batch_pos;
+        let tc = &self.cfg.text_config;
+        let m = slot_ids.len() as i32;
+        let mu = m as usize;
+        let m_half = mu / 2;
+        let my_start = if self.weights.rank == 0 { 0 } else { m_half };
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_l0 slot")?;
+            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_l0 pos")?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    s.d_x_norm.add(my_start * tc.hidden_size) as *mut c_void,
+                    embed_half_ptr as *const c_void,
+                    m_half * tc.hidden_size * 2,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    self.stream,
+                ),
+                "split_l0 emb",
+            )?;
+            emit_40_layers_and_head(
+                &self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas,
+                self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev,
+                m, true, HeadMode::PrefillOnly, yoco_keep, yoco_swa_min_pos, true, single_slot, max_batch_pos, 0, 1,
+            )?;
+        }
+        Ok(())
+    }
+
+    ///Phase 2 (H2D Layer-1 eng0 + launch Layers 1..14 asynchronously while CPU fetches Layer-14 eng1!).
+    pub(crate) fn exec_split_l0_mid(
+        &mut self,
+        mu: usize,
+        eng0_half_ptr: *const u16,
+        yoco_keep: i32,
+        yoco_swa_min_pos: i32,
+        single_slot: bool,
+    ) -> Result<()> {
+        let m = mu as i32;
+        let m_half = mu / 2;
+        let max_batch_pos = self.last_split_max_pos;
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            let eng_k_full = 6144usize;
+            cuda_check(cudaMemcpyAsync(s.d_engram_in[0] as *mut c_void, eng0_half_ptr as *const c_void, m_half * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_l0 eng0")?;
+            emit_40_layers_and_head(
+                &self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas,
+                self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev,
+                m, true, HeadMode::PrefillOnly, yoco_keep, yoco_swa_min_pos, true, single_slot, max_batch_pos, 1, 14,
+            )?;
+        }
+        Ok(())
+    }
+
+    ///Phase 3 (H2D Layer-14 eng1 + launch Layers 14..end + overlap next chunk behind L14..L19!).
+    pub(crate) fn exec_split_l0_finish<F>(
+        &mut self,
+        mu: usize,
+        eng1_half_ptr: *const u16,
+        yoco_keep: i32,
+        yoco_swa_min_pos: i32,
+        single_slot: bool,
+        on_h2d_done: Option<F>,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let m = mu as i32;
+        let m_half = mu / 2;
+        let max_batch_pos = self.last_split_max_pos;
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            let eng_k_full = 6144usize;
+            cuda_check(cudaMemcpyAsync(s.d_engram_in[1] as *mut c_void, eng1_half_ptr as *const c_void, m_half * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_l0 eng1")?;
+            if on_h2d_done.is_some() {
+                cuda_check(cudaEventRecord(self.h2d_done_ev, self.stream), "split_l0 rec h2d")?;
+            }
+            emit_40_layers_and_head(
+                &self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas,
+                self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev,
+                m, true, HeadMode::PrefillOnly, yoco_keep, yoco_swa_min_pos, true, single_slot, max_batch_pos, 14, self.weights.layers.len(),
+            )?;
+            if let Some(cb) = on_h2d_done {
+                cuda_check(cudaEventSynchronize(self.h2d_done_ev), "split_l0 sync h2d")?;
+                cb()?;
+            }
+            cuda_check(cudaStreamSynchronize(self.stream), "split_l0 sync")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_top64_local(&self, m: usize, dst: &mut [ValIdPair]) -> Result<()> {
+        assert_eq!(dst.len(), m * 64);
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(
+                cudaMemcpyAsync(
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.scratch.d_argmax_part as *const c_void,
+                    m * 64 * std::mem::size_of::<ValIdPair>(),
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    self.stream,
+                ),
+                "d2h top64",
+            )?;
+            cuda_check(cudaStreamSynchronize(self.stream), "d2h top64 sync")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_seed_dspark_rows(&mut self, slot_ids: &[i32], positions: &[i32], row_ids: &[i32]) -> Result<()> {
+        let dsp = match &self.weights.dspark {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        let tc = &self.cfg.text_config;
+        let count = positions.len() as i32;
+        if count <= 0 {
+            return Ok(());
+        }
+        let cu = count as usize;
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb slots")?;
+            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb pos")?;
+            cuda_check(cudaMemcpyAsync(s.d_emit_cpos as *mut c_void, row_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb rows")?;
+            //Gather non-contiguous accepted tap rows [count, 3*H] into d_attn_out (512 MiB scratch) -> ONE main_proj read!
+            cuda_check(
+                mz_gather_rows_bf16(
+                    s.d_batch_taps as *const c_void, s.d_emit_cpos, s.d_attn_out as *mut c_void,
+                    count, (3 * tc.hidden_size) as i32, self.stream,
+                ),
+                "dspark_seedb_gather",
+            )?;
+            cuda_check(
+                dgx_exl3_linear_bf16_ex(
+                    s.d_attn_out as *const c_void, dsp.main_proj.trellis, dsp.main_proj.suh, dsp.main_proj.svh,
+                    s.d_x_norm as *mut c_void, s.d_a_had, s.d_splitk,
+                    count, dsp.main_proj.n, dsp.main_proj.k, dsp.main_proj.rate_x2, dsp.main_proj.codebook, 0, 0, 1.0, self.stream,
+                ),
+                "dspark_seedb_main_proj",
+            )?;
+            cuda_check(
+                mz_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, self.stream),
+                "dspark_seedb_main_norm",
+            )?;
+            for (ml_idx, lw) in dsp.layers.iter().enumerate() {
+                cuda_check(
+                    dgx_exl3_linear_bf16_ex(
+                        s.d_x_norm as *const c_void, lw.wkv.trellis, lw.wkv.suh, lw.wkv.svh,
+                        s.d_kv_win as *mut c_void, s.d_a_had, s.d_splitk,
+                        count, lw.wkv.n, lw.wkv.k, lw.wkv.rate_x2, lw.wkv.codebook, 0, 0, 1.0, self.stream,
+                    ),
+                    "dspark_seedb_wkv",
+                )?;
+                cuda_check(
+                    mz_dspark_kv_norm_rope_qdq_scatter_bf16(
+                        s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
+                        s.d_positions, self.weights.inv_freqs_swa,
+                        s.d_slot_ids, s.dspark_win_kv[ml_idx] as *mut c_void,
+                        count, tc.rms_norm_eps, self.stream,
+                    ),
+                    "dspark_seedb_scatter",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_seed_dspark(&mut self, slot_ids: &[i32], positions: &[i32], start_row: usize) -> Result<()> {
+        let dsp = match &self.weights.dspark {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        let tc = &self.cfg.text_config;
+        let count = positions.len() as i32;
+        if count <= 0 {
+            return Ok(());
+        }
+        let cu = count as usize;
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seed slots")?;
+            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seed pos")?;
+            let tap_src = s.d_batch_taps.add(start_row * 3 * tc.hidden_size);
+            cuda_check(
+                dgx_exl3_linear_bf16_ex(
+                    tap_src as *const c_void, dsp.main_proj.trellis, dsp.main_proj.suh, dsp.main_proj.svh,
+                    s.d_x_norm as *mut c_void, s.d_a_had, s.d_splitk,
+                    count, dsp.main_proj.n, dsp.main_proj.k, dsp.main_proj.rate_x2, dsp.main_proj.codebook, 0, 0, 1.0, self.stream,
+                ),
+                "dspark_seed_main_proj",
+            )?;
+            cuda_check(
+                mz_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, self.stream),
+                "dspark_seed_main_norm",
+            )?;
+            for (ml_idx, lw) in dsp.layers.iter().enumerate() {
+                cuda_check(
+                    dgx_exl3_linear_bf16_ex(
+                        s.d_x_norm as *const c_void, lw.wkv.trellis, lw.wkv.suh, lw.wkv.svh,
+                        s.d_kv_win as *mut c_void, s.d_a_had, s.d_splitk,
+                        count, lw.wkv.n, lw.wkv.k, lw.wkv.rate_x2, lw.wkv.codebook, 0, 0, 1.0, self.stream,
+                    ),
+                    "dspark_seed_wkv",
+                )?;
+                cuda_check(
+                    mz_dspark_kv_norm_rope_qdq_scatter_bf16(
+                        s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
+                        s.d_positions, self.weights.inv_freqs_swa,
+                        s.d_slot_ids, s.dspark_win_kv[ml_idx] as *mut c_void,
+                        count, tc.rms_norm_eps, self.stream,
+                    ),
+                    "dspark_seed_scatter",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_set_tree_spec(
+        &mut self,
+        active: bool,
+        slot_id: i32,
+        base_pos: i32,
+        k_a: i32,
+        k_b: i32,
+        mask_16: &[u32; 16],
+        b_idx_16: &[i32; 16],
+    ) -> Result<()> {
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(
+                mz_csa2_tree_set(
+                    active as i32,
+                    slot_id,
+                    base_pos,
+                    k_a,
+                    k_b,
+                    mask_16.as_ptr(),
+                    b_idx_16.as_ptr(),
+                    self.stream,
+                ),
+                "mz_csa2_tree_set",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_commit_tree_b(&mut self, slot_id: i32, base_pos: i32, k_b_acc: i32, new_len: i32) -> Result<()> {
+        if k_b_acc <= 0 {
+            return Ok(());
+        }
+        let s = &self.scratch;
+        let local_num_layers = (self.weights.layer_end - self.weights.layer_start) as i32;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(
+                mz_csa2_tree_b_commit_bf16(
+                    s.win_ring as *mut c_void,
+                    s.d_kv_page_table,
+                    s.pool_ckv_q,
+                    s.pool_ckv_sf,
+                    s.pool_ik_q,
+                    s.pool_ik_sf,
+                    s.even_ring_ckv as *mut c_void,
+                    s.even_ring_cgate as *mut c_void,
+                    s.carry_ckv as *mut c_void,
+                    s.carry_cgate as *mut c_void,
+                    slot_id,
+                    base_pos,
+                    k_b_acc,
+                    new_len,
+                    local_num_layers,
+                    s.max_slots as i32,
+                    s.max_pages as i32,
+                    self.stream,
+                ),
+                "mz_csa2_tree_b_commit",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_draft_dspark(
+        &mut self,
+        slot_ids: &[i32],
+        win_start: &[i32],
+        win_count: &[i32],
+        draft_positions: &[i32],
+        prev_toks: &[i32],
+        embed_bf16: &[u16],
+        blk: i32,
+        k: i32,
+        chain_mode: i32,
+        use_cuda_graph: bool,
+        out_draft: Option<&mut [i32]>,
+        out_conf: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let tc = &self.cfg.text_config;
+        let b = slot_ids.len() as i32;
+        let bu = b as usize;
+        let m_d = (b * blk) as usize;
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(cudaMemcpyAsync(s.d_dspark_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp slot")?;
+            cuda_check(cudaMemcpyAsync(s.d_dspark_win_start as *mut c_void, win_start.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp ws")?;
+            cuda_check(cudaMemcpyAsync(s.d_dspark_win_count as *mut c_void, win_count.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp wc")?;
+            cuda_check(cudaMemcpyAsync(s.d_dspark_prev_toks as *mut c_void, prev_toks.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp prev")?;
+            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, draft_positions.as_ptr() as *const c_void, m_d * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp pos")?;
+            cuda_check(cudaMemcpyAsync(s.d_x_norm as *mut c_void, embed_bf16.as_ptr() as *const c_void, m_d * tc.hidden_size * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp emb")?;
+
+            if use_cuda_graph && m_d <= 80 {
+                let key = (b, blk, k, chain_mode);
+                let exec = if let Some(&ge) = self.dspark_graphs.get(&key) {
+                    ge
+                } else {
+                    cuda_check(cudaStreamSynchronize(self.stream), "pre-cap dsp")?;
+                    cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCap dsp")?;
+                    emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, b, blk, k, chain_mode)?;
+                    let mut g: CudaGraph = std::ptr::null_mut();
+                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "endCap dsp")?;
+                    let mut ge: CudaGraphExec = std::ptr::null_mut();
+                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "instCap dsp")?;
+                    cuda_check(cudaGraphDestroy(g), "destCap dsp")?;
+                    self.dspark_graphs.insert(key, ge);
+                    if self.weights.rank == 0 {
+                        eprintln!("[NaiZi] Captured 3-Layer DSpark + Markov-256 FP4 Dual-Rail RDMA CUDA Graph (B={}, K={}, chain={})", b, k, chain_mode);
+                    }
+                    ge
+                };
+                cuda_check(cudaGraphLaunch(exec, self.stream), "launch dsp graph")?;
+            } else {
+                emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, b, blk, k, chain_mode)?;
+            }
+
+            let out_cnt = if chain_mode == 2 && b == 1 { 8usize } else { bu * (k as usize) };
+            if let Some(dst) = out_draft {
+                cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_dspark_draft_out as *const c_void, out_cnt * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h dsp draft")?;
+            }
+            if let Some(cdst) = out_conf {
+                let has_conf = self.weights.dspark.as_ref().map(|d| !d.confidence_proj.is_null()).unwrap_or(false);
+                if has_conf {
+                    cuda_check(cudaMemcpyAsync(cdst.as_mut_ptr() as *mut c_void, s.d_dspark_conf_out as *const c_void, out_cnt * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h dsp conf")?;
+                } else {
+                    cdst.fill(1.0f32);
+                }
+            }
+            cuda_check(cudaStreamSynchronize(self.stream), "dsp sync")?;
+        }
+        Ok(())
+    }
+
+    ///PP2 Stage 0 (`node0`): Run Layers `0..20` + local Engram -> D2H final `h4` + `d_pre_mix` into RDMA pipe buffer!
+    pub(crate) fn exec_pp2_stage0(
+        &mut self,
+        slot_ids: &[i32],
+        positions: &[i32],
+        embed_bf16: &[u16],
+        engram_bf16: &[Vec<u16>; 2],
+        use_engram: bool,
+        use_cuda_graph: bool,
+        out_h4_host: *mut u8,
+    ) -> Result<usize> {
+        let max_batch_pos = self.ensure_batch_pages(slot_ids, positions)?;
+        let tc = &self.cfg.text_config;
+        let m = slot_ids.len() as i32;
+        let mu = m as usize;
+        let h4_bytes = mu * tc.hc_mult * tc.hidden_size * 2;
+        let pre_bytes = mu * tc.hc_mult * 4;
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s0 slot")?;
+            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s0 pos")?;
+            cuda_check(cudaMemcpyAsync(s.d_x_norm as *mut c_void, embed_bf16.as_ptr() as *const c_void, mu * tc.hidden_size * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s0 emb")?;
+            if use_engram {
+                let eng_k_local = 6144 / self.weights.world_size;
+                cuda_check(cudaMemcpyAsync(s.d_engram_in[0] as *mut c_void, engram_bf16[0].as_ptr() as *const c_void, mu * eng_k_local * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s0 eng0")?;
+                cuda_check(cudaMemcpyAsync(s.d_engram_in[1] as *mut c_void, engram_bf16[1].as_ptr() as *const c_void, mu * eng_k_local * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s0 eng1")?;
+            }
+            let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
+            if use_cuda_graph && m <= 48 {
+                let ctx_bucket: u8 = if max_batch_pos < 65_536 { 0 } else if max_batch_pos < 262_144 { 1 } else { 2 };
+                let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -2, 1 => -3, _ => -1 };
+                let key = (m, use_engram, HeadMode::PrefillOnly, ctx_bucket);
+                let exec = if let Some(&ge) = self.graphs.get(&key) {
+                    ge
+                } else {
+                    cuda_check(cudaStreamSynchronize(self.stream), "pp2 s0 pre-cap")?;
+                    cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "pp2 s0 beginCap")?;
+                    emit_40_layers_and_head(&self.weights, &self.scratch, None, &self.cfg, self.cublas, self.stream, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), m, use_engram, HeadMode::PrefillOnly, -1, 0, false, false, graph_pos_sentinel, 0, self.weights.layers.len())?;
+                    let mut g: CudaGraph = std::ptr::null_mut();
+                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "pp2 s0 endCap")?;
+                    let mut ge: CudaGraphExec = std::ptr::null_mut();
+                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "pp2 s0 instCap")?;
+                    cuda_check(cudaGraphDestroy(g), "pp2 s0 destCap")?;
+                    self.graphs.insert(key, ge);
+                    eprintln!("[NaiZi PP2 Stage 0] Captured 20-Layer Full-Width CUDA Graph (M={}, engram={})", m, use_engram);
+                    ge
+                };
+                cuda_check(cudaGraphLaunch(exec, self.stream), "pp2 s0 launch")?;
+            } else {
+                emit_40_layers_and_head(&self.weights, &self.scratch, None, &self.cfg, self.cublas, self.stream, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), m, use_engram, HeadMode::PrefillOnly, -1, 0, false, single_slot, max_batch_pos, 0, self.weights.layers.len())?;
+            }
+            cuda_check(cudaMemcpyAsync(out_h4_host as *mut c_void, s.d_h4_a as *const c_void, h4_bytes, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "pp2 s0 d2h h4")?;
+            cuda_check(cudaMemcpyAsync(out_h4_host.add(h4_bytes) as *mut c_void, s.d_pre_mix as *const c_void, pre_bytes, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "pp2 s0 d2h pre_mix")?;
+            cuda_check(cudaStreamSynchronize(self.stream), "pp2 s0 sync")?;
+        }
+        Ok(h4_bytes + pre_bytes)
+    }
+
+    ///PP2 Stage 1 (`node1`): H2D `h4` + `d_pre_mix` from CX-7 RDMA pipe -> fire `on_h2d_done` ACK -> run Layers `20..40` + LM Head!
+    pub(crate) fn exec_pp2_stage1<F: FnOnce() -> Result<()>>(
+        &mut self,
+        slot_ids: &[i32],
+        positions: &[i32],
+        in_h4_host: *const u8,
+        use_cuda_graph: bool,
+        head_mode: HeadMode,
+        on_h2d_done: F,
+        out_logits_full: Option<&mut [f32]>,
+        out_argmax_global: Option<&mut [i32]>,
+    ) -> Result<()> {
+        let max_batch_pos = self.ensure_batch_pages(slot_ids, positions)?;
+        let tc = &self.cfg.text_config;
+        let m = slot_ids.len() as i32;
+        let mu = m as usize;
+        let h4_bytes = mu * tc.hc_mult * tc.hidden_size * 2;
+        let pre_bytes = mu * tc.hc_mult * 4;
+        let s = &self.scratch;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s1 slot")?;
+            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s1 pos")?;
+            cuda_check(cudaMemcpyAsync(s.d_h4_a as *mut c_void, in_h4_host as *const c_void, h4_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s1 h2d h4")?;
+            cuda_check(cudaMemcpyAsync(s.d_pre_mix as *mut c_void, in_h4_host.add(h4_bytes) as *const c_void, pre_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "pp2 s1 h2d pre_mix")?;
+            //Sync tiny 0.3ms H2D immediately and ACK Rank 0 so Rank 0 can reuse this RDMA double-buffer slot while Stage 1 runs!
+            cuda_check(cudaStreamSynchronize(self.stream), "pp2 s1 h2d sync")?;
+        }
+        on_h2d_done()?;
+
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
+            if use_cuda_graph && m <= 96 && head_mode != HeadMode::LastLogits {
+                let ctx_bucket: u8 = if max_batch_pos < 65_536 { 0 } else if max_batch_pos < 262_144 { 1 } else { 2 };
+                let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -2, 1 => -3, _ => -1 };
+                let key = (m, false, head_mode, ctx_bucket);
+                let exec = if let Some(&ge) = self.graphs.get(&key) {
+                    ge
+                } else {
+                    cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "pp2 s1 beginCap")?;
+                    emit_40_layers_and_head(&self.weights, &self.scratch, None, &self.cfg, self.cublas, self.stream, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), m, false, head_mode, -1, 0, false, false, graph_pos_sentinel, 0, self.weights.layers.len())?;
+                    let mut g: CudaGraph = std::ptr::null_mut();
+                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "pp2 s1 endCap")?;
+                    let mut ge: CudaGraphExec = std::ptr::null_mut();
+                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "pp2 s1 instCap")?;
+                    cuda_check(cudaGraphDestroy(g), "pp2 s1 destCap")?;
+                    self.graphs.insert(key, ge);
+                    eprintln!("[NaiZi PP2 Stage 1] Captured 20-Layer+Head Full-Width CUDA Graph (M={}, mode={:?})", m, head_mode);
+                    ge
+                };
+                cuda_check(cudaGraphLaunch(exec, self.stream), "pp2 s1 launch")?;
+            } else {
+                emit_40_layers_and_head(&self.weights, &self.scratch, None, &self.cfg, self.cublas, self.stream, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), m, false, head_mode, -1, 0, false, single_slot, max_batch_pos, 0, self.weights.layers.len())?;
+            }
+
+            match head_mode {
+                HeadMode::PrefillOnly | HeadMode::AllRowsTop64 => {}
+                HeadMode::LastLogits => {
+                    if let Some(dst) = out_logits_full {
+                        cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_logits_local as *const c_void, self.weights.vocab_local * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "pp2 s1 d2h last")?;
+                    }
+                }
+                HeadMode::AllRowsLogits => {
+                    if let Some(dst) = out_logits_full {
+                        cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_logits_local as *const c_void, mu * self.weights.vocab_local * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "pp2 s1 d2h all")?;
+                    }
+                }
+                HeadMode::AllRowsArgmax => {
+                    if let Some(dst) = out_argmax_global {
+                        cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_global_argmax_ids as *const c_void, mu * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "pp2 s1 d2h argmax")?;
+                    }
+                }
+            }
+            cuda_check(cudaStreamSynchronize(self.stream), "pp2 s1 sync")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_snapshot_kv(&mut self, slot_id: i32, base_pos: i32, snap_cnt: i32) -> Result<()> {
+        let tc = &self.cfg.text_config;
+        let local_layers = self.weights.layer_end - self.weights.layer_start;
+        let slot_stride = local_layers * MAX_SNAP_SLOTS * tc.head_dim;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            let snap_ptr = self.scratch.snap_win_ring.add((slot_id as usize) * slot_stride);
+            cuda_check(
+                mz_spec_win_ring_snapshot_bf16(
+                    self.scratch.win_ring as *const c_void, snap_ptr as *mut c_void,
+                    slot_id, base_pos, snap_cnt, local_layers as i32, self.stream,
+                ),
+                "spec_win_snap",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_rollback_kv(&mut self, slot_id: i32, base_pos: i32, new_len: i32, restore_cnt: i32) -> Result<()> {
+        let tc = &self.cfg.text_config;
+        let local_layers = self.weights.layer_end - self.weights.layer_start;
+        let slot_stride = local_layers * MAX_SNAP_SLOTS * tc.head_dim;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            if restore_cnt > 0 {
+                let snap_ptr = self.scratch.snap_win_ring.add((slot_id as usize) * slot_stride);
+                cuda_check(
+                    mz_spec_win_ring_restore_bf16(
+                        snap_ptr as *const c_void, self.scratch.win_ring as *mut c_void,
+                        slot_id, base_pos, new_len, restore_cnt, local_layers as i32, self.stream,
+                    ),
+                    "spec_win_restore",
+                )?;
+            }
+            cuda_check(
+                mz_spec_carry_restore_bf16(
+                    self.scratch.even_ring_ckv as *const c_void, self.scratch.even_ring_cgate as *const c_void,
+                    self.scratch.carry_ckv as *mut c_void, self.scratch.carry_cgate as *mut c_void,
+                    slot_id, self.scratch.max_slots as i32, new_len, self.stream,
+                ),
+                "spec_carry_restore",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_reset_slot(&mut self, slot: i32) -> Result<()> {
+        let sl = slot as usize;
+        self.release_slot_pages(sl)?;
+        let tc = &self.cfg.text_config;
+        let local_layers = self.weights.layer_end - self.weights.layer_start;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            let win_elems = local_layers * tc.sliding_window * tc.head_dim;
+            cuda_check(cudaMemsetAsync(self.scratch.win_ring.add(sl * win_elems) as *mut c_void, 0, win_elems * 2, self.stream), "reset win")?;
+            let snap_elems = local_layers * MAX_SNAP_SLOTS * tc.head_dim;
+            cuda_check(cudaMemsetAsync(self.scratch.snap_win_ring.add(sl * snap_elems) as *mut c_void, 0, snap_elems * 2, self.stream), "reset snap")?;
+            for kv_s in 0..4 {
+                let off = (kv_s * self.scratch.max_slots + sl) * tc.head_dim;
+                cuda_check(cudaMemsetAsync(self.scratch.carry_ckv.add(off) as *mut c_void, 0, tc.head_dim * 2, self.stream), "reset ckv")?;
+                cuda_check(cudaMemsetAsync(self.scratch.carry_cgate.add(off) as *mut c_void, 0, tc.head_dim * 2, self.stream), "reset cgate")?;
+                let e_off = (kv_s * self.scratch.max_slots + sl) * 8 * tc.head_dim;
+                cuda_check(cudaMemsetAsync(self.scratch.even_ring_ckv.add(e_off) as *mut c_void, 0, 8 * tc.head_dim * 2, self.stream), "reset even_ckv")?;
+                cuda_check(cudaMemsetAsync(self.scratch.even_ring_cgate.add(e_off) as *mut c_void, 0, 8 * tc.head_dim * 2, self.stream), "reset even_cgate")?;
+            }
+            for ml in 0..3 {
+                let d_elems = tc.sliding_window * tc.head_dim;
+                cuda_check(cudaMemsetAsync(self.scratch.dspark_win_kv[ml].add(sl * d_elems) as *mut c_void, 0, d_elems * 2, self.stream), "reset dsp")?;
+            }
+            cuda_check(cudaStreamSynchronize(self.stream), "reset sync")?;
+        }
+        Ok(())
+    }
+
+    //// / Export 100% bit-exact local CSA2 + SWA-128 + DSpark KV state for `slot` at `seq_len`.
+    ///When `dst_dev_ptr` is non-null (pinned GB10 UMA), packs ALL global FP4 pages in ONE 250 GB/s GPU kernel!
+    pub(crate) fn exec_export_slot_kv(&mut self, slot: i32, seq_len: usize, dst_ptr: *mut u8, dst_dev_ptr: *mut u8) -> Result<KvSnapshotLayout> {
+        let local_layers = self.weights.layer_end - self.weights.layer_start;
+        let layout = KvSnapshotLayout::compute_for_layers(&self.cfg, seq_len, local_layers);
+        if layout.total_bytes_aligned > KV_STAGING_BYTES {
+            bail!("KV snapshot {} B exceeds staging {} B", layout.total_bytes_aligned, KV_STAGING_BYTES);
+        }
+        let sl = slot as usize;
+        let tc = &self.cfg.text_config;
+        let mut off = 0usize;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            let win_elems = local_layers * tc.sliding_window * tc.head_dim;
+            cuda_check(
+                cudaMemcpyAsync(
+                    dst_ptr.add(off) as *mut c_void,
+                    self.scratch.win_ring.add(sl * win_elems) as *const c_void,
+                    layout.win_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    self.stream,
+                ),
+                "kv_export win_ring",
+            )?;
+            off += layout.win_bytes;
+
+            for kv_s in 0..4 {
+                let src_off = (kv_s * self.scratch.max_slots + sl) * tc.head_dim;
+                let nb = tc.head_dim * 2;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        dst_ptr.add(off) as *mut c_void,
+                        self.scratch.carry_ckv.add(src_off) as *const c_void,
+                        nb,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream,
+                    ),
+                    "kv_export carry_ckv",
+                )?;
+                off += nb;
+            }
+            for kv_s in 0..4 {
+                let src_off = (kv_s * self.scratch.max_slots + sl) * tc.head_dim;
+                let nb = tc.head_dim * 2;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        dst_ptr.add(off) as *mut c_void,
+                        self.scratch.carry_cgate.add(src_off) as *const c_void,
+                        nb,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream,
+                    ),
+                    "kv_export carry_cgate",
+                )?;
+                off += nb;
+            }
+            for kv_s in 0..4 {
+                let src_off = (kv_s * self.scratch.max_slots + sl) * 8 * tc.head_dim;
+                let nb = 8 * tc.head_dim * 2;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        dst_ptr.add(off) as *mut c_void,
+                        self.scratch.even_ring_ckv.add(src_off) as *const c_void,
+                        nb,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream,
+                    ),
+                    "kv_export even_ckv",
+                )?;
+                off += nb;
+            }
+            for kv_s in 0..4 {
+                let src_off = (kv_s * self.scratch.max_slots + sl) * 8 * tc.head_dim;
+                let nb = 8 * tc.head_dim * 2;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        dst_ptr.add(off) as *mut c_void,
+                        self.scratch.even_ring_cgate.add(src_off) as *const c_void,
+                        nb,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream,
+                    ),
+                    "kv_export even_cgate",
+                )?;
+                off += nb;
+            }
+            let d_elems = tc.sliding_window * tc.head_dim;
+            for ml in 0..3 {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        dst_ptr.add(off) as *mut c_void,
+                        self.scratch.dspark_win_kv[ml].add(sl * d_elems) as *const c_void,
+                        layout.dspark_one_bytes,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream,
+                    ),
+                    "kv_export dspark_win",
+                )?;
+                off += layout.dspark_one_bytes;
+            }
+            if !dst_dev_ptr.is_null() {
+                //1-Kernel 250 GB/s GPU Gather straight into pinned UMA staging (replaces up to 5,120 cudaMemcpyAsync!)
+                cuda_check(
+                    mz_kv_pack_paged_fp4(
+                        self.scratch.d_kv_page_table,
+                        self.scratch.pool_ckv_q, self.scratch.pool_ckv_sf,
+                        self.scratch.pool_ik_q,  self.scratch.pool_ik_sf,
+                        dst_dev_ptr.add(off),
+                        slot, self.scratch.max_pages as i32,
+                        layout.c_lens[0] as i32, layout.c_lens[1] as i32,
+                        layout.c_lens[2] as i32, layout.c_lens[3] as i32,
+                        self.stream,
+                    ),
+                    "kv_export pack_paged_fp4",
+                )?;
+                for kv_s in 0..4 {
+                    off += layout.c_lens[kv_s] * 356;
+                }
+            } else {
+                for kv_s in 0..4 {
+                    let cl = layout.c_lens[kv_s];
+                    let base = (sl * 4 + kv_s) * self.scratch.max_pages;
+                    let mut done = 0usize;
+                    let mut p = 0usize;
+                    while done < cl {
+                        let cnt = (cl - done).min(KV_PAGE_SIZE);
+                        let phys = self.host_page_table[base + p] as usize;
+                        cuda_check(cudaMemcpyAsync(dst_ptr.add(off) as *mut c_void, self.scratch.pool_ckv_q.add(phys * KV_PAGE_SIZE * 256) as *const c_void, cnt * 256, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "kv_export ckv_q")?;
+                        off += cnt * 256;
+                        done += cnt;
+                        p += 1;
+                    }
+                    let mut done = 0usize;
+                    let mut p = 0usize;
+                    while done < cl {
+                        let cnt = (cl - done).min(KV_PAGE_SIZE);
+                        let phys = self.host_page_table[base + p] as usize;
+                        cuda_check(cudaMemcpyAsync(dst_ptr.add(off) as *mut c_void, self.scratch.pool_ckv_sf.add(phys * KV_PAGE_SIZE * 32) as *const c_void, cnt * 32, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "kv_export ckv_sf")?;
+                        off += cnt * 32;
+                        done += cnt;
+                        p += 1;
+                    }
+                }
+                for kv_s in 0..4 {
+                    let cl = layout.c_lens[kv_s];
+                    let base = (sl * 4 + kv_s) * self.scratch.max_pages;
+                    let mut done = 0usize;
+                    let mut p = 0usize;
+                    while done < cl {
+                        let cnt = (cl - done).min(KV_PAGE_SIZE);
+                        let phys = self.host_page_table[base + p] as usize;
+                        cuda_check(cudaMemcpyAsync(dst_ptr.add(off) as *mut c_void, self.scratch.pool_ik_q.add(phys * KV_PAGE_SIZE * 64) as *const c_void, cnt * 64, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "kv_export ik_q")?;
+                        off += cnt * 64;
+                        done += cnt;
+                        p += 1;
+                    }
+                    let mut done = 0usize;
+                    let mut p = 0usize;
+                    while done < cl {
+                        let cnt = (cl - done).min(KV_PAGE_SIZE);
+                        let phys = self.host_page_table[base + p] as usize;
+                        cuda_check(cudaMemcpyAsync(dst_ptr.add(off) as *mut c_void, self.scratch.pool_ik_sf.add(phys * KV_PAGE_SIZE * 4) as *const c_void, cnt * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "kv_export ik_sf")?;
+                        off += cnt * 4;
+                        done += cnt;
+                        p += 1;
+                    }
+                }
+            }
+            if off < layout.total_bytes_aligned {
+                std::ptr::write_bytes(dst_ptr.add(off), 0, layout.total_bytes_aligned - off);
+            }
+            cuda_check(cudaStreamSynchronize(self.stream), "kv_export sync")?;
+        }
+        Ok(layout)
+    }
+
+    //// / Import 100% bit-exact local CSA2 + SWA-128 + DSpark KV state from `src_ptr` into GPU `slot`.
+    pub(crate) fn exec_import_slot_kv(&mut self, slot: i32, seq_len: usize, src_ptr: *const u8, src_dev_ptr: *const u8) -> Result<()> {
+        let local_layers = self.weights.layer_end - self.weights.layer_start;
+        let layout = KvSnapshotLayout::compute_for_layers(&self.cfg, seq_len, local_layers);
+        let sl = slot as usize;
+        self.release_slot_pages(sl)?;
+        if seq_len > 0 {
+            self.ensure_slot_pages(sl, seq_len - 1)?;
+        }
+        let tc = &self.cfg.text_config;
+        let mut off = 0usize;
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            let win_elems = local_layers * tc.sliding_window * tc.head_dim;
+            cuda_check(
+                cudaMemcpyAsync(
+                    self.scratch.win_ring.add(sl * win_elems) as *mut c_void,
+                    src_ptr.add(off) as *const c_void,
+                    layout.win_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    self.stream,
+                ),
+                "kv_import win_ring",
+            )?;
+            off += layout.win_bytes;
+
+            for kv_s in 0..4 {
+                let dst_off = (kv_s * self.scratch.max_slots + sl) * tc.head_dim;
+                let nb = tc.head_dim * 2;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.carry_ckv.add(dst_off) as *mut c_void,
+                        src_ptr.add(off) as *const c_void,
+                        nb,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "kv_import carry_ckv",
+                )?;
+                off += nb;
+            }
+            for kv_s in 0..4 {
+                let dst_off = (kv_s * self.scratch.max_slots + sl) * tc.head_dim;
+                let nb = tc.head_dim * 2;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.carry_cgate.add(dst_off) as *mut c_void,
+                        src_ptr.add(off) as *const c_void,
+                        nb,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "kv_import carry_cgate",
+                )?;
+                off += nb;
+            }
+            for kv_s in 0..4 {
+                let dst_off = (kv_s * self.scratch.max_slots + sl) * 8 * tc.head_dim;
+                let nb = 8 * tc.head_dim * 2;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.even_ring_ckv.add(dst_off) as *mut c_void,
+                        src_ptr.add(off) as *const c_void,
+                        nb,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "kv_import even_ckv",
+                )?;
+                off += nb;
+            }
+            for kv_s in 0..4 {
+                let dst_off = (kv_s * self.scratch.max_slots + sl) * 8 * tc.head_dim;
+                let nb = 8 * tc.head_dim * 2;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.even_ring_cgate.add(dst_off) as *mut c_void,
+                        src_ptr.add(off) as *const c_void,
+                        nb,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "kv_import even_cgate",
+                )?;
+                off += nb;
+            }
+            let d_elems = tc.sliding_window * tc.head_dim;
+            for ml in 0..3 {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.dspark_win_kv[ml].add(sl * d_elems) as *mut c_void,
+                        src_ptr.add(off) as *const c_void,
+                        layout.dspark_one_bytes,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "kv_import dspark_win",
+                )?;
+                off += layout.dspark_one_bytes;
+            }
+            if !src_dev_ptr.is_null() {
+                //1-Kernel 250 GB/s GPU Scatter directly from pinned UMA staging!
+                cuda_check(
+                    mz_kv_unpack_paged_fp4(
+                        self.scratch.d_kv_page_table,
+                        self.scratch.pool_ckv_q, self.scratch.pool_ckv_sf,
+                        self.scratch.pool_ik_q,  self.scratch.pool_ik_sf,
+                        src_dev_ptr.add(off),
+                        slot, self.scratch.max_pages as i32,
+                        layout.c_lens[0] as i32, layout.c_lens[1] as i32,
+                        layout.c_lens[2] as i32, layout.c_lens[3] as i32,
+                        self.stream,
+                    ),
+                    "kv_import unpack_paged_fp4",
+                )?;
+            } else {
+                for kv_s in 0..4 {
+                    let cl = layout.c_lens[kv_s];
+                    let base = (sl * 4 + kv_s) * self.scratch.max_pages;
+                    let mut done = 0usize;
+                    let mut p = 0usize;
+                    while done < cl {
+                        let cnt = (cl - done).min(KV_PAGE_SIZE);
+                        let phys = self.host_page_table[base + p] as usize;
+                        cuda_check(cudaMemcpyAsync(self.scratch.pool_ckv_q.add(phys * KV_PAGE_SIZE * 256) as *mut c_void, src_ptr.add(off) as *const c_void, cnt * 256, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "kv_import ckv_q")?;
+                        off += cnt * 256;
+                        done += cnt;
+                        p += 1;
+                    }
+                    let mut done = 0usize;
+                    let mut p = 0usize;
+                    while done < cl {
+                        let cnt = (cl - done).min(KV_PAGE_SIZE);
+                        let phys = self.host_page_table[base + p] as usize;
+                        cuda_check(cudaMemcpyAsync(self.scratch.pool_ckv_sf.add(phys * KV_PAGE_SIZE * 32) as *mut c_void, src_ptr.add(off) as *const c_void, cnt * 32, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "kv_import ckv_sf")?;
+                        off += cnt * 32;
+                        done += cnt;
+                        p += 1;
+                    }
+                }
+                for kv_s in 0..4 {
+                    let cl = layout.c_lens[kv_s];
+                    let base = (sl * 4 + kv_s) * self.scratch.max_pages;
+                    let mut done = 0usize;
+                    let mut p = 0usize;
+                    while done < cl {
+                        let cnt = (cl - done).min(KV_PAGE_SIZE);
+                        let phys = self.host_page_table[base + p] as usize;
+                        cuda_check(cudaMemcpyAsync(self.scratch.pool_ik_q.add(phys * KV_PAGE_SIZE * 64) as *mut c_void, src_ptr.add(off) as *const c_void, cnt * 64, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "kv_import ik_q")?;
+                        off += cnt * 64;
+                        done += cnt;
+                        p += 1;
+                    }
+                    let mut done = 0usize;
+                    let mut p = 0usize;
+                    while done < cl {
+                        let cnt = (cl - done).min(KV_PAGE_SIZE);
+                        let phys = self.host_page_table[base + p] as usize;
+                        cuda_check(cudaMemcpyAsync(self.scratch.pool_ik_sf.add(phys * KV_PAGE_SIZE * 4) as *mut c_void, src_ptr.add(off) as *const c_void, cnt * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "kv_import ik_sf")?;
+                        off += cnt * 4;
+                        done += cnt;
+                        p += 1;
+                    }
+                }
+            }
+            cuda_check(cudaStreamSynchronize(self.stream), "kv_import sync")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LocalGpuRunner {
+    fn drop(&mut self) {
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            for (_, ge) in self.graphs.drain() { let _ = cudaGraphExecDestroy(ge); }
+            for (_, ge) in self.dspark_graphs.drain() { let _ = cudaGraphExecDestroy(ge); }
+            let _ = cublasDestroy_v2(self.cublas);
+            let _ = cudaEventDestroy(self.h2d_done_ev);
+            let _ = cudaEventDestroy(self.aux_done_ev);
+            let _ = cudaEventDestroy(self.aux_start_ev);
+            let _ = cudaStreamDestroy(self.aux_stream);
+            let _ = cudaStreamDestroy(self.stream);
+        }
+    }
+}

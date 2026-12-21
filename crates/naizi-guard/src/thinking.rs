@@ -1,0 +1,218 @@
+//! Thinking budget resolution, exact N-gram repetition loop breaker, and fuzzy 3-gram spiral detector.
+
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ThinkingGuardConfig {
+    pub default_budget: usize,
+    pub low_budget: usize,
+    pub medium_budget: usize,
+    pub high_budget: usize,
+    pub answer_reserve_ratio_num: usize,
+    pub answer_reserve_ratio_den: usize,
+    pub min_answer_reserve: usize,
+    pub spiral_window: usize,
+    pub spiral_min_unique_trigrams: usize,
+}
+
+impl Default for ThinkingGuardConfig {
+    fn default() -> Self {
+        Self {
+            default_budget: 2048,
+            low_budget: 512,
+            medium_budget: 1536,
+            high_budget: 3072,
+            answer_reserve_ratio_num: 1,
+            answer_reserve_ratio_den: 4,
+            min_answer_reserve: 32,
+            spiral_window: 192,
+            spiral_min_unique_trigrams: 57, // <30% unique 3-grams over 192 tokens
+        }
+    }
+}
+
+/// Resolve safe thinking token budget, always reserving >=25% (min 32) of `max_tokens` for the final answer.
+pub fn resolve_thinking_budget(
+    enable_thinking: bool,
+    max_tokens: usize,
+    explicit: Option<usize>,
+    reasoning_effort: Option<&str>,
+) -> usize {
+    ThinkingGuard::new(ThinkingGuardConfig::default()).resolve_budget(
+        enable_thinking,
+        max_tokens,
+        explicit,
+        reasoning_effort,
+    )
+}
+
+pub struct ThinkingGuard {
+    cfg: ThinkingGuardConfig,
+}
+
+impl ThinkingGuard {
+    pub fn new(cfg: ThinkingGuardConfig) -> Self {
+        Self { cfg }
+    }
+
+    pub fn resolve_budget(
+        &self,
+        enable_thinking: bool,
+        max_tokens: usize,
+        explicit: Option<usize>,
+        reasoning_effort: Option<&str>,
+    ) -> usize {
+        if !enable_thinking || max_tokens == 0 {
+            return 0;
+        }
+        let raw = if let Some(b) = explicit {
+            b
+        } else {
+            match reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("low") => self.cfg.low_budget,
+                Some("medium") => self.cfg.medium_budget,
+                Some("high") => self.cfg.high_budget,
+                _ => self.cfg.default_budget,
+            }
+        };
+        let reserve = ((max_tokens * self.cfg.answer_reserve_ratio_num)
+            / self.cfg.answer_reserve_ratio_den.max(1))
+        .max(self.cfg.min_answer_reserve)
+        .min(max_tokens.saturating_sub(1));
+        let cap = max_tokens.saturating_sub(reserve);
+        raw.min(cap).max(16).min(max_tokens)
+    }
+
+    pub fn should_force_close(
+        &self,
+        in_thinking: bool,
+        thinking_tokens: usize,
+        max_thinking_tokens: usize,
+        generated_ids: &[i32],
+    ) -> bool {
+        if !in_thinking {
+            return false;
+        }
+        if max_thinking_tokens > 0 && thinking_tokens >= max_thinking_tokens {
+            return true;
+        }
+        has_repetition_loop(generated_ids, true)
+            || has_fuzzy_thinking_spiral(generated_ids, self.cfg.spiral_window, self.cfg.spiral_min_unique_trigrams)
+    }
+}
+
+/// Detect exact periodic repetition loops (`period 1..=64`) over generated token IDs.
+pub fn has_repetition_loop(ids: &[i32], in_thinking: bool) -> bool {
+    let n = ids.len();
+    if n < 32 {
+        return false;
+    }
+    for period in 1..=64usize {
+        let min_reps = if period <= 2 {
+            16
+        } else if period <= 8 {
+            if in_thinking { 5 } else { 8 }
+        } else if in_thinking {
+            3
+        } else {
+            5
+        };
+        let check_len = period * min_reps;
+        if n < check_len {
+            continue;
+        }
+        let tail = &ids[n - check_len..];
+        let pat = &tail[check_len - period..];
+        if tail.chunks_exact(period).all(|c| c == pat) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect fuzzy semantic/token-level reasoning spirals where a trailing window has collapsed
+/// below a minimum count of unique 3-grams (default: `<30%` unique over 192 tokens).
+pub fn has_fuzzy_thinking_spiral(ids: &[i32], window: usize, min_unique_trigrams: usize) -> bool {
+    if ids.len() < window || window < 16 {
+        return false;
+    }
+    let tail = &ids[ids.len() - window..];
+    let mut seen: HashSet<(i32, i32, i32)> = HashSet::with_capacity(window);
+    for w in tail.windows(3) {
+        seen.insert((w[0], w[1], w[2]));
+    }
+    seen.len() < min_unique_trigrams
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_budget_respects_efforts_and_reserves_answer_space() {
+        assert_eq!(resolve_thinking_budget(false, 1024, None, Some("high")), 0);
+        assert_eq!(resolve_thinking_budget(true, 1024, None, Some("low")), 512);
+        assert_eq!(resolve_thinking_budget(true, 1024, None, Some("high")), 768);
+        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 3072);
+        assert_eq!(resolve_thinking_budget(true, 64, None, None), 32);
+        assert_eq!(resolve_thinking_budget(true, 12, None, None), 12);
+    }
+
+    #[test]
+    fn repetition_loop_catches_exact_cycles_without_false_positives() {
+        let normal: Vec<i32> = (0..120).collect();
+        assert!(!has_repetition_loop(&normal, true));
+        assert!(!has_repetition_loop(&normal, false));
+
+        // 16-token cycle repeated 3x in thinking mode -> caught
+        let mut cyc16 = Vec::new();
+        for _ in 0..3 {
+            cyc16.extend(100..116);
+        }
+        assert!(has_repetition_loop(&cyc16, true));
+        // Only 3 reps in answer mode is allowed (needs 5)
+        assert!(!has_repetition_loop(&cyc16, false));
+        for _ in 0..2 {
+            cyc16.extend(100..116);
+        }
+        assert!(has_repetition_loop(&cyc16, false));
+    }
+
+    #[test]
+    fn fuzzy_thinking_spiral_detects_low_entropy_paraphrase_loops() {
+        let diverse: Vec<i32> = (0..220).collect();
+        assert!(!has_fuzzy_thinking_spiral(&diverse, 192, 57));
+
+        // Slightly perturbed repeating 10-token phrases -> low unique trigrams (<57)
+        let mut spiral = Vec::with_capacity(200);
+        for i in 0..20 {
+            spiral.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19 + (i % 2)]);
+        }
+        assert!(has_fuzzy_thinking_spiral(&spiral, 192, 57));
+    }
+
+    #[test]
+    fn thinking_guard_forces_close_on_budget_and_stutter() {
+        let g = ThinkingGuard::new(ThinkingGuardConfig::default());
+        assert!(!g.should_force_close(false, 9999, 100, &[77; 40]));
+        assert!(g.should_force_close(true, 100, 100, &[1, 2, 3, 4]));
+        // Single-token stutter >= 32 total tokens (16 repeats at period=1)
+        let stutter = vec![77; 36];
+        assert!(has_repetition_loop(&stutter, false));
+        assert!(g.should_force_close(true, 10, 500, &stutter));
+        // Short 2-token phrase stutter >= 16 repeats (32 tokens)
+        let phrase: Vec<i32> = [11, 22].into_iter().cycle().take(36).collect();
+        assert!(has_repetition_loop(&phrase, true));
+    }
+
+    #[test]
+    fn thinking_budget_disabled_or_zero_max_tokens_returns_zero() {
+        assert_eq!(resolve_thinking_budget(false, 2048, None, None), 0);
+        assert_eq!(resolve_thinking_budget(true, 0, Some(512), None), 0);
+        assert_eq!(resolve_thinking_budget(true, 2048, Some(0), None), 16);
+        assert!(
+            resolve_thinking_budget(true, 8192, None, Some("high"))
+                > resolve_thinking_budget(true, 8192, None, Some("low"))
+        );
+    }
+}

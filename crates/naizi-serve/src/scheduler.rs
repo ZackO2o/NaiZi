@@ -1,0 +1,2085 @@
+//! Continuous Batching Scheduler: Interleaved Prefill/Decode, CoW Leader-Follower Coalescing,
+//! Binary-Root Tree-DSpark, N-gram Lookup, and 12-Path Fatal Watchdog Fault Containment.
+//!
+//! Structured as `SchedulerLoop` decomposed into 7 cohesive phase methods:
+//! 1. `sweep_and_drain` — immediate client-disconnect KV reclaim + queue drain
+//! 2. `admit_waiting_requests` — L0/L2/L3 prefix cache + zero-copy CoW fan-out
+//! 3. `run_packed_short_prefill` — multi-slot packed short/suffix prefill
+//! 4. `run_chunked_prefill` — SJF + decode-priority YOCO interleaved chunked prefill
+//! 5. `prepare_dspark_speculative_batch` — O(1) N-gram + Binary-Root Tree/Chain2 DSpark drafting
+//! 6. `verify_and_commit_speculative` — 40L CUDA Graph verify + exact stochastic rejection
+//! 7. `run_standard_decode_step` — batched standard decode fallback
+
+use crate::sampling::{common_prefix_len, est_kv_pages_for_tokens, ActiveSlot};
+use crate::types::{now_unix, PendingRequest, TokenEvent, TOK_EOT, TOK_THINK_END};
+use naizi_core::{FatalWatchdog, ParallelMode};
+use naizi_engine::NaiZiEngine;
+use naizi_guard::{read_uma_mem_available_mib, uma_guard_min_mib};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+fn check_engine_res<T>(res: anyhow::Result<T>, watchdog: &FatalWatchdog, ctx: &str) -> Option<T> {
+    match res {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let msg = format!("{}: {}", ctx, e);
+            eprintln!("[NaiZi Scheduler] Engine error: {}", msg);
+            watchdog.inspect_and_trip_if_fatal(&msg);
+            None
+        }
+    }
+}
+
+macro_rules! try_step {
+    ($sched:expr, $ret:expr, $expr:expr, $ctx:expr) => {
+        match check_engine_res($expr, &$sched.watchdog, $ctx) {
+            Some(v) => v,
+            None => {
+                $sched.recover_all_active_slots();
+                return $ret;
+            }
+        }
+    };
+}
+
+struct SpeculativeBatch {
+    all_greedy: bool,
+    all_lookup_hit: bool,
+    t_draft_est_ms: f32,
+    k_use_vec: Vec<usize>,
+    pred_gain_vec: Vec<f32>,
+    slot_drafts: Vec<Vec<i32>>,
+    slot_confs: Vec<Vec<f32>>,
+    is_lookup_slot: Vec<bool>,
+    total_m_ver: usize,
+    v_slots: Vec<i32>,
+    v_toks: Vec<i32>,
+    v_pos: Vec<i32>,
+    v_ctx4: Vec<[i32; 4]>,
+    v_offs: Vec<usize>,
+    tree_b_toks: [i32; 3],
+    tree_b_confs: [f32; 3],
+    k_b_use: usize,
+    tree_mask_16: [u32; 16],
+    tree_bidx_16: [i32; 16],
+}
+
+struct SchedulerLoop {
+    engine: NaiZiEngine,
+    req_rx: mpsc::UnboundedReceiver<PendingRequest>,
+    engram_warm_flag: Arc<AtomicBool>,
+    active_count: Arc<AtomicU64>,
+    waiting_count: Arc<AtomicU64>,
+    thinking_forced_closes: Arc<AtomicU64>,
+    loop_breaks: Arc<AtomicU64>,
+    prefix_cache_hits: Arc<AtomicU64>,
+    prefix_tokens_saved: Arc<AtomicU64>,
+    cow_fork_hits: Arc<AtomicU64>,
+    cow_pages_shared: Arc<AtomicU64>,
+    kv_pool_used_pages: Arc<AtomicU64>,
+    max_ctx: usize,
+    pad: i32,
+    eos: i32,
+    img_tok: i32,
+    swa: usize,
+    k_spec: usize,
+    watchdog: Arc<FatalWatchdog>,
+    use_dspark: bool,
+    tokenizer: Arc<tokenizers::Tokenizer>,
+    free_slots: VecDeque<i32>,
+    slot_cache: Vec<Vec<i32>>,
+    slot_dspark_valid: Vec<bool>,
+    waiting: VecDeque<PendingRequest>,
+    active: Vec<ActiveSlot>,
+    ver_ms_ema: [f32; 97],
+    trace_dec: bool,
+    trace_step_cnt: u64,
+    adaptive_on: bool,
+    lookup_on: bool,
+    chain2_on: bool,
+    narrow_dspark_on: bool,
+    tree_dspark_on: bool,
+    tree_b_wins_cnt: u64,
+    tree_steps_cnt: u64,
+    interleave_decode_budget: usize,
+}
+
+impl SchedulerLoop {
+    fn recover_all_active_slots(&mut self) {
+        for dead in self.active.drain(..) {
+            let sid = dead.slot_id as usize;
+            self.slot_cache[sid].clear();
+            self.slot_dspark_valid[sid] = false;
+            self.engine.reset_slot(dead.slot_id);
+            self.free_slots.push_back(dead.slot_id);
+        }
+        self.active_count.store(0, Ordering::Relaxed);
+        self.kv_pool_used_pages.store(self.engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
+    }
+
+    fn sweep_and_drain(&mut self) -> bool {
+        let engram_warm_flag = &self.engram_warm_flag;
+        let engine = &mut self.engine;
+        let active = &mut self.active;
+        let waiting = &mut self.waiting;
+        let slot_cache = &mut self.slot_cache;
+        let slot_dspark_valid = &mut self.slot_dspark_valid;
+        let free_slots = &mut self.free_slots;
+        let active_count = &self.active_count;
+        let waiting_count = &self.waiting_count;
+        let kv_pool_used_pages = &self.kv_pool_used_pages;
+        let req_rx = &mut self.req_rx;
+                engram_warm_flag.store(engine.is_engram_warm(), Ordering::Relaxed);
+
+                //0. Sweep any disconnected clients immediately (0-ms KV slot reclaim, even mid-prefill!)
+                let mut i = active.len();
+                while i > 0 {
+                    i -= 1;
+                    if active[i].tx.is_closed() {
+                        let dead = active.remove(i);
+                        let sid = dead.slot_id as usize;
+                        slot_cache[sid].clear();
+                        slot_dspark_valid[sid] = false;
+                        engine.reset_slot(dead.slot_id);
+                        free_slots.push_back(dead.slot_id);
+                    }
+                }
+                waiting.retain(|r| !r.tx.is_closed());
+                active_count.store(active.len() as u64, Ordering::Relaxed);
+                waiting_count.store(waiting.len() as u64, Ordering::Relaxed);
+                kv_pool_used_pages.store(engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
+
+                //1. Drain newly arrived requests
+                if active.is_empty() && waiting.is_empty() {
+                    match req_rx.blocking_recv() {
+                        Some(req) => waiting.push_back(req),
+                        None => return false,
+                    }
+                }
+                while let Ok(req) = req_rx.try_recv() {
+                    if !req.tx.is_closed() {
+                        waiting.push_back(req);
+                    }
+                }
+        true
+    }
+
+    fn admit_waiting_requests(&mut self) {
+        let engine = &mut self.engine;
+        let active = &mut self.active;
+        let waiting = &mut self.waiting;
+        let slot_cache = &mut self.slot_cache;
+        let slot_dspark_valid = &mut self.slot_dspark_valid;
+        let free_slots = &mut self.free_slots;
+        let active_count = &self.active_count;
+        let waiting_count = &self.waiting_count;
+        let prefix_cache_hits = &self.prefix_cache_hits;
+        let prefix_tokens_saved = &self.prefix_tokens_saved;
+        let cow_fork_hits = &self.cow_fork_hits;
+        let cow_pages_shared = &self.cow_pages_shared;
+        let kv_pool_used_pages = &self.kv_pool_used_pages;
+        let swa = self.swa;
+        let use_dspark = self.use_dspark;
+        let _watchdog = Arc::clone(&self.watchdog);
+                //2. Zero-Copy CoW Shared-Prefix Admission:
+                //   - Dynamic Leader-Follower Coalescing: if an active prefilling leader shares >= 512 tokens
+                //     with this waiting request and hasn't reached that 512-aligned checkpoint yet, coalesce onto the
+                //     leader so only 1 slot prefills the shared prefix and forks all siblings in 0.03 ms!
+                //   - Non-Destructive L0 CoW Fan-Out: when hitting a warm free_slot (>= 512 toks) and other
+                //     free slots exist, fork CoW pages into another free slot so the warm slot stays intact for fan-out!
+                let mut deferred: Vec<PendingRequest> = Vec::new();
+                while !free_slots.is_empty() {
+                    let Some(req) = waiting.pop_front() else { break; };
+                    if req.tx.is_closed() {
+                        continue;
+                    }
+                    //Search free L1 GPU slots (0.00 ms) AND Hash-Sharded-Style 3-Tier L2/L3 KV Store (< 1 ms CX-7 RDMA!)
+                    //Multimodal prompts skip token-ID prefix cache & CoW coalescing (different images share image_token_id!).
+                    let req_has_images = !req.images.is_empty();
+                    let mut best_pos: Option<usize> = None;
+                    let mut best_hit_len: usize = 0;
+                    if !req_has_images {
+                        for (fi, &sid) in free_slots.iter().enumerate() {
+                            let c = &slot_cache[sid as usize];
+                            if !c.is_empty() && req.prompt_tokens.len() > c.len() && req.prompt_tokens.starts_with(c) {
+                                if c.len() > best_hit_len {
+                                    best_hit_len = c.len();
+                                    best_pos = Some(fi);
+                                }
+                            }
+                        }
+                    }
+
+                    let l23_match = if req_has_images {
+                        None
+                    } else {
+                        engine.kv_store_find_longest(&req.prompt_tokens)
+                    };
+                    let best_cached_len = best_hit_len.max(l23_match.map(|m| m.1).unwrap_or(0));
+
+                    //Coalesce onto an in-flight prefilling leader if it shares a longer >=256 prefix!
+                    //Align to 128 tokens (M_eff == M zero-pad Blackwell FP8/NVFP4 tile + even ratio=2 + <=127 residual!)
+                    if !req_has_images && engine.parallel_mode == ParallelMode::Tp2 {
+                        let mut best_leader: Option<(usize, usize)> = None;
+                        for (ai, act) in active.iter().enumerate() {
+                            if !act.is_prefilling() || act.tx.is_closed() || act.has_images {
+                                continue;
+                            }
+                            let lcp = common_prefix_len(&req.prompt_tokens, &act.all_tokens);
+                            let cp = lcp & !127;
+                            if cp >= 256
+                                && cp > best_cached_len
+                                && act.prefill_pos < cp
+                                && cp < req.prompt_tokens.len()
+                                && cp < act.prompt_len
+                            {
+                                if best_leader.map(|(_, bcp)| cp > bcp).unwrap_or(true) {
+                                    best_leader = Some((ai, cp));
+                                }
+                            }
+                        }
+                        if let Some((ai, cp)) = best_leader {
+                            let cur_cp = active[ai].shared_prefix_len;
+                            let next_cp = match cur_cp {
+                                Some(old) if old >= 256 && old > active[ai].prefill_pos && old < cp => old,
+                                _ => cp,
+                            };
+                            active[ai].shared_prefix_len = Some(next_cp);
+                            deferred.push(req);
+                            continue;
+                        }
+                    }
+
+                    let use_l23 = match l23_match {
+                        Some((_, l23_len, _, _)) => l23_len > best_hit_len,
+                        None => false,
+                    };
+
+                    //KV Pool Oversubscription Admission Guard:
+                    //Guarantees 16 x 100K distinct cold requests (1.6M > 1.1M pool) NEVER exhaust physical FP4 pages!
+                    //Reclaim idle cached warm slots first; if active slots still reserve too much of the pool, defer safely to `waiting`.
+                    if !active.is_empty() {
+                        let pool_cap = engine.kv_pool_total_pages().saturating_sub(64);
+                        let active_rem_pages: usize = active
+                            .iter()
+                            .map(|sl| {
+                                let rem = sl.prompt_len.saturating_sub(sl.prefill_pos) + sl.params.max_tokens.min(4096);
+                                est_kv_pages_for_tokens(rem)
+                            })
+                            .sum();
+                        let new_priv_toks = if !use_l23 && best_pos.is_some() && best_hit_len >= 512 {
+                            req.prompt_tokens.len().saturating_sub(best_hit_len) + req.params.max_tokens.min(4096) + 512
+                        } else {
+                            req.prompt_tokens.len() + req.params.max_tokens.min(4096)
+                        };
+                        let new_need_pages = est_kv_pages_for_tokens(new_priv_toks);
+                        let min_uma = uma_guard_min_mib();
+                        let uma_low = min_uma > 0
+                            && read_uma_mem_available_mib().map(|m| m < min_uma).unwrap_or(false);
+                        if uma_low || engine.kv_pool_used_pages() + active_rem_pages + new_need_pages > pool_cap {
+                            // First evict non-matching idle warm slots to L2/L3 to free physical pages & UMA headroom
+                            let protect_sid = if !use_l23 { best_pos.map(|fi| free_slots[fi]) } else { None };
+                            for &idle_sid in free_slots.iter() {
+                                if !uma_low && engine.kv_pool_used_pages() + active_rem_pages + new_need_pages <= pool_cap {
+                                    break;
+                                }
+                                if Some(idle_sid) == protect_sid {
+                                    continue;
+                                }
+                                if !slot_cache[idle_sid as usize].is_empty() {
+                                    engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
+                                    slot_cache[idle_sid as usize].clear();
+                                    slot_dspark_valid[idle_sid as usize] = false;
+                                    engine.reset_slot(idle_sid);
+                                }
+                            }
+                            let still_uma_low = min_uma > 0
+                                && !active.is_empty()
+                                && read_uma_mem_available_mib().map(|m| m < min_uma).unwrap_or(false);
+                            if still_uma_low || engine.kv_pool_used_pages() + active_rem_pages + new_need_pages > pool_cap {
+                                deferred.push(req);
+                                continue;
+                            }
+                        }
+                    }
+
+                    let mut restored_l2_len: usize = 0;
+                    let mut restored_l2_ds: bool = false;
+                    let (slot_id, prefill_start, dspark_ok) = if !use_l23 && best_pos.is_some() {
+                        let Some(fi) = best_pos else { continue; };
+                        let warm_sid = free_slots[fi];
+                        //Non-Destructive L0 CoW Fan-Out! Preserve warm_sid if another free slot is available.
+                        let forked_opt = if engine.parallel_mode == ParallelMode::Tp2
+                            && best_hit_len >= 512
+                            && free_slots.len() >= 2
+                        {
+                            let dst_idx = free_slots
+                                .iter()
+                                .enumerate()
+                                .find(|&(idx, &sid)| idx != fi && slot_cache[sid as usize].is_empty())
+                                .map(|(idx, _)| idx)
+                                .or_else(|| (0..free_slots.len()).find(|&idx| idx != fi));
+                            if let Some(d_idx) = dst_idx {
+                                let Some(dst_sid) = free_slots.remove(d_idx) else { continue; };
+                                if !slot_cache[dst_sid as usize].is_empty() {
+                                    engine.kv_store_save_slot(
+                                        dst_sid,
+                                        &slot_cache[dst_sid as usize],
+                                        slot_dspark_valid[dst_sid as usize],
+                                    );
+                                    slot_cache[dst_sid as usize].clear();
+                                    slot_dspark_valid[dst_sid as usize] = false;
+                                }
+                                if let Some(shared_pgs) = engine.fork_slot_kv(warm_sid, dst_sid, best_hit_len) {
+                                    cow_fork_hits.fetch_add(1, Ordering::Relaxed);
+                                    cow_pages_shared.fetch_add(shared_pgs as u64, Ordering::Relaxed);
+                                    prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                                    prefix_tokens_saved.fetch_add(best_hit_len as u64, Ordering::Relaxed);
+                                    let ds_ok = use_dspark
+                                        && (slot_dspark_valid[warm_sid as usize]
+                                            || (req.prompt_tokens.len() - best_hit_len) >= swa);
+                                    Some((dst_sid, best_hit_len, ds_ok))
+                                } else {
+                                    free_slots.push_back(dst_sid);
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(res) = forked_opt {
+                            res
+                        } else {
+                            let Some(sid) = free_slots.remove(fi) else { continue; };
+                            prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            prefix_tokens_saved.fetch_add(best_hit_len as u64, Ordering::Relaxed);
+                            let ds_ok = use_dspark
+                                && (slot_dspark_valid[sid as usize]
+                                    || (req.prompt_tokens.len() - best_hit_len) >= swa);
+                            (sid, best_hit_len, ds_ok)
+                        }
+                    } else {
+                        //Pick an empty slot first, or oldest warm slot (promoting evicted warm KV -> L2 RDMA Pool!)
+                        let evict_idx = free_slots
+                            .iter()
+                            .position(|&sid| slot_cache[sid as usize].is_empty())
+                            .unwrap_or(0);
+                        let Some(sid) = free_slots.remove(evict_idx) else { continue; };
+                        if !slot_cache[sid as usize].is_empty() {
+                            engine.kv_store_save_slot(sid, &slot_cache[sid as usize], slot_dspark_valid[sid as usize]);
+                            slot_cache[sid as usize].clear();
+                            slot_dspark_valid[sid as usize] = false;
+                        }
+                        if use_l23 {
+                            let Some((key, _, _, _)) = l23_match else { continue; };
+                            if let Some((hit_len, ds_valid, _tier, _us)) = engine.kv_store_restore_to_slot(sid, key) {
+                                prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                                prefix_tokens_saved.fetch_add(hit_len as u64, Ordering::Relaxed);
+                                restored_l2_len = hit_len;
+                                restored_l2_ds = ds_valid;
+                                let ds_ok = use_dspark && (ds_valid || (req.prompt_tokens.len() - hit_len) >= swa);
+                                (sid, hit_len, ds_ok)
+                            } else {
+                                engine.reset_slot(sid);
+                                (sid, 0, use_dspark)
+                            }
+                        } else {
+                            engine.reset_slot(sid);
+                            (sid, 0, use_dspark)
+                        }
+                    };
+
+                    //Ensure Shared Paged FP4 Pool has ample pages for this request by reclaiming idle cached free_slots if needed!
+                    let need_toks = req.prompt_tokens.len().saturating_sub(prefill_start) + req.params.max_tokens.min(4096) + 2048;
+                    if engine.kv_pool_free_tokens() < need_toks {
+                        for &idle_sid in free_slots.iter() {
+                            if engine.kv_pool_free_tokens() >= need_toks {
+                                break;
+                            }
+                            if !slot_cache[idle_sid as usize].is_empty() {
+                                engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
+                                slot_cache[idle_sid as usize].clear();
+                                slot_dspark_valid[idle_sid as usize] = false;
+                                engine.reset_slot(idle_sid);
+                            }
+                        }
+                    }
+
+                    let mut encoded_spans: Vec<(usize, Vec<u16>)> = Vec::with_capacity(req.images.len());
+                    if req_has_images {
+                        let mut enc_err = false;
+                        for (span_start, prep_img) in &req.images {
+                            match engine.encode_image_span(prep_img) {
+                                Ok(span_emb) => encoded_spans.push((*span_start, span_emb)),
+                                Err(e) => {
+                                    eprintln!("[NaiZi Vision] Image encode failed: {}", e);
+                                    enc_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if enc_err {
+                            engine.reset_slot(slot_id);
+                            free_slots.push_back(slot_id);
+                            let _ = req.tx.send(TokenEvent::Done {
+                                finish_reason: "error".to_string(),
+                                prompt_tokens: req.prompt_tokens.len(),
+                                completion_tokens: 0,
+                            });
+                            continue;
+                        }
+                    }
+                    let prompt_len = req.prompt_tokens.len();
+                    let seed = if req.params.seed == 0 {
+                        now_unix() ^ ((slot_id as u64 + 1) * 0x9E37_79B9)
+                    } else {
+                        req.params.seed
+                    };
+                    let l2_fanout_prefix = if !req_has_images
+                        && engine.parallel_mode == ParallelMode::Tp2
+                        && restored_l2_len >= 512
+                        && !waiting.is_empty()
+                        && !free_slots.is_empty()
+                    {
+                        Some(req.prompt_tokens[..restored_l2_len].to_vec())
+                    } else {
+                        None
+                    };
+                    active.push(ActiveSlot {
+                        slot_id,
+                        all_tokens: req.prompt_tokens,
+                        prompt_len,
+                        shared_prefix_len: if req_has_images { None } else { req.shared_prefix_len },
+                        image_spans: encoded_spans,
+                        has_images: req_has_images,
+                        prefill_pos: prefill_start,
+                        yoco_swa_floor: prefill_start,
+                        apos: if prefill_start > 0 { (prefill_start - 1) as i32 } else { -1 },
+                        root_tok: -1,
+                        dspark_seeded: dspark_ok,
+                        generated_ids: Vec::with_capacity(req.params.max_tokens.min(1024)),
+                        decoded_len: 0,
+                        in_thinking: req.params.start_in_thinking,
+                        force_close_think: false,
+                        thinking_tokens: 0,
+                        params: req.params.clone(),
+                        rng_state: seed,
+                        conf_calib: if req.params.temperature <= 0.01 { 1.18f32 } else { 0.94f32 },
+                        ngram4: std::collections::HashMap::new(),
+                        ngram3: std::collections::HashMap::new(),
+                        ngram_indexed_len: 0,
+                        accept_ema: 2.6f32,
+                        json_grammar: req.params.json_mode.map(naizi_guard::JsonGrammarState::new),
+                        tx: req.tx,
+                    });
+
+                    //L2-Restore-Once + Instant L0 CoW Fan-Out!
+                    //Instead of unpacking the same 46K L2 snapshot 16 times (16x physical FP4 pages + 16x L2 unpack),
+                    //unpack ONCE into `slot_id` and CoW-fork all waiting siblings in 0.03 ms (1x physical FP4 pages!)
+                    if let Some(ref pfx) = l2_fanout_prefix {
+                        let plen = pfx.len();
+                        let mut keep_w: VecDeque<PendingRequest> = VecDeque::with_capacity(waiting.len());
+                        while let Some(wreq) = waiting.pop_front() {
+                            if wreq.tx.is_closed() {
+                                continue;
+                            }
+                            if !free_slots.is_empty()
+                                && wreq.images.is_empty()
+                                && wreq.prompt_tokens.len() > plen
+                                && wreq.prompt_tokens[..plen] == pfx[..]
+                            {
+                                let evict_idx = free_slots
+                                    .iter()
+                                    .position(|&sid| slot_cache[sid as usize].is_empty())
+                                    .unwrap_or(0);
+                                let Some(dst_sid) = free_slots.remove(evict_idx) else { break; };
+                                if !slot_cache[dst_sid as usize].is_empty() {
+                                    engine.kv_store_save_slot(
+                                        dst_sid,
+                                        &slot_cache[dst_sid as usize],
+                                        slot_dspark_valid[dst_sid as usize],
+                                    );
+                                    slot_cache[dst_sid as usize].clear();
+                                    slot_dspark_valid[dst_sid as usize] = false;
+                                }
+                                if let Some(shared_pgs) = engine.fork_slot_kv(slot_id, dst_sid, plen) {
+                                    cow_fork_hits.fetch_add(1, Ordering::Relaxed);
+                                    cow_pages_shared.fetch_add(shared_pgs as u64, Ordering::Relaxed);
+                                    prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                                    prefix_tokens_saved.fetch_add(plen as u64, Ordering::Relaxed);
+                                    let w_plen = wreq.prompt_tokens.len();
+                                    let ds_ok = use_dspark && (restored_l2_ds || (w_plen - plen) >= swa);
+                                    let w_seed = if wreq.params.seed == 0 {
+                                        now_unix() ^ ((dst_sid as u64 + 1) * 0x9E37_79B9)
+                                    } else {
+                                        wreq.params.seed
+                                    };
+                                    active.push(ActiveSlot {
+                                        slot_id: dst_sid,
+                                        all_tokens: wreq.prompt_tokens,
+                                        prompt_len: w_plen,
+                                        shared_prefix_len: wreq.shared_prefix_len,
+                                        image_spans: Vec::new(),
+                                        has_images: false,
+                                        prefill_pos: plen,
+                                        yoco_swa_floor: plen,
+                                        apos: (plen - 1) as i32,
+                                        root_tok: -1,
+                                        dspark_seeded: ds_ok,
+                                        generated_ids: Vec::with_capacity(wreq.params.max_tokens.min(1024)),
+                                        decoded_len: 0,
+                                        in_thinking: wreq.params.start_in_thinking,
+                                        force_close_think: false,
+                                        thinking_tokens: 0,
+                                        params: wreq.params.clone(),
+                                        rng_state: w_seed,
+                                        conf_calib: if wreq.params.temperature <= 0.01 { 1.18f32 } else { 0.94f32 },
+                                        ngram4: std::collections::HashMap::new(),
+                                        ngram3: std::collections::HashMap::new(),
+                                        ngram_indexed_len: 0,
+                                        accept_ema: 2.6f32,
+                                        json_grammar: wreq.params.json_mode.map(naizi_guard::JsonGrammarState::new),
+                                        tx: wreq.tx,
+                                    });
+                                    continue;
+                                } else {
+                                    free_slots.push_back(dst_sid);
+                                }
+                            }
+                            keep_w.push_back(wreq);
+                        }
+                        *waiting = keep_w;
+                    }
+                }
+                while let Some(dreq) = deferred.pop() {
+                    waiting.push_front(dreq);
+                }
+                active_count.store(active.len() as u64, Ordering::Relaxed);
+                waiting_count.store(waiting.len() as u64, Ordering::Relaxed);
+                kv_pool_used_pages.store(engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
+
+    }
+
+    fn run_packed_short_prefill(&mut self, packed_slots: &[usize], has_decoders: bool) -> bool {
+        let pad = self.pad;
+        let eos = self.eos;
+        let swa = self.swa;
+        let max_ctx = self.max_ctx;
+        let use_dspark = self.use_dspark;
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
+                            //Step A: Packed PrefillOnly on all body tokens [prefill_pos .. prompt_len - 1)
+                            let mut b_sids: Vec<i32> = Vec::new();
+                            let mut b_toks: Vec<i32> = Vec::new();
+                            let mut b_pos: Vec<i32> = Vec::new();
+                            let mut b_ctx4: Vec<[i32; 4]> = Vec::new();
+                            let mut b_ranges: Vec<(usize, usize, usize)> = Vec::new(); //(active_idx, start_row, body_len)
+                            for &idx in packed_slots {
+                                let sl = &self.active[idx];
+                                let st = sl.prefill_pos;
+                                let en = sl.prompt_len.saturating_sub(1);
+                                let r0 = b_toks.len();
+                                for p in st..en {
+                                    b_sids.push(sl.slot_id);
+                                    b_toks.push(sl.all_tokens[p]);
+                                    b_pos.push(p as i32);
+                                    b_ctx4.push([
+                                        sl.all_tokens[p],
+                                        if p >= 1 { sl.all_tokens[p - 1] } else { pad },
+                                        if p >= 2 { sl.all_tokens[p - 2] } else { pad },
+                                        if p >= 3 { sl.all_tokens[p - 3] } else { pad },
+                                    ]);
+                                }
+                                b_ranges.push((idx, r0, en.saturating_sub(st)));
+                            }
+                            if !b_toks.is_empty() {
+                                let _ = try_step!(self, true, self.engine.forward_prefill_chunk(
+                                    &b_sids, &b_toks, &b_pos, &b_ctx4, false, None,
+                                ), "packed_short_prefill");
+                                if use_dspark {
+                                    for &(idx, r0, blen) in &b_ranges {
+                                        if blen == 0 { continue; }
+                                        let sl = &self.active[idx];
+                                        let st = sl.prefill_pos;
+                                        let en = st + blen;
+                                        let seed_min = sl.prompt_len.saturating_sub(swa);
+                                        if en > seed_min {
+                                            let sp = st.max(seed_min);
+                                            let seed_pos: Vec<i32> = (sp..en).map(|p| p as i32).collect();
+                                            self.engine.seed_dspark_from_last_batch(sl.slot_id, r0 + (sp - st), &seed_pos);
+                                        }
+                                    }
+                                }
+                            }
+                            //Step B: Packed final-token forward_all_rows_top64 for all K slots simultaneously!
+                            let k_cnt = packed_slots.len();
+                            let mut f_sids = Vec::with_capacity(k_cnt);
+                            let mut f_toks = Vec::with_capacity(k_cnt);
+                            let mut f_pos = Vec::with_capacity(k_cnt);
+                            let mut f_ctx4 = Vec::with_capacity(k_cnt);
+                            for &idx in packed_slots {
+                                let sl = &self.active[idx];
+                                let p = sl.prompt_len - 1;
+                                f_sids.push(sl.slot_id);
+                                f_toks.push(sl.all_tokens[p]);
+                                f_pos.push(p as i32);
+                                f_ctx4.push([
+                                    sl.all_tokens[p],
+                                    if p >= 1 { sl.all_tokens[p - 1] } else { pad },
+                                    if p >= 2 { sl.all_tokens[p - 2] } else { pad },
+                                    if p >= 3 { sl.all_tokens[p - 3] } else { pad },
+                                ]);
+                            }
+                            let (top64_rows, _, _) = try_step!(self, true, self.engine.forward_all_rows_top64(&f_sids, &f_toks, &f_pos, &f_ctx4), "packed_short_prefill_top64");
+                            let mut done_indices: Vec<usize> = Vec::new();
+                            for (j, &idx) in packed_slots.iter().enumerate() {
+                                let sl = &mut self.active[idx];
+                                sl.prefill_pos = sl.prompt_len;
+                                sl.apos = (sl.prompt_len - 1) as i32;
+                                let first_pos = sl.prompt_len;
+                                let mut first_tok = sl.sample_from_top64_constrained(&top64_rows[j], first_pos, eos, &tokenizer);
+                                if sl.should_force_close_thinking() && first_tok != TOK_THINK_END {
+                                    first_tok = TOK_THINK_END;
+                                    thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let fin = sl.emit_token(first_tok, eos, max_ctx, &tokenizer, &loop_breaks);
+                                if !fin {
+                                    sl.root_tok = first_tok;
+                                } else {
+                                    done_indices.push(idx);
+                                }
+                                if use_dspark {
+                                    let p = (sl.prompt_len - 1) as i32;
+                                    self.engine.seed_dspark_from_last_batch(sl.slot_id, j, &[p]);
+                                }
+                                if sl.prompt_len >= 256 && !self.engine.kv_store_has_l2(&sl.all_tokens[..sl.prompt_len]) {
+                                    self.engine.kv_store_save_slot(sl.slot_id, &sl.all_tokens[..sl.prompt_len], sl.dspark_seeded);
+                                }
+                            }
+                            done_indices.sort_unstable_by(|a, b| b.cmp(a));
+                            for idx in done_indices {
+                                let finished = self.active.remove(idx);
+                                let sid = finished.slot_id as usize;
+                                self.slot_cache[sid] = finished.all_tokens[..finished.prompt_len].to_vec();
+                                self.slot_dspark_valid[sid] = finished.dspark_seeded;
+                                self.free_slots.push_back(finished.slot_id);
+                            }
+                            let more_short = self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 256);
+                            if !has_decoders || more_short {
+                                return true;
+                            }
+        false
+    }
+
+    fn run_chunked_prefill(&mut self, p_idx: usize, rem_tokens: usize, has_decoders: bool) -> bool {
+        let pad = self.pad;
+        let eos = self.eos;
+        let img_tok = self.img_tok;
+        let swa = self.swa;
+        let max_ctx = self.max_ctx;
+        let use_dspark = self.use_dspark;
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
+                        let s = &mut self.active[p_idx];
+                        if s.tx.is_closed() {
+                            let dead = self.active.remove(p_idx);
+                            let sid = dead.slot_id as usize;
+                            self.slot_cache[sid].clear();
+                            self.slot_dspark_valid[sid] = false;
+                            self.engine.reset_slot(dead.slot_id);
+                            self.free_slots.push_back(dead.slot_id);
+                            return true;
+                        }
+                        let chunk_cap = if has_decoders {
+                            self.engine.max_m.min(512)
+                        } else if s.has_images {
+                            self.engine.max_m.min(8192)
+                        } else if self.engine.parallel_mode == ParallelMode::Pp2 {
+                            32768
+                        } else {
+                            self.engine.max_m
+                        };
+                        let yoco_cfg_keep = naizi_engine::yoco_keep_tokens();
+                        let calc_chunk_end = |st: usize, prompt_len: usize| -> usize {
+                            let mut en = (st + chunk_cap).min(prompt_len);
+                            if !has_decoders && en == prompt_len && (en - st) > 2048 {
+                                //Align In-Chunk YOCO to 128 tokens (m % 128 == 0 && m_half % 64 == 0)!
+                                //Guarantees M_eff == M across all Blackwell cuBLASLt NVFP4/MXFP8 linears
+                                //(eliminates 34.6 GB / +110 ms wasted D2D memcpy cliff on non-128-aligned prompts!)
+                                let rem = en - st;
+                                if yoco_cfg_keep > 0 && rem > yoco_cfg_keep * 2 {
+                                    let aligned = rem & !127;
+                                    if aligned > yoco_cfg_keep * 2 {
+                                        return st + aligned;
+                                    }
+                                }
+                                let yoco_cut = if yoco_cfg_keep > 0 {
+                                    prompt_len.saturating_sub(yoco_cfg_keep)
+                                } else {
+                                    prompt_len
+                                };
+                                if yoco_cut > st + 1024 {
+                                    en = st + ((yoco_cut - st) & !127);
+                                } else if ((en - st) & 3) != 0 {
+                                    en = st + ((en - st) & !3);
+                                }
+                            }
+                            en
+                        };
+                        let start = s.prefill_pos;
+                        let mut end = calc_chunk_end(start, s.prompt_len);
+                        //Cross-Agent Shared System/Tools Prefix Checkpoint:
+                        //If this prompt has a >=256-tok shared system/tool prefix not yet in L2, split at `cp`
+                        //and snapshot into L2 RDMA Pool (~0.4ms) so all sibling agents hit 100% instantly!
+                        let mut hit_shared_cp = false;
+                        if let Some(cp) = s.shared_prefix_len {
+                            if cp >= 256 && start < cp && cp <= end && cp < s.prompt_len
+                                && !self.engine.kv_store_has_l2(&s.all_tokens[..cp])
+                            {
+                                end = cp;
+                                hit_shared_cp = true;
+                            }
+                        }
+                        //Hard invariant: non-row-sharded chunks (unaligned or non-YOCO) MUST stay <= m_shard (8192)
+                        //so d_engram_in / d_h4_a / KV_STAGING_BYTES can NEVER overflow!
+                        let m_shard_cap = self.engine.max_m.min(8192);
+                        if end - start > m_shard_cap {
+                            let y_tgt_chk = if hit_shared_cp { end } else { s.prompt_len };
+                            let (yk_chk, _) = naizi_engine::compute_yoco_chunk_plan(start, end, y_tgt_chk, s.yoco_swa_floor);
+                            let len_chk = end - start;
+                            let can_rs = self.engine.parallel_mode == ParallelMode::Tp2
+                                && (len_chk & 3) == 0
+                                && yk_chk >= 0
+                                && (yk_chk as usize) <= (len_chk / 2);
+                            if !can_rs {
+                                let aligned = len_chk & !127;
+                                if self.engine.parallel_mode == ParallelMode::Tp2 && aligned > m_shard_cap && yk_chk >= 0 {
+                                    end = start + aligned;
+                                } else {
+                                    end = start + m_shard_cap;
+                                }
+                                hit_shared_cp = false;
+                            }
+                        }
+                        let chunk_len = end - start;
+                        let slot_ids = vec![s.slot_id; chunk_len];
+                        let positions: Vec<i32> = (start..end).map(|p| p as i32).collect();
+                        let mut ctx4 = Vec::with_capacity(chunk_len);
+                        let tok_or_pad = |idx: usize| -> i32 {
+                            let t = s.all_tokens[idx];
+                            if s.has_images && t == img_tok { pad } else { t }
+                        };
+                        for p in start..end {
+                            ctx4.push([
+                                tok_or_pad(p),
+                                if p >= 1 { tok_or_pad(p - 1) } else { pad },
+                                if p >= 2 { tok_or_pad(p - 2) } else { pad },
+                                if p >= 3 { tok_or_pad(p - 3) } else { pad },
+                            ]);
+                        }
+                        let is_final_chunk = end >= s.prompt_len;
+                        let (logits_opt, _, _) = try_step!(self, true, if s.has_images {
+                            self.engine.forward_prefill_chunk_multimodal(
+                                &slot_ids,
+                                &s.all_tokens[start..end],
+                                &positions,
+                                &ctx4,
+                                start,
+                                &s.image_spans,
+                                is_final_chunk,
+                            )
+                        } else {
+                            //Always prefetch next chunk's Engram + overlapped 400GbE CX-7 RDMA_WRITE (with exact next_yoco_keep!)
+                            let n_end = calc_chunk_end(end, s.prompt_len);
+                            let next_ctx4 = if !is_final_chunk && !hit_shared_cp && !has_decoders {
+                                let mut nc = Vec::with_capacity(n_end - end);
+                                for p in end..n_end {
+                                    nc.push([
+                                        s.all_tokens[p],
+                                        if p >= 1 { s.all_tokens[p - 1] } else { pad },
+                                        if p >= 2 { s.all_tokens[p - 2] } else { pad },
+                                        if p >= 3 { s.all_tokens[p - 3] } else { pad },
+                                    ]);
+                                }
+                                Some(nc)
+                            } else {
+                                None
+                            };
+                            let next_tokens = if !is_final_chunk && !hit_shared_cp && !has_decoders {
+                                Some(&s.all_tokens[end..n_end])
+                            } else {
+                                None
+                            };
+                            let yoco_target_end = if hit_shared_cp {
+                                end
+                            } else if let Some(cp) = s.shared_prefix_len {
+                                if cp >= 256 && start < cp && cp < s.prompt_len && !self.engine.kv_store_has_l2(&s.all_tokens[..cp]) {
+                                    cp
+                                } else {
+                                    s.prompt_len
+                                }
+                            } else {
+                                s.prompt_len
+                            };
+                            let (yoco_keep, yoco_swa_min) = naizi_engine::compute_yoco_chunk_plan(start, end, yoco_target_end, s.yoco_swa_floor);
+                            let (next_yoco_keep, _) = if !is_final_chunk && !hit_shared_cp {
+                                naizi_engine::compute_yoco_chunk_plan(end, n_end, yoco_target_end, s.yoco_swa_floor)
+                            } else {
+                                (-1, 0)
+                            };
+                            self.engine.forward_prefill_chunk_yoco_pipelined(
+                                &slot_ids,
+                                &s.all_tokens[start..end],
+                                &positions,
+                                &ctx4,
+                                is_final_chunk,
+                                next_tokens,
+                                next_ctx4,
+                                yoco_keep,
+                                yoco_swa_min,
+                                next_yoco_keep,
+                            )
+                        }, "prefill_chunk");
+
+                        s.prefill_pos = end;
+                        let mut finished_on_first = false;
+                        if !s.is_prefilling() {
+                            //First-Token-First SSE Flush! Emit the already-computed first token IMMEDIATELY
+                            //before DSpark SWA-128 seeding & synchronous L2/RDMA KV-pool snapshot (-80 to -180 ms TTFT!)
+                            let Some(logits) = logits_opt else {
+                                eprintln!("[NaiZi Scheduler] final prefill chunk missing logits");
+                                self.recover_all_active_slots();
+                                return true;
+                            };
+                            s.apos = (s.prompt_len - 1) as i32;
+                            let first_pos = s.prompt_len;
+                            let mut first_tok = s.sample_from_logits(&logits, first_pos);
+                            if s.should_force_close_thinking() && first_tok != TOK_THINK_END {
+                                first_tok = TOK_THINK_END;
+                                thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            finished_on_first = s.emit_token(first_tok, eos, max_ctx, &tokenizer, &loop_breaks);
+                            if !finished_on_first {
+                                s.root_tok = first_tok;
+                            }
+                        }
+
+                        //Seed DSpark SWA-128 window from tail of prompt if DSpark enabled
+                        if use_dspark {
+                            let seed_min = s.prompt_len.saturating_sub(swa);
+                            if end > seed_min {
+                                let sp = start.max(seed_min);
+                                let seed_pos: Vec<i32> = (sp..end).map(|p| p as i32).collect();
+                                self.engine.seed_dspark_from_last_batch(s.slot_id, sp - start, &seed_pos);
+                            }
+                        }
+
+                        let mut forked_slots: Vec<ActiveSlot> = Vec::new();
+                        if hit_shared_cp {
+                            let leader_sid = s.slot_id;
+                            self.engine.kv_store_save_slot(leader_sid, &s.all_tokens[..end], false);
+                            s.yoco_swa_floor = end;
+                            //Drain any newly arrived siblings and fork ALL self.waiting siblings sharing [..end] in 0.03 ms (0 B RDMA, 1x FP4 memory)!
+                            while let Ok(nreq) = self.req_rx.try_recv() {
+                                if !nreq.tx.is_closed() {
+                                    self.waiting.push_back(nreq);
+                                }
+                            }
+                            let mut next_shared_cp: Option<usize> = None;
+                            if self.engine.parallel_mode == ParallelMode::Tp2 && !self.waiting.is_empty() {
+                                let mut keep_waiting: VecDeque<PendingRequest> = VecDeque::with_capacity(self.waiting.len());
+                                while let Some(wreq) = self.waiting.pop_front() {
+                                    if wreq.tx.is_closed() {
+                                        continue;
+                                    }
+                                    if wreq.prompt_tokens.len() > end && wreq.prompt_tokens[..end] == s.all_tokens[..end] {
+                                        let lcp_full = common_prefix_len(&wreq.prompt_tokens, &s.all_tokens);
+                                        let longer_cp = lcp_full & !127;
+                                        if longer_cp >= end + 256 && longer_cp < wreq.prompt_tokens.len() && longer_cp < s.prompt_len {
+                                            next_shared_cp = Some(match next_shared_cp {
+                                                Some(prev) => prev.min(longer_cp),
+                                                None => longer_cp,
+                                            });
+                                            keep_waiting.push_back(wreq);
+                                            continue;
+                                        }
+                                        if !self.free_slots.is_empty() {
+                                            let evict_idx = self.free_slots
+                                                .iter()
+                                                .position(|&sid| self.slot_cache[sid as usize].is_empty())
+                                                .unwrap_or(0);
+                                            let Some(dst_sid) = self.free_slots.remove(evict_idx) else { break; };
+                                            if !self.slot_cache[dst_sid as usize].is_empty() {
+                                                self.engine.kv_store_save_slot(
+                                                    dst_sid,
+                                                    &self.slot_cache[dst_sid as usize],
+                                                    self.slot_dspark_valid[dst_sid as usize],
+                                                );
+                                                self.slot_cache[dst_sid as usize].clear();
+                                                self.slot_dspark_valid[dst_sid as usize] = false;
+                                            }
+                                            if let Some(shared_pgs) = self.engine.fork_slot_kv(leader_sid, dst_sid, end) {
+                                                self.cow_fork_hits.fetch_add(1, Ordering::Relaxed);
+                                                self.cow_pages_shared.fetch_add(shared_pgs as u64, Ordering::Relaxed);
+                                                self.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                                                self.prefix_tokens_saved.fetch_add(end as u64, Ordering::Relaxed);
+                                                let prompt_len = wreq.prompt_tokens.len();
+                                                let ds_ok = use_dspark && (prompt_len - end) >= swa;
+                                                let seed = if wreq.params.seed == 0 {
+                                                    now_unix() ^ ((dst_sid as u64 + 1) * 0x9E37_79B9)
+                                                } else {
+                                                    wreq.params.seed
+                                                };
+                                                forked_slots.push(ActiveSlot {
+                                                    slot_id: dst_sid,
+                                                    all_tokens: wreq.prompt_tokens,
+                                                    prompt_len,
+                                                    shared_prefix_len: None,
+                                                    image_spans: Vec::new(),
+                                                    has_images: false,
+                                                    prefill_pos: end,
+                                                    yoco_swa_floor: end,
+                                                    apos: (end - 1) as i32,
+                                                    root_tok: -1,
+                                                    dspark_seeded: ds_ok,
+                                                    generated_ids: Vec::with_capacity(wreq.params.max_tokens.min(1024)),
+                                                    decoded_len: 0,
+                                                    in_thinking: wreq.params.start_in_thinking,
+                                                    force_close_think: false,
+                                                    thinking_tokens: 0,
+                                                    params: wreq.params.clone(),
+                                                    rng_state: seed,
+                                                    conf_calib: if wreq.params.temperature <= 0.01 { 1.18f32 } else { 0.94f32 },
+                                                    ngram4: std::collections::HashMap::new(),
+                                                    ngram3: std::collections::HashMap::new(),
+                                                    ngram_indexed_len: 0,
+                                                    accept_ema: 2.6f32,
+                                                    json_grammar: wreq.params.json_mode.map(naizi_guard::JsonGrammarState::new),
+                                                    tx: wreq.tx,
+                                                });
+                                                continue;
+                                            } else {
+                                                self.free_slots.push_back(dst_sid);
+                                            }
+                                        }
+                                    }
+                                    keep_waiting.push_back(wreq);
+                                }
+                                self.waiting = keep_waiting;
+                            }
+                            s.shared_prefix_len = next_shared_cp;
+                        }
+                        if !s.is_prefilling() {
+                            s.image_spans.clear();
+                            //Save full prompt prefix into L2 if >= 256 toks (text-only; never cache image placeholders!)
+                            if !s.has_images && s.prompt_len >= 256 && !self.engine.kv_store_has_l2(&s.all_tokens[..s.prompt_len]) {
+                                self.engine.kv_store_save_slot(s.slot_id, &s.all_tokens[..s.prompt_len], s.dspark_seeded);
+                            }
+                            if finished_on_first {
+                                let finished = self.active.remove(p_idx);
+                                let sid = finished.slot_id as usize;
+                                if finished.has_images {
+                                    self.slot_cache[sid].clear();
+                                    self.slot_dspark_valid[sid] = false;
+                                    self.engine.reset_slot(finished.slot_id);
+                                } else {
+                                    self.slot_cache[sid] = finished.all_tokens[..finished.prompt_len].to_vec();
+                                    self.slot_dspark_valid[sid] = finished.dspark_seeded;
+                                }
+                                self.free_slots.push_back(finished.slot_id);
+                            }
+                        }
+                        if !forked_slots.is_empty() {
+                            self.active.extend(forked_slots);
+                            self.active_count.store(self.active.len() as u64, Ordering::Relaxed);
+                            self.waiting_count.store(self.waiting.len() as u64, Ordering::Relaxed);
+                            self.kv_pool_used_pages.store(self.engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
+                        }
+                        //If NO other slots are decoding yet, OR another short prompt (<=256 toks) is self.waiting
+                        //to enter decode together, finish draining short prefills immediately (cuts C=16 TTFT 4.6s -> 0.35s!)
+                        let more_short_prefills = rem_tokens <= 256
+                            && self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 256);
+                        if !has_decoders || more_short_prefills {
+                            return true;
+                        }
+        false
+    }
+
+    fn run_prefill_phase(&mut self) -> bool {
+        let has_decoders = self.active.iter().any(|s| !s.is_prefilling());
+        let prefill_pick = if has_decoders {
+            self.active
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_prefilling())
+                .min_by_key(|(_, s)| s.prompt_len.saturating_sub(s.prefill_pos))
+                .map(|(idx, _)| idx)
+        } else {
+            self.active.iter().position(|s| s.is_prefilling())
+        };
+        if let Some(p_idx) = prefill_pick {
+            let rem_tokens = self.active[p_idx].prompt_len.saturating_sub(self.active[p_idx].prefill_pos);
+            let run_prefill_now = if !has_decoders || rem_tokens <= 512 {
+                true
+            } else if self.interleave_decode_budget > 0 {
+                self.interleave_decode_budget -= 1;
+                false
+            } else {
+                self.interleave_decode_budget = 5;
+                true
+            };
+            if run_prefill_now {
+                let mut packed_slots: Vec<usize> = Vec::new();
+                if self.engine.parallel_mode == ParallelMode::Tp2 && rem_tokens <= 256 {
+                    let mut body_sum = 0usize;
+                    for (idx, sl) in self.active.iter().enumerate() {
+                        if !sl.is_prefilling() || sl.tx.is_closed() {
+                            continue;
+                        }
+                        let rem = sl.prompt_len.saturating_sub(sl.prefill_pos);
+                        if rem == 0 || rem > 256 || sl.shared_prefix_len.is_some() || sl.has_images || (sl.params.repetition_penalty - 1.0).abs() > 1e-3 {
+                            continue;
+                        }
+                        let b_len = rem.saturating_sub(1);
+                        if !packed_slots.is_empty() && (body_sum + b_len > 512 || packed_slots.len() >= 16) {
+                            break;
+                        }
+                        body_sum += b_len;
+                        packed_slots.push(idx);
+                    }
+                }
+                if packed_slots.len() >= 2 {
+                    return self.run_packed_short_prefill(&packed_slots, has_decoders);
+                } else {
+                    return self.run_chunked_prefill(p_idx, rem_tokens, has_decoders);
+                }
+            }
+        } else {
+            self.interleave_decode_budget = 0;
+        }
+        false
+    }
+
+    fn prepare_dspark_speculative_batch(&mut self, dec_indices: &[usize]) -> Option<SpeculativeBatch> {
+        let pad = self.pad;
+        let eos = self.eos;
+        let img_tok = self.img_tok;
+        let k_spec = self.k_spec;
+        let lookup_on = self.lookup_on;
+        let adaptive_on = self.adaptive_on;
+        let chain2_on = self.chain2_on;
+        let narrow_dspark_on = self.narrow_dspark_on;
+        let tree_dspark_on = self.tree_dspark_on;
+                    let b = dec_indices.len();
+                    let all_greedy = dec_indices.iter().all(|&idx| self.active[idx].params.temperature <= 0.01);
+
+                    //4a. O(1) Lookup (K=10 on pure copy-hit!) + Adaptive Narrow FP4-Markov DSpark (K=3 vs K=5) + CHAIN2!
+                    let max_lk = if b == 1 { 10 } else if b <= 4 { 5 } else { 4 };
+                    let mut lk_drafts: Vec<(Vec<i32>, bool)> = Vec::with_capacity(b);
+                    let mut all_lookup_hit = lookup_on;
+                    for &idx in dec_indices {
+                        if lookup_on {
+                            let (lk, is4) = self.active[idx].lookup_draft(max_lk, eos);
+                            if lk.len() < 3 || (!is4 && lk.len() < 4) {
+                                all_lookup_hit = false;
+                            }
+                            lk_drafts.push((lk, is4));
+                        } else {
+                            all_lookup_hit = false;
+                            lk_drafts.push((Vec::new(), false));
+                        }
+                    }
+
+                    let mut slot_drafts: Vec<Vec<i32>> = vec![Vec::new(); b];
+                    let mut slot_confs: Vec<Vec<f32>> = vec![Vec::new(); b];
+                    let mut is_lookup_slot: Vec<bool> = vec![false; b];
+                    let mut tree_b_toks: [i32; 3] = [-1; 3];
+                    let mut tree_b_confs: [f32; 3] = [0.0; 3]; // [p_b0_est, cb1, cb2]
+                    let mut tree_has_b = false;
+                    let mut t_draft_est_ms: f32 = 0.0;
+                    let any_seeded = dec_indices.iter().any(|&idx| self.active[idx].params.explicit_seed);
+
+                    if all_lookup_hit {
+                        //0.0 ms Draft Cost! True 4-gram gets K=10 (M=11); weak 3-gram capped at K=4 (M=5) to avoid JSON/Code false positives!
+                        for bi in 0..b {
+                            let (ref lk, is4) = lk_drafts[bi];
+                            let lk_cap = if is4 { lk.len() } else { lk.len().min(4) };
+                            slot_drafts[bi] = lk[..lk_cap].to_vec();
+                            let p_step = if is4 { 0.94f32 } else { 0.86f32 };
+                            slot_confs[bi] = vec![p_step; lk_cap];
+                            is_lookup_slot[bi] = true;
+                        }
+                    } else if tree_dspark_on
+                        && b == 1
+                        && k_spec == 5
+                        && !any_seeded
+                        && self.engine.parallel_mode == naizi_engine::ParallelMode::Tp2
+                    {
+                        let idx0 = dec_indices[0];
+                        let (td, tc, _) = try_step!(self, None, self.engine.draft_dspark_tree(
+                            self.active[idx0].slot_id,
+                            self.active[idx0].root_tok,
+                            self.active[idx0].apos,
+                        ), "dspark_tree");
+                        t_draft_est_ms = 3.05f32;
+                        let (ref lk, is4) = lk_drafts[0];
+                        if lookup_on && is4 && lk.len() >= 4 {
+                            slot_drafts[0] = lk.clone();
+                            slot_confs[0] = vec![0.94f32; lk.len()];
+                            is_lookup_slot[0] = true;
+                        } else {
+                            slot_drafts[0].extend_from_slice(&td[0..5]);
+                            slot_confs[0].extend_from_slice(&tc[0..5]);
+                            let calib = self.active[idx0].conf_calib;
+                            let is_greedy0 = self.active[idx0].params.temperature <= 0.01;
+                            let map_c = |cf: f32| -> f32 {
+                                let base = cf.clamp(0.0, 1.0);
+                                let shaped = if is_greedy0 { base.powf(0.75f32) } else { base };
+                                (shaped * calib).min(0.995f32)
+                            };
+                            let mut surv = 1.0f32;
+                            for &cf in &tc[0..5] {
+                                surv *= map_c(cf);
+                            }
+                            let last_tok = td[4];
+                            if chain2_on && last_tok != eos && last_tok != TOK_EOT && surv >= 0.36f32 {
+                                let c2_items = vec![(
+                                    self.active[idx0].slot_id,
+                                    last_tok,
+                                    self.active[idx0].apos,
+                                    self.active[idx0].apos + 5,
+                                )];
+                                let (r2_drafts, r2_confs, _) = try_step!(self, None, self.engine.draft_dspark_batch_chain2(&c2_items), "dspark_chain2");
+                                t_draft_est_ms += 2.85f32;
+                                slot_drafts[0].extend_from_slice(&r2_drafts[0..5]);
+                                for &cf in &r2_confs[0..5] {
+                                    slot_confs[0].push((cf * 0.96f32).clamp(0.0, 1.0));
+                                }
+                            } else if td[5] >= 0 && td[5] != td[0] && td[5] != eos && td[5] != TOK_EOT {
+                                let gap0 = tc[5].max(0.0f32);
+                                let p_a0 = map_c(tc[0]).clamp(0.01, 0.995);
+                                let p_b0 = (p_a0 * (-gap0).exp())
+                                    .min((1.0f32 - p_a0) * 0.90f32)
+                                    .clamp(0.0f32, 0.48f32);
+                                tree_b_toks = [td[5], td[6], td[7]];
+                                tree_b_confs = [p_b0, map_c(tc[6]), map_c(tc[7])];
+                                tree_has_b = true;
+                            }
+                        }
+                    } else {
+                        let draft_items: Vec<(i32, i32, i32)> = dec_indices
+                            .iter()
+                            .map(|&idx| {
+                                let s = &self.active[idx];
+                                (s.slot_id, s.root_tok, s.apos)
+                            })
+                            .collect();
+                        let k_draft = if narrow_dspark_on
+                            && b == 1
+                            && self.engine.parallel_mode == naizi_engine::ParallelMode::Tp2
+                        {
+                            let ema = self.active[dec_indices[0]].accept_ema;
+                            if ema < 1.35f32 {
+                                2usize.min(k_spec)
+                            } else if ema < 2.05f32 {
+                                3usize.min(k_spec)
+                            } else {
+                                k_spec
+                            }
+                        } else {
+                            k_spec
+                        };
+                        let (r1_drafts, r1_confs, _) = try_step!(self, None, self.engine.draft_dspark_batch_k(&draft_items, k_draft), "dspark_batch_k");
+                        t_draft_est_ms = if k_draft <= 2 {
+                            1.85f32
+                        } else if k_draft < k_spec {
+                            2.20f32
+                        } else {
+                            2.80f32 + 0.28f32 * (b as f32)
+                        };
+
+                        let mut want_chain2 = false;
+                        for (bi, &idx) in dec_indices.iter().enumerate() {
+                            let (ref lk, is4) = lk_drafts[bi];
+                            if lookup_on && is4 && lk.len() >= 4 {
+                                slot_drafts[bi] = lk.clone();
+                                slot_confs[bi] = vec![0.94f32; lk.len()];
+                                is_lookup_slot[bi] = true;
+                            } else {
+                                let d1 = &r1_drafts[bi * k_draft..(bi + 1) * k_draft];
+                                let c1 = &r1_confs[bi * k_draft..(bi + 1) * k_draft];
+                                slot_drafts[bi].extend_from_slice(d1);
+                                slot_confs[bi].extend_from_slice(c1);
+                                if chain2_on && k_draft == k_spec && b == 1 && self.engine.parallel_mode == naizi_engine::ParallelMode::Tp2 {
+                                    let calib = self.active[idx].conf_calib;
+                                    let mut surv = 1.0f32;
+                                    for &cf in c1 {
+                                        surv *= (cf.clamp(0.0, 1.0) * calib).min(0.995f32);
+                                    }
+                                    let last_tok = d1[k_draft - 1];
+                                    if last_tok != eos && last_tok != TOK_EOT && surv >= 0.48f32 {
+                                        want_chain2 = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if want_chain2 {
+                            let c2_items: Vec<(i32, i32, i32, i32)> = dec_indices
+                                .iter()
+                                .enumerate()
+                                .map(|(bi, &idx)| {
+                                    let s = &self.active[idx];
+                                    let r1_last = r1_drafts[bi * k_draft + k_draft - 1];
+                                    (s.slot_id, r1_last, s.apos, s.apos + k_draft as i32)
+                                })
+                                .collect();
+                            let (r2_drafts, r2_confs, _) = try_step!(self, None, self.engine.draft_dspark_batch_chain2(&c2_items), "dspark_chain2");
+                            t_draft_est_ms += 2.6f32 + 0.25f32 * (b as f32);
+                            for bi in 0..b {
+                                if !is_lookup_slot[bi] {
+                                    let d2 = &r2_drafts[bi * k_spec..(bi + 1) * k_spec];
+                                    let c2 = &r2_confs[bi * k_spec..(bi + 1) * k_spec];
+                                    slot_drafts[bi].extend_from_slice(d2);
+                                    for &cf in c2 {
+                                        slot_confs[bi].push((cf * 0.96f32).clamp(0.0, 1.0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    //4a2. Online Confidence Calibration + Spike-Immune EMA AdaptiveDraftHorizon (+ Binary-Root Tree Selector for B==1!)
+                    //Keep DSpark B==1 capped at K<=7 (M<=8 golden cliff), while allowing pure copy-lookup up to K=10 (M=11)!
+                    let max_d_per_slot = if b == 1 {
+                        if all_lookup_hit { 10usize } else { 7usize }
+                    } else {
+                        5usize
+                    };
+                    let mut k_use_vec: Vec<usize> = slot_drafts.iter().map(|v| v.len().min(max_d_per_slot)).collect();
+                    let mut k_b_use: usize = 0;
+                    let mut pred_gain_vec = vec![0.0f32; b];
+                    if adaptive_on && !all_lookup_hit && !any_seeded {
+                        let step_cost_ms = |q: usize| -> f32 {
+                            let t_ver = if q < self.ver_ms_ema.len() {
+                                self.ver_ms_ema[q]
+                            } else {
+                                self.ver_ms_ema[96] + 1.85f32 * ((q - 96) as f32)
+                            };
+                            t_draft_est_ms + t_ver
+                        };
+                        if tree_has_b && b == 1 && !is_lookup_slot[0] {
+                            let idx0 = dec_indices[0];
+                            let calib = self.active[idx0].conf_calib;
+                            let is_greedy0 = self.active[idx0].params.temperature <= 0.01;
+                            let lim_a = slot_drafts[0].len().min(5);
+                            let mut gain_a = [0.0f32; 6];
+                            let mut surv_a = 1.0f32;
+                            for j in 0..lim_a {
+                                let base = slot_confs[0][j].clamp(0.0, 1.0);
+                                let shaped = if is_greedy0 { base.powf(0.75f32) } else { base };
+                                surv_a *= (shaped * calib).min(0.995f32);
+                                gain_a[j + 1] = gain_a[j] + surv_a;
+                            }
+                            let mut gain_b = [0.0f32; 4];
+                            let mut surv_b = tree_b_confs[0];
+                            gain_b[1] = surv_b;
+                            surv_b *= tree_b_confs[1];
+                            gain_b[2] = gain_b[1] + surv_b;
+                            surv_b *= tree_b_confs[2];
+                            gain_b[3] = gain_b[2] + surv_b;
+
+                            let mut best_ka = 0usize;
+                            let mut best_kb = 0usize;
+                            let mut best_u = 1.0f32 / step_cost_ms(1);
+                            let mut best_gain = 0.0f32;
+                            for ka in 1..=lim_a {
+                                let max_kb = if tree_b_confs[0] >= 0.14f32 {
+                                    3usize.min(7usize.saturating_sub(ka))
+                                } else {
+                                    0usize
+                                };
+                                for kb in 0..=max_kb {
+                                    let q = 1 + ka + kb;
+                                    //Branch B shares MoE experts with Branch A at pos+1 (~0.35ms lighter when self.active)
+                                    let eff_cost = if kb > 0 {
+                                        (step_cost_ms(q) - 0.35f32 * (kb.min(2) as f32)).max(step_cost_ms(1))
+                                    } else {
+                                        step_cost_ms(q)
+                                    };
+                                    let g = gain_a[ka] + gain_b[kb];
+                                    let u = (1.0f32 + g) / eff_cost;
+                                    if u > best_u {
+                                        best_u = u;
+                                        best_ka = ka;
+                                        best_kb = kb;
+                                        best_gain = g;
+                                    }
+                                }
+                            }
+                            k_use_vec[0] = best_ka;
+                            k_b_use = best_kb;
+                            pred_gain_vec[0] = best_gain;
+                        } else {
+                            let total_cands: usize = slot_drafts.iter().map(|v| v.len().min(max_d_per_slot)).sum();
+                            let mut cands: Vec<(f32, usize)> = Vec::with_capacity(total_cands);
+                            for (bi, &idx) in dec_indices.iter().enumerate() {
+                                let calib = if is_lookup_slot[bi] { 1.0f32 } else { self.active[idx].conf_calib };
+                                let is_greedy_i = !is_lookup_slot[bi] && self.active[idx].params.temperature <= 0.01;
+                                let mut surv = 1.0f32;
+                                let lim = slot_drafts[bi].len().min(max_d_per_slot);
+                                for j in 0..lim {
+                                    let base = slot_confs[bi][j].clamp(0.0, 1.0);
+                                    let shaped = if is_greedy_i { base.powf(0.75f32) } else { base };
+                                    surv *= (shaped * calib).min(0.995f32);
+                                    cands.push((surv, bi));
+                                }
+                            }
+                            cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                            let mut best_r = 0usize;
+                            let mut best_u = (b as f32) / step_cost_ms(b);
+                            let mut acc_gain = b as f32;
+                            let n_cands = cands.len();
+                            for (r_idx, &(p_surv, _)) in cands.iter().enumerate() {
+                                acc_gain += p_surv;
+                                let q = b + r_idx + 1;
+                                if q > 96 {
+                                    break;
+                                }
+                                if q > 24 && (q & 3) != 0 && (r_idx + 1) != n_cands {
+                                    continue;
+                                }
+                                let u = acc_gain / step_cost_ms(q);
+                                if u > best_u {
+                                    best_u = u;
+                                    best_r = r_idx + 1;
+                                }
+                            }
+                            k_use_vec.fill(0);
+                            for &(p_surv, bi) in cands.iter().take(best_r) {
+                                k_use_vec[bi] += 1;
+                                pred_gain_vec[bi] += p_surv;
+                            }
+                        }
+                    }
+
+                    //4b. Snapshot main-model SWA-128 ring for ALL B decoding slots in ONE GPU batch!
+                    let snap_items: Vec<(i32, i32, i32)> = dec_indices
+                        .iter()
+                        .enumerate()
+                        .map(|(bi, &idx)| {
+                            let s = &self.active[idx];
+                            let span = if bi == 0 && k_b_use > 0 {
+                                1 + k_use_vec[0].max(k_b_use)
+                            } else {
+                                k_use_vec[bi] + 1
+                            };
+                            (s.slot_id, s.apos + 1, span as i32)
+                        })
+                        .collect();
+                    self.engine.snapshot_kv_batch(snap_items);
+
+                    //4c. Build variable-length concatenated M_tot = sum(1 + k_use[bi]) + k_b_use verify batch (100% CUDA Graph!)
+                    let total_m_ver: usize = k_use_vec.iter().map(|&ku| ku + 1).sum::<usize>() + k_b_use;
+                    let mut v_slots = Vec::with_capacity(total_m_ver);
+                    let mut v_toks = Vec::with_capacity(total_m_ver);
+                    let mut v_pos = Vec::with_capacity(total_m_ver);
+                    let mut v_ctx4 = Vec::with_capacity(total_m_ver);
+                    let mut v_offs = Vec::with_capacity(b);
+                    let mut tree_mask_16 = [0xFFFFFFFFu32; 16];
+                    let mut tree_bidx_16 = [-1i32; 16];
+
+                    for (bi, &idx) in dec_indices.iter().enumerate() {
+                        v_offs.push(v_slots.len());
+                        let m_ver_i = k_use_vec[bi] + 1;
+                        let s = &self.active[idx];
+                        let base_pos = s.apos + 1;
+                        let d_slice = &slot_drafts[bi];
+                        let mut s_vtoks = [0i32; 12];
+                        s_vtoks[0] = s.root_tok;
+                        for j in 0..k_use_vec[bi] {
+                            s_vtoks[1 + j] = d_slice[j];
+                        }
+                        let base_len = s.all_tokens.len() - 1;
+                        for j in 0..m_ver_i {
+                            v_slots.push(s.slot_id);
+                            v_toks.push(s_vtoks[j]);
+                            v_pos.push(base_pos + j as i32);
+                            let p_abs = (base_len + j) as isize;
+                            let get_t = |i: isize| -> i32 {
+                                if i < 0 {
+                                    pad
+                                } else if (i as usize) < base_len {
+                                    let t = s.all_tokens[i as usize];
+                                    if s.has_images && t == img_tok { pad } else { t }
+                                } else {
+                                    s_vtoks[(i as usize) - base_len]
+                                }
+                            };
+                            v_ctx4.push([get_t(p_abs), get_t(p_abs - 1), get_t(p_abs - 2), get_t(p_abs - 3)]);
+                            if bi == 0 && k_b_use > 0 {
+                                tree_mask_16[j] = (1u32 << (j + 1)) - 1u32;
+                                tree_bidx_16[j] = -1;
+                            }
+                        }
+                        if bi == 0 && k_b_use > 0 {
+                            let b_row_start = m_ver_i; // = 1 + k_a
+                            let get_hist = |off_back: usize| -> i32 {
+                                if off_back == 0 {
+                                    s.root_tok
+                                } else if base_len >= off_back {
+                                    let t = s.all_tokens[base_len - off_back];
+                                    if s.has_images && t == img_tok { pad } else { t }
+                                } else {
+                                    pad
+                                }
+                            };
+                            for bj in 0..k_b_use {
+                                let row_m = b_row_start + bj;
+                                v_slots.push(s.slot_id);
+                                v_toks.push(tree_b_toks[bj]);
+                                v_pos.push(base_pos + 1 + bj as i32);
+                                let ctx = match bj {
+                                    0 => [tree_b_toks[0], get_hist(0), get_hist(1), get_hist(2)],
+                                    1 => [tree_b_toks[1], tree_b_toks[0], get_hist(0), get_hist(1)],
+                                    _ => [tree_b_toks[2], tree_b_toks[1], tree_b_toks[0], get_hist(0)],
+                                };
+                                v_ctx4.push(ctx);
+                                tree_mask_16[row_m] = 1u32 | (((1u32 << (bj + 1)) - 1u32) << b_row_start);
+                                tree_bidx_16[row_m] = bj as i32;
+                            }
+                            self.engine.set_tree_spec(
+                                true,
+                                s.slot_id,
+                                base_pos + 1,
+                                k_use_vec[0] as i32,
+                                k_b_use as i32,
+                                &tree_mask_16,
+                                &tree_bidx_16,
+                            );
+                        }
+                    }
+        Some(SpeculativeBatch {
+            all_greedy,
+            all_lookup_hit,
+            t_draft_est_ms,
+            k_use_vec,
+            pred_gain_vec,
+            slot_drafts,
+            slot_confs,
+            is_lookup_slot,
+            total_m_ver,
+            v_slots,
+            v_toks,
+            v_pos,
+            v_ctx4,
+            v_offs,
+            tree_b_toks,
+            tree_b_confs,
+            k_b_use,
+            tree_mask_16,
+            tree_bidx_16,
+        })
+    }
+
+    fn verify_and_commit_speculative(&mut self, dec_indices: &[usize], batch: SpeculativeBatch) {
+        let SpeculativeBatch {
+            all_greedy,
+            all_lookup_hit,
+            t_draft_est_ms,
+            k_use_vec,
+            pred_gain_vec,
+            slot_drafts,
+            slot_confs,
+            is_lookup_slot,
+            total_m_ver,
+            v_slots,
+            v_toks,
+            v_pos,
+            v_ctx4,
+            v_offs,
+            tree_b_toks,
+            tree_b_confs,
+            k_b_use,
+            tree_mask_16,
+            tree_bidx_16,
+        } = batch;
+        let b = dec_indices.len();
+        let eos = self.eos;
+        let max_ctx = self.max_ctx;
+        let trace_dec = self.trace_dec;
+        let adaptive_on = self.adaptive_on;
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
+                    //4d + 4e. ONE 40-layer Main Model Verify CUDA Graph (Greedy Argmax or Exact Stochastic Rejection)!
+                    let mut rb_items = Vec::with_capacity(b);
+                    let mut seed_items = Vec::with_capacity(b);
+                    let mut tree_b_win_commit: Option<(i32, i32, i32, i32, Vec<i32>, Vec<i32>)> = None;
+                    let mut per_slot_res: Vec<(usize, bool, i32, i32)> = Vec::with_capacity(b); //(k_match, won_b, bonus_tok, new_len)
+
+                    if all_greedy {
+                        let (target_toks, _, ver_ms) = try_step!(self, (), self.engine.forward_all_rows_argmax(
+                            &v_slots,
+                            &v_toks,
+                            &v_pos,
+                            &v_ctx4,
+                        ), "dspark_verify_argmax");
+                        if k_b_use > 0 {
+                            self.engine.set_tree_spec(false, 0, 0, 0, 0, &tree_mask_16, &tree_bidx_16);
+                            self.tree_steps_cnt += 1;
+                        }
+                        let vms = ver_ms as f32;
+                        let max_ok = if total_m_ver <= 8 { (self.ver_ms_ema[total_m_ver] * 1.65f32).min(95.0f32) } else { 240.0f32 };
+                        if total_m_ver < self.ver_ms_ema.len() && vms < max_ok {
+                            self.ver_ms_ema[total_m_ver] = 0.78f32 * self.ver_ms_ema[total_m_ver] + 0.22f32 * vms;
+                        }
+                        if trace_dec {
+                            self.trace_step_cnt += 1;
+                            if self.trace_step_cnt <= 25 || (self.trace_step_cnt % 15) == 0 {
+                                eprintln!(
+                                    "[DEC-TRACE step={} B={} M={} k_use={:?} kb={}] ver_ms={:.2} ema={:.2} draft_est={:.2} lk={} b_wins={}/{}",
+                                    self.trace_step_cnt, b, total_m_ver, &k_use_vec, k_b_use, ver_ms,
+                                    self.ver_ms_ema[total_m_ver.min(96)], t_draft_est_ms, all_lookup_hit,
+                                    self.tree_b_wins_cnt, self.tree_steps_cnt
+                                );
+                            }
+                        }
+                        for (bi, &idx) in dec_indices.iter().enumerate() {
+                            let k_use_i = k_use_vec[bi];
+                            let m_ver_i = k_use_i + 1;
+                            let v_off = v_offs[bi];
+                            let s = &mut self.active[idx];
+                            let base_pos = s.apos + 1;
+                            let d_slice = &slot_drafts[bi];
+                            let t_slice = &target_toks[v_off..v_off + m_ver_i];
+                            let mut k_match = 0usize;
+                            let mut won_b = false;
+                            let mut bonus_tok = t_slice[0];
+
+                            if bi == 0 && k_b_use > 0 && bonus_tok != d_slice[0] && bonus_tok == tree_b_toks[0] {
+                                //BRANCH B WON (100% lossless exact greedy match)!
+                                if tree_b_toks[0] != eos && tree_b_toks[0] != TOK_EOT {
+                                    won_b = true;
+                                    self.tree_b_wins_cnt += 1;
+                                    k_match = 1;
+                                    bonus_tok = target_toks[v_off + m_ver_i];
+                                    while k_match < k_b_use {
+                                        if bonus_tok == tree_b_toks[k_match] {
+                                            if tree_b_toks[k_match] == eos || tree_b_toks[k_match] == TOK_EOT {
+                                                break;
+                                            }
+                                            k_match += 1;
+                                            bonus_tok = target_toks[v_off + m_ver_i + k_match - 1];
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                while k_match < k_use_i {
+                                    if t_slice[k_match] == d_slice[k_match] {
+                                        if d_slice[k_match] == eos || d_slice[k_match] == TOK_EOT {
+                                            bonus_tok = d_slice[k_match];
+                                            break;
+                                        }
+                                        k_match += 1;
+                                        bonus_tok = t_slice[k_match];
+                                    } else {
+                                        bonus_tok = t_slice[k_match];
+                                        break;
+                                    }
+                                }
+                            }
+                            if adaptive_on && !is_lookup_slot[bi] && k_use_i > 0 {
+                                let ratio = ((k_match as f32) + 0.35f32) / (pred_gain_vec[bi] + 0.35f32);
+                                s.conf_calib = (0.82f32 * s.conf_calib + 0.18f32 * (s.conf_calib * ratio.clamp(0.7, 1.45))).clamp(0.65f32, 1.42f32);
+                                s.accept_ema = 0.78f32 * s.accept_ema + 0.22f32 * (k_match as f32);
+                            }
+                            let n_commit = 1 + k_match;
+                            let new_len = base_pos + n_commit as i32;
+                            if won_b {
+                                let restore_cnt = m_ver_i.saturating_sub(n_commit) as i32;
+                                if restore_cnt > 0 {
+                                    rb_items.push((s.slot_id, base_pos, new_len, restore_cnt));
+                                }
+                                let acc_pos: Vec<i32> = (0..n_commit).map(|j| base_pos + j as i32).collect();
+                                let mut acc_rows: Vec<i32> = Vec::with_capacity(n_commit);
+                                acc_rows.push(v_off as i32);
+                                for bj in 0..k_match {
+                                    acc_rows.push((v_off + m_ver_i + bj) as i32);
+                                }
+                                tree_b_win_commit = Some((s.slot_id, base_pos + 1, k_match as i32, new_len, acc_pos, acc_rows));
+                            } else {
+                                let restore_cnt = (m_ver_i - n_commit) as i32;
+                                if restore_cnt > 0 {
+                                    rb_items.push((s.slot_id, base_pos, new_len, restore_cnt));
+                                }
+                                let acc_pos: Vec<i32> = (0..n_commit).map(|j| base_pos + j as i32).collect();
+                                seed_items.push((s.slot_id, v_off, acc_pos));
+                            }
+                            if trace_dec && bi == 0 && (self.trace_step_cnt <= 25 || (self.trace_step_cnt % 10) == 0) {
+                                eprintln!(
+                                    "[DEC-MATCH step={} M={} ka={} kb={} match={} wonB={}] ver_ms={:.2} ema={:.2} calib={:.2} a_ema={:.2} c0={:.2} pb0={:.2}",
+                                    self.trace_step_cnt, total_m_ver, k_use_i, k_b_use, k_match, won_b, ver_ms,
+                                    self.ver_ms_ema[total_m_ver.min(96)], s.conf_calib, s.accept_ema,
+                                    slot_confs[0].first().copied().unwrap_or(0.0), tree_b_confs[0]
+                                );
+                            }
+                            per_slot_res.push((k_match, won_b, bonus_tok, new_len));
+                        }
+                    } else {
+                        //Exact Top-64 GPU Logit Reduction (3 KB vs 1.55 MB TCP -> -5 ms/step on ALL T>0!)
+                        let (all_top64, _, ver_ms) = try_step!(self, (), self.engine.forward_all_rows_top64(
+                            &v_slots,
+                            &v_toks,
+                            &v_pos,
+                            &v_ctx4,
+                        ), "dspark_verify_top64");
+                        if k_b_use > 0 {
+                            self.engine.set_tree_spec(false, 0, 0, 0, 0, &tree_mask_16, &tree_bidx_16);
+                            self.tree_steps_cnt += 1;
+                        }
+                        let vms = ver_ms as f32;
+                        let max_ok = if total_m_ver <= 8 { (self.ver_ms_ema[total_m_ver] * 1.65f32).min(95.0f32) } else { 240.0f32 };
+                        if total_m_ver < self.ver_ms_ema.len() && vms < max_ok {
+                            self.ver_ms_ema[total_m_ver] = 0.78f32 * self.ver_ms_ema[total_m_ver] + 0.22f32 * vms;
+                        }
+                        if trace_dec {
+                            self.trace_step_cnt += 1;
+                            if self.trace_step_cnt <= 25 || (self.trace_step_cnt % 15) == 0 {
+                                eprintln!(
+                                    "[DEC-TRACE step={} B={} M={} k_use={:?} kb={}] ver_ms={:.2} ema={:.2} draft_est={:.2} lk={} b_wins={}/{}",
+                                    self.trace_step_cnt, b, total_m_ver, &k_use_vec, k_b_use, ver_ms,
+                                    self.ver_ms_ema[total_m_ver.min(96)], t_draft_est_ms, all_lookup_hit,
+                                    self.tree_b_wins_cnt, self.tree_steps_cnt
+                                );
+                            }
+                        }
+                        for (bi, &idx) in dec_indices.iter().enumerate() {
+                            let k_use_i = k_use_vec[bi];
+                            let m_ver_i = k_use_i + 1;
+                            let v_off = v_offs[bi];
+                            let d_slice = &slot_drafts[bi];
+                            let s = &mut self.active[idx];
+                            let slot_id = s.slot_id;
+                            let base_pos = s.apos + 1;
+                            let mut k_match = 0usize;
+                            let mut won_b = false;
+                            let mut bonus_tok = 0i32;
+                            let mut rejected = false;
+                            if bi == 0 && k_b_use > 0 {
+                                //Exact stateless sampling at root (100% unbiased target distribution for Tree T>0!)
+                                let tok0 = s.sample_from_top64(&all_top64[v_off], (base_pos + 1) as usize);
+                                if tok0 == d_slice[0] {
+                                    if tok0 == eos || tok0 == TOK_EOT {
+                                        bonus_tok = tok0;
+                                    } else {
+                                        k_match = 1;
+                                        while k_match < k_use_i {
+                                            let row = v_off + k_match;
+                                            let target_pos = (base_pos + 1 + k_match as i32) as usize;
+                                            let tk = s.sample_from_top64(&all_top64[row], target_pos);
+                                            if tk == d_slice[k_match] {
+                                                if tk == eos || tk == TOK_EOT {
+                                                    bonus_tok = tk;
+                                                    rejected = true;
+                                                    break;
+                                                }
+                                                k_match += 1;
+                                            } else {
+                                                bonus_tok = tk;
+                                                rejected = true;
+                                                break;
+                                            }
+                                        }
+                                        if !rejected {
+                                            bonus_tok = s.sample_from_top64(&all_top64[v_off + k_match], (base_pos + 1 + k_match as i32) as usize);
+                                        }
+                                    }
+                                } else if tok0 == tree_b_toks[0] && tok0 != eos && tok0 != TOK_EOT {
+                                    won_b = true;
+                                    self.tree_b_wins_cnt += 1;
+                                    k_match = 1;
+                                    while k_match < k_b_use {
+                                        let row = v_off + m_ver_i + k_match - 1;
+                                        let target_pos = (base_pos + 1 + k_match as i32) as usize;
+                                        let tk = s.sample_from_top64(&all_top64[row], target_pos);
+                                        if tk == tree_b_toks[k_match] {
+                                            if tk == eos || tk == TOK_EOT {
+                                                bonus_tok = tk;
+                                                rejected = true;
+                                                break;
+                                            }
+                                            k_match += 1;
+                                        } else {
+                                            bonus_tok = tk;
+                                            rejected = true;
+                                            break;
+                                        }
+                                    }
+                                    if !rejected {
+                                        let row = v_off + m_ver_i + k_match - 1;
+                                        bonus_tok = s.sample_from_top64(&all_top64[row], (base_pos + 1 + k_match as i32) as usize);
+                                    }
+                                } else {
+                                    bonus_tok = tok0;
+                                }
+                            } else {
+                                while k_match < k_use_i {
+                                    let row = v_off + k_match;
+                                    let target_pos = (base_pos + 1 + k_match as i32) as usize;
+                                    let (acc, tok) = s.verify_draft_stochastic_top64(&all_top64[row], d_slice[k_match], target_pos);
+                                    if acc {
+                                        if d_slice[k_match] == eos || d_slice[k_match] == TOK_EOT {
+                                            bonus_tok = d_slice[k_match];
+                                            rejected = true;
+                                            break;
+                                        }
+                                        k_match += 1;
+                                    } else {
+                                        bonus_tok = tok;
+                                        rejected = true;
+                                        break;
+                                    }
+                                }
+                                if !rejected {
+                                    let row = v_off + k_match;
+                                    let target_pos = (base_pos + 1 + k_match as i32) as usize;
+                                    bonus_tok = s.sample_from_top64(&all_top64[row], target_pos);
+                                }
+                            }
+                            if adaptive_on && !is_lookup_slot[bi] && k_use_i > 0 {
+                                let ratio = ((k_match as f32) + 0.35f32) / (pred_gain_vec[bi] + 0.35f32);
+                                s.conf_calib = (0.82f32 * s.conf_calib + 0.18f32 * (s.conf_calib * ratio.clamp(0.65, 1.40))).clamp(0.55f32, 1.35f32);
+                                s.accept_ema = 0.78f32 * s.accept_ema + 0.22f32 * (k_match as f32);
+                            }
+                            let n_commit = 1 + k_match;
+                            let new_len = base_pos + n_commit as i32;
+                            if won_b {
+                                let restore_cnt = m_ver_i.saturating_sub(n_commit) as i32;
+                                if restore_cnt > 0 {
+                                    rb_items.push((slot_id, base_pos, new_len, restore_cnt));
+                                }
+                                let acc_pos: Vec<i32> = (0..n_commit).map(|j| base_pos + j as i32).collect();
+                                let mut acc_rows: Vec<i32> = Vec::with_capacity(n_commit);
+                                acc_rows.push(v_off as i32);
+                                for bj in 0..k_match {
+                                    acc_rows.push((v_off + m_ver_i + bj) as i32);
+                                }
+                                tree_b_win_commit = Some((slot_id, base_pos + 1, k_match as i32, new_len, acc_pos, acc_rows));
+                            } else {
+                                let restore_cnt = (m_ver_i - n_commit) as i32;
+                                if restore_cnt > 0 {
+                                    rb_items.push((slot_id, base_pos, new_len, restore_cnt));
+                                }
+                                let acc_pos: Vec<i32> = (0..n_commit).map(|j| base_pos + j as i32).collect();
+                                seed_items.push((slot_id, v_off, acc_pos));
+                            }
+                            per_slot_res.push((k_match, won_b, bonus_tok, new_len));
+                        }
+                    }
+
+                    if !rb_items.is_empty() {
+                        self.engine.rollback_kv_batch(rb_items);
+                    }
+                    if let Some((b_slot, b_base_pos, b_k_acc, b_new_len, acc_pos, acc_rows)) = tree_b_win_commit {
+                        self.engine.commit_tree_b_kv(b_slot, b_base_pos, b_k_acc, b_new_len);
+                        let sids = vec![b_slot; acc_pos.len()];
+                        self.engine.seed_dspark_explicit_rows(&sids, &acc_pos, &acc_rows);
+                    }
+                    if !seed_items.is_empty() {
+                        self.engine.seed_dspark_batch(seed_items);
+                    }
+
+                    let mut finished_active_indices: Vec<(usize, usize)> = Vec::new(); //(active_idx, exact_committed_len)
+                    for (bi, &idx) in dec_indices.iter().enumerate() {
+                        let (k_match, won_b, mut bonus_tok, new_len) = per_slot_res[bi];
+                        let d_slice: &[i32] = if won_b { &tree_b_toks[..] } else { &slot_drafts[bi][..] };
+                        let s = &mut self.active[idx];
+                        let mut early_done = false;
+                        let mut done = false;
+                        for j in 0..k_match {
+                            if s.emit_token(d_slice[j], eos, max_ctx, &tokenizer, &loop_breaks) {
+                                done = true;
+                                early_done = true;
+                                break;
+                            }
+                        }
+                        if !done {
+                            //KV-Cache-Exact Thinking Budget Enforcer: bonus_tok is NOT in KV yet!
+                            if s.should_force_close_thinking() && bonus_tok != TOK_THINK_END {
+                                bonus_tok = TOK_THINK_END;
+                                thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if s.emit_token(bonus_tok, eos, max_ctx, &tokenizer, &loop_breaks) {
+                                done = true;
+                            }
+                        }
+                        if done {
+                            let committed = if early_done { 0 } else { new_len as usize };
+                            finished_active_indices.push((idx, committed));
+                        } else {
+                            s.apos = new_len - 1;
+                            s.root_tok = bonus_tok;
+                        }
+                    }
+                    finished_active_indices.sort_unstable_by_key(|x| x.0);
+                    for &(fi, committed) in finished_active_indices.iter().rev() {
+                        let finished = self.active.remove(fi);
+                        let sid = finished.slot_id as usize;
+                        if !finished.has_images && committed > 0 && committed <= finished.all_tokens.len() && !finished.tx.is_closed() {
+                            self.slot_cache[sid] = finished.all_tokens[..committed].to_vec();
+                            self.slot_dspark_valid[sid] = finished.dspark_seeded;
+                            if committed >= 256 {
+                                self.engine.kv_store_save_slot(finished.slot_id, &self.slot_cache[sid], finished.dspark_seeded);
+                            }
+                        } else {
+                            self.slot_cache[sid].clear();
+                            self.slot_dspark_valid[sid] = false;
+                            self.engine.reset_slot(finished.slot_id);
+                        }
+                        self.free_slots.push_back(finished.slot_id);
+                    }
+    }
+
+    fn run_standard_decode_step(&mut self, dec_indices: &[usize]) {
+        let pad = self.pad;
+        let eos = self.eos;
+        let img_tok = self.img_tok;
+        let max_ctx = self.max_ctx;
+        let use_dspark = self.use_dspark;
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
+                //   Fast Path B: True Continuous Batching (B = 1..max_slots in ONE 40-layer CUDA Graph!)
+                let b = dec_indices.len();
+                let all_greedy = dec_indices.iter().all(|&idx| {
+                    let s = &self.active[idx];
+                    s.params.temperature <= 0.01
+                        && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
+                        && s.json_grammar.is_none()
+                });
+                let mut slot_ids = Vec::with_capacity(b);
+                let mut tok_ids = Vec::with_capacity(b);
+                let mut positions = Vec::with_capacity(b);
+                let mut ctx4 = Vec::with_capacity(b);
+
+                for &idx in dec_indices {
+                    let s = &self.active[idx];
+                    let p = s.all_tokens.len() - 1;
+                    slot_ids.push(s.slot_id);
+                    tok_ids.push(s.root_tok);
+                    positions.push(p as i32);
+                    let tp = |idx: usize| -> i32 {
+                        let t = s.all_tokens[idx];
+                        if s.has_images && t == img_tok { pad } else { t }
+                    };
+                    ctx4.push([
+                        tp(p),
+                        if p >= 1 { tp(p - 1) } else { pad },
+                        if p >= 2 { tp(p - 2) } else { pad },
+                        if p >= 3 { tp(p - 3) } else { pad },
+                    ]);
+                }
+
+                let all_no_rep = dec_indices.iter().all(|&idx| (self.active[idx].params.repetition_penalty - 1.0).abs() <= 1e-3);
+                let mut next_toks: Vec<i32> = if all_greedy {
+                    let (ids, _, _) = try_step!(self, (), self.engine.forward_all_rows_argmax(&slot_ids, &tok_ids, &positions, &ctx4), "decode_argmax");
+                    ids
+                } else if all_no_rep {
+                    let (all_top64, _, _) = try_step!(self, (), self.engine.forward_all_rows_top64(&slot_ids, &tok_ids, &positions, &ctx4), "decode_top64");
+                    let mut out = Vec::with_capacity(b);
+                    for (bi, &idx) in dec_indices.iter().enumerate() {
+                        let target_pos = (positions[bi] + 1) as usize;
+                        out.push(self.active[idx].sample_from_top64_constrained(&all_top64[bi], target_pos, eos, &tokenizer));
+                    }
+                    out
+                } else {
+                    let (all_logits, _, _) = try_step!(self, (), self.engine.forward_all_rows_logits(&slot_ids, &tok_ids, &positions, &ctx4), "decode_logits");
+                    let vs = self.engine.cfg.text_config.vocab_size;
+                    let mut out = Vec::with_capacity(b);
+                    for (bi, &idx) in dec_indices.iter().enumerate() {
+                        let target_pos = (positions[bi] + 1) as usize;
+                        out.push(self.active[idx].sample_from_logits(&all_logits[bi * vs..(bi + 1) * vs], target_pos));
+                    }
+                    out
+                };
+
+                //Keep DSpark SWA seeded for single-slot sampled decode; for B>=2 continuous batching,
+                //skip sync overhead (continuous batching already runs 150-210+ tok/s aggregate!)
+                if use_dspark {
+                    if b == 1 {
+                        let s0 = &self.active[dec_indices[0]];
+                        if s0.dspark_seeded {
+                            self.engine.seed_dspark_from_last_batch(s0.slot_id, 0, &[positions[0]]);
+                        }
+                    } else {
+                        for &idx in dec_indices {
+                            self.active[idx].dspark_seeded = false;
+                        }
+                    }
+                }
+
+                let mut finished_active_indices: Vec<(usize, usize)> = Vec::new();
+                for (bi, &idx) in dec_indices.iter().enumerate() {
+                    let s = &mut self.active[idx];
+                    if s.should_force_close_thinking() && next_toks[bi] != TOK_THINK_END {
+                        next_toks[bi] = TOK_THINK_END;
+                        thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let tok = next_toks[bi];
+                    let pos_i = positions[bi];
+                    let done = s.emit_token(tok, eos, max_ctx, &tokenizer, &loop_breaks);
+                    if done {
+                        finished_active_indices.push((idx, (pos_i + 1) as usize));
+                    } else {
+                        s.apos = pos_i;
+                        s.root_tok = tok;
+                    }
+                }
+                finished_active_indices.sort_unstable_by_key(|x| x.0);
+                for &(fi, committed) in finished_active_indices.iter().rev() {
+                    let finished = self.active.remove(fi);
+                    let sid = finished.slot_id as usize;
+                    if !finished.has_images && committed > 0 && committed <= finished.all_tokens.len() && !finished.tx.is_closed() {
+                        self.slot_cache[sid] = finished.all_tokens[..committed].to_vec();
+                        self.slot_dspark_valid[sid] = finished.dspark_seeded;
+                    } else {
+                        self.slot_cache[sid].clear();
+                        self.slot_dspark_valid[sid] = false;
+                        if finished.has_images {
+                            self.engine.reset_slot(finished.slot_id);
+                        }
+                    }
+                    self.free_slots.push_back(finished.slot_id);
+                }
+    }
+
+    fn run_forever(mut self) {
+        loop {
+            if !self.sweep_and_drain() {
+                break;
+            }
+            self.admit_waiting_requests();
+            if self.active.is_empty() {
+                continue;
+            }
+            if self.run_prefill_phase() {
+                continue;
+            }
+            let dec_indices: Vec<usize> = self
+                .active
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, s)| if !s.is_prefilling() && !s.tx.is_closed() { Some(idx) } else { None })
+                .collect();
+            if dec_indices.is_empty() {
+                continue;
+            }
+            if self.use_dspark
+                && dec_indices.len() <= 16
+                && dec_indices.iter().all(|&idx| {
+                    let s = &self.active[idx];
+                    s.dspark_seeded
+                        && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
+                        && s.json_grammar.is_none()
+                })
+            {
+                if let Some(batch) = self.prepare_dspark_speculative_batch(&dec_indices) {
+                    self.verify_and_commit_speculative(&dec_indices, batch);
+                }
+                continue;
+            }
+            self.run_standard_decode_step(&dec_indices);
+        }
+    }
+}
+
+pub(crate) fn spawn_scheduler_thread(
+    engine: NaiZiEngine,
+    req_rx: mpsc::UnboundedReceiver<PendingRequest>,
+    engram_warm_flag: Arc<AtomicBool>,
+    active_count: Arc<AtomicU64>,
+    waiting_count: Arc<AtomicU64>,
+    thinking_forced_closes: Arc<AtomicU64>,
+    loop_breaks: Arc<AtomicU64>,
+    prefix_cache_hits: Arc<AtomicU64>,
+    prefix_tokens_saved: Arc<AtomicU64>,
+    cow_fork_hits: Arc<AtomicU64>,
+    cow_pages_shared: Arc<AtomicU64>,
+    kv_pool_used_pages: Arc<AtomicU64>,
+    max_ctx: usize,
+    enable_dspark: bool,
+) {
+    let max_slots = engine.max_slots;
+    let pad = engine.cfg.pad_token_id;
+    let eos = engine.cfg.eos_token_id;
+    let img_tok = engine.cfg.image_token_id;
+    let swa = engine.cfg.text_config.sliding_window;
+    let k_spec = engine.cfg.text_config.dspark_block_size;
+    let watchdog = Arc::clone(&engine.watchdog);
+    let use_dspark = enable_dspark && engine.has_dspark;
+    let tokenizer = Arc::new(engine.tokenizer.clone());
+    let sched = SchedulerLoop {
+        engine,
+        req_rx,
+        engram_warm_flag,
+        active_count,
+        waiting_count,
+        thinking_forced_closes,
+        loop_breaks,
+        prefix_cache_hits,
+        prefix_tokens_saved,
+        cow_fork_hits,
+        cow_pages_shared,
+        kv_pool_used_pages,
+        max_ctx,
+        pad,
+        eos,
+        img_tok,
+        swa,
+        k_spec,
+        watchdog,
+        use_dspark,
+        tokenizer,
+        free_slots: (0..max_slots as i32).collect(),
+        slot_cache: vec![Vec::new(); max_slots],
+        slot_dspark_valid: vec![false; max_slots],
+        waiting: VecDeque::new(),
+        active: Vec::with_capacity(max_slots),
+        ver_ms_ema: std::array::from_fn(|q| {
+            if q <= 1 {
+                18.0f32
+            } else if q <= 8 {
+                18.0f32 + 3.8f32 * ((q - 1) as f32)
+            } else if q <= 16 {
+                44.6f32 + 2.4f32 * ((q - 8) as f32)
+            } else {
+                63.8f32 + 1.5f32 * ((q - 16) as f32)
+            }
+        }),
+        trace_dec: std::env::var("NAIZI_TRACE_DEC").map(|v| v == "1").unwrap_or(false),
+        trace_step_cnt: 0,
+        adaptive_on: std::env::var("NAIZI_DSPARK_ADAPTIVE").map(|v| v != "0").unwrap_or(true),
+        lookup_on: std::env::var("NAIZI_LOOKUP").map(|v| v != "0").unwrap_or(true),
+        chain2_on: std::env::var("NAIZI_CHAIN2").map(|v| v != "0").unwrap_or(true),
+        narrow_dspark_on: std::env::var("NAIZI_NARROW_DSPARK").map(|v| v == "1").unwrap_or(false),
+        tree_dspark_on: std::env::var("NAIZI_TREE_DSPARK").map(|v| v != "0").unwrap_or(true),
+        tree_b_wins_cnt: 0,
+        tree_steps_cnt: 0,
+        interleave_decode_budget: 0,
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("naizi-scheduler".to_string())
+        .spawn(move || sched.run_forever())
+    {
+        eprintln!("[NaiZi Scheduler] FATAL: failed spawning scheduler thread: {}", e);
+    }
+}

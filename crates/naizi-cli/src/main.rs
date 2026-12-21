@@ -1,0 +1,362 @@
+//! NaiZi CLI — Unified Entry Point (`serve`, `worker --rank R --world-size N`, `rank1`, `bench`).
+
+use anyhow::{bail, Result};
+use naizi_core::ParallelMode;
+use naizi_engine::{run_rank1_worker, run_worker, NaiZiEngine};
+use naizi_serve::{run_http_server, ServerConfig};
+use std::path::PathBuf;
+
+fn arg_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn parse_rails(args: &[String]) -> (Vec<String>, Vec<i32>) {
+    let rails_str =
+        arg_val(args, "--rails").unwrap_or_else(|| "rocep1s0f1,roceP2p1s0f1".to_string());
+    let rails: Vec<String> = rails_str
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let gid_str = arg_val(args, "--gids").unwrap_or_else(|| "auto".to_string());
+    let gids: Vec<i32> = if gid_str.trim().eq_ignore_ascii_case("auto") {
+        vec![-1; rails.len().max(1)]
+    } else {
+        gid_str
+            .split(',')
+            .filter_map(|s| {
+                let t = s.trim();
+                if t.eq_ignore_ascii_case("auto") {
+                    Some(-1)
+                } else {
+                    t.parse().ok()
+                }
+            })
+            .collect()
+    };
+    (rails, gids)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("Usage:");
+        eprintln!("  naizi probe                                                          # Auto-discover ConnectX-7 HCAs & RoCEv2 IPv4 GIDs");
+        eprintln!("  naizi worker --rank 1 --world-size 2 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--gids auto]");
+        eprintln!("  naizi rank1 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--max-chunk 16384] [--max-slots 16] [--max-comp-len 1048576]");
+        eprintln!("  naizi bench --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--dspark] [--verify-dspark]");
+        eprintln!("  naizi serve --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--gids auto] [--port 8100]");
+        std::process::exit(1);
+    }
+
+    let sub = args[1].as_str();
+    let (rails, gids) = parse_rails(&args[2..]);
+    let ctrl_port: u16 = arg_val(&args[2..], "--ctrl-port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(29600);
+    let rdma_port: u16 = arg_val(&args[2..], "--rdma-port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(29500);
+    let max_chunk: usize = arg_val(&args[2..], "--max-chunk")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let max_slots: usize = arg_val(&args[2..], "--max-slots")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let max_comp_len: usize = arg_val(&args[2..], "--max-comp-len")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16384);
+    let parallel_mode = match arg_val(&args[2..], "--parallel").as_deref() {
+        Some(s) => ParallelMode::parse(s)?,
+        None => ParallelMode::Tp2,
+    };
+
+    if sub != "probe" {
+        if let Some((old_kb, new_kb)) = naizi_guard::clamp_gb10_min_free_kbytes(524_288) {
+            eprintln!(
+                "[NaiZi UMA Guard] Clamped drifted vm.min_free_kbytes: {} kB -> {} kB (prevents GB10 false OOM)",
+                old_kb, new_kb
+            );
+        }
+    }
+
+    match sub {
+        "probe" => {
+            let active = naizi_fabric::probe_rdma_devices();
+            println!("[NaiZi Probe] Active RoCEv2 ports detected: {}", active);
+            Ok(())
+        }
+        "worker" => {
+            let rank: usize = arg_val(&args[2..], "--rank")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            let world_size: usize = arg_val(&args[2..], "--world-size")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2);
+            let master =
+                arg_val(&args[2..], "--master").unwrap_or_else(|| "10.10.1.1".to_string());
+            let ctrl_addr = format!("{}:{}", master, ctrl_port);
+            let rdma_addr = format!("{}:{}", master, rdma_port);
+            let has_ov = has_flag(&args[2..], "--has-dwm-overlay");
+            run_worker(
+                rank,
+                world_size,
+                &ctrl_addr,
+                &rdma_addr,
+                &rails,
+                &gids,
+                max_chunk,
+                max_slots,
+                max_comp_len,
+                has_ov,
+            )
+        }
+        "rank1" => {
+            let master =
+                arg_val(&args[2..], "--master").unwrap_or_else(|| "10.10.1.1".to_string());
+            let ctrl_addr = format!("{}:{}", master, ctrl_port);
+            let rdma_addr = format!("{}:{}", master, rdma_port);
+            let has_ov = has_flag(&args[2..], "--has-dwm-overlay");
+            run_rank1_worker(
+                &ctrl_addr,
+                &rdma_addr,
+                &rails,
+                &gids,
+                max_chunk,
+                max_slots,
+                max_comp_len,
+                has_ov,
+            )
+        }
+        "bench" => {
+            let model_dir = PathBuf::from(
+                arg_val(&args[2..], "--model-dir")
+                    .unwrap_or_else(|| "/data/models/deepseek-v4.1-flash-exl3".to_string()),
+            );
+            let engram_dir = if has_flag(&args[2..], "--no-engram") {
+                None
+            } else {
+                Some(PathBuf::from(
+                    arg_val(&args[2..], "--engram-dir")
+                        .unwrap_or_else(|| "/data/models/engram_fp8".to_string()),
+                ))
+            };
+            let dwm_overlay = arg_val(&args[2..], "--dwm-overlay").map(PathBuf::from);
+            let bind_ip = arg_val(&args[2..], "--bind-ip")
+                .or_else(|| arg_val(&args[2..], "--master"))
+                .unwrap_or_else(|| "0.0.0.0".to_string());
+            let ctrl_addr = format!("{}:{}", bind_ip, ctrl_port);
+            let rdma_addr = format!("{}:{}", bind_ip, rdma_port);
+            let max_tokens: usize = arg_val(&args[2..], "--max-tokens")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(96);
+            let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(512);
+            let use_graph = !has_flag(&args[2..], "--no-cuda-graph");
+            let dspark = has_flag(&args[2..], "--dspark");
+            let verify_dspark = has_flag(&args[2..], "--verify-dspark");
+            let load_dspark = dspark || verify_dspark;
+            let custom_prompt = arg_val(&args[2..], "--prompt");
+
+            let mut eng = NaiZiEngine::load_rank0(
+                &model_dir,
+                engram_dir.as_deref(),
+                dwm_overlay.as_deref(),
+                &ctrl_addr,
+                &rdma_addr,
+                &rails,
+                &gids,
+                max_chunk,
+                2,
+                max_comp_len,
+                use_graph,
+                load_dspark,
+                engram_cache_mib,
+                parallel_mode,
+            )?;
+
+            let prompts: Vec<(&str, String)> = if let Some(p) = custom_prompt {
+                vec![("custom", p)]
+            } else {
+                vec![
+                    ("capital", "The capital of France is".to_string()),
+                    ("math", "Question: What is 17 * 23? Answer step by step:\n".to_string()),
+                    ("code", "def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n".to_string()),
+                    ("chinese", "请简明扼要地解释什么是量子纠缠：\n".to_string()),
+                ]
+            };
+
+            for (name, text) in prompts {
+                let enc = eng
+                    .tokenizer
+                    .encode(text.as_str(), false)
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let mut ids = Vec::with_capacity(enc.get_ids().len() + 1);
+                ids.push(eng.cfg.bos_token_id);
+                for &id in enc.get_ids() {
+                    ids.push(id as i32);
+                }
+
+                println!(
+                    "\n==================== [{}] (prompt={} toks) ====================",
+                    name,
+                    ids.len()
+                );
+                if verify_dspark {
+                    let (base_ids, pp_b, tg_b, e_b, g_b) = eng.generate_greedy(&ids, max_tokens)?;
+                    let (dsp_ids, st) = eng.generate_dspark_greedy(&ids, max_tokens)?;
+                    let exact_match = base_ids == dsp_ids;
+                    let u32_ids: Vec<u32> = dsp_ids.iter().map(|&x| x as u32).collect();
+                    let decoded = eng
+                        .tokenizer
+                        .decode(&u32_ids, true)
+                        .map_err(|e| anyhow::anyhow!("{}", e))?;
+                    println!("OUTPUT ({} toks):\n{}", dsp_ids.len(), decoded);
+                    println!("PARITY: exact_match={}", exact_match);
+                    println!(
+                        "BASE:   Prefill = {:.1} tok/s | Decode = {:.2} tok/s (Engram {:.2} ms + GPU {:.2} ms)",
+                        pp_b, tg_b, e_b, g_b
+                    );
+                    println!(
+                        "DSPARK: Prefill = {:.1} tok/s | Decode = {:.2} tok/s | Accept = {:.2}/6.0 ({} steps)",
+                        st.prefill_tps, st.decode_tps, st.mean_accept, st.steps
+                    );
+                } else if dspark {
+                    let (dsp_ids, st) = eng.generate_dspark_greedy(&ids, max_tokens)?;
+                    let u32_ids: Vec<u32> = dsp_ids.iter().map(|&x| x as u32).collect();
+                    let decoded = eng
+                        .tokenizer
+                        .decode(&u32_ids, true)
+                        .map_err(|e| anyhow::anyhow!("{}", e))?;
+                    println!("OUTPUT ({} toks):\n{}", dsp_ids.len(), decoded);
+                    println!(
+                        "DSPARK: Prefill = {:.1} tok/s | Decode = {:.2} tok/s | Accept = {:.2}/6.0 ({} steps)",
+                        st.prefill_tps, st.decode_tps, st.mean_accept, st.steps
+                    );
+                } else {
+                    let (gen_ids, pp_tps, tg_tps, eng_ms, gpu_ms) =
+                        eng.generate_greedy(&ids, max_tokens)?;
+                    let u32_ids: Vec<u32> = gen_ids.iter().map(|&x| x as u32).collect();
+                    let decoded = eng
+                        .tokenizer
+                        .decode(&u32_ids, true)
+                        .map_err(|e| anyhow::anyhow!("{}", e))?;
+                    println!("OUTPUT ({} toks):\n{}", gen_ids.len(), decoded);
+                    println!(
+                        "SPEED: Prefill = {:.1} tok/s | Decode = {:.2} tok/s ({:.2} ms/tok)",
+                        pp_tps,
+                        tg_tps,
+                        eng_ms + gpu_ms
+                    );
+                }
+            }
+            Ok(())
+        }
+        "serve" => {
+            let model_dir = PathBuf::from(
+                arg_val(&args[2..], "--model-dir")
+                    .unwrap_or_else(|| "/data/models/deepseek-v4.1-flash-exl3".to_string()),
+            );
+            let engram_dir = if has_flag(&args[2..], "--no-engram") {
+                None
+            } else {
+                Some(PathBuf::from(
+                    arg_val(&args[2..], "--engram-dir")
+                        .unwrap_or_else(|| "/data/models/engram_fp8".to_string()),
+                ))
+            };
+            let dwm_overlay = arg_val(&args[2..], "--dwm-overlay").map(PathBuf::from);
+            let bind_ip = arg_val(&args[2..], "--bind-ip")
+                .or_else(|| arg_val(&args[2..], "--master"))
+                .unwrap_or_else(|| "0.0.0.0".to_string());
+            let ctrl_addr = format!("{}:{}", bind_ip, ctrl_port);
+            let rdma_addr = format!("{}:{}", bind_ip, rdma_port);
+            let host = arg_val(&args[2..], "--host").unwrap_or_else(|| "0.0.0.0".to_string());
+            let port: u16 = arg_val(&args[2..], "--port")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8100);
+            let model_name = arg_val(&args[2..], "--model-name")
+                .unwrap_or_else(|| "DeepSeek-V4.1-Flash-1214-DERISKED".to_string());
+            let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(512);
+            let use_graph = !has_flag(&args[2..], "--no-cuda-graph");
+            let enable_dspark = !has_flag(&args[2..], "--no-dspark");
+
+            let eng = NaiZiEngine::load_rank0(
+                &model_dir,
+                engram_dir.as_deref(),
+                dwm_overlay.as_deref(),
+                &ctrl_addr,
+                &rdma_addr,
+                &rails,
+                &gids,
+                max_chunk,
+                max_slots,
+                max_comp_len,
+                use_graph,
+                enable_dspark,
+                engram_cache_mib,
+                parallel_mode,
+            )?;
+            let scfg = ServerConfig {
+                host,
+                port,
+                model_name,
+                enable_dspark,
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(6)
+                .enable_all()
+                .build()?;
+            rt.block_on(run_http_server(eng, scfg))
+        }
+        other => bail!("Unknown subcommand '{}'. Expected: probe | worker | rank1 | bench | serve", other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_arg_and_rails_parsing_defaults_and_overrides() {
+        let empty: Vec<String> = Vec::new();
+        let (rails, gids) = parse_rails(&empty);
+        assert_eq!(rails, vec!["rocep1s0f1", "roceP2p1s0f1"]);
+        assert_eq!(gids, vec![-1, -1]);
+
+        let auto_mixed: Vec<String> = vec!["--gids".into(), "auto,3".into()];
+        let (_, g_mix) = parse_rails(&auto_mixed);
+        assert_eq!(g_mix, vec![-1, 3]);
+
+        let custom: Vec<String> = vec![
+            "--rails".into(),
+            "mlx5_0,mlx5_1".into(),
+            "--gids".into(),
+            "1,2".into(),
+            "--dspark".into(),
+        ];
+        let (r2, g2) = parse_rails(&custom);
+        assert_eq!(r2, vec!["mlx5_0", "mlx5_1"]);
+        assert_eq!(g2, vec![1, 2]);
+        assert!(has_flag(&custom, "--dspark"));
+        assert!(!has_flag(&custom, "--no-engram"));
+        assert_eq!(arg_val(&custom, "--rails").as_deref(), Some("mlx5_0,mlx5_1"));
+    }
+
+    #[test]
+    fn cli_parallel_mode_parsing_accepts_tp1_tp2_tp4_tp8_pp2() {
+        assert_eq!(ParallelMode::parse("tp1").unwrap(), ParallelMode::Tp1);
+        assert_eq!(ParallelMode::parse("tp2").unwrap(), ParallelMode::Tp2);
+        assert_eq!(ParallelMode::parse("tp4").unwrap(), ParallelMode::Tp4);
+        assert_eq!(ParallelMode::parse("tp8").unwrap(), ParallelMode::Tp8);
+        assert_eq!(ParallelMode::parse("pp2").unwrap(), ParallelMode::Pp2);
+        assert!(ParallelMode::parse("tp3").is_err());
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "naizi-guard"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true

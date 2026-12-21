@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/naizi-core",
+    "crates/naizi-guard",
+    "crates/naizi-vision",
+    "crates/naizi-ffi",
+    "crates/naizi-fabric",
+    "crates/naizi-engram",
+    "crates/naizi-kv",
+    "crates/naizi-engine",
+    "crates/naizi-serve",
+    "crates/naizi-cli",
+]
+default-members = ["crates/naizi-cli"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+authors = ["ZackO2o"]
+license-file = "LICENSE"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+futures-util = "0.3"
+gif = "0.14"
+image-webp = "0.2"
+libc = "0.2"
+png = "0.18"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio-stream = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

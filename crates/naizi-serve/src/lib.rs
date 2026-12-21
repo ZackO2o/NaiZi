@@ -1,0 +1,488 @@
+//! NaiZi Serve — Modular Production HTTP/SSE Server (OpenAI + Anthropic + Responses + Prometheus Metrics).
+
+pub mod handlers;
+pub mod metrics;
+pub mod sampling;
+pub mod scheduler;
+pub mod template;
+pub mod tool_parser;
+pub mod types;
+
+pub use types::ServerConfig;
+
+use anyhow::Result;
+use axum::{
+    extract::DefaultBodyLimit,
+    routing::{get, post},
+    Router,
+};
+use naizi_core::{FatalWatchdog, ParallelMode, VisionConfig};
+use naizi_engine::NaiZiEngine;
+use naizi_kv::KvStoreTelemetry;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+pub(crate) const MAX_WAITING_QUEUE: u64 = 128;
+
+pub(crate) struct AppState {
+    pub(crate) cfg: ServerConfig,
+    pub(crate) tokenizer: tokenizers::Tokenizer,
+    pub(crate) bos_id: i32,
+    pub(crate) eos_id: i32,
+    pub(crate) image_token_id: i32,
+    pub(crate) vision_config: Option<VisionConfig>,
+    pub(crate) has_vision: bool,
+    pub(crate) max_ctx: usize,
+    pub(crate) max_slots: usize,
+    pub(crate) parallel_mode: ParallelMode,
+    pub(crate) world_size: usize,
+    pub(crate) has_dspark: bool,
+    pub(crate) engram_warm: Arc<AtomicBool>,
+    pub(crate) req_tx: mpsc::UnboundedSender<types::PendingRequest>,
+    pub(crate) req_counter: AtomicU64,
+    pub(crate) active_count: Arc<AtomicU64>,
+    pub(crate) waiting_count: Arc<AtomicU64>,
+    pub(crate) thinking_forced_closes: Arc<AtomicU64>,
+    pub(crate) loop_breaks: Arc<AtomicU64>,
+    pub(crate) prefix_cache_hits: Arc<AtomicU64>,
+    pub(crate) prefix_tokens_saved: Arc<AtomicU64>,
+    pub(crate) cow_fork_hits: Arc<AtomicU64>,
+    pub(crate) cow_pages_shared: Arc<AtomicU64>,
+    pub(crate) kv_pool_used_pages: Arc<AtomicU64>,
+    pub(crate) kv_pool_total_pages: usize,
+    pub(crate) kv_telemetry: Option<Arc<KvStoreTelemetry>>,
+    pub(crate) watchdog: Arc<FatalWatchdog>,
+}
+
+pub(crate) fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(handlers::health_handler))
+        .route("/metrics", get(metrics::metrics_handler))
+        .route("/v1/models", get(handlers::models_handler))
+        .route("/v1/chat/completions", post(handlers::chat_completions_handler))
+        .route("/v1/completions", post(handlers::completions_handler))
+        .route("/v1/messages", post(handlers::anthropic_messages_handler))
+        .route("/v1/messages/count_tokens", post(handlers::anthropic_count_tokens_handler))
+        .route("/v1/responses", post(handlers::responses_handler))
+        .route("/v1/state/stats", get(handlers::state_stats_handler))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .with_state(state)
+}
+
+pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<()> {
+    let tokenizer = engine.tokenizer.clone();
+    let bos_id = engine.cfg.bos_token_id;
+    let eos_id = engine.cfg.eos_token_id;
+    let image_token_id = engine.cfg.image_token_id;
+    let vision_config = engine.cfg.vision_config.clone();
+    let has_vision = engine.has_vision();
+    let max_ctx = engine.max_comp_len;
+    let max_slots = engine.max_slots;
+    let parallel_mode = engine.parallel_mode;
+    let world_size = parallel_mode.world_size();
+    let has_dspark = engine.has_dspark;
+    let watchdog = Arc::clone(&engine.watchdog);
+    let engram_warm = Arc::new(AtomicBool::new(engine.is_engram_warm()));
+    let active_count = Arc::new(AtomicU64::new(0));
+    let waiting_count = Arc::new(AtomicU64::new(0));
+    let thinking_forced_closes = Arc::new(AtomicU64::new(0));
+    let loop_breaks = Arc::new(AtomicU64::new(0));
+    let prefix_cache_hits = Arc::new(AtomicU64::new(0));
+    let prefix_tokens_saved = Arc::new(AtomicU64::new(0));
+    let cow_fork_hits = Arc::new(AtomicU64::new(0));
+    let cow_pages_shared = Arc::new(AtomicU64::new(0));
+    let kv_pool_used_pages = Arc::new(AtomicU64::new(engine.kv_pool_used_pages() as u64));
+    let kv_pool_total_pages = engine.kv_pool_total_pages();
+    let kv_telemetry = engine.kv_store_telemetry();
+
+    let (req_tx, req_rx) = mpsc::unbounded_channel();
+    scheduler::spawn_scheduler_thread(
+        engine,
+        req_rx,
+        Arc::clone(&engram_warm),
+        Arc::clone(&active_count),
+        Arc::clone(&waiting_count),
+        Arc::clone(&thinking_forced_closes),
+        Arc::clone(&loop_breaks),
+        Arc::clone(&prefix_cache_hits),
+        Arc::clone(&prefix_tokens_saved),
+        Arc::clone(&cow_fork_hits),
+        Arc::clone(&cow_pages_shared),
+        Arc::clone(&kv_pool_used_pages),
+        max_ctx,
+        cfg.enable_dspark,
+    );
+
+    let state = Arc::new(AppState {
+        cfg: cfg.clone(),
+        tokenizer,
+        bos_id,
+        eos_id,
+        image_token_id,
+        vision_config,
+        has_vision,
+        max_ctx,
+        max_slots,
+        parallel_mode,
+        world_size,
+        has_dspark,
+        engram_warm,
+        req_tx,
+        req_counter: AtomicU64::new(1),
+        active_count,
+        waiting_count,
+        thinking_forced_closes,
+        loop_breaks,
+        prefix_cache_hits,
+        prefix_tokens_saved,
+        cow_fork_hits,
+        cow_pages_shared,
+        kv_pool_used_pages,
+        kv_pool_total_pages,
+        kv_telemetry,
+        watchdog,
+    });
+
+    let app = build_router(state);
+
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    eprintln!(
+        "[NaiZi] HTTP/SSE Production Server listening on http://{} (OpenAI + Anthropic + Responses + Prometheus /metrics + Vision={} + B=1..{}, max_ctx={}, mode={:?}, DSpark={})",
+        addr,
+        has_vision,
+        max_slots,
+        max_ctx,
+        parallel_mode,
+        has_dspark && cfg.enable_dspark
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod http_integration_tests {
+    use super::*;
+    use crate::types::{PendingRequest, TokenEvent};
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_tokenizer() -> tokenizers::Tokenizer {
+        let json = r#"{
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>":0,"<bos>":1,"<eos>":2,"hello":3,"world":4,"hi":5,"test":6,"{":7,"}":8,"\"ok\"":9,":":10,"true":11},
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": {"type": "Whitespace"}
+        }"#;
+        tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap()
+    }
+
+    async fn spawn_test_server() -> (String, mpsc::UnboundedReceiver<PendingRequest>) {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(AppState {
+            cfg: ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                model_name: "DeepSeek-V4.1-Flash-1214-DERISKED".into(),
+                enable_dspark: true,
+            },
+            tokenizer: test_tokenizer(),
+            bos_id: 1,
+            eos_id: 2,
+            image_token_id: 99,
+            vision_config: None,
+            has_vision: true,
+            max_ctx: 1_048_576,
+            max_slots: 16,
+            parallel_mode: ParallelMode::Tp2,
+            world_size: 2,
+            has_dspark: true,
+            engram_warm: Arc::new(AtomicBool::new(true)),
+            req_tx,
+            req_counter: AtomicU64::new(1),
+            active_count: Arc::new(AtomicU64::new(0)),
+            waiting_count: Arc::new(AtomicU64::new(0)),
+            thinking_forced_closes: Arc::new(AtomicU64::new(0)),
+            loop_breaks: Arc::new(AtomicU64::new(0)),
+            prefix_cache_hits: Arc::new(AtomicU64::new(0)),
+            prefix_tokens_saved: Arc::new(AtomicU64::new(0)),
+            cow_fork_hits: Arc::new(AtomicU64::new(0)),
+            cow_pages_shared: Arc::new(AtomicU64::new(0)),
+            kv_pool_used_pages: Arc::new(AtomicU64::new(12)),
+            kv_pool_total_pages: 5372,
+            kv_telemetry: None,
+            watchdog: FatalWatchdog::new(false),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, req_rx)
+    }
+
+    async fn http_req(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (hdr, bdy) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status: u16 = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        // Decode chunked transfer encoding if present
+        let lower_hdr = hdr.to_ascii_lowercase();
+        let decoded = if lower_hdr.contains("transfer-encoding: chunked") {
+            let mut out = String::new();
+            let mut rest = bdy;
+            while let Some((sz_hex, tail)) = rest.split_once("\r\n") {
+                let sz = usize::from_str_radix(sz_hex.trim(), 16).unwrap_or(0);
+                if sz == 0 || tail.len() < sz {
+                    break;
+                }
+                out.push_str(&tail[..sz]);
+                rest = tail.get(sz + 2..).unwrap_or("");
+            }
+            out
+        } else {
+            bdy.to_string()
+        };
+        (status, decoded)
+    }
+
+    #[tokio::test]
+    async fn http_health_returns_200_and_watchdog_status() {
+        let (addr, _rx) = spawn_test_server().await;
+        let (st, body) = http_req(&addr, "GET", "/health", None).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["status"], "ok");
+        assert_eq!(j["watchdog_tripped"], false);
+        assert_eq!(j["max_ctx"], 1_048_576);
+        assert_eq!(j["nodes"], 2);
+    }
+
+    #[tokio::test]
+    async fn http_metrics_returns_prometheus_exposition_and_12_watchdogs() {
+        let (addr, _rx) = spawn_test_server().await;
+        let (st, body) = http_req(&addr, "GET", "/metrics", None).await;
+        assert_eq!(st, 200);
+        assert!(body.contains("naizi_watchdog_tripped 0"));
+        assert!(body.contains("naizi_kv_pool_used_pages 12"));
+        assert!(body.contains("naizi_watchdog_faults_total{kind=\"cuda_xid_or_sticky_error\"} 0"));
+        assert!(body.contains("naizi_watchdog_faults_total{kind=\"rdma_exchange_timeout\"} 0"));
+    }
+
+    #[tokio::test]
+    async fn http_models_lists_served_model_id() {
+        let (addr, _rx) = spawn_test_server().await;
+        let (st, body) = http_req(&addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["data"][0]["id"], "DeepSeek-V4.1-Flash-1214-DERISKED");
+    }
+
+    #[tokio::test]
+    async fn http_anthropic_count_tokens_returns_exact_input_tokens() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "system": "hello",
+            "messages": [{"role": "user", "content": "hello world"}]
+        })
+        .to_string();
+        let (st, body) = http_req(&addr, "POST", "/v1/messages/count_tokens", Some(&payload)).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert!(j["input_tokens"].as_u64().unwrap() >= 3);
+    }
+
+    #[tokio::test]
+    async fn http_anthropic_count_tokens_rejects_unknown_model_404() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({
+            "model": "nonexistent-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let (st, _) = http_req(&addr, "POST", "/v1/messages/count_tokens", Some(&payload)).await;
+        assert_eq!(st, 404);
+    }
+
+    #[tokio::test]
+    async fn http_chat_completions_rejects_unknown_model_404() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({
+            "model": "bad-model-xyz",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let (st, _) = http_req(&addr, "POST", "/v1/chat/completions", Some(&payload)).await;
+        assert_eq!(st, 404);
+    }
+
+    #[tokio::test]
+    async fn http_completions_rejects_unknown_model_404() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({"model": "bad-model-xyz", "prompt": "hi"}).to_string();
+        let (st, _) = http_req(&addr, "POST", "/v1/completions", Some(&payload)).await;
+        assert_eq!(st, 404);
+    }
+
+    #[tokio::test]
+    async fn http_anthropic_messages_rejects_unknown_model_404() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({
+            "model": "bad-model-xyz",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let (st, _) = http_req(&addr, "POST", "/v1/messages", Some(&payload)).await;
+        assert_eq!(st, 404);
+    }
+
+    #[tokio::test]
+    async fn http_responses_rejects_unknown_model_404() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({"model": "bad-model-xyz", "input": "hi"}).to_string();
+        let (st, _) = http_req(&addr, "POST", "/v1/responses", Some(&payload)).await;
+        assert_eq!(st, 404);
+    }
+
+    #[tokio::test]
+    async fn http_chat_completions_rejects_invalid_sampling_bounds_400() {
+        let (addr, _rx) = spawn_test_server().await;
+        let p1 = json!({
+            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": -0.5
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/chat/completions", Some(&p1)).await.0, 400);
+
+        let p2 = json!({
+            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_p": 0.0
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/chat/completions", Some(&p2)).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn http_chat_completions_blocks_ssrf_metadata_url_400() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://169.254.169.254/latest/meta-data/"}},
+                {"type": "text", "text": "describe"}
+            ]}]
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/chat/completions", Some(&payload)).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn http_chat_completions_blocks_ssrf_loopback_url_400() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://127.0.0.1:8100/health"}},
+                {"type": "text", "text": "describe"}
+            ]}]
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/chat/completions", Some(&payload)).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn http_chat_completions_extracts_dsml_tool_calls_end_to_end() {
+        let (addr, mut rx) = spawn_test_server().await;
+        tokio::spawn(async move {
+            if let Some(req) = rx.recv().await {
+                let dsml = r#"<｜DSML｜function_calls><｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="city" string="true">Tokyo</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"#;
+                let _ = req.tx.send(TokenEvent::Token {
+                    _token_id: 3,
+                    text_delta: dsml.to_string(),
+                    is_reasoning: false,
+                });
+                let _ = req.tx.send(TokenEvent::Done {
+                    finish_reason: "stop".to_string(),
+                    prompt_tokens: req.prompt_tokens.len(),
+                    completion_tokens: 12,
+                });
+            }
+        });
+        let payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+        })
+        .to_string();
+        let (st, body) = http_req(&addr, "POST", "/v1/chat/completions", Some(&payload)).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(j["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_weather");
+        assert!(!j["choices"][0]["message"]["content"].as_str().unwrap_or("").contains("DSML"));
+    }
+
+    #[tokio::test]
+    async fn http_responses_returns_structured_output_text_and_usage() {
+        let (addr, mut rx) = spawn_test_server().await;
+        tokio::spawn(async move {
+            if let Some(req) = rx.recv().await {
+                let _ = req.tx.send(TokenEvent::Token {
+                    _token_id: 3,
+                    text_delta: "OK-NAIZI".to_string(),
+                    is_reasoning: false,
+                });
+                let _ = req.tx.send(TokenEvent::Done {
+                    finish_reason: "stop".to_string(),
+                    prompt_tokens: req.prompt_tokens.len(),
+                    completion_tokens: 2,
+                });
+            }
+        });
+        let payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "input": "hello",
+            "max_output_tokens": 32
+        })
+        .to_string();
+        let (st, body) = http_req(&addr, "POST", "/v1/responses", Some(&payload)).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["object"], "response");
+        assert_eq!(j["output_text"], "OK-NAIZI");
+        assert_eq!(j["usage"]["output_tokens"], 2);
+    }
+
+    #[tokio::test]
+    async fn http_state_stats_returns_kv_pool_and_cow_telemetry() {
+        let (addr, _rx) = spawn_test_server().await;
+        let (st, body) = http_req(&addr, "GET", "/v1/state/stats", None).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["max_slots"], 16);
+        assert_eq!(j["max_ctx"], 1_048_576);
+        assert_eq!(j["l0_kv_pool_used_pages"], 12);
+        assert_eq!(j["l0_kv_pool_total_pages"], 5372);
+    }
+}

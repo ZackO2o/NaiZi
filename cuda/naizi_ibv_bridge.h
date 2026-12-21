@@ -1,0 +1,154 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DGX_MAX_RAILS 2
+#define DGX_MAX_PEERS 8
+
+typedef struct {
+    uint32_t qpn;
+    uint32_t psn;
+    uint32_t rkey;
+    uint16_t lid;
+    uint16_t _pad;
+    uint64_t rx0_addr;
+    uint64_t rx1_addr;
+    uint8_t  gid[16];
+} dgx_rail_endpoint_t;
+
+typedef struct dgx_rdma_ctx dgx_rdma_ctx_t;
+typedef struct dgx_rdma_mesh_ctx dgx_rdma_mesh_ctx_t;
+
+//Open up to 2 RoCEv2 rails (e.g. "rocep1s0f1", "roceP2p1s0f1"),
+//register the coherent UMA region on all rails, and populate local endpoints.
+dgx_rdma_ctx_t* dgx_rdma_open(
+    int num_rails,
+    const char** dev_names,
+    const int* gid_indices,
+    void* uma_host_ptr,
+    size_t uma_bytes,
+    size_t rx0_offset,
+    size_t rx1_offset,
+    dgx_rail_endpoint_t* out_local_eps
+);
+
+//Transition all rail QPs to RTR -> RTS using peer endpoints and pre-post recv ring.
+int dgx_rdma_connect(
+    dgx_rdma_ctx_t* ctx,
+    const dgx_rail_endpoint_t* remote_eps
+);
+
+//Execute one Dual-Rail bidirectional RDMA_WRITE_WITH_IMM exchange for `bytes`
+//from local tx_offset to peer rx_offset (slot = seq & 1).
+//Splits payload across all active rails in parallel and waits until both
+//remote write completion (RX imm) and local send completion arrive.
+int dgx_rdma_exchange(
+    dgx_rdma_ctx_t* ctx,
+    size_t local_tx_offset,
+    uint32_t slot,
+    uint32_t bytes,
+    uint32_t seq
+);
+
+//One-Sided Dual-Rail 400GbE ConnectX-7 RDMA_WRITE / RDMA_READ for Hash-Sharded-style L2 KV Pool
+//(0% remote CPU involvement! Splits payload 50/50 across both 200GbE rails.)
+int dgx_rdma_onesided_write(
+    dgx_rdma_ctx_t* ctx,
+    size_t local_offset,
+    size_t remote_offset,
+    size_t bytes
+);
+
+int dgx_rdma_onesided_read(
+    dgx_rdma_ctx_t* ctx,
+    size_t local_offset,
+    size_t remote_offset,
+    size_t bytes
+);
+
+void dgx_rdma_close(dgx_rdma_ctx_t* ctx);
+
+//---- Generic Multi-Peer N-Rank Ring/Mesh Dual-Rail RoCEv2 Transport (TP=2/4/8) ----
+//Opens neighbor Dual-Rail RC QPs:
+//  - world_size == 2: 1 peer slot (peer 0 = remote rank, 1-hop zero-copy fast path)
+//  - world_size >= 3: 2 neighbor slots (slot 0 = ring_next, slot 1 = ring_prev)
+dgx_rdma_mesh_ctx_t* dgx_rdma_mesh_open(
+    int rank,
+    int world_size,
+    int num_rails,
+    const char** dev_names,
+    const int* gid_indices,
+    void* uma_host_ptr,
+    size_t uma_bytes,
+    size_t rx0_offset,
+    size_t rx1_offset,
+    dgx_rail_endpoint_t* out_neighbor_eps // [num_neighbors * num_rails]
+);
+
+int dgx_rdma_mesh_connect(
+    dgx_rdma_mesh_ctx_t* mesh,
+    const dgx_rail_endpoint_t* remote_neighbor_eps // [num_neighbors * num_rails]
+);
+
+int dgx_rdma_mesh_ring_step(
+    dgx_rdma_mesh_ctx_t* mesh,
+    size_t local_tx_offset,
+    uint32_t recv_slot,
+    uint32_t bytes,
+    uint32_t seq
+);
+
+// Full N-node Dual-Rail Ring AllReduce (BF16, Reduce-Scatter + NEON FP32 Accumulate + AllGather).
+int dgx_rdma_mesh_allreduce_bf16(
+    dgx_rdma_mesh_ctx_t* mesh,
+    size_t data_offset,
+    size_t rx0_offset,
+    size_t rx1_offset,
+    uint32_t num_elems,
+    uint32_t base_seq
+);
+
+// Full N-node Dual-Rail Ring AllGather (each rank starts with its chunk at `base_offset + rank*chunk_bytes`).
+int dgx_rdma_mesh_allgather(
+    dgx_rdma_mesh_ctx_t* mesh,
+    size_t base_offset,
+    size_t rx0_offset,
+    size_t rx1_offset,
+    uint32_t chunk_bytes,
+    uint32_t base_seq
+);
+
+// Probe local ConnectX-7 HCAs, port states, MTUs, and auto-detected RoCEv2 IPv4 GIDs.
+int dgx_rdma_probe_devices(void);
+
+void dgx_rdma_mesh_close(dgx_rdma_mesh_ctx_t* mesh);
+
+//---- io_uring O_DIRECT batched async reader for Engram ----
+typedef struct dgx_uring_ctx dgx_uring_ctx_t;
+
+dgx_uring_ctx_t* dgx_uring_open(uint32_t queue_depth);
+int dgx_uring_pread_batch(
+    dgx_uring_ctx_t* ctx,
+    int fd,
+    const uint64_t* offsets,
+    const uint32_t* lengths,
+    void** bufs,
+    uint32_t count
+);
+int dgx_uring_pread_batch_multifd(
+    dgx_uring_ctx_t* ctx,
+    const int* fds,
+    const uint64_t* offsets,
+    const uint32_t* lengths,
+    void** bufs,
+    uint32_t count
+);
+void dgx_uring_close(dgx_uring_ctx_t* ctx);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.o
+*.a
+*.so
+*.cubin
+*.ptx
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env

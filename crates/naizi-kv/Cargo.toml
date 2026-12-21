@@ -1,0 +1,13 @@
+[package]
+name = "naizi-kv"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+naizi-core = { path = "../naizi-core" }
+naizi-fabric = { path = "../naizi-fabric" }
+naizi-ffi = { path = "../naizi-ffi" }
