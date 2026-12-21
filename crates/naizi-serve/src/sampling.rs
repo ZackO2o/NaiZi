@@ -126,6 +126,19 @@ impl ActiveSlot {
     }
 
     #[inline]
+    pub(crate) fn naizi_uniform_f64(seed: u64, abs_pos: usize, salt: u32) -> f64 {
+        let mut z = seed
+            .wrapping_add((abs_pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add((salt as u64).wrapping_mul(0xBF58_476D1CE4_E5B9));
+        z ^= z >> 30;
+        z = z.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z ^= z >> 27;
+        z = z.wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (((z >> 11) as f64) + 0.5) * (1.0 / 9007199254740992.0)
+    }
+
+    #[inline]
     pub(crate) fn naizi_gumbel_noise(seed: u64, abs_pos: usize, tok_id: i32) -> f64 {
         //NaiZi Stateless Gumbel-Max Stateless Counter-Based Gumbel-Max PRNG
         //Keyed purely by (seed, abs_pos, tok_id) -> 100% bit-identical across variable k_use & prefix cache!
@@ -362,6 +375,158 @@ impl ActiveSlot {
             }
         }
         top[0].0
+    }
+
+    /// Compute exact normalized target nucleus distribution `p(id)` from Top-64 logits.
+    pub(crate) fn target_top64_probs(&self, pairs: &[(i32, f32)]) -> Vec<(i32, f64)> {
+        if pairs.is_empty() {
+            return vec![(0, 1.0)];
+        }
+        let temp = self.params.temperature;
+        if temp <= 0.01 {
+            let mut best_id = pairs[0].0;
+            let mut best_v = pairs[0].1;
+            for &(id, v) in &pairs[1..] {
+                if v > best_v || (v == best_v && id < best_id) {
+                    best_v = v;
+                    best_id = id;
+                }
+            }
+            return vec![(best_id, 1.0)];
+        }
+        let inv_t = 1.0 / (temp as f64);
+        let mut max_v = f32::NEG_INFINITY;
+        for &(_, v) in pairs {
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        let cutoff = max_v - 12.0 * temp;
+        let mut top: Vec<(i32, f32, f64)> = Vec::with_capacity(pairs.len().min(64));
+        for &(id, v) in pairs {
+            if v >= cutoff {
+                let w = (((v - max_v) as f64) * inv_t).exp();
+                top.push((id, v, w));
+            }
+        }
+        if top.is_empty() {
+            return vec![(pairs[0].0, 1.0)];
+        }
+        top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let k_lim = self.params.top_k.clamp(1, 64);
+        if top.len() > k_lim {
+            top.truncate(k_lim);
+        }
+        let sum_all: f64 = top.iter().map(|x| x.2).sum();
+        let top_p = (self.params.top_p as f64).clamp(0.01, 1.0);
+        let mut cum = 0.0f64;
+        let mut keep = top.len();
+        if sum_all > 0.0 {
+            for (idx, &(_, _, w)) in top.iter().enumerate() {
+                cum += w / sum_all;
+                if cum >= top_p {
+                    keep = idx + 1;
+                    break;
+                }
+            }
+        }
+        top.truncate(keep.max(1));
+        let sum_k: f64 = top.iter().map(|x| x.2).sum();
+        if sum_k <= 0.0 {
+            return vec![(top[0].0, 1.0)];
+        }
+        top.into_iter().map(|(id, _, w)| (id, w / sum_k)).collect()
+    }
+
+    /// 100% Mathematically Unbiased Exact Maximal Coupling (EMC) speculative verification step.
+    ///
+    /// Given target Top-64 logits `target_top64`, proposed draft token `draft_tok`, and draft's
+    /// normalized Top-32 proposal probabilities `draft_top32_q` (or empty slice for deterministic
+    /// point-mass proposals such as lossless N-gram / SpecMem lookup):
+    /// - Accepts `draft_tok` with probability `min(1, p(draft_tok) / q(draft_tok))` (achieving
+    ///   the theoretical global maximum acceptance `sum_y min(p(y), q(y)) = 1 - TV(p, q)`).
+    /// - On rejection, samples from the exact residual `r(y) = max(0, p(y) - q(y)) / Z`.
+    /// - Marginal output distribution is provably identical to `p` (`min(p,q) + max(0,p-q) = p`).
+    pub(crate) fn verify_emc_step(
+        &mut self,
+        target_top64: &[(i32, f32)],
+        draft_tok: i32,
+        draft_top32_q: &[(i32, f32)],
+        abs_pos: usize,
+        branch_salt: u32,
+    ) -> (bool, i32) {
+        if self.params.temperature <= 0.01 {
+            let best = self.sample_from_top64(target_top64, abs_pos);
+            return (best == draft_tok, best);
+        }
+        let p = self.target_top64_probs(target_top64);
+        let p_x = p.iter().find(|&&(id, _)| id == draft_tok).map(|&(_, v)| v).unwrap_or(0.0);
+        let is_point_mass = draft_top32_q.is_empty();
+        let q_x = if is_point_mass {
+            1.0f64
+        } else {
+            draft_top32_q
+                .iter()
+                .find(|&&(id, _)| id == draft_tok)
+                .map(|&(_, v)| (v as f64).max(0.0))
+                .unwrap_or(0.0)
+        };
+
+        let r_acc = if self.params.seed != 0 {
+            Self::naizi_uniform_f64(self.params.seed, abs_pos, 0x51A7_0001u32 ^ branch_salt)
+        } else {
+            self.next_rand_f32() as f64
+        };
+        if q_x > 0.0 && r_acc * q_x <= p_x {
+            return (true, draft_tok);
+        }
+
+        // Rejected: sample exact residual r(y) proportional to max(0, p(y) - q(y))
+        let mut rem_sum = 0.0f64;
+        let mut rem: Vec<(i32, f64)> = Vec::with_capacity(p.len());
+        for &(id, pv) in &p {
+            let qv = if is_point_mass {
+                if id == draft_tok { 1.0f64 } else { 0.0f64 }
+            } else {
+                draft_top32_q
+                    .iter()
+                    .find(|&&(qid, _)| qid == id)
+                    .map(|&(_, v)| (v as f64).max(0.0))
+                    .unwrap_or(0.0)
+            };
+            let diff = (pv - qv).max(0.0);
+            if diff > 0.0 {
+                rem_sum += diff;
+                rem.push((id, diff));
+            }
+        }
+        let r_res = if self.params.seed != 0 {
+            Self::naizi_uniform_f64(self.params.seed, abs_pos, 0x51A7_0002u32 ^ branch_salt)
+        } else {
+            self.next_rand_f32() as f64
+        };
+        if rem_sum > 1e-12 {
+            let target_r = r_res * rem_sum;
+            let mut acc = 0.0f64;
+            for &(id, w) in &rem {
+                acc += w;
+                if acc >= target_r {
+                    return (false, id);
+                }
+            }
+            if let Some(&(last_id, _)) = rem.last() {
+                return (false, last_id);
+            }
+        }
+        // Degenerate numeric tie (p == q to 1e-12): draw directly from p
+        let mut acc = 0.0f64;
+        for &(id, pv) in &p {
+            acc += pv;
+            if acc >= r_res {
+                return (false, id);
+            }
+        }
+        (false, p[0].0)
     }
 
     ///Returns true if the slot should force-inject `TOK_THINK_END` on the next un-committed token
@@ -784,5 +949,74 @@ mod tests {
         // Verify Coupled Gumbel-Max vastly beats greedy drafting (>90% vs ~48%)!
         assert!(coupled_matches > (n_trials * 9) / 10, "coupled_matches={}", coupled_matches);
         assert!(coupled_matches > greedy_matches + n_trials / 3);
+    }
+
+    #[test]
+    fn exact_maximal_coupling_is_unbiased_and_hits_theoretical_supremum() {
+        // High-entropy SparkDash Prose-like T=1.0, top_k=20 distribution with realistic 3L DSpark divergence
+        let target: Vec<(i32, f32)> = (0..10)
+            .map(|i| (100 + i as i32, 3.0f32 - 0.25f32 * (i as f32)))
+            .collect();
+        let draft_logits: Vec<(i32, f32)> = [
+            (100, 2.70), (101, 2.85), (102, 2.40), (103, 2.35), (104, 2.05),
+            (105, 1.75), (106, 1.40), (107, 1.35), (108, 1.10), (109, 0.70),
+        ]
+        .to_vec();
+
+        let mut s_ref = make_test_slot(1.0, 1.0);
+        s_ref.params.top_k = 20;
+        s_ref.params.top_p = 1.0;
+        let exact_p = s_ref.target_top64_probs(&target);
+        let exact_q_f64 = s_ref.target_top64_probs(&draft_logits);
+        let q_f32: Vec<(i32, f32)> = exact_q_f64.iter().map(|&(id, v)| (id, v as f32)).collect();
+        let theory_acc: f64 = exact_p
+            .iter()
+            .map(|&(id, pv)| {
+                let qv = exact_q_f64.iter().find(|&&(qid, _)| qid == id).map(|&(_, v)| v).unwrap_or(0.0);
+                pv.min(qv)
+            })
+            .sum();
+
+        let n_trials = 20_000usize;
+        let mut counts = [0usize; 10];
+        let mut emc_accepts = 0usize;
+        for t in 0..n_trials {
+            let mut s = make_test_slot(1.0, 1.0);
+            s.params.top_k = 20;
+            s.params.top_p = 1.0;
+            s.params.seed = (t as u64) + 1;
+            // Sample draft token x ~ q using GPU-equivalent uniform CDF
+            let u = ActiveSlot::naizi_uniform_f64(s.params.seed, 200 + t, 0x3A5B_0000);
+            let mut cdf = 0.0f64;
+            let mut draft_tok = q_f32[0].0;
+            for &(id, qv) in &q_f32 {
+                cdf += qv as f64;
+                if cdf >= u {
+                    draft_tok = id;
+                    break;
+                }
+            }
+            let (acc, out_tok) = s.verify_emc_step(&target, draft_tok, &q_f32, 200 + t, 0);
+            if acc {
+                emc_accepts += 1;
+            }
+            counts[(out_tok - 100) as usize] += 1;
+        }
+        // 1. Verify 100% unbiased marginal distribution (< 1.2% max bucket error over 20k trials)
+        for (i, &(_, ep)) in exact_p.iter().enumerate() {
+            let emp = (counts[i] as f64) / (n_trials as f64);
+            assert!(
+                (emp - ep).abs() < 0.012,
+                "EMC bucket {} empirical {:.4} vs exact {:.4}",
+                i, emp, ep
+            );
+        }
+        // 2. Verify acceptance hits the mathematical global supremum sum(min(p, q))!
+        let emp_acc = (emc_accepts as f64) / (n_trials as f64);
+        assert!(
+            (emp_acc - theory_acc).abs() < 0.015,
+            "EMC acceptance {:.4} vs theoretical supremum {:.4}",
+            emp_acc, theory_acc
+        );
     }
 }

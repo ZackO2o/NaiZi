@@ -928,9 +928,10 @@ impl LocalGpuRunner {
         k: i32,
         chain_mode: i32,
         use_cuda_graph: bool,
-        sample_params: DsparkSampleParams,
+        sample_params: &[DsparkSampleParams],
         out_draft: Option<&mut [i32]>,
         out_conf: Option<&mut [f32]>,
+        out_top32: Option<&mut [ValIdPair]>,
     ) -> Result<()> {
         let tc = &self.cfg.text_config;
         let b = slot_ids.len() as i32;
@@ -945,7 +946,10 @@ impl LocalGpuRunner {
             cuda_check(cudaMemcpyAsync(s.d_dspark_prev_toks as *mut c_void, prev_toks.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp prev")?;
             cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, draft_positions.as_ptr() as *const c_void, m_d * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp pos")?;
             cuda_check(cudaMemcpyAsync(s.d_x_norm as *mut c_void, embed_bf16.as_ptr() as *const c_void, m_d * tc.hidden_size * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp emb")?;
-            cuda_check(cudaMemcpyAsync(s.d_dspark_sample_params as *mut c_void, &sample_params as *const DsparkSampleParams as *const c_void, std::mem::size_of::<DsparkSampleParams>(), CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp sp")?;
+            let sp_cnt = sample_params.len().min(crate::scratch::MAX_HEAD_ROWS);
+            if sp_cnt > 0 {
+                cuda_check(cudaMemcpyAsync(s.d_dspark_sample_params as *mut c_void, sample_params.as_ptr() as *const c_void, sp_cnt * std::mem::size_of::<DsparkSampleParams>(), CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp sp")?;
+            }
 
             if use_cuda_graph && m_d <= 80 {
                 let key = (b, blk, k, chain_mode);
@@ -954,7 +958,7 @@ impl LocalGpuRunner {
                 } else {
                     cuda_check(cudaStreamSynchronize(self.stream), "pre-cap dsp")?;
                     cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCap dsp")?;
-                    emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, b, blk, k, chain_mode)?;
+                    emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b, blk, k, chain_mode)?;
                     let mut g: CudaGraph = std::ptr::null_mut();
                     cuda_check(cudaStreamEndCapture(self.stream, &mut g), "endCap dsp")?;
                     let mut ge: CudaGraphExec = std::ptr::null_mut();
@@ -968,7 +972,7 @@ impl LocalGpuRunner {
                 };
                 cuda_check(cudaGraphLaunch(exec, self.stream), "launch dsp graph")?;
             } else {
-                emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, b, blk, k, chain_mode)?;
+                emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b, blk, k, chain_mode)?;
             }
 
             let out_cnt = if chain_mode == 2 && b == 1 { 12usize } else { bu * (k as usize) };
@@ -981,6 +985,20 @@ impl LocalGpuRunner {
                     cuda_check(cudaMemcpyAsync(cdst.as_mut_ptr() as *mut c_void, s.d_dspark_conf_out as *const c_void, out_cnt * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h dsp conf")?;
                 } else {
                     cdst.fill(1.0f32);
+                }
+            }
+            if let Some(tdst) = out_top32 {
+                if !tdst.is_empty() {
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            tdst.as_mut_ptr() as *mut c_void,
+                            s.d_dspark_draft_top32 as *const c_void,
+                            tdst.len() * std::mem::size_of::<ValIdPair>(),
+                            CUDA_MEMCPY_DEVICE_TO_HOST,
+                            self.stream,
+                        ),
+                        "d2h dsp top32",
+                    )?;
                 }
             }
             cuda_check(cudaStreamSynchronize(self.stream), "dsp sync")?;

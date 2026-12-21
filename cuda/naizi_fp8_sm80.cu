@@ -80,13 +80,21 @@ __device__ __forceinline__ void decode_fp8_u4_to_f32_sm121(uint4 w, float out[16
 #endif
 }
 
+__device__ __forceinline__ uint64_t make_fp8_evict_first_policy() {
+#if __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
 //Streaming L2::evict_first 128-bit load for huge FP8 weight matrices (150MB engram.wkv)
 //Preserves GB10's 24 MiB L2 cache for hot activations, KV rings, and mHC states!
-__device__ __forceinline__ uint4 ld_fp8_evict_first_u4(const uint4* ptr) {
+__device__ __forceinline__ uint4 ld_fp8_evict_first_u4(const uint4* ptr, uint64_t pol) {
 #if __CUDA_ARCH__ >= 800
     uint32_t x, y, z, w;
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
     asm volatile(
         "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
         : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
@@ -94,6 +102,7 @@ __device__ __forceinline__ uint4 ld_fp8_evict_first_u4(const uint4* ptr) {
     );
     return make_uint4(x, y, z, w);
 #else
+    (void)pol;
     return __ldg(ptr);
 #endif
 }
@@ -130,6 +139,7 @@ void fp8_block32_sm121_smemx_kernel(
     const int k_blocks = K >> 5;
     const int k_u4     = K >> 4;
     const int stride_n = gridDim.x * 8;
+    const uint64_t l2_pol = make_fp8_evict_first_policy();
 
     for (int n = blockIdx.x * 8 + warp_id; n < N; n += stride_n) {
         const uint8_t* s_row = w_scale + static_cast<size_t>(n >> 5) * k_blocks;
@@ -142,7 +152,7 @@ void fp8_block32_sm121_smemx_kernel(
         for (int i = lane; i < k_u4; i += 32) {
             const float sc = decode_ue8m0(__ldg(s_row + (i >> 1)));
             float dw[16];
-            decode_fp8_u4_to_f32_sm121(ld_fp8_evict_first_u4(w_u4 + i), dw);
+            decode_fp8_u4_to_f32_sm121(ld_fp8_evict_first_u4(w_u4 + i, l2_pol), dw);
             #pragma unroll
             for (int j = 0; j < 16; ++j) dw[j] *= sc;
 
@@ -175,6 +185,85 @@ void fp8_block32_sm121_smemx_kernel(
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (MAX_M == 1 || m < M) {
+                float s = warp_reduce_sum(acc[m]);
+                if (lane == 0) {
+                    if constexpr (OUT_F32) {
+                        float* yf = reinterpret_cast<float*>(y);
+                        if constexpr (ACCUM_F32) yf[static_cast<size_t>(m) * N + n] += s;
+                        else                     yf[static_cast<size_t>(m) * N + n]  = s;
+                    } else {
+                        reinterpret_cast<__nv_bfloat16*>(y)[static_cast<size_t>(m) * N + n] = __float2bfloat16(s);
+                    }
+                }
+            }
+        }
+    }
+}
+
+//1c. Blackwell sm_121a Single-Pass L2-Resident-X Native-FP8 GEMV for M=9..16!
+//    Streams 75 MiB engram.wkv ONCE (instead of 2x m0=0,8 passes!), 0B SMEM -> full 128 KiB L1 + 24 MiB L2 for X!
+template <int MAX_M, bool OUT_F32, bool ACCUM_F32>
+__global__ __launch_bounds__(256, 4)
+void fp8_block32_sm121_l2x_kernel(
+    const __nv_bfloat16* __restrict__ x,      //[M, K]
+    const uint8_t* __restrict__ w_fp8,        //[N, K]
+    const uint8_t* __restrict__ w_scale,      //[N/32, K/32]
+    void* __restrict__ y,                     //[M, N]
+    int M, int N, int K
+) {
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    const int k_blocks = K >> 5;
+    const int k_u4     = K >> 4;
+    const int stride_n = gridDim.x * 8;
+    const uint64_t l2_pol = make_fp8_evict_first_policy();
+
+    for (int n = blockIdx.x * 8 + warp_id; n < N; n += stride_n) {
+        const uint8_t* s_row = w_scale + static_cast<size_t>(n >> 5) * k_blocks;
+        const uint4* w_u4    = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(n) * K);
+
+        float acc[MAX_M];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+        for (int i = lane; i < k_u4; i += 32) {
+            const float sc = decode_ue8m0(__ldg(s_row + (i >> 1)));
+            float dw[16];
+            decode_fp8_u4_to_f32_sm121(ld_fp8_evict_first_u4(w_u4 + i, l2_pol), dw);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) dw[j] *= sc;
+
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    const float4* xm4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K + (i << 4));
+                    float4 x0 = __ldg(xm4);
+                    float4 x1 = __ldg(xm4 + 1);
+                    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                    float a = acc[m];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 f = __bfloat1622float2(p0[j]);
+                        a = fmaf(dw[2 * j],     f.x, a);
+                        a = fmaf(dw[2 * j + 1], f.y, a);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 f = __bfloat1622float2(p1[j]);
+                        a = fmaf(dw[8 + 2 * j],     f.x, a);
+                        a = fmaf(dw[8 + 2 * j + 1], f.y, a);
+                    }
+                    acc[m] = a;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
                 float s = warp_reduce_sum(acc[m]);
                 if (lane == 0) {
                     if constexpr (OUT_F32) {
@@ -729,6 +818,22 @@ int mz_fp8_linear_bf16(
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<6, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<8, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             if (e == cudaSuccess) g_max_smem = 98304;
+        }
+        if (M > 8 && M <= 16 && N >= 2048 && (K % 16 == 0)) {
+            const int grid_ctas = (N >= 1536 * 2) ? 192 : ((N + 7) / 8);
+            #define LAUNCH_L2X(MM) do { \
+                if (out_f32 && accum_f32) { \
+                    fp8_block32_sm121_l2x_kernel<MM, true, true><<<grid_ctas, 256, 0, stream>>>(x, w_fp8, w_scale, y_out, M, N, K); \
+                } else if (out_f32) { \
+                    fp8_block32_sm121_l2x_kernel<MM, true, false><<<grid_ctas, 256, 0, stream>>>(x, w_fp8, w_scale, y_out, M, N, K); \
+                } else { \
+                    fp8_block32_sm121_l2x_kernel<MM, false, false><<<grid_ctas, 256, 0, stream>>>(x, w_fp8, w_scale, y_out, M, N, K); \
+                } \
+            } while(0)
+            if (M <= 12) { LAUNCH_L2X(12); }
+            else         { LAUNCH_L2X(16); }
+            #undef LAUNCH_L2X
+            return (int)cudaGetLastError();
         }
         const size_t y_elem_bytes = out_f32 ? sizeof(float) : sizeof(__nv_bfloat16);
         for (int m0 = 0; m0 < M; m0 += 8) {

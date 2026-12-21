@@ -768,18 +768,36 @@ impl<'a> ForwardCtx<'a> {
                         ),
                         "fused_qkv",
                     )?;
-                    cuda_check(
-                        mz_rmsnorm_bf16(s.d_qr as *const c_void, lw.q_norm as *const c_void, s.d_qr as *mut c_void, m, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
-                        "q_norm",
-                    )?;
-                    cuda_check(
-                        dgx_exl3_linear_bf16_ex(
-                            s.d_qr as *const c_void, lw.wq_b.trellis, lw.wq_b.suh, lw.wq_b.svh,
-                            s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
-                            m, lw.wq_b.n, lw.wq_b.k, lw.wq_b.rate_x2, lw.wq_b.codebook, 0, 0, 1.0, stream,
-                        ),
-                        "wq_b",
-                    )?;
+                    if m <= 16 && (lw.wq_b.k & 127) == 0 && lw.wq_b.k <= 2048 {
+                        cuda_check(
+                            dgx_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
+                                s.d_qr as *const c_void, lw.q_norm as *const c_void, lw.wq_b.suh,
+                                s.d_a_had, m, lw.wq_b.k, tc.rms_norm_eps, stream,
+                            ),
+                            "q_norm_prehad",
+                        )?;
+                        cuda_check(
+                            dgx_exl3_linear_prehad_ex(
+                                s.d_a_had, lw.wq_b.trellis, lw.wq_b.svh,
+                                s.d_q as *mut c_void, s.d_splitk,
+                                m, lw.wq_b.n, lw.wq_b.k, lw.wq_b.rate_x2, lw.wq_b.codebook, 0, 0, 1.0, stream,
+                            ),
+                            "wq_b_prehad",
+                        )?;
+                    } else {
+                        cuda_check(
+                            mz_rmsnorm_bf16(s.d_qr as *const c_void, lw.q_norm as *const c_void, s.d_qr as *mut c_void, m, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
+                            "q_norm",
+                        )?;
+                        cuda_check(
+                            dgx_exl3_linear_bf16_ex(
+                                s.d_qr as *const c_void, lw.wq_b.trellis, lw.wq_b.suh, lw.wq_b.svh,
+                                s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
+                                m, lw.wq_b.n, lw.wq_b.k, lw.wq_b.rate_x2, lw.wq_b.codebook, 0, 0, 1.0, stream,
+                            ),
+                            "wq_b",
+                        )?;
+                    }
                     if !use_fused_csa_woa {
                         cuda_check(
                             mz_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
@@ -1329,15 +1347,40 @@ impl<'a> ForwardCtx<'a> {
                     "kv_win_commit",
                 )?;
                 prof_mark!(prof, stream, p_csa_attn);
-                cuda_check(
-                    dgx_exl3_grouped_wo_a_bf16_ex(
-                        s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
-                        s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk, m, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
-                    ),
-                    "wo_a",
-                )?;
+                let mut wob_prehad_fused = false;
+                if m <= 16 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 {
+                    if let WoBWeight::Exl3(wb) = lw.wo_b {
+                        cuda_check(
+                            dgx_exl3_grouped_wo_a_to_wob_prehad_ex(
+                                s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
+                                wb.suh, s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk,
+                                m, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
+                            ),
+                            "wo_a_fused_wob_prehad",
+                        )?;
+                        cuda_check(
+                            dgx_exl3_linear_prehad_ex(
+                                s.d_wo_mid as *const c_void, wb.trellis, wb.svh,
+                                s.d_attn_partial as *mut c_void, s.d_splitk,
+                                m, wb.n, wb.k, wb.rate_x2, wb.codebook, 0, 0, 1.0, stream,
+                            ),
+                            "wo_b_exl3_prehad",
+                        )?;
+                        wob_prehad_fused = true;
+                    }
+                }
+                if !wob_prehad_fused {
+                    cuda_check(
+                        dgx_exl3_grouped_wo_a_bf16_ex(
+                            s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
+                            s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk, m, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
+                        ),
+                        "wo_a",
+                    )?;
+                }
             }
             //Full-M wo_b (avoids 2x EXL3 trellis dequant!) + Zero-Copy 6-Slice RDMA ReduceScatter (0 stage copy!)
+            if !( !use_fused_csa_woa && m <= 16 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 && matches!(lw.wo_b, WoBWeight::Exl3(_)) ) {
             match lw.wo_b {
                 WoBWeight::Exl3(wb) => {
                     cuda_check(
@@ -1359,6 +1402,7 @@ impl<'a> ForwardCtx<'a> {
                         "wo_b_fp8",
                     )?;
                 }
+            }
             }
             prof_mark!(prof, stream, p_attn_lin);
 
@@ -2055,7 +2099,7 @@ pub(crate) fn emit_40_layers_and_head(
         std::env::var("NAIZI_LAGGED_MHC").map(|v| v != "0").unwrap_or(true)
     });
     let lagged_mhc_max_m: i32 = *LAGGED_MHC_MAX_M_CFG.get_or_init(|| {
-        std::env::var("NAIZI_LAGGED_MHC_MAX_M").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+        std::env::var("NAIZI_LAGGED_MHC_MAX_M").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
     });
     let lagged_mhc = lagged_mhc_env && rdma.is_some() && !aux_stream.is_null() && m_in <= lagged_mhc_max_m && w.layer_start == 0;
     let fuse_mhc_small_env = *FUSE_MHC_SMALL_CFG.get_or_init(|| {

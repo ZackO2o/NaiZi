@@ -348,9 +348,10 @@ pub fn run_worker(
                 read_i32_vec(&mut rpc, &mut prev_toks, b)?;
                 read_i32_vec(&mut rpc, &mut positions, m_d)?;
                 read_u16_vec(&mut rpc, &mut embed_bf16, m_d * h)?;
+                let sp_g = vec![DsparkSampleParams::greedy(); b];
                 runner.exec_draft_dspark(
                     &slot_ids, &win_start, &win_count, &positions, &prev_toks,
-                    &embed_bf16, blk, k, 0, use_cuda_graph, DsparkSampleParams::greedy(), Some(&mut draft_out_buf[..out_n]), None,
+                    &embed_bf16, blk, k, 0, use_cuda_graph, &sp_g, Some(&mut draft_out_buf[..out_n]), None, None,
                 )?;
                 write_i32_slice(&mut rpc, &draft_out_buf[..out_n])?;
             }
@@ -410,15 +411,18 @@ pub fn run_worker(
                 let k = read_i32(&mut rpc)?;
                 let chain_mode = read_i32(&mut rpc)?;
                 let use_cuda_graph = read_u8(&mut rpc)? != 0;
-                let sp = DsparkSampleParams {
-                    seed: read_u64(&mut rpc)?,
-                    base_pos: read_i32(&mut rpc)?,
-                    inv_temp: f32::from_bits(read_u32(&mut rpc)?),
-                    top_p: f32::from_bits(read_u32(&mut rpc)?),
-                    top_k: read_i32(&mut rpc)?,
-                    _pad0: 0,
-                    _pad1: 0,
-                };
+                let mut sp_vec = Vec::with_capacity(b);
+                for _ in 0..b {
+                    sp_vec.push(DsparkSampleParams {
+                        seed: read_u64(&mut rpc)?,
+                        base_pos: read_i32(&mut rpc)?,
+                        inv_temp: f32::from_bits(read_u32(&mut rpc)?),
+                        top_p: f32::from_bits(read_u32(&mut rpc)?),
+                        top_k: read_i32(&mut rpc)?,
+                        q_scale: f32::from_bits(read_u32(&mut rpc)?),
+                        emc_mode: read_i32(&mut rpc)?,
+                    });
+                }
                 let m_d = b * (blk as usize);
                 read_i32_vec(&mut rpc, &mut slot_ids, b)?;
                 read_i32_vec(&mut rpc, &mut win_start, b)?;
@@ -426,7 +430,7 @@ pub fn run_worker(
                 read_i32_vec(&mut rpc, &mut prev_toks, b)?;
                 read_i32_vec(&mut rpc, &mut positions, m_d)?;
                 read_u16_vec(&mut rpc, &mut embed_bf16, m_d * h)?;
-                runner.exec_draft_dspark(&slot_ids, &win_start, &win_count, &positions, &prev_toks, &embed_bf16, blk, k, chain_mode, use_cuda_graph, sp, None, None)?;
+                runner.exec_draft_dspark(&slot_ids, &win_start, &win_count, &positions, &prev_toks, &embed_bf16, blk, k, chain_mode, use_cuda_graph, &sp_vec, None, None, None)?;
             }
             RPC_TAG_SNAPSHOT_KV => {
                 let slot_id = read_i32(&mut rpc)?;

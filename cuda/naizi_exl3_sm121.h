@@ -20,6 +20,16 @@ int dgx_exl3_pre_hadamard_bf16_to_f16(
     cudaStream_t stream
 );
 
+int dgx_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
+    const void* x_bf16,
+    const void* norm_w_bf16,
+    const void* suh_f16,
+    void* out_f16,
+    int M, int K,
+    float eps,
+    cudaStream_t stream
+);
+
 //Bit-exact EXL3 trellis tile dequantizer to row-major FP16 [K, N]
 int dgx_exl3_reconstruct_f16(
     const uint16_t* trellis,
@@ -41,6 +51,22 @@ int dgx_exl3_linear_bf16_ex(
     const void* svh_f16,
     void* y_out,
     void* a_had_scratch_f16,
+    float* splitk_f32_scratch,
+    int M, int N, int K,
+    int rate_x2,
+    int codebook,
+    int out_f32,
+    int accum_f32,
+    float scale,
+    cudaStream_t stream
+);
+
+//Pre-rotated EXL3 linear (consumes FP16 a_had directly — skips pre-Hadamard launch after fused wo_a->wo_b!)
+int dgx_exl3_linear_prehad_ex(
+    const void* a_had_f16,
+    const uint16_t* trellis,
+    const void* svh_f16,
+    void* y_out,
     float* splitk_f32_scratch,
     int M, int N, int K,
     int rate_x2,
@@ -198,6 +224,21 @@ int dgx_exl3_grouped_wo_a_bf16_ex(
     const void* const* suh_ptrs,
     const void* const* svh_ptrs,
     void* wo_mid_bf16,
+    void* a_had_scratch_f16,
+    float* splitk_f32_scratch,
+    int M, int G, int K_slice, int N_slice,
+    int rate_x2, int codebook,
+    cudaStream_t stream
+);
+
+//Fused wo_a -> wo_b Pre-Hadamard rotation (M <= 16, bit-exact, -43 launches & DRAM round-trips/step!)
+int dgx_exl3_grouped_wo_a_to_wob_prehad_ex(
+    const void* attn_out_bf16,
+    const uint16_t* const* trellis_ptrs,
+    const void* const* suh_ptrs,
+    const void* const* svh_ptrs,
+    const void* wob_suh_f16,
+    void* wob_ahad_out_f16,
     void* a_had_scratch_f16,
     float* splitk_f32_scratch,
     int M, int G, int K_slice, int N_slice,

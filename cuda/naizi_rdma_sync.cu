@@ -1922,7 +1922,7 @@ void dgx_markov_stage1_fp4_batched_kernel(
     const uint8_t* __restrict__ m_head_q,
     const uint8_t* __restrict__ m_head_sf,
     RdmaValIdPair* __restrict__ part_out,
-    int B, int K, int step_j, int vocab_local, int vocab_start
+    int B, int blk_stride, int K, int step_j, int vocab_local, int vocab_start
 ) {
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
@@ -1945,7 +1945,7 @@ void dgx_markov_stage1_fp4_batched_kernel(
 
     const int total_warps = gridDim.x * 8;
     const int g_warp = blockIdx.x * 8 + wid;
-    const size_t k_vocab_stride = static_cast<size_t>(K) * static_cast<size_t>(vocab_local);
+    const size_t k_vocab_stride = static_cast<size_t>(blk_stride) * static_cast<size_t>(vocab_local);
     const size_t step_off = static_cast<size_t>(step_j) * static_cast<size_t>(vocab_local);
 
     const uint64_t l2_pol = rdma_l2_evict_first_policy();
@@ -1998,6 +1998,19 @@ void dgx_markov_stage1_fp4_batched_kernel(
     }
 }
 
+// Exact Stateless SplitMix64 Uniform(0,1) for Exact Maximal Coupling (0 local arrays!)
+__device__ __forceinline__ float dgx_uniform_f32(uint64_t seed, int32_t abs_pos, int32_t salt) {
+    uint64_t z = seed
+        + (static_cast<uint64_t>(static_cast<uint32_t>(abs_pos)) * 0x9E3779B97F4A7C15ULL)
+        + (static_cast<uint64_t>(static_cast<uint32_t>(salt))    * 0xBF58476D1CE4E5B9ULL);
+    z ^= (z >> 30);
+    z *= 0xBF58476D1CE4E5B9ULL;
+    z ^= (z >> 27);
+    z *= 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    return static_cast<float>((static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0));
+}
+
 // Exact Stateless SplitMix64 Gumbel(0,1) noise matching CPU `ActiveSlot::naizi_gumbel_noise` bit-for-bit!
 __device__ __forceinline__ float dgx_gumbel_noise_f32(uint64_t seed, int32_t abs_pos, int32_t tok_id) {
     uint64_t z = seed
@@ -2046,16 +2059,22 @@ __device__ __forceinline__ void rdma_warp_select_top32(
     }
 }
 
-// Warp-parallel exact Top-32 nucleus (top_k + top_p) + Coupled Gumbel-Max Top-3 selector!
-// When inv_temp <= 0.0f: exact greedy Top-1, Top-2 & Top-3 + exact logit margins.
-// When inv_temp > 0.0f: exact top_k/top_p nucleus + Coupled Gumbel-Max Top-1, Top-2 & Top-3 + score margins.
+// Warp-parallel exact Top-32 nucleus (top_k + top_p) + Exact Maximal Coupling (EMC) / Coupled Gumbel-Max Top-3 selector!
+// - inv_temp <= 0.0f: exact greedy Top-1, Top-2 & Top-3 + exact logit margins.
+// - inv_temp > 0.0f && emc_mode != 0: writes normalized exact proposal q[0..32] to out_q_top32, samples id1 ~ q,
+//   and selects highest-probability remaining nucleus tokens for id2 (b0/c1) & id3 (d0)!
+// - inv_temp > 0.0f && emc_mode == 0: exact Coupled Gumbel-Max Top-1, Top-2 & Top-3.
 __device__ __forceinline__ void rdma_warp_sample_top32_top3(
     const float* top_v, const int32_t* top_i,
-    const dgx_dspark_sample_params_t* sp, int step_j, int lane,
+    const dgx_dspark_sample_params_t* sp, int step_j, int32_t branch_salt, int lane,
+    RdmaValIdPair* out_q_top32,
     int32_t& out_id1, int32_t& out_id2, float& out_gap2, int32_t& out_id3, float& out_gap3
 ) {
     const float inv_t = (sp != nullptr) ? sp->inv_temp : 0.0f;
     if (inv_t <= 0.0f) {
+        if (out_q_top32 != nullptr) {
+            out_q_top32[lane] = RdmaValIdPair{(lane == 0) ? 1.0f : 0.0f, (lane == 0) ? top_i[0] : -1};
+        }
         out_id1 = top_i[0];
         out_id2 = top_i[1];
         out_gap2 = fmaxf(0.0f, top_v[0] - top_v[1]);
@@ -2063,15 +2082,18 @@ __device__ __forceinline__ void rdma_warp_sample_top32_top3(
         out_gap3 = fmaxf(0.0f, top_v[0] - top_v[2]);
         return;
     }
+    const bool is_emc = (sp->emc_mode != 0);
+    const float q_scale = (is_emc && sp->q_scale > 0.01f) ? sp->q_scale : 1.0f;
+    const float eff_inv_t = inv_t * q_scale;
     const float max_v = top_v[0];
-    const float cutoff = max_v - 12.0f / inv_t;
+    const float cutoff = max_v - 12.0f / eff_inv_t;
     int k_lim = sp->top_k;
     if (k_lim < 1) k_lim = 1;
     if (k_lim > 32) k_lim = 32;
     const float v_l = top_v[lane];
     const int32_t id_l = top_i[lane];
     const float w = (lane < k_lim && v_l >= cutoff && id_l >= 0 && id_l < 0x7FFFFFFF)
-        ? expf((v_l - max_v) * inv_t) : 0.0f;
+        ? expf((v_l - max_v) * eff_inv_t) : 0.0f;
     float cum = w;
     #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
@@ -2087,6 +2109,41 @@ __device__ __forceinline__ void rdma_warp_sample_top32_top3(
     int keep = (mask_ge != 0u) ? __ffs(mask_ge) : k_lim;
     if (keep < 1) keep = 1;
     if (keep > k_lim) keep = k_lim;
+
+    if (is_emc) {
+        const float sum_keep = __shfl_sync(0xFFFFFFFFu, cum, keep - 1);
+        const float inv_sum = (sum_keep > 0.0f) ? (1.0f / sum_keep) : 0.0f;
+        const float q_l = (lane < keep && sum_keep > 0.0f) ? (w * inv_sum) : ((lane == 0 && sum_keep <= 0.0f) ? 1.0f : 0.0f);
+        const float cdf_l = (lane < keep && sum_keep > 0.0f) ? (cum * inv_sum) : 2.0f;
+        if (out_q_top32 != nullptr) {
+            out_q_top32[lane] = RdmaValIdPair{q_l, (lane < keep && id_l >= 0 && id_l < 0x7FFFFFFF) ? id_l : -1};
+        }
+        const float u = dgx_uniform_f32(sp->seed, sp->base_pos + step_j, 0x3A5B0000 + branch_salt);
+        const unsigned mask_u = __ballot_sync(0xFFFFFFFFu, lane < keep && cdf_l >= u);
+        const int win_lane = (mask_u != 0u) ? (__ffs(mask_u) - 1) : (keep - 1);
+        out_id1 = __shfl_sync(0xFFFFFFFFu, id_l, win_lane);
+        const float q1 = __shfl_sync(0xFFFFFFFFu, q_l, win_lane);
+        // top_v/top_i is sorted descending -> highest-prob remaining nucleus tokens are simply the first 2 lanes != win_lane!
+        const int l2 = (win_lane == 0) ? 1 : 0;
+        const int l3 = (win_lane <= 1) ? 2 : 1;
+        if (l2 < keep && top_i[l2] >= 0 && top_i[l2] < 0x7FFFFFFF) {
+            const float q2 = __shfl_sync(0xFFFFFFFFu, q_l, l2);
+            out_id2 = top_i[l2];
+            out_gap2 = (q2 > 1e-6f) ? fmaxf(0.0f, logf(fmaxf(q1, 1e-6f) / q2)) : 10.0f;
+        } else {
+            out_id2 = (top_i[1] != out_id1) ? top_i[1] : -1;
+            out_gap2 = 10.0f;
+        }
+        if (l3 < keep && top_i[l3] >= 0 && top_i[l3] < 0x7FFFFFFF) {
+            const float q3 = __shfl_sync(0xFFFFFFFFu, q_l, l3);
+            out_id3 = top_i[l3];
+            out_gap3 = (q3 > 1e-6f) ? fmaxf(0.0f, logf(fmaxf(q1, 1e-6f) / q3)) : 10.0f;
+        } else {
+            out_id3 = -1;
+            out_gap3 = 10.0f;
+        }
+        return;
+    }
 
     float sc = -1e38f;
     if (lane < keep && id_l >= 0 && id_l < 0x7FFFFFFF) {
@@ -2421,11 +2478,11 @@ void dgx_markov_stage1_fp4_tree3_top8_kernel(
     }
 }
 
-// Unified 1-Warp Top-32 RDMA Exact-Nucleus Coupled Gumbel-Max Stage 2 Kernel (0 local arrays -> 0 spills!)
-// mode 0 (1 branch, step 0):   out[0]=a0, out[5]=b0, conf[5]=gap_b0
-// mode 1 (2 branches, step 1): out[1]=a1, out[8]=c1, conf[8]=gap_c1, out[6]=b1
-// mode 2 (3 branches, step 2): out[2]=a2, out[7]=b2, out[9]=c2
-// mode 3 (1 branch, step j):   out[step_j]=a_j
+// Unified 1-Warp Top-32 RDMA Exact-Nucleus EMC / Coupled Gumbel-Max Stage 2 Kernel (0 local arrays -> 0 spills!)
+// mode 0 (1 branch, step 0):   out[0]=a0, out[5]=b0, conf[5]=gap_b0, out[10]=d0, conf[10]=gap_d0; top32 slot 0
+// mode 1 (2 branches, step 1): out[1]=a1, out[8]=c1, conf[8]=gap_c1, out[6]=b1; top32 slots 1 (a1), 5 (b1)
+// mode 2 (3 branches, step 2): out[2]=a2, out[7]=b2, out[9]=c2; top32 slots 2 (a2), 6 (b2), 7 (c2)
+// mode 3 (1 branch, step j):   out[step_j]=a_j; top32 slot step_j
 __global__ __launch_bounds__(32)
 void dgx_markov_stage2_multi_top32_rdma_kernel(
     const RdmaValIdPair* __restrict__ part_in,
@@ -2437,6 +2494,7 @@ void dgx_markov_stage2_multi_top32_rdma_kernel(
     const dgx_dspark_sample_params_t* __restrict__ sample_params,
     int32_t* __restrict__ draft_out_ids,
     float* __restrict__ out_conf,
+    RdmaValIdPair* __restrict__ out_top32,
     int num_branches, int mode, int step_j
 ) {
     const int lane = threadIdx.x;
@@ -2490,9 +2548,15 @@ void dgx_markov_stage2_multi_top32_rdma_kernel(
         __syncwarp();
         rdma_warp_select_top32(s_in_v, s_in_i, 64, s_top_v, s_top_i, lane);
 
+        int q_slot = step_j;
+        if (mode == 0) q_slot = 0;
+        else if (mode == 1) q_slot = (br == 0) ? 1 : 5;
+        else if (mode == 2) q_slot = (br == 0) ? 2 : ((br == 1) ? 6 : 7);
+        RdmaValIdPair* q_dst = (out_top32 != nullptr) ? (out_top32 + static_cast<size_t>(q_slot) * 32u) : nullptr;
+
         int32_t id1 = 0, id2 = -1, id3 = -1;
         float gap = 0.0f, gap3 = 10.0f;
-        rdma_warp_sample_top32_top3(s_top_v, s_top_i, sample_params, step_j, lane, id1, id2, gap, id3, gap3);
+        rdma_warp_sample_top32_top3(s_top_v, s_top_i, sample_params, step_j, br, lane, q_dst, id1, id2, gap, id3, gap3);
         if (lane == 0) {
             if (mode == 0) {
                 draft_out_ids[0] = id1;
@@ -2519,6 +2583,190 @@ void dgx_markov_stage2_multi_top32_rdma_kernel(
             } else {
                 draft_out_ids[step_j] = id1;
             }
+        }
+        __syncwarp();
+    }
+}
+
+// Batched B=2..16 Single-Pass FP4 Markov Top-8 Extractor (loads 8.79 MB markov_head ONCE for all B slots! 0 spills!)
+__global__ __launch_bounds__(256, 2)
+void dgx_markov_stage1_fp4_batched_top8_kernel(
+    const float* __restrict__ base_logits_local,
+    const int32_t* __restrict__ prev_toks,
+    const int32_t* __restrict__ draft_out_ids,
+    const __nv_bfloat16* __restrict__ m_embed,
+    const uint8_t* __restrict__ m_head_q,
+    const uint8_t* __restrict__ m_head_sf,
+    RdmaValIdPair* __restrict__ part_out, //[B * 64 * 8]
+    int B, int blk_stride, int K, int step_j, int vocab_local, int vocab_start
+) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int blk = lane >> 2;
+
+    __shared__ __align__(16) __nv_bfloat16 s_emb[16][256];
+    __shared__ float s_v1[8][16];
+    __shared__ int32_t s_i1[8][16];
+    __shared__ float s_v2[8][16];
+    __shared__ int32_t s_i2[8][16];
+
+    for (int b = 0; b < B; ++b) {
+        const int prev_tok = (step_j == 0) ? prev_toks[b] : draft_out_ids[b * K + step_j - 1];
+        s_emb[b][tid] = __ldg(m_embed + static_cast<size_t>(prev_tok) * 256u + tid);
+    }
+    if (lane < 16) {
+        s_v1[wid][lane] = -1e38f;
+        s_i1[wid][lane] = 0x7FFFFFFF;
+        s_v2[wid][lane] = -1e38f;
+        s_i2[wid][lane] = 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    const int total_warps = gridDim.x * 8;
+    const int g_warp = blockIdx.x * 8 + wid;
+    const size_t blk_vocab_stride = static_cast<size_t>(blk_stride) * static_cast<size_t>(vocab_local);
+    const size_t step_off = static_cast<size_t>(step_j) * static_cast<size_t>(vocab_local);
+
+    const uint64_t l2_pol = rdma_l2_evict_first_policy();
+    for (int v = g_warp; v < vocab_local; v += total_warps) {
+        const uint32_t q4 = rdma_ld_evict_first_u32(reinterpret_cast<const uint32_t*>(m_head_q + static_cast<size_t>(v) * 128u) + lane, l2_pol);
+        const float sc = __uint_as_float(static_cast<uint32_t>(rdma_ld_evict_first_u8(m_head_sf + static_cast<size_t>(v) * 8u + blk, l2_pol)) << 23);
+        const float2 w0 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>(q4 & 0xFFu), sc);
+        const float2 w1 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 8) & 0xFFu), sc);
+        const float2 w2 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 16) & 0xFFu), sc);
+        const float2 w3 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 24) & 0xFFu), sc);
+        const int gid = vocab_start + v;
+
+        for (int b = 0; b < B; ++b) {
+            const float4 e4 = *reinterpret_cast<const float4*>(&s_emb[b][lane * 8]);
+            const __nv_bfloat162* e2 = reinterpret_cast<const __nv_bfloat162*>(&e4);
+            const float2 ef0 = __bfloat1622float2(e2[0]);
+            const float2 ef1 = __bfloat1622float2(e2[1]);
+            const float2 ef2 = __bfloat1622float2(e2[2]);
+            const float2 ef3 = __bfloat1622float2(e2[3]);
+            float dot = fmaf(ef0.x, w0.x, fmaf(ef0.y, w0.y,
+                        fmaf(ef1.x, w1.x, fmaf(ef1.y, w1.y,
+                        fmaf(ef2.x, w2.x, fmaf(ef2.y, w2.y,
+                        fmaf(ef3.x, w3.x, ef3.y * w3.y)))))));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            }
+            if (lane == 0) {
+                const float tot = __ldg(base_logits_local + static_cast<size_t>(b) * blk_vocab_stride + step_off + v) + dot;
+                const float cur1 = s_v1[wid][b];
+                const int32_t id1 = s_i1[wid][b];
+                if (tot > cur1 || (tot == cur1 && gid < id1)) {
+                    s_v2[wid][b] = cur1; s_i2[wid][b] = id1;
+                    s_v1[wid][b] = tot;  s_i1[wid][b] = gid;
+                } else {
+                    const float cur2 = s_v2[wid][b];
+                    const int32_t id2 = s_i2[wid][b];
+                    if (tot > cur2 || (tot == cur2 && gid < id2)) {
+                        s_v2[wid][b] = tot; s_i2[wid][b] = gid;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < B) {
+        RdmaValIdPair* dst = part_out + (static_cast<size_t>(tid) * kDgxMarkovParts + blockIdx.x) * 8u;
+        for (int k = 0; k < 8; ++k) {
+            float bv = -1e38f;
+            int32_t bi = 0x7FFFFFFF;
+            int b_which = -1;
+            int b_w = -1;
+            for (int w = 0; w < 8; ++w) {
+                float v1 = s_v1[w][tid];
+                int32_t i1 = s_i1[w][tid];
+                if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; b_which = 1; b_w = w; }
+                float v2 = s_v2[w][tid];
+                int32_t i2 = s_i2[w][tid];
+                if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; b_which = 2; b_w = w; }
+            }
+            dst[k] = RdmaValIdPair{bv, bi};
+            if (b_which == 1) s_v1[b_w][tid] = -1e38f;
+            else if (b_which == 2) s_v2[b_w][tid] = -1e38f;
+        }
+    }
+}
+
+// Batched B=2..16 1-Warp Top-32 RDMA Exact-Nucleus EMC Stage 2 Kernel (1 RDMA msg for ALL B slots, 0 spills!)
+__global__ __launch_bounds__(32)
+void dgx_markov_stage2_batched_top32_rdma_kernel(
+    const RdmaValIdPair* __restrict__ part_in,
+    void* __restrict__ tx0,
+    void* __restrict__ tx1,
+    const void* __restrict__ rx0,
+    const void* __restrict__ rx1,
+    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const dgx_dspark_sample_params_t* __restrict__ sample_params,
+    int32_t* __restrict__ draft_out_ids,
+    RdmaValIdPair* __restrict__ out_top32,
+    int B, int K, int step_j
+) {
+    const int lane = threadIdx.x;
+    __shared__ float   s_in_v[512];
+    __shared__ int32_t s_in_i[512];
+    __shared__ float   s_loc_v[16][32];
+    __shared__ int32_t s_loc_i[16][32];
+    __shared__ float   s_top_v[32];
+    __shared__ int32_t s_top_i[32];
+    __shared__ uint32_t s_seq;
+
+    for (int b = 0; b < B; ++b) {
+        const RdmaValIdPair* src = part_in + static_cast<size_t>(b) * (kDgxMarkovParts * 8u);
+        for (int idx = lane; idx < 512; idx += 32) {
+            s_in_v[idx] = src[idx].val;
+            s_in_i[idx] = src[idx].id;
+        }
+        __syncwarp();
+        rdma_warp_select_top32(s_in_v, s_in_i, 512, s_loc_v[b], s_loc_i[b], lane);
+    }
+
+    if (lane == 0) {
+        uint32_t seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u;
+        st_release_sys_u32(&ctrl->gpu_seq_counter, seq);
+        s_seq = seq;
+    }
+    __syncwarp();
+    const uint32_t seq = s_seq;
+    const uint32_t slot = seq & 1u;
+    RdmaValIdPair* tx_p = reinterpret_cast<RdmaValIdPair*>(slot ? tx1 : tx0);
+    const RdmaValIdPair* rx_p = reinterpret_cast<const RdmaValIdPair*>(slot ? rx1 : rx0);
+
+    for (int b = 0; b < B; ++b) {
+        tx_p[b * 32 + lane] = RdmaValIdPair{s_loc_v[b][lane], s_loc_i[b][lane]};
+    }
+    __syncwarp();
+    if (lane == 0) {
+        __threadfence_system();
+        ctrl->gpu_req_elems = static_cast<uint32_t>(B * 128);
+        st_release_sys_u32(&ctrl->gpu_req_seq, seq);
+        while (ld_acquire_sys_u32(&ctrl->rdma_done_seq) < seq) {}
+    }
+    __syncwarp();
+
+    for (int b = 0; b < B; ++b) {
+        s_in_v[lane] = s_loc_v[b][lane];
+        s_in_i[lane] = s_loc_i[b][lane];
+        uint2 raw = ld_cv_u2(reinterpret_cast<const uint2*>(&rx_p[b * 32 + lane]));
+        s_in_v[32 + lane] = __uint_as_float(raw.x);
+        s_in_i[32 + lane] = static_cast<int32_t>(raw.y);
+        __syncwarp();
+        rdma_warp_select_top32(s_in_v, s_in_i, 64, s_top_v, s_top_i, lane);
+
+        RdmaValIdPair* q_dst = (out_top32 != nullptr)
+            ? (out_top32 + static_cast<size_t>(b * K + step_j) * 32u)
+            : nullptr;
+        int32_t id1 = 0, id2 = -1, id3 = -1;
+        float gap2 = 0.0f, gap3 = 10.0f;
+        rdma_warp_sample_top32_top3(s_top_v, s_top_i, sample_params + b, step_j, 0, lane, q_dst, id1, id2, gap2, id3, gap3);
+        if (lane == 0) {
+            draft_out_ids[b * K + step_j] = id1;
         }
         __syncwarp();
     }
@@ -2814,13 +3062,13 @@ __global__ void dgx_markov_stage2_tree2_rdma_kernel(
 }
 
 __global__ void dgx_markov_stage1_kernel(
-    const float* __restrict__ base_logits_local, //[B * K, V_local]
+    const float* __restrict__ base_logits_local, //[B * blk_stride, V_local]
     const int32_t* __restrict__ prev_toks,       //[B]
     const int32_t* __restrict__ draft_out_ids,   //[B * K]
     const __nv_bfloat16* __restrict__ m_embed,   //[V_full, 256]
     const __nv_bfloat16* __restrict__ m_head,    //[V_local, 256]
     RdmaValIdPair* __restrict__ part_out,        //[B * 64]
-    int B, int K, int step_j, int vocab_local, int vocab_start, int R
+    int B, int blk_stride, int K, int step_j, int vocab_local, int vocab_start, int R
 ) {
     const int b = blockIdx.y;
     if (b >= B) return;
@@ -2841,7 +3089,7 @@ __global__ void dgx_markov_stage1_kernel(
     const float4 e4 = *reinterpret_cast<const float4*>(s_emb + lane * 8);
     const __nv_bfloat162* e2 = reinterpret_cast<const __nv_bfloat162*>(&e4);
 
-    const float* lrow = base_logits_local + static_cast<size_t>(b * K + step_j) * vocab_local;
+    const float* lrow = base_logits_local + static_cast<size_t>(b * blk_stride + step_j) * vocab_local;
     const int total_warps = gridDim.x * 8;
     const int g_warp = blockIdx.x * 8 + wid;
 
@@ -4597,14 +4845,15 @@ int dgx_rdma_dspark_markov_step_2rank(
     dgx_rdma_ctrl_t* ctrl_dev,
     const dgx_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
-    int B, int K, int step_j,
+    void* out_top32_dev,
+    int B, int blk_stride, int K, int step_j,
     int vocab_local, int vocab_start, int markov_rank,
     cudaStream_t stream
 ) {
     dim3 g1(kDgxMarkovParts, B);
     const PackedMarkovFp4* fp4_mh = get_packed_markov_head_fp4(markov_head_bf16, vocab_local, markov_rank, stream);
     if (fp4_mh != nullptr && B == 1 && sample_params_dev != nullptr) {
-        // Exact Top-32 Nucleus Coupled Gumbel-Max (works for BOTH T=0 greedy & T>0 stochastic Chain-2!)
+        // Exact Top-32 Nucleus EMC / Coupled Gumbel-Max (works for BOTH T=0 greedy & T>0 stochastic Chain-2!)
         dgx_markov_stage1_fp4_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
             base_logits_local, prev_toks, draft_out_ids,
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
@@ -4616,7 +4865,26 @@ int dgx_rdma_dspark_markov_step_2rank(
             reinterpret_cast<const RdmaValIdPair*>(part_buf),
             tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
             ctrl_dev, sample_params_dev, draft_out_ids, nullptr,
+            reinterpret_cast<RdmaValIdPair*>(out_top32_dev),
             1, 3, step_j
+        );
+        return static_cast<int>(cudaGetLastError());
+    }
+    if (fp4_mh != nullptr && B >= 2 && B <= 16 && sample_params_dev != nullptr) {
+        // Batched B=2..16 Exact Top-32 Nucleus EMC (1 pass over FP4 markov_head + 1 RDMA exchange for ALL B slots!)
+        dgx_markov_stage1_fp4_batched_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+            base_logits_local, prev_toks, draft_out_ids,
+            reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
+            fp4_mh->q, fp4_mh->sf,
+            reinterpret_cast<RdmaValIdPair*>(part_buf),
+            B, blk_stride, K, step_j, vocab_local, vocab_start
+        );
+        dgx_markov_stage2_batched_top32_rdma_kernel<<<1, 32, 0, stream>>>(
+            reinterpret_cast<const RdmaValIdPair*>(part_buf),
+            tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
+            ctrl_dev, sample_params_dev, draft_out_ids,
+            reinterpret_cast<RdmaValIdPair*>(out_top32_dev),
+            B, K, step_j
         );
         return static_cast<int>(cudaGetLastError());
     }
@@ -4627,7 +4895,7 @@ int dgx_rdma_dspark_markov_step_2rank(
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
                 fp4_mh->q, fp4_mh->sf,
                 reinterpret_cast<RdmaValIdPair*>(part_buf),
-                B, K, step_j, vocab_local, vocab_start
+                B, blk_stride, K, step_j, vocab_local, vocab_start
             );
         } else {
             dgx_markov_stage1_fp4_kernel<<<g1, 256, 0, stream>>>(
@@ -4644,7 +4912,7 @@ int dgx_rdma_dspark_markov_step_2rank(
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
             reinterpret_cast<const __nv_bfloat16*>(markov_head_bf16),
             reinterpret_cast<RdmaValIdPair*>(part_buf),
-            B, K, step_j, vocab_local, vocab_start, markov_rank
+            B, blk_stride, K, step_j, vocab_local, vocab_start, markov_rank
         );
     }
     int threads = (B <= 32) ? 32 : ((B + 31) & ~31);
@@ -4663,7 +4931,7 @@ int dgx_dspark_markov_step_1rank(
     const void* markov_head_bf16,
     void* part_buf,
     int32_t* draft_out_ids,
-    int B, int K, int step_j,
+    int B, int blk_stride, int K, int step_j,
     int vocab_local, int vocab_start, int markov_rank,
     cudaStream_t stream
 ) {
@@ -4676,7 +4944,7 @@ int dgx_dspark_markov_step_1rank(
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
                 fp4_mh->q, fp4_mh->sf,
                 reinterpret_cast<RdmaValIdPair*>(part_buf),
-                B, K, step_j, vocab_local, vocab_start
+                B, blk_stride, K, step_j, vocab_local, vocab_start
             );
         } else {
             dgx_markov_stage1_fp4_kernel<<<g1, 256, 0, stream>>>(
@@ -4693,7 +4961,7 @@ int dgx_dspark_markov_step_1rank(
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
             reinterpret_cast<const __nv_bfloat16*>(markov_head_bf16),
             reinterpret_cast<RdmaValIdPair*>(part_buf),
-            B, K, step_j, vocab_local, vocab_start, markov_rank
+            B, blk_stride, K, step_j, vocab_local, vocab_start, markov_rank
         );
     }
     int threads = (B <= 32) ? 32 : ((B + 31) & ~31);
@@ -4713,7 +4981,7 @@ __global__ void dgx_dspark_confidence_head_kernel(
     const __nv_bfloat16* __restrict__ markov_embed,
     const float* __restrict__ conf_proj,
     float* __restrict__ out_conf,
-    int B, int K, int H, int markov_rank
+    int B, int blk_stride, int K, int H, int markov_rank
 ) {
     const int row = blockIdx.x;
     if (row >= B * K) return;
@@ -4724,7 +4992,7 @@ __global__ void dgx_dspark_confidence_head_kernel(
     const int wid = tid >> 5;
 
     const int tok_in = (j == 0) ? prev_toks[b] : draft_ids[b * K + j - 1];
-    const float4* h4 = reinterpret_cast<const float4*>(draft_hidden + static_cast<size_t>(row) * H);
+    const float4* h4 = reinterpret_cast<const float4*>(draft_hidden + static_cast<size_t>(b * blk_stride + j) * H);
     const float4* w4 = reinterpret_cast<const float4*>(conf_proj);
 
     float dot = 0.0f;
@@ -4775,6 +5043,7 @@ int dgx_rdma_dspark_markov_tree_2rank(
     const dgx_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     float* out_conf_f32,
+    void* out_top32_dev,
     int vocab_local, int vocab_start, int markov_rank, int max_steps,
     cudaStream_t stream
 ) {
@@ -4782,7 +5051,8 @@ int dgx_rdma_dspark_markov_tree_2rank(
     if (fp4_mh == nullptr) {
         return -104;
     }
-    // Step 0: Exact Top-32 Nucleus Coupled Gumbel-Max -> (a0, b0, d0) + gap_b0 -> conf[5], gap_d0 -> conf[10]
+    RdmaValIdPair* top32_p = reinterpret_cast<RdmaValIdPair*>(out_top32_dev);
+    // Step 0: Exact Top-32 Nucleus EMC / Gumbel -> (a0, b0, d0) + gap_b0 -> conf[5], gap_d0 -> conf[10], q -> slot 0
     dgx_markov_stage1_fp4_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
         base_logits_local, prev_toks, draft_out_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
@@ -4793,10 +5063,10 @@ int dgx_rdma_dspark_markov_tree_2rank(
     dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(part_buf),
         tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
-        ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32,
+        ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
         1, 0, 0
     );
-    // Step 1: Single-Pass Dual-Branch -> (a1, c1) + gap_c1 -> out_conf_f32[8] AND b1 (0 extra mk_head DRAM!)
+    // Step 1: Single-Pass Dual-Branch -> (a1, c1) + gap_c1 -> out_conf_f32[8] AND b1, q -> slots 1 & 5
     dgx_markov_stage1_fp4_tree2_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
         base_logits_local, draft_out_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
@@ -4807,10 +5077,10 @@ int dgx_rdma_dspark_markov_tree_2rank(
     dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(part_buf),
         tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
-        ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32,
+        ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
         2, 1, 1
     );
-    // Step 2: Single-Pass Triple-Branch -> (a2, b2, c2) (0 extra mk_head DRAM!)
+    // Step 2: Single-Pass Triple-Branch -> (a2, b2, c2), q -> slots 2, 6, 7
     dgx_markov_stage1_fp4_tree3_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
         base_logits_local, draft_out_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
@@ -4821,7 +5091,7 @@ int dgx_rdma_dspark_markov_tree_2rank(
     dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(part_buf),
         tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
-        ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32,
+        ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
         3, 2, 2
     );
     // Optional Steps 3 & 4: Branch A tail (a3, a4) — skipped when max_steps==3 (-0.9ms/step on Prose!)
@@ -4837,7 +5107,7 @@ int dgx_rdma_dspark_markov_tree_2rank(
         dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
             reinterpret_cast<const RdmaValIdPair*>(part_buf),
             tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
-            ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32,
+            ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
             1, 3, step_j
         );
     }
@@ -4926,7 +5196,7 @@ int dgx_dspark_confidence_head(
     const void* markov_embed_bf16,
     const float* conf_proj_f32,
     float* out_conf_f32,
-    int B, int K, int H, int markov_rank,
+    int B, int blk_stride, int K, int H, int markov_rank,
     cudaStream_t stream
 ) {
     if (B <= 0 || K <= 0) return 0;
@@ -4935,7 +5205,7 @@ int dgx_dspark_confidence_head(
         prev_toks, draft_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
         conf_proj_f32, out_conf_f32,
-        B, K, H, markov_rank
+        B, blk_stride, K, H, markov_rank
     );
     return static_cast<int>(cudaGetLastError());
 }

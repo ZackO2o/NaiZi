@@ -413,7 +413,7 @@ pub(crate) fn send_rpc_draft_dspark(
     k: i32,
     chain_mode: i32,
     use_cuda_graph: bool,
-    sample_params: naizi_ffi::DsparkSampleParams,
+    sample_params: &[naizi_ffi::DsparkSampleParams],
 ) -> Result<()> {
     tx.clear();
     tx.push(RPC_TAG_DRAFT_DSPARK);
@@ -422,11 +422,15 @@ pub(crate) fn send_rpc_draft_dspark(
     push_i32(tx, k);
     push_i32(tx, chain_mode);
     tx.push(use_cuda_graph as u8);
-    push_u64(tx, sample_params.seed);
-    push_i32(tx, sample_params.base_pos);
-    push_u32(tx, sample_params.inv_temp.to_bits());
-    push_u32(tx, sample_params.top_p.to_bits());
-    push_i32(tx, sample_params.top_k);
+    for sp in sample_params {
+        push_u64(tx, sp.seed);
+        push_i32(tx, sp.base_pos);
+        push_u32(tx, sp.inv_temp.to_bits());
+        push_u32(tx, sp.top_p.to_bits());
+        push_i32(tx, sp.top_k);
+        push_u32(tx, sp.q_scale.to_bits());
+        push_i32(tx, sp.emc_mode);
+    }
     push_i32_slice(tx, slot_ids);
     push_i32_slice(tx, win_start);
     push_i32_slice(tx, win_count);

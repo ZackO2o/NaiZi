@@ -311,15 +311,15 @@ int dgx_rdma_argmax_2rank(
     cudaStream_t stream
 );
 
-// Per-step DSpark sampling parameters copied to a 32B GPU struct before CUDA Graph launch (0 extra Graphs!).
+// Per-step DSpark sampling parameters copied to GPU before CUDA Graph launch (0 extra Graphs!).
 typedef struct {
     uint64_t seed;
     int32_t  base_pos;   // Exact abs_pos for Markov step_j == 0 (= anchor_pos + 2)
-    float    inv_temp;   // <= 0.0f => exact greedy argmax; > 0.0f => exact Top-32 nucleus Coupled Gumbel-Max
+    float    inv_temp;   // <= 0.0f => exact greedy argmax; > 0.0f => exact Top-32 nucleus sampling
     float    top_p;
     int32_t  top_k;
-    int32_t  _pad0;
-    int32_t  _pad1;
+    float    q_scale;    // Optional proposal temperature scaling for EMC (<=0 => 1.0f; 0% bias!)
+    int32_t  emc_mode;   // 0 = Coupled Gumbel-Max, 1 = Exact Maximal Coupling (writes normalized q top32)
 } dgx_dspark_sample_params_t;
 
 int dgx_rdma_dspark_markov_step_2rank(
@@ -335,7 +335,8 @@ int dgx_rdma_dspark_markov_step_2rank(
     dgx_rdma_ctrl_t* ctrl_dev,
     const dgx_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
-    int B, int K, int step_j,
+    void* out_top32_dev,
+    int B, int blk_stride, int K, int step_j,
     int vocab_local, int vocab_start, int markov_rank,
     cudaStream_t stream
 );
@@ -347,7 +348,7 @@ int dgx_dspark_markov_step_1rank(
     const void* markov_head_bf16,
     void* part_buf,
     int32_t* draft_out_ids,
-    int B, int K, int step_j,
+    int B, int blk_stride, int K, int step_j,
     int vocab_local, int vocab_start, int markov_rank,
     cudaStream_t stream
 );
@@ -366,6 +367,7 @@ int dgx_rdma_dspark_markov_tree_2rank(
     const dgx_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     float* out_conf_f32,
+    void* out_top32_dev,
     int vocab_local, int vocab_start, int markov_rank, int max_steps,
     cudaStream_t stream
 );
@@ -388,7 +390,7 @@ int dgx_dspark_confidence_head(
     const void* markov_embed_bf16,
     const float* conf_proj_f32,
     float* out_conf_f32,
-    int B, int K, int H, int markov_rank,
+    int B, int blk_stride, int K, int H, int markov_rank,
     cudaStream_t stream
 );
 

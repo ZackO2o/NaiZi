@@ -23,7 +23,7 @@ pub mod worker;
 
 pub use engram_worker::DsparkStats;
 pub use naizi_core::ParallelMode;
-pub use naizi_ffi::DsparkSampleParams;
+pub use naizi_ffi::{DsparkSampleParams, ValIdPair};
 pub use orchestrator::NaiZiEngine;
 pub use scratch::{compute_yoco_chunk_plan, yoco_keep_tokens, HeadMode};
 pub use worker::{run_rank1_worker, run_worker};

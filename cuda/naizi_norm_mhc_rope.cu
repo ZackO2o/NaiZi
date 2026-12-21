@@ -1708,7 +1708,7 @@ int mz_mhc_sinkhorn20_bf16(
         }
     } else {
         const int m_tiles = (M + 7) / 8;
-        k_splits = (m_tiles == 1) ? mhc_ksplits_small : ((m_tiles <= 4) ? 4 : 1);
+        k_splits = (m_tiles == 1) ? mhc_ksplits_small : 1; //m_tiles==2 -> 1*24*2 = 48 CTAs = exact 1.00x48 SMs (ZERO aux_stream starvation!)
         dim3 grid(k_splits, 24, m_tiles);
         if (hc_fn_bf16) {
             mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<8>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
@@ -1903,6 +1903,7 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
     static float g_entropy_boost = 0.16f;
     static float g_entropy_thresh = 0.960f;
     static int   g_entropy_decode = 1; // Enable entropy-adaptive protection on decode too (protects hard tokens at min_k=2!)
+    static float g_dspark_topp = 1.0f; // Optional drafter-only Top-P override via NAIZI_DSPARK_TOPP
     if (!cfg_init) {
         cfg_init = true;
         const char* ep = getenv("NAIZI_EXPERT_TOPP");
@@ -1947,19 +1948,26 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
         if (ed && ed[0] != '\0') {
             g_entropy_decode = (atoi(ed) != 0) ? 1 : 0;
         }
+        const char* dt = getenv("NAIZI_DSPARK_TOPP");
+        if (dt && dt[0] != '\0') {
+            float v = strtof(dt, nullptr);
+            if (v >= 0.30f && v <= 1.0f) g_dspark_topp = v;
+        }
         if (g_expert_topp_dec < 0.9999f || g_expert_topp_pre < 0.9999f) {
-            fprintf(stderr, "[NaiZi] KV-Source + Entropy-Adaptive Expert Top-P ENABLED: dec=%.3f prefill=%.3f min_k=%d mode=%s layer_protect=%d entropy=(boost=%.2f,thresh=%.2f,dec=%d) anchor=%d\n",
-                    g_expert_topp_dec, g_expert_topp_pre, g_expert_min_k,
+            fprintf(stderr, "[NaiZi] KV-Source + Entropy-Adaptive Expert Top-P ENABLED: dec=%.3f prefill=%.3f dspark=%.3f min_k=%d mode=%s layer_protect=%d entropy=(boost=%.2f,thresh=%.2f,dec=%d) anchor=%d\n",
+                    g_expert_topp_dec, g_expert_topp_pre, g_dspark_topp, g_expert_min_k,
                     g_energy_mode ? "energy(raw^2)" : "linear(sqrt)", g_layer_protect,
                     g_entropy_boost, g_entropy_thresh, g_entropy_decode, g_protect_anchor);
         }
     }
     //Keep C=1..16 DSpark verify (M<=96) and short prompts (M<256) strictly on decode-grade Top-P;
     //apply entropy boost on decode too when enabled so hard/high-entropy tokens keep full expert fidelity!
-    float eff_topp = (M >= 256) ? g_expert_topp_pre : g_expert_topp_dec;
-    if (g_layer_protect >= 1 && allow_prune == 0) eff_topp = 1.0f;
-    if (M >= 256 && ((g_layer_protect >= 2 && allow_prune == 2) || (g_layer_protect >= 3 && allow_prune == 3))) eff_topp = 1.0f;
-    const float eff_entropy_boost = (M >= 256 || g_entropy_decode != 0) ? g_entropy_boost : 0.0f;
+    float eff_topp = (allow_prune == 4) ? g_dspark_topp : ((M >= 256) ? g_expert_topp_pre : g_expert_topp_dec);
+    if (allow_prune != 4) {
+        if (g_layer_protect >= 1 && allow_prune == 0) eff_topp = 1.0f;
+        if (M >= 256 && ((g_layer_protect >= 2 && allow_prune == 2) || (g_layer_protect >= 3 && allow_prune == 3))) eff_topp = 1.0f;
+    }
+    const float eff_entropy_boost = (allow_prune == 4) ? 0.0f : ((M >= 256 || g_entropy_decode != 0) ? g_entropy_boost : 0.0f);
     if (M >= 64 && num_experts == 384 && topk <= 8) {
         moe_router_topk_warp8_e384_kernel<<<(M + 7) / 8, 256, 0, stream>>>(
             scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,
@@ -2095,6 +2103,7 @@ void top64_rows_f32_kernel(
     const int cutoff_bin = s_cutoff_bin;
 
     //Pass 3: collect all strict (< cutoff_bin) into s_out and boundary (== cutoff_bin) into s_tie
+    const bool can_discard_logits = ((V_local & 31) == 0);
     for (int i = tid; i < V_local; i += 256) {
         float v = __ldg(row + i);
         float d = (row_max - v) * 10.0f;
@@ -2106,6 +2115,14 @@ void top64_rows_f32_kernel(
             uint32_t pos = atomicAdd(&s_tie_cur, 1u);
             if (pos < 512u) s_tie[pos] = Top64ValIdPair{v, vocab_off + i};
         }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        if (can_discard_logits) {
+            __syncwarp();
+            if (lane == 0 && (i + 31) < V_local) {
+                asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(row + i) : "memory");
+            }
+        }
+#endif
     }
     __syncthreads();
 

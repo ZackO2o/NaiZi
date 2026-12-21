@@ -206,6 +206,7 @@ pub(crate) struct GpuScratch {
     pub(crate) d_dspark_draft_out: *mut i32,
     pub(crate) d_dspark_conf_out: *mut f32,
     pub(crate) d_dspark_sample_params: *mut DsparkSampleParams,
+    pub(crate) d_dspark_draft_top32: *mut ValIdPair,
     //Vision multimodal token mask (1=image span token -> selects gate_bias_vl, 0=text)
     pub(crate) d_image_mask: *mut u8,
     pub(crate) active_image_mask: std::sync::atomic::AtomicBool,
@@ -370,7 +371,7 @@ impl GpuScratch {
             d_moe_accum_f32: cuda_alloc_typed::<f32>(max_m.min(1024) * h)?,
 
             d_logits_local: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * vocab_local)?,
-            d_argmax_part: cuda_alloc_typed::<ValIdPair>(MAX_HEAD_ROWS * 64)?,
+            d_argmax_part: cuda_alloc_typed::<ValIdPair>((MAX_HEAD_ROWS * 64).max(16 * 64 * 8))?,
             d_argmax_local: cuda_alloc_typed::<ValIdPair>(MAX_HEAD_ROWS)?,
             d_global_argmax_ids: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
 
@@ -403,7 +404,8 @@ impl GpuScratch {
             d_dspark_prev_toks: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
             d_dspark_draft_out: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS * 10)?,
             d_dspark_conf_out: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * 10)?,
-            d_dspark_sample_params: cuda_alloc_zeroed::<DsparkSampleParams>(1)?,
+            d_dspark_sample_params: cuda_alloc_zeroed::<DsparkSampleParams>(MAX_HEAD_ROWS)?,
+            d_dspark_draft_top32: cuda_alloc_zeroed::<ValIdPair>(16 * 8 * 32)?,
             d_image_mask: cuda_alloc_zeroed::<u8>(max_m)?,
             active_image_mask: std::sync::atomic::AtomicBool::new(false),
         })

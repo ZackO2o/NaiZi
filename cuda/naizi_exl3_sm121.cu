@@ -84,6 +84,15 @@ __device__ __forceinline__ void cp_async_16b_w(void* smem_ptr, const void* glob_
     cp_async_16b_evict_first(smem_ptr, glob_ptr, make_l2_evict_first_policy());
 }
 
+//Post-consume L2 dirty-line invalidator for dead split-K / w2_det scratch (prevents 150-600 MB/step DRAM write-back!)
+__device__ __forceinline__ void l2_discard_128b(const void* glob_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(glob_ptr) : "memory");
+#else
+    (void)glob_ptr;
+#endif
+}
+
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
@@ -352,6 +361,79 @@ __global__ void exl3_pre_hadamard_kernel(
     exl3_pdl_launch_dependents();
 }
 
+//V6-3: Fused RMSNorm + EXL3 Pre-Hadamard (eliminates 43 launches + d_qr L2/DRAM round-trips/step!)
+//1 CTA (256 threads = 8 warps) per row m; supports any K <= 2048 multiple of 128 (q_lora_rank = 1280!).
+__global__ __launch_bounds__(256)
+void exl3_rmsnorm_pre_hadamard_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ norm_w,
+    const __half* __restrict__ suh,
+    __half* __restrict__ out,
+    int M, int K, float eps
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const __nv_bfloat16* x_row = x + static_cast<size_t>(m) * K;
+    __half* out_row = out + static_cast<size_t>(m) * K;
+
+    __shared__ float s_wsum[8];
+    __shared__ float s_rstd;
+
+    exl3_pdl_wait();
+    float ss = 0.0f;
+    for (int k = tid << 2; k < K; k += 256 * 4) {
+        uint2 xraw = __ldg(reinterpret_cast<const uint2*>(x_row + k));
+        float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw.x));
+        float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw.y));
+        ss += f01.x * f01.x + f01.y * f01.y + f23.x * f23.x + f23.y * f23.y;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    }
+    if (lane == 0) s_wsum[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 8) ? s_wsum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
+        }
+        if (lane == 0) s_rstd = rsqrtf(tot / static_cast<float>(K) + eps);
+    }
+    __syncthreads();
+    const float rstd = s_rstd;
+
+    const int blocks_k = K >> 7;
+    for (int bk = wid; bk < blocks_k; bk += 8) {
+        const int k_base = (bk << 7) + (lane << 2);
+        uint2 xraw = __ldg(reinterpret_cast<const uint2*>(x_row + k_base));
+        uint2 wraw = __ldg(reinterpret_cast<const uint2*>(norm_w + k_base));
+        float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw.x));
+        float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw.y));
+        float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.x));
+        float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wraw.y));
+        float v0 = x01.x * rstd * w01.x;
+        float v1 = x01.y * rstd * w01.y;
+        float v2 = x23.x * rstd * w23.x;
+        float v3 = x23.y * rstd * w23.y;
+        if (suh) {
+            uint2 sraw = __ldg(reinterpret_cast<const uint2*>(suh + k_base));
+            float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sraw.x));
+            float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&sraw.y));
+            v0 *= s01.x; v1 *= s01.y; v2 *= s23.x; v3 *= s23.y;
+        }
+        warp_had128_f4(v0, v1, v2, v3, lane);
+        __half2* dst2 = reinterpret_cast<__half2*>(out_row + k_base);
+        dst2[0] = __floats2half2_rn(v0 * kInvSqrt128, v1 * kInvSqrt128);
+        dst2[1] = __floats2half2_rn(v2 * kInvSqrt128, v3 * kInvSqrt128);
+    }
+    exl3_pdl_launch_dependents();
+}
+
 template <bool OUT_F32, bool ACCUM>
 __global__ void exl3_post_hadamard_kernel(
     const float* __restrict__ c_in,
@@ -512,8 +594,11 @@ __global__ void exl3_post_hadamard_reduce_kernel(
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     exl3_pdl_wait();
     for (int s = 0; s < k_splits; ++s) {
-        float4 p = *reinterpret_cast<const float4*>(c_partials + static_cast<size_t>(s) * stride_mn + idx);
+        const float* p_addr = c_partials + static_cast<size_t>(s) * stride_mn + idx;
+        float4 p = *reinterpret_cast<const float4*>(p_addr);
         v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+        __syncwarp();
+        if ((lane & 7) == 0) l2_discard_128b(p_addr);
     }
 
     warp_had128_f4(v0, v1, v2, v3, lane);
@@ -3196,15 +3281,19 @@ void exl3_moe_w2_det_reduce_kernel(
     if (m >= M || col >= hidden) return;
     exl3_pdl_wait();
     float4 acc = *reinterpret_cast<const float4*>(y_accum_f32 + static_cast<size_t>(m) * hidden + col);
+    const int lane = threadIdx.x & 31;
     for (int k = 0; k < topk; ++k) {
         const int s = m * topk + k;
         const int le = __ldg(topk_ids + s) - exp_start;
         if (le >= 0 && le < exp_count) {
-            const float4 v = __ldg(reinterpret_cast<const float4*>(w2_slot_f32 + static_cast<size_t>(s) * hidden + col));
+            const float* w_addr = w2_slot_f32 + static_cast<size_t>(s) * hidden + col;
+            const float4 v = __ldg(reinterpret_cast<const float4*>(w_addr));
             acc.x += v.x;
             acc.y += v.y;
             acc.z += v.z;
             acc.w += v.w;
+            __syncwarp();
+            if ((lane & 7) == 0) l2_discard_128b(w_addr);
         }
     }
     *reinterpret_cast<float4*>(y_accum_f32 + static_cast<size_t>(m) * hidden + col) = acc;
@@ -3811,7 +3900,10 @@ __global__ void exl3_moe_swiglu_prehad_inplace_kernel(
 
     exl3_pdl_wait();
     uint2 g2 = __ldg(reinterpret_cast<const uint2*>(gate_io + idx));
-    uint2 u2 = __ldg(reinterpret_cast<const uint2*>(up_in   + idx));
+    const __nv_bfloat16* u_addr = up_in + idx;
+    uint2 u2 = __ldg(reinterpret_cast<const uint2*>(u_addr));
+    __syncwarp();
+    if ((lane & 15) == 0 && (inter & 63) == 0) l2_discard_128b(u_addr);
     float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g2.x));
     float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g2.y));
     float2 u01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2.x));
@@ -3841,7 +3933,279 @@ __global__ void exl3_moe_swiglu_prehad_inplace_kernel(
     exl3_pdl_launch_dependents();
 }
 
-//+ Pre-Hadamard W2 Grouped Kernel for ALL M >= 2 (SMALL_M=true for M<=8 halves SMEM -> higher occupancy & deletes 40x redundant SwiGLU+H128 on C=1 DSpark M=5!)
+//V4-1: Split-K Grouped MoE W1+W3 (M=2..8, k_splits=4 for M<=4, k_splits=2 for M=5..8)
+//Eliminates SM tail-wave imbalance on K=5120 AND pairs with fused Reduce+SwiGLU+PreHad->W2!
+template <int bits, int cb, bool half_k, bool SMALL_M>
+__global__ __launch_bounds__(256, 4)
+void exl3_moe_grouped_w1w3_splitk_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const MoeGroupPlan* __restrict__ plan,
+    const uint16_t* const* __restrict__ w1_trellis_ptrs,
+    const __half* const* __restrict__ w1_suh_ptrs,
+    const uint16_t* const* __restrict__ w3_trellis_ptrs,
+    const __half* const* __restrict__ w3_suh_ptrs,
+    float* __restrict__ splitk_partials, //[k_splits, 2, total_slots, inter]
+    int total_slots, int topk, int hidden, int inter
+) {
+    constexpr int RCAP = SMALL_M ? 8 : 16;
+    const int job = blockIdx.y;
+    const int tile_id = job >> 1;
+    const int is_w3 = job & 1;
+    const int split_id = blockIdx.z;
+    const int k_splits = gridDim.z;
+    exl3_pdl_wait();
+    if (tile_id >= plan->num_tiles) return;
+
+    const int local_e = plan->tile_local_e[tile_id];
+    const int cnt = plan->tile_count[tile_id];
+    const int32_t* slots = plan->tile_slots + (tile_id << 4);
+
+    const uint16_t* B_trellis = is_w3 ? w3_trellis_ptrs[local_e] : w1_trellis_ptrs[local_e];
+    const __half* suh = is_w3 ? w3_suh_ptrs[local_e] : w1_suh_ptrs[local_e];
+
+    constexpr int TILE_U16 = 16 * bits + (half_k ? 8 : 0);
+    constexpr int TILE_U32 = TILE_U16 / 2;
+
+    const int t = threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int n_blk_base = blockIdx.x * 8;
+    const int n_col_base = blockIdx.x * 128;
+    const int blocks_n = inter >> 4;
+    const int blocks_k128 = hidden >> 7;
+
+    const int base_b = blocks_k128 / k_splits;
+    const int rem_b  = blocks_k128 - base_b * k_splits;
+    const int b128_start = split_id * base_b + (split_id < rem_b ? split_id : rem_b);
+    const int b128_end   = b128_start + base_b + (split_id < rem_b ? 1 : 0);
+    if (b128_start >= b128_end) return;
+
+    const int kp_start = b128_start << 2;
+    const int kp_end   = b128_end << 2;
+
+    __shared__ int s_slots[RCAP];
+    __shared__ int s_m[RCAP];
+    __shared__ __half s_a128[RCAP][128];
+    __shared__ uint32_t s_b[3][2][8][TILE_U32];
+
+    if (t < cnt) {
+        int sl = slots[t];
+        s_slots[t] = sl;
+        s_m[t] = sl / topk;
+    }
+
+    DqLaneMeta<bits, half_k> meta(lane);
+
+    float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+    float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+
+    const int a_r0 = lane >> 2;
+    const int a_r1 = a_r0 + 8;
+    const int a_c0 = (lane & 3) << 1;
+    const int a_c1 = a_c0 + 8;
+
+    const uint64_t l2_pol = make_l2_evict_first_policy();
+    auto prefetch_pair = [&](int stage, int kp) {
+        const int kb0 = kp << 1;
+        if (t < TILE_U16) {
+            const uint16_t* b0 = B_trellis + (static_cast<size_t>(kb0) * blocks_n + n_blk_base) * TILE_U16;
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t, l2_pol);
+        } else if (t < (TILE_U16 << 1)) {
+            const int t2 = t - TILE_U16;
+            const uint16_t* b1 = B_trellis + (static_cast<size_t>(kb0 + 1) * blocks_n + n_blk_base) * TILE_U16;
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2, l2_pol);
+        }
+        cp_async_commit();
+    };
+
+    prefetch_pair(0, kp_start);
+    if (kp_start + 1 < kp_end) prefetch_pair(1, kp_start + 1);
+    __syncthreads();
+
+    constexpr int PASSES = SMALL_M ? 1 : 2;
+    int cur = 0;
+    for (int bk128 = b128_start; bk128 < b128_end; ++bk128) {
+        int k_base = (bk128 << 7) + (lane << 2);
+        float sh0 = 1.0f, sh1 = 1.0f, sh2 = 1.0f, sh3 = 1.0f;
+        if (suh) {
+            uint2 sraw = __ldg(reinterpret_cast<const uint2*>(suh + k_base));
+            float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sraw.x));
+            float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&sraw.y));
+            sh0 = s01.x; sh1 = s01.y; sh2 = s23.x; sh3 = s23.y;
+        }
+        #pragma unroll
+        for (int pass = 0; pass < PASSES; ++pass) {
+            int r = warp + pass * 8;
+            int l4 = lane << 2;
+            if (r < cnt) {
+                uint2 xraw = __ldg(reinterpret_cast<const uint2*>(x_bf16 + static_cast<size_t>(s_m[r]) * hidden + k_base));
+                float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw.x));
+                float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw.y));
+                float v0 = x01.x * sh0;
+                float v1 = x01.y * sh1;
+                float v2 = x23.x * sh2;
+                float v3 = x23.y * sh3;
+                warp_had128_f4(v0, v1, v2, v3, lane);
+                __half2* dst2 = reinterpret_cast<__half2*>(&s_a128[r][l4]);
+                dst2[0] = __floats2half2_rn(v0 * kInvSqrt128, v1 * kInvSqrt128);
+                dst2[1] = __floats2half2_rn(v2 * kInvSqrt128, v3 * kInvSqrt128);
+            } else {
+                *reinterpret_cast<uint64_t*>(&s_a128[r][l4]) = 0ull;
+            }
+        }
+
+        #pragma unroll
+        for (int sp = 0; sp < 4; ++sp) {
+            int kp = (bk128 << 2) + sp;
+            if (kp + 1 < kp_end) {
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncthreads();
+            if (kp + 2 < kp_end) {
+                int st_next = (cur == 0) ? 2 : (cur - 1);
+                prefetch_pair(st_next, kp + 2);
+            }
+
+            #pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                int sub = (sp << 1) + s;
+                int soff = sub << 4;
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_a128[a_r0][soff + a_c0]);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_a128[a_r0][soff + a_c1]);
+                uint32_t a1 = 0u, a3 = 0u;
+                if constexpr (!SMALL_M) {
+                    a1 = *reinterpret_cast<const uint32_t*>(&s_a128[a_r1][soff + a_c0]);
+                    a3 = *reinterpret_cast<const uint32_t*>(&s_a128[a_r1][soff + a_c1]);
+                }
+
+                FragB frag0, frag1;
+                dq8_pre<bits, cb, half_k>(s_b[cur][s][warp], meta, frag0, frag1);
+
+                uint32_t b00 = *reinterpret_cast<const uint32_t*>(&frag0[0]);
+                uint32_t b01 = *reinterpret_cast<const uint32_t*>(&frag0[1]);
+                uint32_t b10 = *reinterpret_cast<const uint32_t*>(&frag1[0]);
+                uint32_t b11 = *reinterpret_cast<const uint32_t*>(&frag1[1]);
+
+                mma_m16n8k16_f32_f16(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b00, b01);
+                mma_m16n8k16_f32_f16(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b10, b11);
+            }
+            cur = (cur == 2) ? 0 : (cur + 1);
+        }
+        __syncthreads();
+    }
+
+    const int c0 = n_col_base + warp * 16 + a_c0;
+    const int c1 = n_col_base + warp * 16 + a_c1;
+    const size_t stride_2si = static_cast<size_t>(2 * total_slots) * inter;
+    float* base_slice = splitk_partials
+        + static_cast<size_t>(split_id) * stride_2si
+        + static_cast<size_t>(is_w3 * total_slots) * inter;
+    if (a_r0 < cnt) {
+        float* row0 = base_slice + static_cast<size_t>(s_slots[a_r0]) * inter;
+        row0[c0 + 0] = d0_0; row0[c0 + 1] = d0_1;
+        row0[c1 + 0] = d1_0; row0[c1 + 1] = d1_1;
+    }
+    if constexpr (!SMALL_M) {
+        if (a_r1 < cnt) {
+            float* row1 = base_slice + static_cast<size_t>(s_slots[a_r1]) * inter;
+            row1[c0 + 0] = d0_2; row1[c0 + 1] = d0_3;
+            row1[c1 + 0] = d1_2; row1[c1 + 1] = d1_3;
+        }
+    }
+    exl3_pdl_launch_dependents();
+}
+
+//V4-1: Fused MoE Split-K Reduce + L2 Discard + Post-Had(svh) + Clamped-SwiGLU + W2 Pre-Had(suh) -> FP16!
+//Eliminates gate_tmp/up_tmp BF16 roundtrip, DRAM write-back of partials, AND 40x redundant SwiGLU+H128 in W2!
+__global__ void exl3_moe_grouped_w1w3_reduce_swiglu_prehad_w2_kernel(
+    const float* __restrict__ splitk_partials, //[k_splits, 2, total_slots, inter]
+    const int32_t* __restrict__ topk_ids,
+    const __half* const* __restrict__ w1_svh_ptrs,
+    const __half* const* __restrict__ w3_svh_ptrs,
+    const __half* const* __restrict__ w2_suh_ptrs,
+    __half* __restrict__ a_had_w2_f16,         //[total_slots, inter]
+    int total_slots, int inter, int k_splits,
+    int exp_start, int exp_count, float swiglu_limit
+) {
+    const int blocks_n = inter >> 7;
+    const int warp_global = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp_global >= total_slots * blocks_n) return;
+
+    const int slot = warp_global / blocks_n;
+    const int bn = warp_global - slot * blocks_n;
+    const int local_e = __ldg(topk_ids + slot) - exp_start;
+    if (local_e < 0 || local_e >= exp_count) return;
+
+    const int lane = threadIdx.x & 31;
+    const int n_base = (bn << 7) + (lane << 2);
+    const size_t stride_2si = static_cast<size_t>(2 * total_slots) * inter;
+    const size_t off_g = static_cast<size_t>(slot) * inter + n_base;
+    const size_t off_u = static_cast<size_t>(total_slots + slot) * inter + n_base;
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    exl3_pdl_wait();
+    for (int s = 0; s < k_splits; ++s) {
+        const float* base = splitk_partials + static_cast<size_t>(s) * stride_2si;
+        float4 pg = *reinterpret_cast<const float4*>(base + off_g);
+        float4 pu = *reinterpret_cast<const float4*>(base + off_u);
+        g0 += pg.x; g1 += pg.y; g2 += pg.z; g3 += pg.w;
+        u0 += pu.x; u1 += pu.y; u2 += pu.z; u3 += pu.w;
+        __syncwarp();
+        if ((lane & 7) == 0) {
+            l2_discard_128b(base + off_g);
+            l2_discard_128b(base + off_u);
+        }
+    }
+
+    warp_had128_f4(g0, g1, g2, g3, lane);
+    warp_had128_f4(u0, u1, u2, u3, lane);
+
+    float g[4] = {g0 * kInvSqrt128, g1 * kInvSqrt128, g2 * kInvSqrt128, g3 * kInvSqrt128};
+    float u[4] = {u0 * kInvSqrt128, u1 * kInvSqrt128, u2 * kInvSqrt128, u3 * kInvSqrt128};
+    const __half* w1_svh = w1_svh_ptrs[local_e];
+    if (w1_svh) {
+        uint2 vraw = __ldg(reinterpret_cast<const uint2*>(w1_svh + n_base));
+        float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vraw.x));
+        float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vraw.y));
+        g[0] *= v01.x; g[1] *= v01.y; g[2] *= v23.x; g[3] *= v23.y;
+    }
+    const __half* w3_svh = w3_svh_ptrs[local_e];
+    if (w3_svh) {
+        uint2 vraw = __ldg(reinterpret_cast<const uint2*>(w3_svh + n_base));
+        float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vraw.x));
+        float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vraw.y));
+        u[0] *= v01.x; u[1] *= v01.y; u[2] *= v23.x; u[3] *= v23.y;
+    }
+    const __half* w2_suh = w2_suh_ptrs[local_e];
+    float sh[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (w2_suh) {
+        uint2 sraw = __ldg(reinterpret_cast<const uint2*>(w2_suh + n_base));
+        float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sraw.x));
+        float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&sraw.y));
+        sh[0] = s01.x; sh[1] = s01.y; sh[2] = s23.x; sh[3] = s23.y;
+    }
+
+    float y[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float gv = g[j], uv = u[j];
+        if (gv > swiglu_limit) gv = swiglu_limit;
+        if (uv > swiglu_limit) uv = swiglu_limit;
+        if (uv < -swiglu_limit) uv = -swiglu_limit;
+        y[j] = (gv / (1.0f + __expf(-gv))) * uv * sh[j];
+    }
+    warp_had128_f4(y[0], y[1], y[2], y[3], lane);
+
+    __half2* dst2 = reinterpret_cast<__half2*>(a_had_w2_f16 + off_g);
+    dst2[0] = __floats2half2_rn(y[0] * kInvSqrt128, y[1] * kInvSqrt128);
+    dst2[1] = __floats2half2_rn(y[2] * kInvSqrt128, y[3] * kInvSqrt128);
+    exl3_pdl_launch_dependents();
+}
+
+//+ Pre-Hadamard W2 Grouped Kernel for ALL M >= 2 (SMALL_M=true for M<=8 halves SMEM -> 4 CTAs/SM & deletes 40x redundant SwiGLU+H128!)
 template <int bits, int cb, bool half_k, bool SMALL_M = false>
 __global__ __launch_bounds__(256)
 void exl3_moe_grouped_w2_accum_prehad_kernel(
@@ -5336,15 +5700,16 @@ void exl3_fused_qkv_splitk_prehad_kernel(
     const int ar = t >> 4;
     const int ac2 = (t & 15) << 1;
 
+    const uint64_t l2_pol = make_l2_evict_first_policy();
     auto prefetch_pair = [&](int stage, int kp, bool wait_pdl = false) {
         const int kb0 = kp << 1;
         if (t < TILE_U16) {
             const uint16_t* b0 = B_trellis + (static_cast<size_t>(kb0) * blocks_n + n_blk_base) * TILE_U16;
-            cp_async_16b_w(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t);
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t, l2_pol);
         } else if (t < (TILE_U16 << 1)) {
             const int t2 = t - TILE_U16;
             const uint16_t* b1 = B_trellis + (static_cast<size_t>(kb0 + 1) * blocks_n + n_blk_base) * TILE_U16;
-            cp_async_16b_w(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2);
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2, l2_pol);
         }
         if (wait_pdl) exl3_pdl_wait();
         if constexpr (M_CAP == 1) {
@@ -5466,8 +5831,11 @@ __global__ void exl3_fused_qkv_post_had_reduce_kernel(
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     exl3_pdl_wait();
     for (int s = 0; s < k_splits; ++s) {
-        float4 p = *reinterpret_cast<const float4*>(splitk_partials + static_cast<size_t>(s) * stride_mn + off);
+        const float* p_addr = splitk_partials + static_cast<size_t>(s) * stride_mn + off;
+        float4 p = *reinterpret_cast<const float4*>(p_addr);
         v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+        __syncwarp();
+        if ((lane & 7) == 0) l2_discard_128b(p_addr);
     }
 
     warp_had128_f4(v0, v1, v2, v3, lane);
@@ -5544,15 +5912,16 @@ void exl3_fused_qkv_half_splitk_prehad_kernel(
     const int ar = t >> 4;
     const int ac2 = (t & 15) << 1;
 
+    const uint64_t l2_pol = make_l2_evict_first_policy();
     auto prefetch_pair = [&](int stage, int kp, bool wait_pdl = false) {
         const int kb0 = kp << 1;
         if (t < TILE_U16) {
             const uint16_t* b0 = B_trellis + (static_cast<size_t>(kb0) * blocks_n + n_blk_base) * TILE_U16;
-            cp_async_16b_w(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t);
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t, l2_pol);
         } else if (t < (TILE_U16 << 1)) {
             const int t2 = t - TILE_U16;
             const uint16_t* b1 = B_trellis + (static_cast<size_t>(kb0 + 1) * blocks_n + n_blk_base) * TILE_U16;
-            cp_async_16b_w(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2);
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2, l2_pol);
         }
         if (wait_pdl) exl3_pdl_wait();
         if constexpr (M_CAP == 1) {
@@ -5672,8 +6041,11 @@ __global__ void exl3_fused_qkv_half_post_had_reduce_kernel(
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     exl3_pdl_wait();
     for (int s = 0; s < k_splits; ++s) {
-        float4 p = *reinterpret_cast<const float4*>(splitk_partials + static_cast<size_t>(s) * stride_mn + off);
+        const float* p_addr = splitk_partials + static_cast<size_t>(s) * stride_mn + off;
+        float4 p = *reinterpret_cast<const float4*>(p_addr);
         v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+        __syncwarp();
+        if ((lane & 7) == 0) l2_discard_128b(p_addr);
     }
 
     warp_had128_f4(v0, v1, v2, v3, lane);
@@ -5737,15 +6109,16 @@ void exl3_grouped_wo_a_splitk_prehad_kernel(
     const int ar = t >> 4;
     const int ac2 = (t & 15) << 1;
 
+    const uint64_t l2_pol = make_l2_evict_first_policy();
     auto prefetch_pair = [&](int stage, int kp, bool wait_pdl = false) {
         const int kb0 = kp << 1;
         if (t < TILE_U16) {
             const uint16_t* b0 = B_trellis + (static_cast<size_t>(kb0) * blocks_n + n_blk_base) * TILE_U16;
-            cp_async_16b_w(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t);
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t, l2_pol);
         } else if (t < (TILE_U16 << 1)) {
             const int t2 = t - TILE_U16;
             const uint16_t* b1 = B_trellis + (static_cast<size_t>(kb0 + 1) * blocks_n + n_blk_base) * TILE_U16;
-            cp_async_16b_w(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2);
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2, l2_pol);
         }
         if (wait_pdl) exl3_pdl_wait();
         if constexpr (M_CAP == 1) {
@@ -5845,7 +6218,8 @@ void exl3_grouped_wo_a_splitk_prehad_kernel(
 __global__ void exl3_grouped_wo_a_post_had_reduce_kernel(
     const float* __restrict__ splitk_partials,
     const __half* const* __restrict__ svh_ptrs,
-    __nv_bfloat16* __restrict__ wo_mid,
+    const __half* __restrict__ wob_suh,
+    void* __restrict__ wo_out,
     int M, int G, int N_slice, int k_splits
 ) {
     const int blocks_n = N_slice >> 7;
@@ -5863,8 +6237,11 @@ __global__ void exl3_grouped_wo_a_post_had_reduce_kernel(
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     exl3_pdl_wait();
     for (int s = 0; s < k_splits; ++s) {
-        float4 p = *reinterpret_cast<const float4*>(splitk_partials + static_cast<size_t>(s) * stride_mgn + idx);
+        const float* p_addr = splitk_partials + static_cast<size_t>(s) * stride_mgn + idx;
+        float4 p = *reinterpret_cast<const float4*>(p_addr);
         v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+        __syncwarp();
+        if ((lane & 7) == 0) l2_discard_128b(p_addr);
     }
 
     warp_had128_f4(v0, v1, v2, v3, lane);
@@ -5876,9 +6253,29 @@ __global__ void exl3_grouped_wo_a_post_had_reduce_kernel(
         sc2 *= __half2float(__ldg(svh + n_base + 2));
         sc3 *= __half2float(__ldg(svh + n_base + 3));
     }
-    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(wo_mid + idx);
-    dst2[0] = __floats2bfloat162_rn(v0 * sc0, v1 * sc1);
-    dst2[1] = __floats2bfloat162_rn(v2 * sc2, v3 * sc3);
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v0 * sc0, v1 * sc1);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v2 * sc2, v3 * sc3);
+    if (wob_suh != nullptr) {
+        // Bit-exact fused wo_a -> wo_b Pre-Hadamard rotation (-43 kernel launches & DRAM round-trips/step!)
+        const int wob_col = g * N_slice + n_base;
+        const float2 f01 = __bfloat1622float2(b01);
+        const float2 f23 = __bfloat1622float2(b23);
+        float r0 = f01.x * __half2float(__ldg(wob_suh + wob_col + 0));
+        float r1 = f01.y * __half2float(__ldg(wob_suh + wob_col + 1));
+        float r2 = f23.x * __half2float(__ldg(wob_suh + wob_col + 2));
+        float r3 = f23.y * __half2float(__ldg(wob_suh + wob_col + 3));
+        warp_had128_f4(r0, r1, r2, r3, lane);
+        __half* dst = reinterpret_cast<__half*>(wo_out) + idx;
+        dst[0] = __float2half(r0 * kInvSqrt128);
+        dst[1] = __float2half(r1 * kInvSqrt128);
+        dst[2] = __float2half(r2 * kInvSqrt128);
+        dst[3] = __float2half(r3 * kInvSqrt128);
+        exl3_pdl_launch_dependents();
+    } else {
+        __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(wo_out) + idx);
+        dst2[0] = b01;
+        dst2[1] = b23;
+    }
 }
 
 template <int bits, int cb, bool half_k, int M_CAP>
@@ -5931,15 +6328,16 @@ void exl3_shared_w1w3_splitk_prehad_kernel(
     const int ar = t >> 4;
     const int ac2 = (t & 15) << 1;
 
+    const uint64_t l2_pol = make_l2_evict_first_policy();
     auto prefetch_pair = [&](int stage, int kp, bool wait_pdl = false) {
         const int kb0 = kp << 1;
         if (t < TILE_U16) {
             const uint16_t* b0 = B_trellis + (static_cast<size_t>(kb0) * blocks_n + n_blk_base) * TILE_U16;
-            cp_async_16b_w(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t);
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][0]) + t, reinterpret_cast<const int4*>(b0) + t, l2_pol);
         } else if (t < (TILE_U16 << 1)) {
             const int t2 = t - TILE_U16;
             const uint16_t* b1 = B_trellis + (static_cast<size_t>(kb0 + 1) * blocks_n + n_blk_base) * TILE_U16;
-            cp_async_16b_w(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2);
+            cp_async_16b_evict_first(reinterpret_cast<int4*>(s_b[stage][1]) + t2, reinterpret_cast<const int4*>(b1) + t2, l2_pol);
         }
         if (wait_pdl) exl3_pdl_wait();
         if constexpr (M_CAP == 1) {
@@ -6067,6 +6465,11 @@ __global__ void exl3_shared_w1w3_reduce_swiglu_prehad_w2_kernel(
         float4 pu = *reinterpret_cast<const float4*>(base + off_u);
         g0 += pg.x; g1 += pg.y; g2 += pg.z; g3 += pg.w;
         u0 += pu.x; u1 += pu.y; u2 += pu.z; u3 += pu.w;
+        __syncwarp();
+        if ((lane & 7) == 0) {
+            l2_discard_128b(base + off_g);
+            l2_discard_128b(base + off_u);
+        }
     }
 
     warp_had128_f4(g0, g1, g2, g3, lane);
@@ -6279,8 +6682,11 @@ __global__ void exl3_moe_m1_w1w3_post_had_reduce_kernel(
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     exl3_pdl_wait();
     for (int s = 0; s < k_splits; ++s) {
-        float4 p = *reinterpret_cast<const float4*>(splitk_partials + static_cast<size_t>(s) * stride_ji + off);
+        const float* p_addr = splitk_partials + static_cast<size_t>(s) * stride_ji + off;
+        float4 p = *reinterpret_cast<const float4*>(p_addr);
         v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+        __syncwarp();
+        if ((lane & 7) == 0) l2_discard_128b(p_addr);
     }
 
     warp_had128_f4(v0, v1, v2, v3, lane);
@@ -6731,12 +7137,33 @@ static int dispatch_moe_ep2_impl(
 
         dim3 grid13(inter / 128, max_tiles * 2);
         dim3 grid2(hidden / 128, max_tiles);
+        static const bool moe_sk_on = []() {
+            const char* v = std::getenv("NAIZI_MOE_SPLITK");
+            return (v && v[0] == '1');
+        }();
         static const int w2_prehad_min_m = []() {
             const char* v = std::getenv("NAIZI_W2_PREHAD_MIN_M");
-            if (v && v[0] >= '2' && v[0] <= '9') return std::atoi(v);
+            if (v && v[0] >= '1' && v[0] <= '9') return std::atoi(v);
             return 9;
         }();
-        if (M < w2_prehad_min_m) {
+        if (moe_sk_on && M <= 8 && splitk_scratch != nullptr && (hidden >> 7) >= 8) {
+            const int k_splits = (M <= 4) ? 4 : 2;
+            dim3 grid13_sk(inter / 128, max_tiles * 2, k_splits);
+            exl3_launch_pdl(grid13_sk, dim3(256), stream, exl3_moe_grouped_w1w3_splitk_kernel<bits, cb, half_k, true>,
+                x_bf16, plan, w1_t, w1_suh, w3_t, w3_suh, splitk_scratch,
+                total_slots, topk, hidden, inter
+            );
+            int sw_blocks = (total_slots * (inter >> 7) + 7) / 8;
+            exl3_launch_pdl(dim3(sw_blocks), dim3(256), stream, exl3_moe_grouped_w1w3_reduce_swiglu_prehad_w2_kernel,
+                splitk_scratch, topk_ids, w1_svh, w3_svh, w2_suh,
+                reinterpret_cast<__half*>(gate_tmp),
+                total_slots, inter, k_splits, exp_start, exp_count, swiglu_limit
+            );
+            exl3_launch_pdl(grid2, dim3(256), stream, exl3_moe_grouped_w2_accum_prehad_kernel<bits, cb, half_k, true>,
+                reinterpret_cast<const __half*>(gate_tmp), plan, topk_weights, w2_t, w2_svh, y_accum_f32, w2_det,
+                topk, hidden, inter
+            );
+        } else if (M < w2_prehad_min_m) {
             exl3_launch_pdl(grid13, dim3(256), stream, exl3_moe_grouped_w1w3_kernel<bits, cb, half_k, true>,
                 x_bf16, plan, w1_t, w1_suh, w1_svh, w3_t, w3_suh, w3_svh,
                 gate_tmp, up_tmp, topk, hidden, inter
@@ -6838,6 +7265,29 @@ int dgx_exl3_pre_hadamard_bf16_to_f16(
     return static_cast<int>(cudaGetLastError());
 }
 
+int dgx_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
+    const void* x_bf16, const void* norm_w_bf16, const void* suh_f16, void* out_f16,
+    int M, int K, float eps, cudaStream_t stream
+) {
+    if (M <= 0) return 0;
+    if (M <= 16) {
+        dgx_exl3::exl3_launch_pdl(dim3(M), dim3(256), stream, dgx_exl3::exl3_rmsnorm_pre_hadamard_kernel,
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
+            reinterpret_cast<const __half*>(suh_f16),
+            reinterpret_cast<__half*>(out_f16), M, K, eps
+        );
+    } else {
+        dgx_exl3::exl3_rmsnorm_pre_hadamard_kernel<<<M, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
+            reinterpret_cast<const __half*>(suh_f16),
+            reinterpret_cast<__half*>(out_f16), M, K, eps
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
 int dgx_exl3_reconstruct_f16(
     const uint16_t* trellis, void* out_f16, int K, int N, int rate_x2, int codebook, cudaStream_t stream
 ) {
@@ -6867,6 +7317,21 @@ int dgx_exl3_linear_bf16_ex(
     int rc = dgx_exl3_pre_hadamard_bf16_to_f16(x_bf16, suh_f16, a_had_scratch_f16, M, K, stream);
     if (rc != 0) return rc;
     const __half* a_had = reinterpret_cast<const __half*>(a_had_scratch_f16);
+    const __half* svh = reinterpret_cast<const __half*>(svh_f16);
+    if (codebook == DGX_EXL3_CB_MUL1)
+        return dgx_exl3::dispatch_rate_linear<DGX_EXL3_CB_MUL1>(a_had, trellis, svh, y_out, splitk_f32_scratch, M, N, K, rate_x2, out_f32, accum_f32, scale, stream);
+    if (codebook == DGX_EXL3_CB_MCG)
+        return dgx_exl3::dispatch_rate_linear<DGX_EXL3_CB_MCG>(a_had, trellis, svh, y_out, splitk_f32_scratch, M, N, K, rate_x2, out_f32, accum_f32, scale, stream);
+    return dgx_exl3::dispatch_rate_linear<DGX_EXL3_CB_3INST>(a_had, trellis, svh, y_out, splitk_f32_scratch, M, N, K, rate_x2, out_f32, accum_f32, scale, stream);
+}
+
+int dgx_exl3_linear_prehad_ex(
+    const void* a_had_f16, const uint16_t* trellis, const void* svh_f16,
+    void* y_out, float* splitk_f32_scratch,
+    int M, int N, int K, int rate_x2, int codebook,
+    int out_f32, int accum_f32, float scale, cudaStream_t stream
+) {
+    const __half* a_had = reinterpret_cast<const __half*>(a_had_f16);
     const __half* svh = reinterpret_cast<const __half*>(svh_f16);
     if (codebook == DGX_EXL3_CB_MUL1)
         return dgx_exl3::dispatch_rate_linear<DGX_EXL3_CB_MUL1>(a_had, trellis, svh, y_out, splitk_f32_scratch, M, N, K, rate_x2, out_f32, accum_f32, scale, stream);
@@ -7227,7 +7692,7 @@ int dgx_exl3_grouped_wo_a_bf16_ex(
         }
         int p_blocks = (M * G * (N_slice >> 7) + 7) / 8;
         dgx_exl3::exl3_launch_pdl(dim3(p_blocks), dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_post_had_reduce_kernel,
-            splitk_f32_scratch, svh, out, M, G, N_slice, k_splits);
+            splitk_f32_scratch, svh, nullptr, static_cast<void*>(out), M, G, N_slice, k_splits);
         return static_cast<int>(cudaGetLastError());
     }
 
@@ -7262,6 +7727,54 @@ int dgx_exl3_grouped_wo_a_bf16_ex(
         }
     }
     return static_cast<int>(cudaGetLastError());
+}
+
+int dgx_exl3_grouped_wo_a_to_wob_prehad_ex(
+    const void* attn_out_bf16,
+    const uint16_t* const* trellis_ptrs, const void* const* suh_ptrs, const void* const* svh_ptrs,
+    const void* wob_suh_f16,
+    void* wob_ahad_out_f16, void* a_had_scratch_f16, float* splitk_f32_scratch,
+    int M, int G, int K_slice, int N_slice, int rate_x2, int codebook, cudaStream_t stream
+) {
+    if (M <= 16 && wob_suh_f16 != nullptr && a_had_scratch_f16 != nullptr && splitk_f32_scratch != nullptr
+        && codebook == DGX_EXL3_CB_MUL1 && (N_slice / 128) * G <= 40) {
+        auto a = reinterpret_cast<const __nv_bfloat16*>(attn_out_bf16);
+        auto suh = reinterpret_cast<const __half* const*>(suh_ptrs);
+        auto svh = reinterpret_cast<const __half* const*>(svh_ptrs);
+        auto ahad = reinterpret_cast<__half*>(a_had_scratch_f16);
+        int pre_blocks = (M * G * (K_slice >> 7) + 7) / 8;
+        dgx_exl3::exl3_launch_pdl(dim3(pre_blocks), dim3(256), stream, dgx_exl3::exl3_grouped_pre_hadamard_kernel,
+            a, suh, ahad, M, G, K_slice
+        );
+        int k_splits = 6;
+        int max_k = (K_slice >> 5) / 4;
+        if (k_splits > max_k) k_splits = max_k;
+        if (k_splits < 2) k_splits = 2;
+        dim3 grid(N_slice / 128, G, k_splits);
+        switch (rate_x2) {
+            case 8:
+                if (M == 1)      dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<4, DGX_EXL3_CB_MUL1, false, 1>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                else if (M <= 8) dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<4, DGX_EXL3_CB_MUL1, false, 8>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                else             dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<4, DGX_EXL3_CB_MUL1, false, 16>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                break;
+            case 10:
+                if (M == 1)      dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<5, DGX_EXL3_CB_MUL1, false, 1>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                else if (M <= 8) dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<5, DGX_EXL3_CB_MUL1, false, 8>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                else             dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<5, DGX_EXL3_CB_MUL1, false, 16>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                break;
+            case 12:
+                if (M == 1)      dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<6, DGX_EXL3_CB_MUL1, false, 1>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                else if (M <= 8) dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<6, DGX_EXL3_CB_MUL1, false, 8>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                else             dgx_exl3::exl3_launch_pdl(grid, dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_splitk_prehad_kernel<6, DGX_EXL3_CB_MUL1, false, 16>, ahad, trellis_ptrs, splitk_f32_scratch, M, G, K_slice, N_slice);
+                break;
+            default: return -101;
+        }
+        int p_blocks = (M * G * (N_slice >> 7) + 7) / 8;
+        dgx_exl3::exl3_launch_pdl(dim3(p_blocks), dim3(256), stream, dgx_exl3::exl3_grouped_wo_a_post_had_reduce_kernel,
+            splitk_f32_scratch, svh, reinterpret_cast<const __half*>(wob_suh_f16), wob_ahad_out_f16, M, G, N_slice, k_splits);
+        return static_cast<int>(cudaGetLastError());
+    }
+    return -102;
 }
 
 int dgx_exl3_grouped_wo_a_bf16(

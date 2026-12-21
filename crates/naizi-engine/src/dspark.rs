@@ -15,6 +15,9 @@ pub(crate) fn emit_dspark_3layers_and_markov(
     cfg: &ModelConfig,
     cublas: CublasHandle,
     stream: CudaStream,
+    aux_stream: CudaStream,
+    aux_start_ev: CudaEvent,
+    aux_done_ev: CudaEvent,
     b: i32,
     blk: i32,
     k: i32,
@@ -31,10 +34,15 @@ pub(crate) fn emit_dspark_3layers_and_markov(
     let rope_dim = tc.qk_rope_head_dim as i32;
     let freqs = w.inv_freqs_swa;
 
+    let _ = (aux_stream, aux_start_ev, aux_done_ev);
+    let fuse_dspark = rdma.is_some() && m_d <= 16;
+
     // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
     unsafe {
         let mut h4_cur = s.d_h4_a;
         let mut h4_nxt = s.d_h4_b;
+        let mut attn_pre_done = false;
+        let mut final_norm_done = false;
         cuda_check(
             mz_expand_embed_mhc4_bf16(s.d_x_norm as *const c_void, h4_cur as *mut c_void, s.d_pre_mix, m_d, h, stream),
             "dspark_expand_mhc4",
@@ -49,13 +57,16 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                 ),
                 "dspark_mhc_attn",
             )?;
-            cuda_check(
-                mz_mhc_pre_collapse_rmsnorm_bf16(
-                    h4_cur as *const c_void, s.d_pre_mix, lw.attn_norm as *const c_void,
-                    s.d_x_norm as *mut c_void, m_d, h, tc.rms_norm_eps, stream,
-                ),
-                "dspark_mhc_attn_pre",
-            )?;
+            if !attn_pre_done {
+                cuda_check(
+                    mz_mhc_pre_collapse_rmsnorm_bf16(
+                        h4_cur as *const c_void, s.d_pre_mix, lw.attn_norm as *const c_void,
+                        s.d_x_norm as *mut c_void, m_d, h, tc.rms_norm_eps, stream,
+                    ),
+                    "dspark_mhc_attn_pre",
+                )?;
+            }
+            attn_pre_done = false;
 
             cuda_check(
                 dgx_exl3_fused_qkv_bf16(
@@ -67,18 +78,36 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                 ),
                 "dspark_fused_qkv",
             )?;
-            cuda_check(
-                mz_rmsnorm_bf16(s.d_qr as *const c_void, lw.q_norm as *const c_void, s.d_qr as *mut c_void, m_d, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
-                "dspark_q_norm",
-            )?;
-            cuda_check(
-                dgx_exl3_linear_bf16_ex(
-                    s.d_qr as *const c_void, lw.wq_b.trellis, lw.wq_b.suh, lw.wq_b.svh,
-                    s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
-                    m_d, lw.wq_b.n, lw.wq_b.k, lw.wq_b.rate_x2, lw.wq_b.codebook, 0, 0, 1.0, stream,
-                ),
-                "dspark_wq_b",
-            )?;
+            if m_d <= 16 && (lw.wq_b.k & 127) == 0 && lw.wq_b.k <= 2048 {
+                cuda_check(
+                    dgx_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
+                        s.d_qr as *const c_void, lw.q_norm as *const c_void, lw.wq_b.suh,
+                        s.d_a_had, m_d, lw.wq_b.k, tc.rms_norm_eps, stream,
+                    ),
+                    "dspark_q_norm_prehad",
+                )?;
+                cuda_check(
+                    dgx_exl3_linear_prehad_ex(
+                        s.d_a_had, lw.wq_b.trellis, lw.wq_b.svh,
+                        s.d_q as *mut c_void, s.d_splitk,
+                        m_d, lw.wq_b.n, lw.wq_b.k, lw.wq_b.rate_x2, lw.wq_b.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "dspark_wq_b_prehad",
+                )?;
+            } else {
+                cuda_check(
+                    mz_rmsnorm_bf16(s.d_qr as *const c_void, lw.q_norm as *const c_void, s.d_qr as *mut c_void, m_d, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
+                    "dspark_q_norm",
+                )?;
+                cuda_check(
+                    dgx_exl3_linear_bf16_ex(
+                        s.d_qr as *const c_void, lw.wq_b.trellis, lw.wq_b.suh, lw.wq_b.svh,
+                        s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
+                        m_d, lw.wq_b.n, lw.wq_b.k, lw.wq_b.rate_x2, lw.wq_b.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "dspark_wq_b",
+                )?;
+            }
             cuda_check(
                 mz_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m_d, h_local, head_dim, rope_dim, 0, stream),
                 "dspark_rope_q",
@@ -121,30 +150,69 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             )?;
 
             let sl0 = &lw.wo_a_slices[0];
-            cuda_check(
-                dgx_exl3_grouped_wo_a_bf16_ex(
-                    s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
-                    s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk, m_d, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
-                ),
-                "dspark_wo_a",
-            )?;
-            if let WoBWeight::Exl3(wb) = lw.wo_b {
+            if m_d <= 16 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 {
+                if let WoBWeight::Exl3(wb) = lw.wo_b {
+                    cuda_check(
+                        dgx_exl3_grouped_wo_a_to_wob_prehad_ex(
+                            s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
+                            wb.suh, s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk,
+                            m_d, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
+                        ),
+                        "dspark_wo_a_fused",
+                    )?;
+                    cuda_check(
+                        dgx_exl3_linear_prehad_ex(
+                            s.d_wo_mid as *const c_void, wb.trellis, wb.svh,
+                            s.d_attn_partial as *mut c_void, s.d_splitk,
+                            m_d, wb.n, wb.k, wb.rate_x2, wb.codebook, 0, 0, 1.0, stream,
+                        ),
+                        "dspark_wo_b_prehad",
+                    )?;
+                } else {
+                    cuda_check(
+                        dgx_exl3_grouped_wo_a_bf16_ex(
+                            s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
+                            s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk, m_d, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
+                        ),
+                        "dspark_wo_a",
+                    )?;
+                }
+            } else {
                 cuda_check(
-                    dgx_exl3_linear_bf16_ex(
-                        s.d_wo_mid as *const c_void, wb.trellis, wb.suh, wb.svh,
-                        s.d_attn_partial as *mut c_void, s.d_a_had, s.d_splitk,
-                        m_d, wb.n, wb.k, wb.rate_x2, wb.codebook, 0, 0, 1.0, stream,
+                    dgx_exl3_grouped_wo_a_bf16_ex(
+                        s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
+                        s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk, m_d, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
                     ),
-                    "dspark_wo_b",
+                    "dspark_wo_a",
                 )?;
+                if let WoBWeight::Exl3(wb) = lw.wo_b {
+                    cuda_check(
+                        dgx_exl3_linear_bf16_ex(
+                            s.d_wo_mid as *const c_void, wb.trellis, wb.suh, wb.svh,
+                            s.d_attn_partial as *mut c_void, s.d_a_had, s.d_splitk,
+                            m_d, wb.n, wb.k, wb.rate_x2, wb.codebook, 0, 0, 1.0, stream,
+                        ),
+                        "dspark_wo_b",
+                    )?;
+                }
             }
 
             if let Some(r) = rdma {
-                r.allreduce_mhc_post(
-                    s.d_attn_partial as *const c_void, false,
-                    h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
-                    h4_nxt as *mut c_void, s.d_sub_out as *mut c_void, m_d, h, stream,
-                )?;
+                if fuse_dspark {
+                    r.allreduce_mhc_post_and_pre_norm_small(
+                        s.d_attn_partial as *const c_void, false,
+                        h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
+                        s.d_attn_pre, lw.ffn_norm as *const c_void,
+                        h4_nxt as *mut c_void, s.d_x_norm as *mut c_void,
+                        m_d, h, tc.rms_norm_eps, stream,
+                    )?;
+                } else {
+                    r.allreduce_mhc_post(
+                        s.d_attn_partial as *const c_void, false,
+                        h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
+                        h4_nxt as *mut c_void, s.d_sub_out as *mut c_void, m_d, h, stream,
+                    )?;
+                }
             } else {
                 cuda_check(
                     mz_mhc_post_combine_bf16(
@@ -156,7 +224,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             }
             std::mem::swap(&mut h4_cur, &mut h4_nxt);
 
-            //DSpark FFN (128 experts, top-3)
+            //DSpark FFN (128 experts, top-3 with drafter-only lossless Top-P!)
             cuda_check(
                 mz_mhc_sinkhorn20_bf16(
                     cublas, h4_cur as *const c_void, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
@@ -165,18 +233,21 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                 ),
                 "dspark_mhc_ffn",
             )?;
+            if !fuse_dspark {
+                cuda_check(
+                    mz_mhc_pre_collapse_rmsnorm_bf16(
+                        h4_cur as *const c_void, s.d_attn_pre, lw.ffn_norm as *const c_void,
+                        s.d_x_norm as *mut c_void, m_d, h, tc.rms_norm_eps, stream,
+                    ),
+                    "dspark_mhc_ffn_pre",
+                )?;
+            }
             cuda_check(
-                mz_mhc_pre_collapse_rmsnorm_bf16(
-                    h4_cur as *const c_void, s.d_attn_pre, lw.ffn_norm as *const c_void,
-                    s.d_x_norm as *mut c_void, m_d, h, tc.rms_norm_eps, stream,
-                ),
-                "dspark_mhc_ffn_pre",
-            )?;
-            cuda_check(
-                mz_moe_router_sqrtsoftplus_topk6(
+                mz_moe_router_sqrtsoftplus_topk6_vl(
                     cublas, s.d_x_norm as *const c_void, lw.gate_w_bf16 as *const c_void, lw.gate_bias_f32,
+                    std::ptr::null(), std::ptr::null(),
                     s.d_router_logits, s.d_topk_ids, s.d_topk_wts,
-                    m_d, h, tc.dspark_n_routed_experts as i32, tc.dspark_num_experts_per_tok as i32, tc.routed_scaling_factor, stream,
+                    m_d, h, tc.dspark_n_routed_experts as i32, tc.dspark_num_experts_per_tok as i32, tc.routed_scaling_factor, 4, stream,
                 ),
                 "dspark_router",
             )?;
@@ -208,11 +279,33 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             )?;
 
             if let Some(r) = rdma {
-                r.allreduce_mhc_post(
-                    s.d_moe_accum_f32 as *const c_void, true,
-                    h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
-                    h4_nxt as *mut c_void, s.d_sub_out as *mut c_void, m_d, h, stream,
-                )?;
+                if fuse_dspark {
+                    let next_norm_w = if ml_idx + 1 < dsp.layers.len() {
+                        dsp.layers[ml_idx + 1].attn_norm
+                    } else {
+                        dsp.final_norm
+                    };
+                    r.allreduce_mhc_post_and_pre_norm_small(
+                        s.d_moe_accum_f32 as *const c_void, true,
+                        h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
+                        s.d_pre_mix, next_norm_w as *const c_void,
+                        h4_nxt as *mut c_void, s.d_x_norm as *mut c_void,
+                        m_d, h, tc.rms_norm_eps, stream,
+                    )?;
+                    std::mem::swap(&mut h4_cur, &mut h4_nxt);
+                    if ml_idx + 1 < dsp.layers.len() {
+                        attn_pre_done = true;
+                    } else {
+                        final_norm_done = true;
+                    }
+                } else {
+                    r.allreduce_mhc_post(
+                        s.d_moe_accum_f32 as *const c_void, true,
+                        h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
+                        h4_nxt as *mut c_void, s.d_sub_out as *mut c_void, m_d, h, stream,
+                    )?;
+                    std::mem::swap(&mut h4_cur, &mut h4_nxt);
+                }
             } else {
                 cuda_check(
                     dgx_combine_f32_bf16_to_bf16(s.d_moe_accum_f32, std::ptr::null(), s.d_sub_out as *mut c_void, m_d * h, stream),
@@ -225,17 +318,19 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                     ),
                     "dspark_mhc_ffn_post",
                 )?;
+                std::mem::swap(&mut h4_cur, &mut h4_nxt);
             }
-            std::mem::swap(&mut h4_cur, &mut h4_nxt);
         }
 
-        cuda_check(
-            mz_mhc_pre_collapse_rmsnorm_bf16(
-                h4_cur as *const c_void, s.d_pre_mix, dsp.final_norm as *const c_void,
-                s.d_x_norm as *mut c_void, m_d, h, tc.rms_norm_eps, stream,
-            ),
-            "dspark_final_norm",
-        )?;
+        if !final_norm_done {
+            cuda_check(
+                mz_mhc_pre_collapse_rmsnorm_bf16(
+                    h4_cur as *const c_void, s.d_pre_mix, dsp.final_norm as *const c_void,
+                    s.d_x_norm as *mut c_void, m_d, h, tc.rms_norm_eps, stream,
+                ),
+                "dspark_final_norm",
+            )?;
+        }
         let m_head = if chain_mode == 2 && b == 1 { k.clamp(3, m_d) } else { m_d };
         cuda_check(
             dgx_exl3_linear_bf16_ex(
@@ -251,7 +346,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                 s.d_logits_local, s.d_dspark_prev_toks,
                 dsp.markov_embed as *const c_void, dsp.markov_head as *const c_void,
                 s.d_argmax_part as *mut c_void, s.d_dspark_sample_params,
-                s.d_dspark_draft_out, s.d_dspark_conf_out,
+                s.d_dspark_draft_out, s.d_dspark_conf_out, s.d_dspark_draft_top32 as *mut c_void,
                 w.vocab_local as i32, w.vocab_start as i32, dsp.markov_rank, k.clamp(3, 5), stream,
             )?;
             if !dsp.confidence_proj.is_null() {
@@ -270,13 +365,14 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             }
         } else {
             if let Some(r) = rdma {
-                let sp_ptr = if b == 1 { s.d_dspark_sample_params as *const DsparkSampleParams } else { std::ptr::null() };
+                let sp_ptr = if b <= 16 { s.d_dspark_sample_params as *const DsparkSampleParams } else { std::ptr::null() };
                 for step_j in 0..k {
                     r.dspark_markov_step_2rank(
                         s.d_logits_local, s.d_dspark_prev_toks,
                         dsp.markov_embed as *const c_void, dsp.markov_head as *const c_void,
                         s.d_argmax_part as *mut c_void, sp_ptr, s.d_dspark_draft_out,
-                        b, k, step_j, w.vocab_local as i32, w.vocab_start as i32, dsp.markov_rank, stream,
+                        s.d_dspark_draft_top32 as *mut c_void,
+                        b, blk, k, step_j, w.vocab_local as i32, w.vocab_start as i32, dsp.markov_rank, stream,
                     )?;
                 }
             } else {
@@ -286,7 +382,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                             s.d_logits_local, s.d_dspark_prev_toks,
                             dsp.markov_embed as *const c_void, dsp.markov_head as *const c_void,
                             s.d_argmax_part as *mut c_void, s.d_dspark_draft_out,
-                            b, k, step_j, w.vocab_local as i32, w.vocab_start as i32, dsp.markov_rank, stream,
+                            b, blk, k, step_j, w.vocab_local as i32, w.vocab_start as i32, dsp.markov_rank, stream,
                         ),
                         "dspark_markov_1rank",
                     )?;
@@ -301,7 +397,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                         dsp.markov_embed as *const c_void,
                         dsp.confidence_proj,
                         s.d_dspark_conf_out,
-                        b, k, h, dsp.markov_rank, stream,
+                        b, blk, k, h, dsp.markov_rank, stream,
                     ),
                     "dspark_confidence_head",
                 )?;
