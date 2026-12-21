@@ -63,9 +63,11 @@ struct ParallelUringJob {
     fd0: i32,
     w_off0: u64,
     s_off0: u64,
+    ps0: Option<(usize, u8, usize)>, //(ptr as usize, base, num_rows)
     fd1: i32,
     w_off1: u64,
     s_off1: u64,
+    ps1: Option<(usize, u8, usize)>,
     items: Vec<(usize, usize, usize)>, //(u_idx, l_idx, row_id)
 }
 
@@ -87,7 +89,7 @@ impl ParallelUringPool {
                 bail!("ParallelUringPool worker {} dgx_uring_open failed", wi);
             }
             let uring_addr = uring as usize;
-            let pool = AlignedDirectPool::new(512, 8192)?;
+            let pool = AlignedDirectPool::new(1024, 8192)?;
             std::thread::Builder::new()
                 .name(format!("naizi-eng-w{}", wi))
                 .spawn(move || {
@@ -104,19 +106,23 @@ impl ParallelUringPool {
                     const HD: usize = 256;
                     const SC: usize = 8;
                     const BLK: usize = 32;
-                    let mut fds = Vec::with_capacity(512);
-                    let mut offsets = Vec::with_capacity(512);
-                    let mut lengths = Vec::with_capacity(512);
-                    let mut bufs: Vec<*mut c_void> = Vec::with_capacity(512);
-                    let mut w_rel_offs = Vec::with_capacity(256);
-                    let mut s_rel_offs = Vec::with_capacity(256);
-                    let mut w_buf_slots = Vec::with_capacity(256);
-                    let mut s_buf_slots = Vec::with_capacity(256);
+                    let mut fds = Vec::with_capacity(1024);
+                    let mut offsets = Vec::with_capacity(1024);
+                    let mut lengths = Vec::with_capacity(1024);
+                    let mut bufs: Vec<*mut c_void> = Vec::with_capacity(1024);
+                    let mut w_rel_offs = Vec::with_capacity(1024);
+                    let mut s_rel_offs = Vec::with_capacity(1024);
+                    let mut w_buf_slots = Vec::with_capacity(1024);
+                    let mut s_buf_slots = Vec::with_capacity(1024);
 
                     while let Ok(job) = req_rx.recv() {
                         let mut out = Vec::with_capacity(job.items.len());
                         let mut err_opt: Option<anyhow::Error> = None;
-                        for chunk in job.items.chunks(256) {
+                        // When 3-bit lossless packed scales are resident in RAM, each miss issues at most
+                        // 1 SQE (weight only, 0 scale NVMe IOPS!) so 1024 rows fit in one continuous uring sweep!
+                        let both_packed = job.ps0.is_some() && job.ps1.is_some();
+                        let batch_sz = if both_packed { 1024 } else { 512 };
+                        for chunk in job.items.chunks(batch_sz) {
                             fds.clear();
                             offsets.clear();
                             lengths.clear();
@@ -136,10 +142,10 @@ impl ParallelUringPool {
                             let mut last_s_slot: usize = 0;
 
                             for &(_u_idx, l_idx, r) in chunk.iter() {
-                                let (fd, w_foff, s_foff) = if l_idx == 0 {
-                                    (job.fd0, job.w_off0, job.s_off0)
+                                let (fd, w_foff, s_foff, ps_opt) = if l_idx == 0 {
+                                    (job.fd0, job.w_off0, job.s_off0, job.ps0)
                                 } else {
-                                    (job.fd1, job.w_off1, job.s_off1)
+                                    (job.fd1, job.w_off1, job.s_off1, job.ps1)
                                 };
                                 let w_abs = w_foff + (r as u64) * (HD as u64);
                                 let w_aligned = w_abs & !((DIRECT_ALIGN as u64) - 1);
@@ -162,26 +168,31 @@ impl ParallelUringPool {
                                 w_buf_slots.push(w_slot);
                                 w_rel_offs.push(w_rel);
 
-                                let s_abs = s_foff + (r as u64) * (SC as u64);
-                                let s_aligned = s_abs & !((DIRECT_ALIGN as u64) - 1);
-                                let s_rel = (s_abs - s_aligned) as usize;
-                                let s_len = (if s_rel + SC <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 }) as u32;
-                                let s_key = (fd, s_aligned, s_len);
-                                let s_slot = if s_key == last_s_key {
-                                    last_s_slot
+                                if ps_opt.is_some() {
+                                    s_buf_slots.push(usize::MAX);
+                                    s_rel_offs.push(0);
                                 } else {
-                                    let sl = next_buf_slot;
-                                    next_buf_slot += 1;
-                                    fds.push(fd);
-                                    offsets.push(s_aligned);
-                                    lengths.push(s_len);
-                                    bufs.push(pool.slot_ptr(sl));
-                                    last_s_key = s_key;
-                                    last_s_slot = sl;
-                                    sl
-                                };
-                                s_buf_slots.push(s_slot);
-                                s_rel_offs.push(s_rel);
+                                    let s_abs = s_foff + (r as u64) * (SC as u64);
+                                    let s_aligned = s_abs & !((DIRECT_ALIGN as u64) - 1);
+                                    let s_rel = (s_abs - s_aligned) as usize;
+                                    let s_len = (if s_rel + SC <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 }) as u32;
+                                    let s_key = (fd, s_aligned, s_len);
+                                    let s_slot = if s_key == last_s_key {
+                                        last_s_slot
+                                    } else {
+                                        let sl = next_buf_slot;
+                                        next_buf_slot += 1;
+                                        fds.push(fd);
+                                        offsets.push(s_aligned);
+                                        lengths.push(s_len);
+                                        bufs.push(pool.slot_ptr(sl));
+                                        last_s_key = s_key;
+                                        last_s_slot = sl;
+                                        sl
+                                    };
+                                    s_buf_slots.push(s_slot);
+                                    s_rel_offs.push(s_rel);
+                                }
                             }
 
                             // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
@@ -200,12 +211,24 @@ impl ParallelUringPool {
                                 break;
                             }
 
-                            for (k, &(u_idx, _l_idx, _r)) in chunk.iter().enumerate() {
+                            for (k, &(u_idx, l_idx, r)) in chunk.iter().enumerate() {
                                 let w_slice = &pool.slot_slice(w_buf_slots[k])[w_rel_offs[k]..w_rel_offs[k] + HD];
-                                let s_slice = &pool.slot_slice(s_buf_slots[k])[s_rel_offs[k]..s_rel_offs[k] + SC];
+                                let ps_opt = if l_idx == 0 { job.ps0 } else { job.ps1 };
+                                let s_arr: [u8; 8] = if let Some((ps_ptr, ps_base, ps_rows)) = ps_opt {
+                                    if r < ps_rows {
+                                        // SAFETY: `ps_ptr` points to immutable `PackedScaleTable.data` (3 bytes/row)
+                                        // owned by `DirectEngramTable` which outlives every synchronous worker job.
+                                        unsafe { unpack_scale_row_raw(ps_ptr as *const u8, ps_base, r) }
+                                    } else {
+                                        [127u8; 8]
+                                    }
+                                } else {
+                                    let sl = &pool.slot_slice(s_buf_slots[k])[s_rel_offs[k]..s_rel_offs[k] + SC];
+                                    [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]]
+                                };
                                 let mut decoded = [0u16; 256];
                                 for b in 0..SC {
-                                    let scale = ue8m0_lut[s_slice[b] as usize];
+                                    let scale = ue8m0_lut[s_arr[b] as usize];
                                     let off = b * BLK;
                                     for j in 0..BLK {
                                         let v = fp8_lut[w_slice[off + j] as usize] * scale;
@@ -304,10 +327,231 @@ impl Drop for AlignedDirectPool {
     }
 }
 
+/// 100% Bit-Exact Lossless 3-Bit Packed UE8M0 Scale Table (3 bytes per 8-scale row = 1.07 GiB/layer).
+/// Eliminates 100% of random 4KB scale NVMe IOPS when the shard's global scale span `max - min <= 7`.
+pub struct PackedScaleTable {
+    base: u8,
+    num_rows: usize,
+    data: Vec<u8>,
+}
+
+#[inline(always)]
+// SAFETY: Caller guarantees `row < num_rows` and `data_ptr` points to at least `(row + 1) * 3` readable bytes.
+unsafe fn unpack_scale_row_raw(data_ptr: *const u8, base: u8, row: usize) -> [u8; 8] {
+    let p = data_ptr.add(row * 3);
+    let bits = (*p as u32) | ((*p.add(1) as u32) << 8) | ((*p.add(2) as u32) << 16);
+    [
+        base + ((bits & 7) as u8),
+        base + (((bits >> 3) & 7) as u8),
+        base + (((bits >> 6) & 7) as u8),
+        base + (((bits >> 9) & 7) as u8),
+        base + (((bits >> 12) & 7) as u8),
+        base + (((bits >> 15) & 7) as u8),
+        base + (((bits >> 18) & 7) as u8),
+        base + (((bits >> 21) & 7) as u8),
+    ]
+}
+
+impl PackedScaleTable {
+    /// Pack an in-memory 8-byte/row UE8M0 scale slice into lossless 3-bit format if `max - min <= 7`.
+    pub fn pack_from_slice(raw_scales: &[u8]) -> Option<Self> {
+        if raw_scales.is_empty() || raw_scales.len() % 8 != 0 {
+            return None;
+        }
+        let mut min_v = 255u8;
+        let mut max_v = 0u8;
+        for &b in raw_scales {
+            if b < min_v { min_v = b; }
+            if b > max_v { max_v = b; }
+        }
+        if max_v.saturating_sub(min_v) > 7 {
+            return None;
+        }
+        let num_rows = raw_scales.len() / 8;
+        let mut data = vec![0u8; num_rows * 3];
+        for r in 0..num_rows {
+            let s = &raw_scales[r * 8..(r + 1) * 8];
+            let mut bits: u32 = 0;
+            for b in 0..8usize {
+                bits |= ((s[b] - min_v) as u32) << (b * 3);
+            }
+            let off = r * 3;
+            data[off] = (bits & 0xFF) as u8;
+            data[off + 1] = ((bits >> 8) & 0xFF) as u8;
+            data[off + 2] = ((bits >> 16) & 0xFF) as u8;
+        }
+        Some(Self { base: min_v, num_rows, data })
+    }
+
+    #[inline(always)]
+    pub fn unpack_row(&self, row: usize) -> [u8; 8] {
+        if row >= self.num_rows {
+            return [127u8; 8];
+        }
+        // SAFETY: `row < self.num_rows` guarantees `(row + 1) * 3 <= self.data.len()`.
+        unsafe { unpack_scale_row_raw(self.data.as_ptr(), self.base, row) }
+    }
+
+    #[inline]
+    fn raw_parts(&self) -> (usize, u8, usize) {
+        (self.data.as_ptr() as usize, self.base, self.num_rows)
+    }
+
+    /// Stream an `O_DIRECT` shard's `[num_rows, 8]` scale tensor (0 B OS page cache!) and
+    /// pack losslessly into 3 bytes/row if global span `max - min <= 7`.
+    fn load_direct(fd: i32, s_file_off: u64, num_rows: usize) -> Result<Option<Self>> {
+        let total_bytes = num_rows.saturating_mul(8);
+        if total_bytes == 0 || fd < 0 {
+            return Ok(None);
+        }
+        const CHUNK: usize = 16 * 1024 * 1024;
+        let scratch = AlignedDirectPool::new(1, CHUNK + DIRECT_ALIGN)?;
+        let buf_ptr = scratch.slot_ptr(0) as *mut u8;
+
+        // Pass 1: fast sequential O_DIRECT min/max scan (~0.6s for 3 GiB, 0 B page cache)
+        let mut min_v = 255u8;
+        let mut max_v = 0u8;
+        let scan_once = |min_out: &mut u8, max_out: &mut u8, pack_base: Option<u8>, mut out_opt: Option<&mut [u8]>| -> Result<bool> {
+            let aoff = s_file_off & !((DIRECT_ALIGN as u64) - 1);
+            let mut skip = (s_file_off - aoff) as usize;
+            let mut cur = aoff;
+            let mut rem = total_bytes;
+            let mut row_cursor = 0usize;
+            let mut carry = [0u8; 8];
+            let mut carry_len = 0usize;
+
+            while rem > 0 {
+                let want = rem + skip;
+                let rlen = if want > CHUNK { CHUNK } else { (want + DIRECT_ALIGN - 1) & !(DIRECT_ALIGN - 1) };
+                #[cfg(unix)]
+                // SAFETY: `buf_ptr` is 4KB-aligned with capacity `CHUNK + DIRECT_ALIGN >= rlen`.
+                let got = unsafe { libc::pread(fd, buf_ptr as *mut c_void, rlen, cur as libc::off_t) };
+                #[cfg(not(unix))]
+                let got: isize = { let _ = rlen; -1 };
+                if got <= skip as isize {
+                    bail!("O_DIRECT scale pread short read at off={}", cur);
+                }
+                let avail = ((got as usize) - skip).min(rem);
+                // SAFETY: `skip + avail <= got <= rlen <= CHUNK + DIRECT_ALIGN`.
+                let slice = unsafe { std::slice::from_raw_parts(buf_ptr.add(skip), avail) };
+
+                if let (Some(base), Some(dst)) = (pack_base, out_opt.as_deref_mut()) {
+                    let mut pos = 0usize;
+                    if carry_len > 0 {
+                        let need = 8 - carry_len;
+                        let take = need.min(slice.len());
+                        carry[carry_len..carry_len + take].copy_from_slice(&slice[..take]);
+                        carry_len += take;
+                        pos += take;
+                        if carry_len == 8 {
+                            let mut bits = 0u32;
+                            for b in 0..8usize {
+                                let v = carry[b];
+                                if v < base || v > base.saturating_add(7) {
+                                    return Ok(false);
+                                }
+                                bits |= ((v - base) as u32) << (b * 3);
+                            }
+                            let o = row_cursor * 3;
+                            dst[o] = (bits & 0xFF) as u8;
+                            dst[o + 1] = ((bits >> 8) & 0xFF) as u8;
+                            dst[o + 2] = ((bits >> 16) & 0xFF) as u8;
+                            row_cursor += 1;
+                            carry_len = 0;
+                        }
+                    }
+                    let full_rows = (slice.len() - pos) / 8;
+                    for _ in 0..full_rows {
+                        let s = &slice[pos..pos + 8];
+                        let mut bits = 0u32;
+                        for b in 0..8usize {
+                            let v = s[b];
+                            if v < base || v > base.saturating_add(7) {
+                                return Ok(false);
+                            }
+                            bits |= ((v - base) as u32) << (b * 3);
+                        }
+                        let o = row_cursor * 3;
+                        dst[o] = (bits & 0xFF) as u8;
+                        dst[o + 1] = ((bits >> 8) & 0xFF) as u8;
+                        dst[o + 2] = ((bits >> 16) & 0xFF) as u8;
+                        row_cursor += 1;
+                        pos += 8;
+                    }
+                    if pos < slice.len() {
+                        let tail = slice.len() - pos;
+                        carry[..tail].copy_from_slice(&slice[pos..]);
+                        carry_len = tail;
+                    }
+                } else {
+                    for &b in slice {
+                        if b < *min_out { *min_out = b; }
+                        if b > *max_out { *max_out = b; }
+                    }
+                }
+                rem -= avail;
+                cur += got as u64;
+                skip = 0;
+            }
+            Ok(true)
+        };
+
+        // Fast 1-pass speculative pack: sample first 4 MiB to estimate base = min_sample - 1.
+        // If all 3.07 GiB fall within [base..=base+7], we finish in ONE single 0.6s pass!
+        let mut s_min = 255u8;
+        let mut s_max = 0u8;
+        {
+            let aoff = s_file_off & !((DIRECT_ALIGN as u64) - 1);
+            let skip = (s_file_off - aoff) as usize;
+            let sample_len = (4 * 1024 * 1024usize).min(total_bytes + skip);
+            let rlen = (sample_len + DIRECT_ALIGN - 1) & !(DIRECT_ALIGN - 1);
+            #[cfg(unix)]
+            // SAFETY: `buf_ptr` is 4KB-aligned with capacity `>= rlen`.
+            let got = unsafe { libc::pread(fd, buf_ptr as *mut c_void, rlen, aoff as libc::off_t) };
+            #[cfg(not(unix))]
+            let got: isize = { let _ = rlen; -1 };
+            if got > skip as isize {
+                let avail = ((got as usize) - skip).min(total_bytes);
+                // SAFETY: `skip + avail <= got <= rlen`.
+                let sl = unsafe { std::slice::from_raw_parts(buf_ptr.add(skip), avail) };
+                for &b in sl {
+                    if b < s_min { s_min = b; }
+                    if b > s_max { s_max = b; }
+                }
+            }
+        }
+        let mut data = vec![0u8; num_rows * 3];
+        #[cfg(target_os = "linux")]
+        // SAFETY: `data.as_mut_ptr()` is a valid heap allocation of `data.len()` bytes.
+        unsafe {
+            let _ = libc::madvise(data.as_mut_ptr() as *mut c_void, data.len(), libc::MADV_HUGEPAGE);
+        }
+        if s_min <= s_max && s_max.saturating_sub(s_min) <= 7 {
+            let spec_base = s_min.saturating_sub(2);
+            if scan_once(&mut min_v, &mut max_v, Some(spec_base), Some(&mut data))? {
+                return Ok(Some(Self { base: spec_base, num_rows, data }));
+            }
+        }
+        // Fallback exact 2-pass if speculative base missed an outlier
+        scan_once(&mut min_v, &mut max_v, None, None)?;
+        if max_v.saturating_sub(min_v) > 7 {
+            return Ok(None);
+        }
+        let exact_base = min_v;
+        let ok = scan_once(&mut min_v, &mut max_v, Some(exact_base), Some(&mut data))?;
+        if ok {
+            Ok(Some(Self { base: exact_base, num_rows, data }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 pub struct DirectEngramTable {
     fd: i32,
     w_file_off: u64,
     s_file_off: u64,
+    packed_scales: Option<PackedScaleTable>,
     pub num_rows: usize,
     pub head_dim: usize,
     pub scale_cols: usize,
@@ -354,10 +598,37 @@ impl DirectEngramTable {
             bail!("Failed opening {} with O_DIRECT", shard_path.display());
         }
 
+        let enable_packed = std::env::var("NAIZI_ENGRAM_PACKED_SCALES")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let packed_scales = if enable_packed && scale_cols == 8 {
+            let t0 = std::time::Instant::now();
+            match PackedScaleTable::load_direct(fd, s_file_off, num_rows) {
+                Ok(Some(ps)) => {
+                    eprintln!(
+                        "[NaiZi Engram] L{} 3-bit lossless scale table resident ({:.2} GiB, base={}, 0 scale IOPS!) in {:.2}s",
+                        layer_id,
+                        ps.data.len() as f64 / (1024.0 * 1024.0 * 1024.0),
+                        ps.base,
+                        t0.elapsed().as_secs_f64()
+                    );
+                    Some(ps)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("[NaiZi Engram] L{} packed scale load fallback to O_DIRECT: {}", layer_id, e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             fd,
             w_file_off,
             s_file_off,
+            packed_scales,
             num_rows,
             head_dim,
             scale_cols,
@@ -560,14 +831,16 @@ impl UringEngramReader {
             return Ok(());
         }
 
-        //Batch O_DIRECT reads in chunks of 256 rows (512 SQEs: weight + scale per row)
+        //Batch O_DIRECT reads (with 3-bit packed scales in RAM, only 1 weight SQE per miss!)
+        let has_packed = table.packed_scales.is_some();
+        let batch_rows = if has_packed { 512 } else { 256 };
         let mut offsets = Vec::with_capacity(512);
         let mut lengths = Vec::with_capacity(512);
         let mut bufs: Vec<*mut c_void> = Vec::with_capacity(512);
-        let mut w_rel_offs = Vec::with_capacity(256);
-        let mut s_rel_offs = Vec::with_capacity(256);
+        let mut w_rel_offs = Vec::with_capacity(batch_rows);
+        let mut s_rel_offs = Vec::with_capacity(batch_rows);
 
-        for chunk in miss_positions.chunks(256) {
+        for chunk in miss_positions.chunks(batch_rows) {
             offsets.clear();
             lengths.clear();
             bufs.clear();
@@ -582,18 +855,20 @@ impl UringEngramReader {
                 let w_len = if w_rel + hd <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 };
                 offsets.push(w_aligned);
                 lengths.push(w_len as u32);
-                bufs.push(self.pool.slot_ptr(k * 2));
+                bufs.push(self.pool.slot_ptr(if has_packed { k } else { k * 2 }));
                 w_rel_offs.push(w_rel);
 
-                //Scale read (8B, 4KB-aligned)
-                let s_abs = table.s_file_off + (r as u64) * (sc as u64);
-                let s_aligned = s_abs & !((DIRECT_ALIGN as u64) - 1);
-                let s_rel = (s_abs - s_aligned) as usize;
-                let s_len = if s_rel + sc <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 };
-                offsets.push(s_aligned);
-                lengths.push(s_len as u32);
-                bufs.push(self.pool.slot_ptr(k * 2 + 1));
-                s_rel_offs.push(s_rel);
+                if !has_packed {
+                    //Scale read (8B, 4KB-aligned)
+                    let s_abs = table.s_file_off + (r as u64) * (sc as u64);
+                    let s_aligned = s_abs & !((DIRECT_ALIGN as u64) - 1);
+                    let s_rel = (s_abs - s_aligned) as usize;
+                    let s_len = if s_rel + sc <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 };
+                    offsets.push(s_aligned);
+                    lengths.push(s_len as u32);
+                    bufs.push(self.pool.slot_ptr(k * 2 + 1));
+                    s_rel_offs.push(s_rel);
+                }
             }
 
             // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
@@ -612,11 +887,17 @@ impl UringEngramReader {
             }
 
             for (k, &(out_idx, r)) in chunk.iter().enumerate() {
-                let w_slice = &self.pool.slot_slice(k * 2)[w_rel_offs[k]..w_rel_offs[k] + hd];
-                let s_slice = &self.pool.slot_slice(k * 2 + 1)[s_rel_offs[k]..s_rel_offs[k] + sc];
+                let w_slot = if has_packed { k } else { k * 2 };
+                let w_slice = &self.pool.slot_slice(w_slot)[w_rel_offs[k]..w_rel_offs[k] + hd];
+                let s_arr: [u8; 8] = if let Some(ref ps) = table.packed_scales {
+                    ps.unpack_row(r)
+                } else {
+                    let s_slice = &self.pool.slot_slice(k * 2 + 1)[s_rel_offs[k]..s_rel_offs[k] + sc];
+                    [s_slice[0], s_slice[1], s_slice[2], s_slice[3], s_slice[4], s_slice[5], s_slice[6], s_slice[7]]
+                };
                 let mut decoded = [0u16; 256];
                 for b in 0..sc {
-                    let scale = self.ue8m0_lut[s_slice[b] as usize];
+                    let scale = self.ue8m0_lut[s_arr[b] as usize];
                     let off = b * blk;
                     for j in 0..blk {
                         let v = self.fp8_lut[w_slice[off + j] as usize] * scale;
@@ -647,6 +928,7 @@ impl UringEngramReader {
 
         //Deduplicated unique misses: (layer_idx, row_id) -> list of (layer_idx, out_idx)
         let mut unique_misses: Vec<(usize, usize)> = Vec::new();
+        let mut miss_counts: Vec<u16> = Vec::new();
         let mut miss_key_to_u: FastU64Map<usize> = FastU64Map::default();
         let mut copy_targets: Vec<(usize, usize, usize)> = Vec::new(); //(u_idx, layer_idx, out_idx)
 
@@ -666,10 +948,12 @@ impl UringEngramReader {
                 } else {
                     self.cache_misses += 1;
                     let u_idx = if let Some(&u) = miss_key_to_u.get(&key) {
+                        miss_counts[u] = miss_counts[u].saturating_add(1);
                         u
                     } else {
                         let u = unique_misses.len();
                         unique_misses.push((l_idx, r));
+                        miss_counts.push(1);
                         miss_key_to_u.insert(key, u);
                         u
                     };
@@ -687,6 +971,11 @@ impl UringEngramReader {
         sorted_order.sort_unstable_by_key(|&u| unique_misses[u]);
 
         let mut decoded_unique: Vec<[u16; 256]> = vec![[0u16; 256]; unique_misses.len()];
+        let ps0 = tables[0].packed_scales.as_ref().map(|p| p.raw_parts());
+        let ps1 = tables[1].packed_scales.as_ref().map(|p| p.raw_parts());
+        // On giant cold random-text prefill chunks (>= 8192 unique misses), only admit rows hit >= 2x into HotCache
+        // so one-shot random tokens don't thrash warm prose/code n-grams or burn single-threaded CPU cycles!
+        let bulk_cold = unique_misses.len() >= 8192;
 
         //4-Ring Parallel Multi-Core io_uring + Parallel FP8->BF16 Decode for Prefill misses (>= 256)!
         if sorted_order.len() >= 256 {
@@ -708,9 +997,11 @@ impl UringEngramReader {
                     fd0: tables[0].fd,
                     w_off0: tables[0].w_file_off,
                     s_off0: tables[0].s_file_off,
+                    ps0,
                     fd1: tables[1].fd,
                     w_off1: tables[1].w_file_off,
                     s_off1: tables[1].s_file_off,
+                    ps1,
                     items,
                 };
                 self.par_pool.req_txs[wi]
@@ -724,8 +1015,10 @@ impl UringEngramReader {
                     .map_err(|_| anyhow::anyhow!("parallel uring worker {} recv closed", wi))??;
                 for (u_idx, decoded) in part {
                     decoded_unique[u_idx] = decoded;
-                    let (l_idx, r) = unique_misses[u_idx];
-                    self.hot_cache.insert(((l_idx as u64) << 40) | (r as u64), decoded);
+                    if !bulk_cold || miss_counts[u_idx] >= 2 {
+                        let (l_idx, r) = unique_misses[u_idx];
+                        self.hot_cache.insert(((l_idx as u64) << 40) | (r as u64), decoded);
+                    }
                 }
             }
         } else {
@@ -757,15 +1050,19 @@ impl UringEngramReader {
                     bufs.push(self.pool.slot_ptr(k * 2));
                     w_rel_offs.push(w_rel);
 
-                    let s_abs = table.s_file_off + (r as u64) * (SC as u64);
-                    let s_aligned = s_abs & !((DIRECT_ALIGN as u64) - 1);
-                    let s_rel = (s_abs - s_aligned) as usize;
-                    let s_len = if s_rel + SC <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 };
-                    fds.push(table.fd);
-                    offsets.push(s_aligned);
-                    lengths.push(s_len as u32);
-                    bufs.push(self.pool.slot_ptr(k * 2 + 1));
-                    s_rel_offs.push(s_rel);
+                    if table.packed_scales.is_none() {
+                        let s_abs = table.s_file_off + (r as u64) * (SC as u64);
+                        let s_aligned = s_abs & !((DIRECT_ALIGN as u64) - 1);
+                        let s_rel = (s_abs - s_aligned) as usize;
+                        let s_len = if s_rel + SC <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 };
+                        fds.push(table.fd);
+                        offsets.push(s_aligned);
+                        lengths.push(s_len as u32);
+                        bufs.push(self.pool.slot_ptr(k * 2 + 1));
+                        s_rel_offs.push(s_rel);
+                    } else {
+                        s_rel_offs.push(0);
+                    }
                 }
 
                 // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
@@ -786,10 +1083,15 @@ impl UringEngramReader {
                 for (k, &u_idx) in chunk.iter().enumerate() {
                     let (l_idx, r) = unique_misses[u_idx];
                     let w_slice = &self.pool.slot_slice(k * 2)[w_rel_offs[k]..w_rel_offs[k] + HD];
-                    let s_slice = &self.pool.slot_slice(k * 2 + 1)[s_rel_offs[k]..s_rel_offs[k] + SC];
+                    let s_arr: [u8; 8] = if let Some(ref ps) = tables[l_idx].packed_scales {
+                        ps.unpack_row(r)
+                    } else {
+                        let s_slice = &self.pool.slot_slice(k * 2 + 1)[s_rel_offs[k]..s_rel_offs[k] + SC];
+                        [s_slice[0], s_slice[1], s_slice[2], s_slice[3], s_slice[4], s_slice[5], s_slice[6], s_slice[7]]
+                    };
                     let mut decoded = [0u16; 256];
                     for b in 0..SC {
-                        let scale = self.ue8m0_lut[s_slice[b] as usize];
+                        let scale = self.ue8m0_lut[s_arr[b] as usize];
                         let off = b * BLK;
                         for j in 0..BLK {
                             let v = self.fp8_lut[w_slice[off + j] as usize] * scale;
@@ -802,11 +1104,37 @@ impl UringEngramReader {
             }
         }
 
-        for (u_idx, l_idx, out_idx) in copy_targets {
-            if l_idx == 0 {
-                out_0[out_idx * HD..(out_idx + 1) * HD].copy_from_slice(&decoded_unique[u_idx]);
-            } else {
-                out_1[out_idx * HD..(out_idx + 1) * HD].copy_from_slice(&decoded_unique[u_idx]);
+        if copy_targets.len() >= 32768 {
+            let out0_addr = out_0.as_mut_ptr() as usize;
+            let out1_addr = out_1.as_mut_ptr() as usize;
+            let n_t = 4usize;
+            let per = (copy_targets.len() + n_t - 1) / n_t;
+            std::thread::scope(|sc| {
+                for chunk in copy_targets.chunks(per) {
+                    let dec_ref = &decoded_unique;
+                    sc.spawn(move || {
+                        for &(u_idx, l_idx, out_idx) in chunk {
+                            let dst_base = if l_idx == 0 { out0_addr } else { out1_addr } as *mut u16;
+                            // SAFETY: Every `(l_idx, out_idx)` in `copy_targets` is strictly distinct and in-bounds
+                            // (`out_idx < rids.len()`, `out.len() == rids.len() * 256`).
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    dec_ref[u_idx].as_ptr(),
+                                    dst_base.add(out_idx * HD),
+                                    HD,
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for (u_idx, l_idx, out_idx) in copy_targets {
+                if l_idx == 0 {
+                    out_0[out_idx * HD..(out_idx + 1) * HD].copy_from_slice(&decoded_unique[u_idx]);
+                } else {
+                    out_1[out_idx * HD..(out_idx + 1) * HD].copy_from_slice(&decoded_unique[u_idx]);
+                }
             }
         }
         Ok(())
@@ -824,6 +1152,7 @@ impl UringEngramReader {
         assert_eq!(out.len(), row_ids.len() * HD);
 
         let mut unique_misses: Vec<usize> = Vec::new();
+        let mut miss_counts: Vec<u16> = Vec::new();
         let mut miss_key_to_u: FastU64Map<usize> = FastU64Map::default();
         let mut copy_targets: Vec<(usize, usize)> = Vec::new(); //(u_idx, out_idx)
 
@@ -842,10 +1171,12 @@ impl UringEngramReader {
             } else {
                 self.cache_misses += 1;
                 let u_idx = if let Some(&u) = miss_key_to_u.get(&key) {
+                    miss_counts[u] = miss_counts[u].saturating_add(1);
                     u
                 } else {
                     let u = unique_misses.len();
                     unique_misses.push(r);
+                    miss_counts.push(1);
                     miss_key_to_u.insert(key, u);
                     u
                 };
@@ -861,6 +1192,8 @@ impl UringEngramReader {
         sorted_order.sort_unstable_by_key(|&u| unique_misses[u]);
 
         let mut decoded_unique: Vec<[u16; 256]> = vec![[0u16; 256]; unique_misses.len()];
+        let ps = table.packed_scales.as_ref().map(|p| p.raw_parts());
+        let bulk_cold = unique_misses.len() >= 8192;
         let n_w = PARALLEL_ENGRAM_WORKERS;
         let per_w = (sorted_order.len() + n_w - 1) / n_w;
         let mut active_w = 0usize;
@@ -878,9 +1211,11 @@ impl UringEngramReader {
                 fd0: table.fd,
                 w_off0: table.w_file_off,
                 s_off0: table.s_file_off,
+                ps0: ps,
                 fd1: table.fd,
                 w_off1: table.w_file_off,
                 s_off1: table.s_file_off,
+                ps1: ps,
                 items,
             };
             self.par_pool.req_txs[wi]
@@ -894,12 +1229,37 @@ impl UringEngramReader {
                 .map_err(|_| anyhow::anyhow!("parallel uring worker {} recv closed", wi))??;
             for (u_idx, decoded) in part {
                 decoded_unique[u_idx] = decoded;
-                let r = unique_misses[u_idx];
-                self.hot_cache.insert(tag | (r as u64), decoded);
+                if !bulk_cold || miss_counts[u_idx] >= 2 {
+                    let r = unique_misses[u_idx];
+                    self.hot_cache.insert(tag | (r as u64), decoded);
+                }
             }
         }
-        for (u_idx, out_idx) in copy_targets {
-            out[out_idx * HD..(out_idx + 1) * HD].copy_from_slice(&decoded_unique[u_idx]);
+        if copy_targets.len() >= 32768 {
+            let out_addr = out.as_mut_ptr() as usize;
+            let n_t = 4usize;
+            let per = (copy_targets.len() + n_t - 1) / n_t;
+            std::thread::scope(|sc| {
+                for chunk in copy_targets.chunks(per) {
+                    let dec_ref = &decoded_unique;
+                    sc.spawn(move || {
+                        for &(u_idx, out_idx) in chunk {
+                            // SAFETY: Every `out_idx` in `copy_targets` is strictly distinct and in-bounds.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    dec_ref[u_idx].as_ptr(),
+                                    (out_addr as *mut u16).add(out_idx * HD),
+                                    HD,
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for (u_idx, out_idx) in copy_targets {
+                out[out_idx * HD..(out_idx + 1) * HD].copy_from_slice(&decoded_unique[u_idx]);
+            }
         }
         Ok(())
     }
@@ -1143,5 +1503,21 @@ mod tests {
         assert_eq!(ENGRAM_PRIMES[1].len(), 24);
         assert_eq!(ENGRAM_PRIMES[0][0], 16000057);
         assert_eq!(ENGRAM_PRIMES[1][23], 16000889);
+    }
+
+    #[test]
+    fn packed_3bit_scale_table_roundtrips_losslessly_and_rejects_wide_span() {
+        // Exact DeepSeek-V4.1-Flash L14 span [116..=123] (8 unique values = 3 bits)
+        let raw: Vec<u8> = vec![
+            116, 117, 118, 119, 120, 121, 122, 123,
+            123, 122, 121, 120, 119, 118, 117, 116,
+            120, 120, 119, 121, 120, 119, 120, 120,
+        ];
+        let ps = PackedScaleTable::pack_from_slice(&raw).expect("span 7 must pack cleanly");
+        assert_eq!(ps.unpack_row(0), [116, 117, 118, 119, 120, 121, 122, 123]);
+        assert_eq!(ps.unpack_row(1), [123, 122, 121, 120, 119, 118, 117, 116]);
+        assert_eq!(ps.unpack_row(2), [120, 120, 119, 121, 120, 119, 120, 120]);
+        // Span > 7 must cleanly return None (triggers safe O_DIRECT fallback)
+        assert!(PackedScaleTable::pack_from_slice(&[115, 116, 117, 118, 119, 120, 121, 123]).is_none());
     }
 }

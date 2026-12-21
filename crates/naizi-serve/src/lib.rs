@@ -53,6 +53,7 @@ pub(crate) struct AppState {
     pub(crate) kv_pool_total_pages: usize,
     pub(crate) kv_telemetry: Option<Arc<KvStoreTelemetry>>,
     pub(crate) watchdog: Arc<FatalWatchdog>,
+    pub(crate) server_started_at: u64,
 }
 
 pub(crate) fn build_router(state: Arc<AppState>) -> Router {
@@ -142,12 +143,30 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
         kv_pool_total_pages,
         kv_telemetry,
         watchdog,
+        server_started_at: types::now_unix(),
     });
 
     let app = build_router(state);
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = listener.as_raw_fd();
+        let one: libc::c_int = 1;
+        let idle: libc::c_int = 15;
+        let intvl: libc::c_int = 10;
+        let cnt: libc::c_int = 6;
+        // SAFETY: `fd` is a valid TCP listening socket; setsockopt options are inherited by all accepted clients,
+        // keeping long 1M non-streaming HTTP requests alive across NAT/frp/proxy middleboxes.
+        unsafe {
+            let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &one as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &intvl as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &cnt as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
+    }
     eprintln!(
         "[NaiZi] HTTP/SSE Production Server listening on http://{} (OpenAI + Anthropic + Responses + Prometheus /metrics + Vision={} + B=1..{}, max_ctx={}, mode={:?}, DSpark={})",
         addr,
@@ -216,6 +235,7 @@ mod http_integration_tests {
             kv_pool_total_pages: 5372,
             kv_telemetry: None,
             watchdog: FatalWatchdog::new(false),
+            server_started_at: 1_700_000_000,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -294,6 +314,7 @@ mod http_integration_tests {
         assert_eq!(st, 200);
         let j: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(j["data"][0]["id"], "DeepSeek-V4.1-Flash-1214-DERISKED");
+        assert_eq!(j["data"][0]["created"], 1_700_000_000);
     }
 
     #[tokio::test]

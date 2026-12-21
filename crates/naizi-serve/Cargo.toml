@@ -9,6 +9,7 @@ license-file.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 futures-util.workspace = true
+libc.workspace = true
 naizi-core = { path = "../naizi-core" }
 naizi-engine = { path = "../naizi-engine" }
 naizi-guard = { path = "../naizi-guard" }

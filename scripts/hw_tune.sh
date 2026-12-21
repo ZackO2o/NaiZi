@@ -23,6 +23,9 @@ sysctl -w vm.vfs_cache_pressure=200 >/dev/null 2>&1 || true
 sysctl -w vm.swappiness=1 >/dev/null 2>&1 || true
 sysctl -w vm.dirty_bytes=268435456 >/dev/null 2>&1 || true
 sysctl -w vm.dirty_background_bytes=67108864 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_keepalive_time=60 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_keepalive_intvl=10 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_keepalive_probes=6 >/dev/null 2>&1 || true
 if [[ -f /sys/kernel/mm/transparent_hugepage/enabled ]]; then
   echo madvise > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
 fi

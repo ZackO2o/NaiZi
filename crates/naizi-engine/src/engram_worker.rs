@@ -36,6 +36,15 @@ impl AsyncEngramWorker {
         std::thread::Builder::new()
             .name("naizi-engram".to_string())
             .spawn(move || {
+                // Pin Engram coordinator to Cortex-X925 performance core 10 (never powersave!)
+                #[cfg(target_os = "linux")]
+                // SAFETY: Valid cpu_set_t passed to sched_setaffinity for current thread (pid=0).
+                unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_ZERO(&mut set);
+                    libc::CPU_SET(10, &mut set);
+                    let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                }
                 while let Ok(req) = req_rx.recv() {
                     match req {
                         EngramWorkerReq::Both(ctx4_batch) => {

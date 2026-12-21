@@ -91,7 +91,7 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
 }
 
 pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let created = now_unix();
+    let created = st.server_started_at;
     let modalities = if st.has_vision { json!(["text", "image"]) } else { json!(["text"]) };
     let caps = json!({
         "vision": st.has_vision,
@@ -396,7 +396,9 @@ pub(crate) async fn chat_completions_handler(
                 }
             }
         });
-        return Sse::new(UnboundedReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()).into_response();
+        return Sse::new(UnboundedReceiverStream::new(sse_rx))
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
+            .into_response();
     }
 
     let mut content = String::new();
@@ -561,7 +563,9 @@ pub(crate) async fn completions_handler(
         .chain(futures_util::stream::once(async {
             Ok::<Event, Infallible>(Event::default().data("[DONE]"))
         }));
-        return Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response();
+        return Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
+            .into_response();
     }
 
     let mut text = String::new();
@@ -863,7 +867,9 @@ pub(crate) async fn anthropic_messages_handler(
                 }
             }
         });
-        return Sse::new(UnboundedReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()).into_response();
+        return Sse::new(UnboundedReceiverStream::new(sse_rx))
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
+            .into_response();
     }
 
     let mut text = String::new();

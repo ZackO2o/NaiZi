@@ -162,6 +162,7 @@ mod tests {
             kv_pool_total_pages: 65536,
             kv_telemetry: None,
             watchdog: FatalWatchdog::new(false),
+            server_started_at: 1_700_000_000,
         }
     }
 
