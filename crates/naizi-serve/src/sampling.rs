@@ -364,86 +364,6 @@ impl ActiveSlot {
         top[0].0
     }
 
-    ///+ Gumbel-Max: Exact Coupled Gumbel-Max (when seed!=0) or exact Rejection Sampling on Top-64!
-    pub(crate) fn verify_draft_stochastic_top64(&mut self, pairs: &[(i32, f32)], draft_tok: i32, abs_pos: usize) -> (bool, i32) {
-        let temp = self.params.temperature;
-        if pairs.is_empty() {
-            return (draft_tok == 0, 0);
-        }
-        if temp <= 0.01 || self.params.seed != 0 {
-            //NaiZi Stateless Gumbel-Max: Coupled Gumbel-Max verification guarantees 100% exact target distribution
-            //AND 100% bit-identical reproducibility across variable k_use, speculative acceptance, and prefix cache!
-            let best_id = self.sample_from_top64(pairs, abs_pos);
-            return (best_id == draft_tok, best_id);
-        }
-        let inv_t = 1.0 / temp;
-        let mut max_v = f32::NEG_INFINITY;
-        for &(_, v) in pairs {
-            if v > max_v {
-                max_v = v;
-            }
-        }
-        let cutoff = max_v - 12.0 * temp;
-        let mut top: Vec<(i32, f32)> = Vec::with_capacity(pairs.len().min(128));
-        for &(id, v) in pairs {
-            if v >= cutoff {
-                top.push((id, ((v - max_v) * inv_t).exp()));
-            }
-        }
-        if top.is_empty() {
-            return (draft_tok == pairs[0].0, pairs[0].0);
-        }
-        top.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let k_lim = self.params.top_k.clamp(1, 64);
-        if top.len() > k_lim {
-            top.truncate(k_lim);
-        }
-        let sum_all: f32 = top.iter().map(|x| x.1).sum();
-        let top_p = self.params.top_p.clamp(0.01, 1.0);
-        let mut cum = 0.0f32;
-        let mut keep = top.len();
-        for (idx, &(_, p)) in top.iter().enumerate() {
-            cum += p / sum_all;
-            if cum >= top_p {
-                keep = idx + 1;
-                break;
-            }
-        }
-        top.truncate(keep.max(1));
-        let sum_k: f32 = top.iter().map(|x| x.1).sum();
-        let mut p_draft = 0.0f32;
-        for &(id, w) in &top {
-            if id == draft_tok {
-                p_draft = w / sum_k;
-                break;
-            }
-        }
-        if self.next_rand_f32() < p_draft {
-            return (true, draft_tok);
-        }
-        let mut rem_sum = 0.0f32;
-        for &(id, w) in &top {
-            if id != draft_tok {
-                rem_sum += w;
-            }
-        }
-        if rem_sum <= 1e-12 {
-            return (false, top[0].0);
-        }
-        let r = self.next_rand_f32() * rem_sum;
-        let mut acc = 0.0f32;
-        for &(id, w) in &top {
-            if id == draft_tok {
-                continue;
-            }
-            acc += w;
-            if acc >= r {
-                return (false, id);
-            }
-        }
-        (false, top[0].0)
-    }
-
     ///Returns true if the slot should force-inject `TOK_THINK_END` on the next un-committed token
     ///(ironclad anti-"雷霆大思考" guard: covers budgeted, spontaneous `<think>`, and fuzzy loops!).
     #[inline]
@@ -817,5 +737,52 @@ mod tests {
         // Once "{}" is complete, <eos> (1) IS legal while "Sure" (2) is rejected!
         let picked = s.sample_from_top64_constrained(&[(2, 10.0), (1, 5.0)], 12, 1, &tok);
         assert_eq!(picked, 1);
+    }
+
+    #[test]
+    fn coupled_gumbel_max_is_unbiased_and_maximizes_acceptance() {
+        // Target logits at T=0.6: p = softmax([3.0, 2.7, 2.3, 1.8] / 0.6)
+        let target = [(10, 3.0f32), (20, 2.7f32), (30, 2.3f32), (40, 1.8f32)];
+        // Slightly perturbed draft logits (realistic 3L DSpark divergence)
+        let draft = [(10, 2.95f32), (20, 2.74f32), (30, 2.28f32), (40, 1.82f32)];
+        let temp = 0.6f32;
+        let inv_t = 1.0 / temp;
+        let max_v = 3.0f32;
+        let raw_w: Vec<f64> = target.iter().map(|&(_, v)| (((v - max_v) * inv_t) as f64).exp()).collect();
+        let sum_w: f64 = raw_w.iter().sum();
+        let exact_p: Vec<f64> = raw_w.iter().map(|w| w / sum_w).collect();
+
+        let n_trials = 10_000usize;
+        let mut counts = [0usize; 4];
+        let mut coupled_matches = 0usize;
+        let mut greedy_matches = 0usize;
+        for t in 0..n_trials {
+            let mut s_t = make_test_slot(temp, 1.0);
+            let mut s_d = make_test_slot(temp, 1.0);
+            s_t.params.seed = (t as u64) + 1;
+            s_d.params.seed = (t as u64) + 1;
+            let xt = s_t.sample_from_top64(&target, 100 + t);
+            let xd = s_d.sample_from_top64(&draft, 100 + t);
+            if xt == xd {
+                coupled_matches += 1;
+            }
+            if xt == 10 {
+                greedy_matches += 1;
+            }
+            let idx = match xt { 10 => 0, 20 => 1, 30 => 2, _ => 3 };
+            counts[idx] += 1;
+        }
+        // Verify 100% unbiased empirical distribution within 2% of exact softmax p_T
+        for i in 0..4 {
+            let emp = (counts[i] as f64) / (n_trials as f64);
+            assert!(
+                (emp - exact_p[i]).abs() < 0.02,
+                "bucket {} empirical {:.4} vs exact {:.4}",
+                i, emp, exact_p[i]
+            );
+        }
+        // Verify Coupled Gumbel-Max vastly beats greedy drafting (>90% vs ~48%)!
+        assert!(coupled_matches > (n_trials * 9) / 10, "coupled_matches={}", coupled_matches);
+        assert!(coupled_matches > greedy_matches + n_trials / 3);
     }
 }

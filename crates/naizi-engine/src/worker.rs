@@ -154,9 +154,8 @@ pub fn run_worker(
                         write_f32_slice(&mut rpc, &logits_buf[..m * v_local])?;
                     }
                     HeadMode::AllRowsTop64 => {
-                        runner.exec_step(&slot_ids, &positions, &embed_bf16, &engram_bf16, use_engram, use_cuda_graph && !has_img_mask, head_mode, yoco_keep, yoco_swa_min_pos, None, None)?;
                         let mut t64 = vec![ValIdPair::default(); m * 64];
-                        runner.read_top64_local(m, &mut t64)?;
+                        runner.exec_step_top64(&slot_ids, &positions, &embed_bf16, &engram_bf16, use_engram, use_cuda_graph && !has_img_mask, &mut t64)?;
                         // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
                         let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
                         rpc.write_all(raw)?;
@@ -241,7 +240,7 @@ pub fn run_worker(
                                 &slot_ids, &positions, embed_ptr, eng0_ptr, eng1_ptr,
                                 use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos,
                                 rs_half_staged,
-                                None, None,
+                                None, None, None,
                                 Some(|| { rpc.write_all(&[0xA5u8])?; Ok(()) }),
                             )?;
                         } else {
@@ -351,7 +350,7 @@ pub fn run_worker(
                 read_u16_vec(&mut rpc, &mut embed_bf16, m_d * h)?;
                 runner.exec_draft_dspark(
                     &slot_ids, &win_start, &win_count, &positions, &prev_toks,
-                    &embed_bf16, blk, k, 0, use_cuda_graph, Some(&mut draft_out_buf[..out_n]), None,
+                    &embed_bf16, blk, k, 0, use_cuda_graph, DsparkSampleParams::greedy(), Some(&mut draft_out_buf[..out_n]), None,
                 )?;
                 write_i32_slice(&mut rpc, &draft_out_buf[..out_n])?;
             }
@@ -411,6 +410,15 @@ pub fn run_worker(
                 let k = read_i32(&mut rpc)?;
                 let chain_mode = read_i32(&mut rpc)?;
                 let use_cuda_graph = read_u8(&mut rpc)? != 0;
+                let sp = DsparkSampleParams {
+                    seed: read_u64(&mut rpc)?,
+                    base_pos: read_i32(&mut rpc)?,
+                    inv_temp: f32::from_bits(read_u32(&mut rpc)?),
+                    top_p: f32::from_bits(read_u32(&mut rpc)?),
+                    top_k: read_i32(&mut rpc)?,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
                 let m_d = b * (blk as usize);
                 read_i32_vec(&mut rpc, &mut slot_ids, b)?;
                 read_i32_vec(&mut rpc, &mut win_start, b)?;
@@ -418,7 +426,7 @@ pub fn run_worker(
                 read_i32_vec(&mut rpc, &mut prev_toks, b)?;
                 read_i32_vec(&mut rpc, &mut positions, m_d)?;
                 read_u16_vec(&mut rpc, &mut embed_bf16, m_d * h)?;
-                runner.exec_draft_dspark(&slot_ids, &win_start, &win_count, &positions, &prev_toks, &embed_bf16, blk, k, chain_mode, use_cuda_graph, None, None)?;
+                runner.exec_draft_dspark(&slot_ids, &win_start, &win_count, &positions, &prev_toks, &embed_bf16, blk, k, chain_mode, use_cuda_graph, sp, None, None)?;
             }
             RPC_TAG_SNAPSHOT_KV => {
                 let slot_id = read_i32(&mut rpc)?;
@@ -460,9 +468,37 @@ pub fn run_worker(
             RPC_TAG_COMMIT_TREE_B => {
                 let slot_id = read_i32(&mut rpc)?;
                 let base_pos = read_i32(&mut rpc)?;
+                let b_offset = read_i32(&mut rpc)?;
                 let k_b_acc = read_i32(&mut rpc)?;
                 let new_len = read_i32(&mut rpc)?;
-                runner.exec_commit_tree_b(slot_id, base_pos, k_b_acc, new_len)?;
+                runner.exec_commit_tree_b(slot_id, base_pos, b_offset, k_b_acc, new_len)?;
+            }
+            RPC_TAG_POST_SPEC_COMMIT => {
+                let n_rb = read_u32(&mut rpc)? as usize;
+                for _ in 0..n_rb {
+                    let sl = read_i32(&mut rpc)?;
+                    let bp = read_i32(&mut rpc)?;
+                    let nl = read_i32(&mut rpc)?;
+                    let rc = read_i32(&mut rpc)?;
+                    runner.exec_rollback_kv(sl, bp, nl, rc)?;
+                }
+                let has_alt = read_u8(&mut rpc)? != 0;
+                if has_alt {
+                    let sl = read_i32(&mut rpc)?;
+                    let bp = read_i32(&mut rpc)?;
+                    let boff = read_i32(&mut rpc)?;
+                    let kb = read_i32(&mut rpc)?;
+                    let nl = read_i32(&mut rpc)?;
+                    runner.exec_commit_tree_b(sl, bp, boff, kb, nl)?;
+                }
+                let n_seed = read_u32(&mut rpc)? as usize;
+                if n_seed > 0 {
+                    let mut row_ids = Vec::<i32>::with_capacity(n_seed);
+                    read_i32_vec(&mut rpc, &mut slot_ids, n_seed)?;
+                    read_i32_vec(&mut rpc, &mut positions, n_seed)?;
+                    read_i32_vec(&mut rpc, &mut row_ids, n_seed)?;
+                    runner.exec_seed_dspark_rows(&slot_ids, &positions, &row_ids)?;
+                }
             }
             RPC_TAG_KV_IMPORT_STAGING => {
                 let slot_id = read_i32(&mut rpc)?;

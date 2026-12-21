@@ -167,6 +167,7 @@ pub(crate) const RPC_TAG_ROLLBACK_KV_BATCH: u8 = 18;
 pub(crate) const RPC_TAG_FORK_SLOT_KV: u8 = 19;
 pub(crate) const RPC_TAG_SET_TREE_SPEC: u8 = 20;
 pub(crate) const RPC_TAG_COMMIT_TREE_B: u8 = 21;
+pub(crate) const RPC_TAG_POST_SPEC_COMMIT: u8 = 22;
 
 #[inline]
 pub(crate) fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -412,6 +413,7 @@ pub(crate) fn send_rpc_draft_dspark(
     k: i32,
     chain_mode: i32,
     use_cuda_graph: bool,
+    sample_params: naizi_ffi::DsparkSampleParams,
 ) -> Result<()> {
     tx.clear();
     tx.push(RPC_TAG_DRAFT_DSPARK);
@@ -420,6 +422,11 @@ pub(crate) fn send_rpc_draft_dspark(
     push_i32(tx, k);
     push_i32(tx, chain_mode);
     tx.push(use_cuda_graph as u8);
+    push_u64(tx, sample_params.seed);
+    push_i32(tx, sample_params.base_pos);
+    push_u32(tx, sample_params.inv_temp.to_bits());
+    push_u32(tx, sample_params.top_p.to_bits());
+    push_i32(tx, sample_params.top_k);
     push_i32_slice(tx, slot_ids);
     push_i32_slice(tx, win_start);
     push_i32_slice(tx, win_count);
@@ -504,6 +511,7 @@ pub(crate) fn send_rpc_commit_tree_b(
     tx: &mut Vec<u8>,
     slot_id: i32,
     base_pos: i32,
+    b_offset: i32,
     k_b_acc: i32,
     new_len: i32,
 ) -> Result<()> {
@@ -511,8 +519,48 @@ pub(crate) fn send_rpc_commit_tree_b(
     tx.push(RPC_TAG_COMMIT_TREE_B);
     push_i32(tx, slot_id);
     push_i32(tx, base_pos);
+    push_i32(tx, b_offset);
     push_i32(tx, k_b_acc);
     push_i32(tx, new_len);
+    stream.write_all(tx)?;
+    Ok(())
+}
+
+/// Fused single-syscall post-speculative commit RPC: combines rollback_kv + optional alt-branch commit + DSpark seeding!
+pub(crate) fn send_rpc_post_spec_commit(
+    stream: &mut TcpStream,
+    tx: &mut Vec<u8>,
+    rb_items: &[(i32, i32, i32, i32)],
+    alt_commit: Option<(i32, i32, i32, i32, i32)>, //(slot_id, base_pos, b_offset, k_b_acc, new_len)
+    seed_sids: &[i32],
+    seed_poss: &[i32],
+    seed_rows: &[i32],
+) -> Result<()> {
+    tx.clear();
+    tx.push(RPC_TAG_POST_SPEC_COMMIT);
+    push_u32(tx, rb_items.len() as u32);
+    for &(sl, bp, nl, rc) in rb_items {
+        push_i32(tx, sl);
+        push_i32(tx, bp);
+        push_i32(tx, nl);
+        push_i32(tx, rc);
+    }
+    if let Some((sl, bp, boff, kb, nl)) = alt_commit {
+        tx.push(1u8);
+        push_i32(tx, sl);
+        push_i32(tx, bp);
+        push_i32(tx, boff);
+        push_i32(tx, kb);
+        push_i32(tx, nl);
+    } else {
+        tx.push(0u8);
+    }
+    push_u32(tx, seed_sids.len() as u32);
+    if !seed_sids.is_empty() {
+        push_i32_slice(tx, seed_sids);
+        push_i32_slice(tx, seed_poss);
+        push_i32_slice(tx, seed_rows);
+    }
     stream.write_all(tx)?;
     Ok(())
 }

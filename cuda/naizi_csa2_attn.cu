@@ -15,7 +15,7 @@ static constexpr int kKvPageShift = 9;
 static constexpr int kKvPageSize  = 512;
 static constexpr int kKvPageMask  = 511;
 static constexpr int kMaxPreQuantComp = 524288; //256 MiB covers full 1M (1,048,576) ctx @ ratio=2 on fast cp.async FP8 path!
-static constexpr int kTreeMaxB = 3;
+static constexpr int kTreeMaxB = 6; // 0..2 = Branch-B (root fork), 3..4 = Branch-C (step-1 fork after a0), 5 = Branch-D (rank-3 root fork)
 
 //100% Bit-Exact Binary-Root Speculative Tree State (152 KiB fixed device struct, 0 extra CUDA Graphs!)
 struct CsaTreeState {
@@ -3546,18 +3546,19 @@ void csa2_flash_attn_fused_woa_nvf4_kernel(
     }
 }
 
-//Commit winning Branch-B KV (win_ring + paged FP4 pool + even_ring/carry) in < 15 us!
+//Commit winning alt-branch (Branch-B b_offset=0 or Branch-C b_offset=3) KV in < 15 us!
 __global__ void csa2_tree_b_commit_win_kernel(
     const CsaTreeState* __restrict__ tree,
     __nv_bfloat16* __restrict__ win_ring,
-    int slot_id, int base_pos, int k_b_acc, int num_layers
+    int slot_id, int base_pos, int b_offset, int k_b_acc, int num_layers
 ) {
     const int bi = blockIdx.z;
+    const int src_slot = b_offset + bi;
     const int layer = blockIdx.y;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (bi >= k_b_acc || bi >= kTreeMaxB || layer >= num_layers || d >= kHeadDim) return;
+    if (bi >= k_b_acc || src_slot < 0 || src_slot >= kTreeMaxB || layer >= num_layers || d >= kHeadDim) return;
     const int ridx = (base_pos + bi) & (kSwaWin - 1);
-    const size_t src = (static_cast<size_t>(layer) * kTreeMaxB + bi) * kHeadDim + d;
+    const size_t src = (static_cast<size_t>(layer) * kTreeMaxB + src_slot) * kHeadDim + d;
     const size_t dst = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWin) + ridx) * kHeadDim + d;
     win_ring[dst] = tree->win_b[src];
 }
@@ -3573,15 +3574,16 @@ __global__ void csa2_tree_b_commit_comp_kernel(
     __nv_bfloat16* __restrict__ even_ring_cgate,
     __nv_bfloat16* __restrict__ carry_ckv,
     __nv_bfloat16* __restrict__ carry_cgate,
-    int slot_id, int max_slots, int max_pages, int k_b_acc, int new_len
+    int slot_id, int max_slots, int max_pages, int b_offset, int k_b_acc, int new_len
 ) {
     const int kv_src = blockIdx.y; //0..3
     const int bi = blockIdx.x;     //0..k_b_acc-1
+    const int src_slot = b_offset + bi;
     const int tid = threadIdx.x;   //0..255
-    if (kv_src >= 4 || bi >= k_b_acc || bi >= kTreeMaxB) return;
+    if (kv_src >= 4 || bi >= k_b_acc || src_slot < 0 || src_slot >= kTreeMaxB) return;
 
-    const size_t bent = static_cast<size_t>(kv_src) * kTreeMaxB + bi;
-    const int cpos = tree->b_cpos[kv_src][bi];
+    const size_t bent = static_cast<size_t>(kv_src) * kTreeMaxB + src_slot;
+    const int cpos = tree->b_cpos[kv_src][src_slot];
     if (cpos >= 0) {
         const size_t entry = csa_paged_entry(kv_page_table, slot_id, kv_src, max_pages, cpos);
         pool_ckv_q[entry * 256u + tid] = tree->ckv_q[bent * 256u + tid];
@@ -3590,7 +3592,7 @@ __global__ void csa2_tree_b_commit_comp_kernel(
         if (tid < 4)  pool_ik_sf[entry * 4u + tid]   = tree->ik_sf[bent * 4u + tid];
     }
     if (kv_src < 3) {
-        const int epos = tree->even_pos[kv_src][bi];
+        const int epos = tree->even_pos[kv_src][src_slot];
         if (epos >= 0 && epos < new_len) {
             const int e_slot = (epos >> 1) & 7;
             const size_t src = bent * kHeadDim;
@@ -3645,7 +3647,7 @@ int mz_csa2_tree_b_commit_bf16(
     uint8_t* pool_ik_q, uint8_t* pool_ik_sf,
     void* even_ring_ckv_bf16, void* even_ring_cgate_bf16,
     void* carry_ckv_bf16, void* carry_cgate_bf16,
-    int slot_id, int base_pos, int k_b_acc, int new_len,
+    int slot_id, int base_pos, int b_offset, int k_b_acc, int new_len,
     int num_layers, int max_slots, int max_pages,
     cudaStream_t stream
 ) {
@@ -3653,7 +3655,7 @@ int mz_csa2_tree_b_commit_bf16(
     dim3 g_win((kHeadDim + 255) / 256, num_layers, k_b_acc);
     csa2_tree_b_commit_win_kernel<<<g_win, 256, 0, stream>>>(
         g_d_tree, reinterpret_cast<__nv_bfloat16*>(win_ring_bf16),
-        slot_id, base_pos, k_b_acc, num_layers
+        slot_id, base_pos, b_offset, k_b_acc, num_layers
     );
     dim3 g_comp(k_b_acc, 4);
     csa2_tree_b_commit_comp_kernel<<<g_comp, 256, 0, stream>>>(
@@ -3662,7 +3664,7 @@ int mz_csa2_tree_b_commit_bf16(
         reinterpret_cast<__nv_bfloat16*>(even_ring_cgate_bf16),
         reinterpret_cast<__nv_bfloat16*>(carry_ckv_bf16),
         reinterpret_cast<__nv_bfloat16*>(carry_cgate_bf16),
-        slot_id, max_slots, max_pages, k_b_acc, new_len
+        slot_id, max_slots, max_pages, b_offset, k_b_acc, new_len
     );
     return (int)cudaGetLastError();
 }

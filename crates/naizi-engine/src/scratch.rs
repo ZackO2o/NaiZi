@@ -205,6 +205,7 @@ pub(crate) struct GpuScratch {
     pub(crate) d_dspark_prev_toks: *mut i32,
     pub(crate) d_dspark_draft_out: *mut i32,
     pub(crate) d_dspark_conf_out: *mut f32,
+    pub(crate) d_dspark_sample_params: *mut DsparkSampleParams,
     //Vision multimodal token mask (1=image span token -> selects gate_bias_vl, 0=text)
     pub(crate) d_image_mask: *mut u8,
     pub(crate) active_image_mask: std::sync::atomic::AtomicBool,
@@ -400,8 +401,9 @@ impl GpuScratch {
             d_dspark_win_start: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
             d_dspark_win_count: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
             d_dspark_prev_toks: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
-            d_dspark_draft_out: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS * 8)?,
-            d_dspark_conf_out: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * 8)?,
+            d_dspark_draft_out: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS * 10)?,
+            d_dspark_conf_out: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * 10)?,
+            d_dspark_sample_params: cuda_alloc_zeroed::<DsparkSampleParams>(1)?,
             d_image_mask: cuda_alloc_zeroed::<u8>(max_m)?,
             active_image_mask: std::sync::atomic::AtomicBool::new(false),
         })

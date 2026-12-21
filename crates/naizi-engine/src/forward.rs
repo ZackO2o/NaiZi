@@ -2045,7 +2045,12 @@ pub(crate) fn emit_40_layers_and_head(
     let prof_env = *PROF_ENV_ENABLED.get_or_init(|| {
         std::env::var("NAIZI_PROFILE").map(|v| v == "1").unwrap_or(false)
     });
-    let prof_on = prof_env && w.rank == 0 && layer_lo == 0 && layer_hi >= w.layers.len() && m_in >= 1024;
+    let prof_dec = std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
+        || (w.rank == 0 && std::path::Path::new("/tmp/naizi_prof").exists());
+    let prof_on = w.rank == 0
+        && layer_lo == 0
+        && layer_hi >= w.layers.len()
+        && ((prof_env && m_in >= 1024) || (prof_dec && m_in <= 16));
     let lagged_mhc_env = *LAGGED_MHC_CFG.get_or_init(|| {
         std::env::var("NAIZI_LAGGED_MHC").map(|v| v != "0").unwrap_or(true)
     });

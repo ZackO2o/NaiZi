@@ -1902,6 +1902,7 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
     static int   g_layer_protect = 2; //KV-Source default: Protect L0,L1,L14,L38,L39 (tier 0) + L19->L20 full-res KV/Candidate feeder on prefill (tier 2)!
     static float g_entropy_boost = 0.16f;
     static float g_entropy_thresh = 0.960f;
+    static int   g_entropy_decode = 1; // Enable entropy-adaptive protection on decode too (protects hard tokens at min_k=2!)
     if (!cfg_init) {
         cfg_init = true;
         const char* ep = getenv("NAIZI_EXPERT_TOPP");
@@ -1942,24 +1943,29 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
             float v = strtof(st, nullptr);
             if (v >= 0.50f && v <= 0.99f) g_entropy_thresh = v;
         }
+        const char* ed = getenv("NAIZI_ENTROPY_TOPP_DECODE");
+        if (ed && ed[0] != '\0') {
+            g_entropy_decode = (atoi(ed) != 0) ? 1 : 0;
+        }
         if (g_expert_topp_dec < 0.9999f || g_expert_topp_pre < 0.9999f) {
-            fprintf(stderr, "[NaiZi] KV-Source + Entropy-Adaptive Expert Top-P ENABLED: dec=%.3f prefill=%.3f min_k=%d mode=%s layer_protect=%d entropy=(boost=%.2f,thresh=%.2f) anchor=%d\n",
+            fprintf(stderr, "[NaiZi] KV-Source + Entropy-Adaptive Expert Top-P ENABLED: dec=%.3f prefill=%.3f min_k=%d mode=%s layer_protect=%d entropy=(boost=%.2f,thresh=%.2f,dec=%d) anchor=%d\n",
                     g_expert_topp_dec, g_expert_topp_pre, g_expert_min_k,
                     g_energy_mode ? "energy(raw^2)" : "linear(sqrt)", g_layer_protect,
-                    g_entropy_boost, g_entropy_thresh, g_protect_anchor);
+                    g_entropy_boost, g_entropy_thresh, g_entropy_decode, g_protect_anchor);
         }
     }
     //Keep C=1..16 DSpark verify (M<=96) and short prompts (M<256) strictly on decode-grade Top-P;
-    //apply prefill Top-P & entropy boost only on long prefill chunks (M>=256)!
+    //apply entropy boost on decode too when enabled so hard/high-entropy tokens keep full expert fidelity!
     float eff_topp = (M >= 256) ? g_expert_topp_pre : g_expert_topp_dec;
     if (g_layer_protect >= 1 && allow_prune == 0) eff_topp = 1.0f;
     if (M >= 256 && ((g_layer_protect >= 2 && allow_prune == 2) || (g_layer_protect >= 3 && allow_prune == 3))) eff_topp = 1.0f;
+    const float eff_entropy_boost = (M >= 256 || g_entropy_decode != 0) ? g_entropy_boost : 0.0f;
     if (M >= 64 && num_experts == 384 && topk <= 8) {
         moe_router_topk_warp8_e384_kernel<<<(M + 7) / 8, 256, 0, stream>>>(
             scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,
             M, topk, route_scale,
             eff_topp, g_expert_min_k, (M <= 16) ? g_protect_anchor : 0, g_energy_mode,
-            (M >= 256) ? g_entropy_boost : 0.0f, g_entropy_thresh
+            eff_entropy_boost, g_entropy_thresh
         );
         return (int)cudaGetLastError();
     }
@@ -1969,7 +1975,7 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
         scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,
         M, num_experts, topk, route_scale,
         eff_topp, g_expert_min_k, (M <= 16) ? g_protect_anchor : 0, g_energy_mode,
-        (M >= 256) ? g_entropy_boost : 0.0f, g_entropy_thresh
+        eff_entropy_boost, g_entropy_thresh
     );
     return (int)cudaGetLastError();
 }

@@ -311,6 +311,17 @@ int dgx_rdma_argmax_2rank(
     cudaStream_t stream
 );
 
+// Per-step DSpark sampling parameters copied to a 32B GPU struct before CUDA Graph launch (0 extra Graphs!).
+typedef struct {
+    uint64_t seed;
+    int32_t  base_pos;   // Exact abs_pos for Markov step_j == 0 (= anchor_pos + 2)
+    float    inv_temp;   // <= 0.0f => exact greedy argmax; > 0.0f => exact Top-32 nucleus Coupled Gumbel-Max
+    float    top_p;
+    int32_t  top_k;
+    int32_t  _pad0;
+    int32_t  _pad1;
+} dgx_dspark_sample_params_t;
+
 int dgx_rdma_dspark_markov_step_2rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
@@ -322,6 +333,7 @@ int dgx_rdma_dspark_markov_step_2rank(
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
     dgx_rdma_ctrl_t* ctrl_dev,
+    const dgx_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     int B, int K, int step_j,
     int vocab_local, int vocab_start, int markov_rank,
@@ -351,9 +363,10 @@ int dgx_rdma_dspark_markov_tree_2rank(
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
     dgx_rdma_ctrl_t* ctrl_dev,
+    const dgx_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     float* out_conf_f32,
-    int vocab_local, int vocab_start, int markov_rank,
+    int vocab_local, int vocab_start, int markov_rank, int max_steps,
     cudaStream_t stream
 );
 

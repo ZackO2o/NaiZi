@@ -236,21 +236,23 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             ),
             "dspark_final_norm",
         )?;
+        let m_head = if chain_mode == 2 && b == 1 { k.clamp(3, m_d) } else { m_d };
         cuda_check(
             dgx_exl3_linear_bf16_ex(
                 s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
                 s.d_logits_local as *mut c_void, s.d_a_had, std::ptr::null_mut(),
-                m_d, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, 0, 1.0, stream,
+                m_head, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, 0, 1.0, stream,
             ),
             "dspark_lm_head",
         )?;
 
-        if let (2, 1, 5, Some(r)) = (chain_mode, b, k, rdma) {
+        if let (2, 1, Some(r)) = (chain_mode, b, rdma) {
             r.dspark_markov_tree_2rank(
                 s.d_logits_local, s.d_dspark_prev_toks,
                 dsp.markov_embed as *const c_void, dsp.markov_head as *const c_void,
-                s.d_argmax_part as *mut c_void, s.d_dspark_draft_out, s.d_dspark_conf_out,
-                w.vocab_local as i32, w.vocab_start as i32, dsp.markov_rank, stream,
+                s.d_argmax_part as *mut c_void, s.d_dspark_sample_params,
+                s.d_dspark_draft_out, s.d_dspark_conf_out,
+                w.vocab_local as i32, w.vocab_start as i32, dsp.markov_rank, k.clamp(3, 5), stream,
             )?;
             if !dsp.confidence_proj.is_null() {
                 cuda_check(
@@ -268,11 +270,12 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             }
         } else {
             if let Some(r) = rdma {
+                let sp_ptr = if b == 1 { s.d_dspark_sample_params as *const DsparkSampleParams } else { std::ptr::null() };
                 for step_j in 0..k {
                     r.dspark_markov_step_2rank(
                         s.d_logits_local, s.d_dspark_prev_toks,
                         dsp.markov_embed as *const c_void, dsp.markov_head as *const c_void,
-                        s.d_argmax_part as *mut c_void, s.d_dspark_draft_out,
+                        s.d_argmax_part as *mut c_void, sp_ptr, s.d_dspark_draft_out,
                         b, k, step_j, w.vocab_local as i32, w.vocab_start as i32, dsp.markov_rank, stream,
                     )?;
                 }

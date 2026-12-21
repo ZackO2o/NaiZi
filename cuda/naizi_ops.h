@@ -135,7 +135,7 @@ int mz_csa2_tree_b_commit_bf16(
     uint8_t* pool_ik_q, uint8_t* pool_ik_sf,
     void* even_ring_ckv_bf16, void* even_ring_cgate_bf16,
     void* carry_ckv_bf16, void* carry_cgate_bf16,
-    int slot_id, int base_pos, int k_b_acc, int new_len,
+    int slot_id, int base_pos, int b_offset, int k_b_acc, int new_len,
     int num_layers, int max_slots, int max_pages,
     cudaStream_t stream
 );

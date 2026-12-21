@@ -81,6 +81,50 @@ pub struct VisionWeightsC {
     pub rope_theta: c_float,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DsparkSampleParams {
+    pub seed: u64,
+    pub base_pos: i32,
+    pub inv_temp: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub _pad0: i32,
+    pub _pad1: i32,
+}
+
+impl DsparkSampleParams {
+    #[inline]
+    pub fn greedy() -> Self {
+        Self {
+            seed: 0,
+            base_pos: 0,
+            inv_temp: 0.0,
+            top_p: 1.0,
+            top_k: 32,
+            _pad0: 0,
+            _pad1: 0,
+        }
+    }
+
+    #[inline]
+    pub fn coupled(seed: u64, base_pos: i32, temperature: f32, top_p: f32, top_k: usize) -> Self {
+        if temperature <= 0.01 {
+            Self::greedy()
+        } else {
+            Self {
+                seed: seed.max(1),
+                base_pos,
+                inv_temp: 1.0 / temperature,
+                top_p: top_p.clamp(0.01, 1.0),
+                top_k: top_k.clamp(1, 32) as i32,
+                _pad0: 0,
+                _pad1: 0,
+            }
+        }
+    }
+}
+
 pub enum DgxRdmaCtx {}
 pub enum DgxRdmaMeshCtx {}
 pub enum DgxUringCtx {}
@@ -510,6 +554,7 @@ extern "C" {
         rx_buf0_dev: *const c_void,
         rx_buf1_dev: *const c_void,
         ctrl_dev: *mut DgxRdmaCtrl,
+        sample_params_dev: *const DsparkSampleParams,
         draft_out_ids: *mut i32,
         b: c_int, k: c_int, step_j: c_int,
         vocab_local: c_int, vocab_start: c_int, markov_rank: c_int,
@@ -526,9 +571,10 @@ extern "C" {
         rx_buf0_dev: *const c_void,
         rx_buf1_dev: *const c_void,
         ctrl_dev: *mut DgxRdmaCtrl,
+        sample_params_dev: *const DsparkSampleParams,
         draft_out_ids: *mut i32,
         out_conf_f32: *mut c_float,
-        vocab_local: c_int, vocab_start: c_int, markov_rank: c_int,
+        vocab_local: c_int, vocab_start: c_int, markov_rank: c_int, max_steps: c_int,
         stream: CudaStream,
     ) -> c_int;
     pub fn dgx_dspark_confidence_head_tree(
@@ -857,7 +903,7 @@ extern "C" {
         pool_ik_q: *mut u8, pool_ik_sf: *mut u8,
         even_ring_ckv_bf16: *mut c_void, even_ring_cgate_bf16: *mut c_void,
         carry_ckv_bf16: *mut c_void, carry_cgate_bf16: *mut c_void,
-        slot_id: c_int, base_pos: c_int, k_b_acc: c_int, new_len: c_int,
+        slot_id: c_int, base_pos: c_int, b_offset: c_int, k_b_acc: c_int, new_len: c_int,
         num_layers: c_int, max_slots: c_int, max_pages: c_int,
         stream: CudaStream,
     ) -> c_int;
@@ -1197,8 +1243,8 @@ mod non_linux_stubs {
     pub unsafe fn dgx_dspark_confidence_head(_draft_hidden_bf16: *const c_void, _prev_toks: *const i32, _draft_ids: *const i32, _markov_embed_bf16: *const c_void, _conf_proj_f32: *const f32, _out_conf_f32: *mut f32, _b: c_int, _k: c_int, _h: c_int, _markov_rank: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_argmax_extract_ids_1rank(_local_pairs: *const c_void, _out_global_ids: *mut i32, _m: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_dspark_markov_step_1rank(_base_logits_local: *const c_float, _prev_toks: *const i32, _markov_embed_bf16: *const c_void, _markov_head_bf16: *const c_void, _part_buf: *mut c_void, _draft_out_ids: *mut i32, _b: c_int, _k: c_int, _step_j: c_int, _vocab_local: c_int, _vocab_start: c_int, _markov_rank: c_int, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn dgx_rdma_dspark_markov_step_2rank(_base_logits_local: *const c_float, _prev_toks: *const i32, _markov_embed_bf16: *const c_void, _markov_head_bf16: *const c_void, _part_buf: *mut c_void, _tx_buf0_dev: *mut c_void, _tx_buf1_dev: *mut c_void, _rx_buf0_dev: *const c_void, _rx_buf1_dev: *const c_void, _ctrl_dev: *mut DgxRdmaCtrl, _draft_out_ids: *mut i32, _b: c_int, _k: c_int, _step_j: c_int, _vocab_local: c_int, _vocab_start: c_int, _markov_rank: c_int, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn dgx_rdma_dspark_markov_tree_2rank(_base_logits_local: *const c_float, _prev_toks: *const i32, _markov_embed_bf16: *const c_void, _markov_head_bf16: *const c_void, _part_buf: *mut c_void, _tx_buf0_dev: *mut c_void, _tx_buf1_dev: *mut c_void, _rx_buf0_dev: *const c_void, _rx_buf1_dev: *const c_void, _ctrl_dev: *mut DgxRdmaCtrl, _draft_out_ids: *mut i32, _out_conf_f32: *mut c_float, _vocab_local: c_int, _vocab_start: c_int, _markov_rank: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn dgx_rdma_dspark_markov_step_2rank(_base_logits_local: *const c_float, _prev_toks: *const i32, _markov_embed_bf16: *const c_void, _markov_head_bf16: *const c_void, _part_buf: *mut c_void, _tx_buf0_dev: *mut c_void, _tx_buf1_dev: *mut c_void, _rx_buf0_dev: *const c_void, _rx_buf1_dev: *const c_void, _ctrl_dev: *mut DgxRdmaCtrl, _sample_params_dev: *const DsparkSampleParams, _draft_out_ids: *mut i32, _b: c_int, _k: c_int, _step_j: c_int, _vocab_local: c_int, _vocab_start: c_int, _markov_rank: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn dgx_rdma_dspark_markov_tree_2rank(_base_logits_local: *const c_float, _prev_toks: *const i32, _markov_embed_bf16: *const c_void, _markov_head_bf16: *const c_void, _part_buf: *mut c_void, _tx_buf0_dev: *mut c_void, _tx_buf1_dev: *mut c_void, _rx_buf0_dev: *const c_void, _rx_buf1_dev: *const c_void, _ctrl_dev: *mut DgxRdmaCtrl, _sample_params_dev: *const DsparkSampleParams, _draft_out_ids: *mut i32, _out_conf_f32: *mut c_float, _vocab_local: c_int, _vocab_start: c_int, _markov_rank: c_int, _max_steps: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_dspark_confidence_head_tree(_draft_hidden_bf16: *const c_void, _prev_toks: *const i32, _draft_ids: *const i32, _markov_embed_bf16: *const c_void, _conf_proj_f32: *const c_float, _out_conf_f32: *mut c_float, _h: c_int, _markov_rank: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_fill_bf16_pattern(_dst_bf16: *mut c_void, _num_elems: u32, _base_val: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_flush_l2_readonly(_buf: *const c_void, _bytes: size_t, _stream: CudaStream) -> c_int { -99 }
@@ -1234,7 +1280,7 @@ mod non_linux_stubs {
     pub unsafe fn mz_moe_router_sqrtsoftplus_topk6(_cublas: CublasHandle, _x_bf16: *const c_void, _gate_w_bf16: *const c_void, _gate_bias: *const c_float, _scratch_logits_f32: *mut c_float, _out_ids: *mut i32, _out_weights: *mut c_float, _m: c_int, _h: c_int, _num_experts: c_int, _topk: c_int, _route_scale: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn mz_csa2_tree_init(_num_layers: c_int) -> c_int { -99 }
     pub unsafe fn mz_csa2_tree_set(_active: c_int, _slot_id: c_int, _base_pos: c_int, _k_a: c_int, _k_b: c_int, _mask_16: *const u32, _b_idx_16: *const i32, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn mz_csa2_tree_b_commit_bf16(_win_ring_bf16: *mut c_void, _kv_page_table: *const i32, _pool_ckv_q: *mut u8, _pool_ckv_sf: *mut u8, _pool_ik_q: *mut u8, _pool_ik_sf: *mut u8, _even_ring_ckv_bf16: *mut c_void, _even_ring_cgate_bf16: *mut c_void, _carry_ckv_bf16: *mut c_void, _carry_cgate_bf16: *mut c_void, _slot_id: c_int, _base_pos: c_int, _k_b_acc: c_int, _new_len: c_int, _num_layers: c_int, _max_slots: c_int, _max_pages: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn mz_csa2_tree_b_commit_bf16(_win_ring_bf16: *mut c_void, _kv_page_table: *const i32, _pool_ckv_q: *mut u8, _pool_ckv_sf: *mut u8, _pool_ik_q: *mut u8, _pool_ik_sf: *mut u8, _even_ring_ckv_bf16: *mut c_void, _even_ring_cgate_bf16: *mut c_void, _carry_ckv_bf16: *mut c_void, _carry_cgate_bf16: *mut c_void, _slot_id: c_int, _base_pos: c_int, _b_offset: c_int, _k_b_acc: c_int, _new_len: c_int, _num_layers: c_int, _max_slots: c_int, _max_pages: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn mz_kv_win_commit_bf16(_kv_win_bf16: *const c_void, _slot_ids: *const i32, _positions: *const i32, _win_ring_bf16: *mut c_void, _m: c_int, _layer_id: c_int, _num_layers: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn mz_csa2_ik_norm_rope_fp4_commit_bf16(_ik_bf16: *const c_void, _k_norm_bf16: *const c_void, _slot_ids: *const i32, _emit_cpos: *const i32, _inv_freqs: *const c_float, _kv_page_table: *const i32, _pool_ik_q: *mut u8, _pool_ik_sf: *mut u8, _m: c_int, _kv_src_idx: c_int, _max_comp_len: c_int, _max_pages: c_int, _ratio: c_int, _rms_eps: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn mz_csa2_kv_rope_fp4_commit_bf16(_latent_bf16: *const c_void, _slot_ids: *const i32, _emit_cpos: *const i32, _inv_freqs: *const c_float, _kv_page_table: *const i32, _pool_ckv_q: *mut u8, _pool_ckv_sf: *mut u8, _m: c_int, _kv_src_idx: c_int, _max_comp_len: c_int, _max_pages: c_int, _ratio: c_int, _stream: CudaStream) -> c_int { -99 }

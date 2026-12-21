@@ -6734,7 +6734,7 @@ static int dispatch_moe_ep2_impl(
         static const int w2_prehad_min_m = []() {
             const char* v = std::getenv("NAIZI_W2_PREHAD_MIN_M");
             if (v && v[0] >= '2' && v[0] <= '9') return std::atoi(v);
-            return 2;
+            return 9;
         }();
         if (M < w2_prehad_min_m) {
             exl3_launch_pdl(grid13, dim3(256), stream, exl3_moe_grouped_w1w3_kernel<bits, cb, half_k, true>,

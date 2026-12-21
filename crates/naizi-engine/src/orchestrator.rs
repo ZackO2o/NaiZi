@@ -1371,7 +1371,7 @@ impl NaiZiEngine {
 
                 runner.exec_step_ptrs_with_h2d_cb(
                     slot_ids, positions, embed_ptr, eng0_ptr, eng1_ptr, use_engram, use_cuda_graph,
-                    head_mode, yoco_keep, yoco_swa_min_pos, rs_half_staged, None, None,
+                    head_mode, yoco_keep, yoco_swa_min_pos, rs_half_staged, None, None, None,
                     Some(|| {
                         //Both GPUs finished ~1.5ms H2D and are running Layer 0..19!
                         //Wait for Rank 1's H2D ACK, then overlap Chunk `c+1`'s entire Engram + staging + RDMA_WRITE!
@@ -1595,11 +1595,10 @@ impl NaiZiEngine {
             ).context("Rank 0 top64 RPC send failed")?;
         }
         let mut r0_pairs = vec![ValIdPair::default(); m * 64];
-        self.runner.exec_step(
+        self.runner.exec_step_top64(
             slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
-            HeadMode::AllRowsTop64, -1, 0, None, None,
-        ).context("Rank 0 exec_step top64 failed")?;
-        self.runner.read_top64_local(m, &mut r0_pairs).context("Rank 0 read_top64_local failed")?;
+            &mut r0_pairs,
+        ).context("Rank 0 exec_step_top64 failed")?;
         let mut r1_pairs = vec![ValIdPair::default(); m * 64];
         if let Some(s) = self.workers.primary_mut() {
             // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
@@ -1716,13 +1715,13 @@ impl NaiZiEngine {
         if let Some(s) = self.workers.primary_mut() {
             send_rpc_draft_dspark(
                 s, &mut self.rpc_tx_buf, &[slot_id], &[win_start], &[win_count],
-                &draft_positions, &[last_tok], &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph,
+                &draft_positions, &[last_tok], &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, DsparkSampleParams::greedy(),
             ).context("Rank 0 DraftDspark RPC failed")?;
         }
         let mut out_draft = vec![0i32; k];
         self.runner.exec_draft_dspark(
             &[slot_id], &[win_start], &[win_count], &draft_positions, &[last_tok],
-            &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, Some(&mut out_draft), None,
+            &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, DsparkSampleParams::greedy(), Some(&mut out_draft), None,
         ).context("Rank 0 exec_draft_dspark failed")?;
         Ok((out_draft, t0.elapsed().as_secs_f64() * 1000.0))
     }
@@ -1732,12 +1731,23 @@ impl NaiZiEngine {
         self.draft_dspark_batch_k(items, blk)
     }
 
-    ///100% Lossless Binary-Root Tree-DSpark (`B==1, TP2`):
-    ///Single-pass FP4 Markov drafts Branch A `[a0..a4]` AND Branch B `[b0..b2]` (`0.00 ms` extra mk_head DRAM!)
-    ///Returns `(drafts[8], confs[8], ms)` where `confs[5] = exact logit gap (v_a0 - v_b0)` and `confs[6..8] = [cb1, cb2]`.
-    pub fn draft_dspark_tree(&mut self, slot_id: i32, last_tok: i32, anchor_pos: i32) -> Result<([i32; 8], [f32; 8], f64)> {
+    ///100% Lossless 2-Level Adaptive Tree-DSpark (`B==1, TP2`) with Exact Top-32 Nucleus Coupled Gumbel-Max!
+    ///Single-pass FP4 Markov drafts Branch A `[a0..a(k-1)]`, Branch B `[b0..b2]`, Branch C `[c1..c2]`, AND Branch D `[d0]` (`0.00 ms` extra mk_head DRAM!)
+    ///When `k_tree == 3` (fast prose mode), skips Markov steps 3..4 & shrinks DSpark LM-head to M=3 (-1.0 ms/step!).
+    ///Returns `(drafts[12], confs[12], ms)`:
+    ///- `drafts`: `[a0, a1, a2, a3, a4, b0, b1, b2, c1, c2, d0, _]`
+    ///- `confs`:  `[ca0, ca1, ca2, ca3, ca4, gap_b0, cb1, cb2, gap_c1, cc2, gap_d0, _]`
+    pub fn draft_dspark_tree(
+        &mut self,
+        slot_id: i32,
+        last_tok: i32,
+        anchor_pos: i32,
+        k_tree: usize,
+        sample_params: DsparkSampleParams,
+    ) -> Result<([i32; 12], [f32; 12], f64)> {
         let tc = &self.cfg.text_config;
         let blk = tc.dspark_block_size;
+        let k_use = k_tree.clamp(3, blk) as i32;
         let h = tc.hidden_size;
         let noise_tok = tc.dspark_noise_token_id;
         let swa = tc.sliding_window as i32;
@@ -1761,14 +1771,14 @@ impl NaiZiEngine {
         if let Some(s) = self.workers.primary_mut() {
             send_rpc_draft_dspark(
                 s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
-                &draft_positions, &prev_toks, &embed_bf16, blk as i32, blk as i32, 2, self.use_cuda_graph,
+                &draft_positions, &prev_toks, &embed_bf16, blk as i32, k_use, 2, self.use_cuda_graph, sample_params,
             ).context("Rank 0 DraftDsparkTree RPC failed")?;
         }
-        let mut out_draft = [0i32; 8];
-        let mut out_conf = [1.0f32; 8];
+        let mut out_draft = [0i32; 12];
+        let mut out_conf = [1.0f32; 12];
         self.runner.exec_draft_dspark(
             &slot_ids, &win_start, &win_count, &draft_positions, &prev_toks,
-            &embed_bf16, blk as i32, blk as i32, 2, self.use_cuda_graph,
+            &embed_bf16, blk as i32, k_use, 2, self.use_cuda_graph, sample_params,
             Some(&mut out_draft), Some(&mut out_conf),
         ).context("Rank 0 exec_draft_dspark tree failed")?;
         Ok((out_draft, out_conf, t0.elapsed().as_secs_f64() * 1000.0))
@@ -1790,14 +1800,57 @@ impl NaiZiEngine {
         let _ = self.runner.exec_set_tree_spec(active, slot_id, base_pos, k_a, k_b, mask_16, b_idx_16);
     }
 
-    pub fn commit_tree_b_kv(&mut self, slot_id: i32, base_pos: i32, k_b_acc: i32, new_len: i32) {
+    pub fn commit_tree_b_kv(&mut self, slot_id: i32, base_pos: i32, b_offset: i32, k_b_acc: i32, new_len: i32) {
         if k_b_acc <= 0 {
             return;
         }
         if let Some(s) = self.workers.primary_mut() {
-            let _ = send_rpc_commit_tree_b(s, &mut self.rpc_tx_buf, slot_id, base_pos, k_b_acc, new_len);
+            let _ = send_rpc_commit_tree_b(s, &mut self.rpc_tx_buf, slot_id, base_pos, b_offset, k_b_acc, new_len);
         }
-        let _ = self.runner.exec_commit_tree_b(slot_id, base_pos, k_b_acc, new_len);
+        let _ = self.runner.exec_commit_tree_b(slot_id, base_pos, b_offset, k_b_acc, new_len);
+    }
+
+    /// Fused 1-RPC post-speculative commit: executes KV rollback + optional Branch B/C KV commit + DSpark seeding
+    /// in ONE TCP write (replaces up to 3 separate TCP syscalls per decode step!).
+    pub fn post_spec_commit(
+        &mut self,
+        rb_items: &[(i32, i32, i32, i32)],
+        alt_commit: Option<(i32, i32, i32, i32, i32)>,
+        seed_sids: &[i32],
+        seed_poss: &[i32],
+        seed_rows: &[i32],
+    ) {
+        let do_seed = self.has_dspark && !seed_sids.is_empty();
+        if rb_items.is_empty() && alt_commit.is_none() && !do_seed {
+            return;
+        }
+        if self.parallel_mode == ParallelMode::Pp2 {
+            for &(sl, bp, nl, rc) in rb_items {
+                self.rollback_kv(sl, bp, nl, rc);
+            }
+            if let Some((sl, bp, boff, kb, nl)) = alt_commit {
+                self.commit_tree_b_kv(sl, bp, boff, kb, nl);
+            }
+            if do_seed {
+                self.seed_dspark_explicit_rows(seed_sids, seed_poss, seed_rows);
+            }
+            return;
+        }
+        let s_sids = if do_seed { seed_sids } else { &[] };
+        let s_poss = if do_seed { seed_poss } else { &[] };
+        let s_rows = if do_seed { seed_rows } else { &[] };
+        if let Some(s) = self.workers.primary_mut() {
+            let _ = send_rpc_post_spec_commit(s, &mut self.rpc_tx_buf, rb_items, alt_commit, s_sids, s_poss, s_rows);
+        }
+        for &(sl, bp, nl, rc) in rb_items {
+            let _ = self.runner.exec_rollback_kv(sl, bp, nl, rc);
+        }
+        if let Some((sl, bp, boff, kb, nl)) = alt_commit {
+            let _ = self.runner.exec_commit_tree_b(sl, bp, boff, kb, nl);
+        }
+        if do_seed {
+            let _ = self.runner.exec_seed_dspark_rows(s_sids, s_poss, s_rows);
+        }
     }
 
     pub fn seed_dspark_explicit_rows(&mut self, sids: &[i32], poss: &[i32], rows: &[i32]) {
@@ -1813,6 +1866,15 @@ impl NaiZiEngine {
     ///Adaptive Narrow DSpark (blk=5 bidirectional body, k=1..5 Markov steps!)
     ///For B==1 low-acceptance regimes (e.g. CN Prose), k=3 cuts Markov DRAM + RDMA by 40%!
     pub fn draft_dspark_batch_k(&mut self, items: &[(i32, i32, i32)], k_steps: usize) -> Result<(Vec<i32>, Vec<f32>, f64)> {
+        self.draft_dspark_batch_k_sampled(items, k_steps, DsparkSampleParams::greedy())
+    }
+
+    pub fn draft_dspark_batch_k_sampled(
+        &mut self,
+        items: &[(i32, i32, i32)],
+        k_steps: usize,
+        sample_params: DsparkSampleParams,
+    ) -> Result<(Vec<i32>, Vec<f32>, f64)> {
         let tc = &self.cfg.text_config;
         let b = items.len();
         let blk = tc.dspark_block_size;
@@ -1858,21 +1920,25 @@ impl NaiZiEngine {
         if let Some(s) = self.workers.primary_mut() {
             send_rpc_draft_dspark(
                 s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
-                &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph,
+                &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, sample_params,
             ).context("Rank 0 DraftDsparkBatch RPC failed")?;
         }
         let mut out_draft = vec![0i32; b * k];
         let mut out_conf = vec![1.0f32; b * k];
         self.runner.exec_draft_dspark(
             &slot_ids, &win_start, &win_count, &draft_positions, &prev_toks,
-            &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, Some(&mut out_draft), Some(&mut out_conf),
+            &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, sample_params, Some(&mut out_draft), Some(&mut out_conf),
         ).context("Rank 0 exec_draft_dspark batch failed")?;
         Ok((out_draft, out_conf, t0.elapsed().as_secs_f64() * 1000.0))
     }
 
     ///CHAIN2: Dual-Chain Round-2 DSpark drafting (attends to dspark_win_kv + Round-1 chain1_kv + draft_kv!)
     ///Each item is `(slot_id, round1_last_tok, orig_anchor_pos, chain2_anchor_pos)` where `chain2_anchor_pos == orig_anchor_pos + 5`.
-    pub fn draft_dspark_batch_chain2(&mut self, items: &[(i32, i32, i32, i32)]) -> Result<(Vec<i32>, Vec<f32>, f64)> {
+    pub fn draft_dspark_batch_chain2(
+        &mut self,
+        items: &[(i32, i32, i32, i32)],
+        sample_params: DsparkSampleParams,
+    ) -> Result<(Vec<i32>, Vec<f32>, f64)> {
         let tc = &self.cfg.text_config;
         let b = items.len();
         let blk = tc.dspark_block_size;
@@ -1908,14 +1974,14 @@ impl NaiZiEngine {
         if let Some(s) = self.workers.primary_mut() {
             send_rpc_draft_dspark(
                 s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
-                &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 1, self.use_cuda_graph,
+                &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 1, self.use_cuda_graph, sample_params,
             ).context("Rank 0 DraftDsparkChain2 RPC failed")?;
         }
         let mut out_draft = vec![0i32; b * k];
         let mut out_conf = vec![1.0f32; b * k];
         self.runner.exec_draft_dspark(
             &slot_ids, &win_start, &win_count, &draft_positions, &prev_toks,
-            &embed_bf16, blk as i32, k as i32, 1, self.use_cuda_graph, Some(&mut out_draft), Some(&mut out_conf),
+            &embed_bf16, blk as i32, k as i32, 1, self.use_cuda_graph, sample_params, Some(&mut out_draft), Some(&mut out_conf),
         ).context("Rank 0 exec_draft_dspark chain2 failed")?;
         Ok((out_draft, out_conf, t0.elapsed().as_secs_f64() * 1000.0))
     }

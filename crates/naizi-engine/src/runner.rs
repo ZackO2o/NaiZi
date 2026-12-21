@@ -377,6 +377,25 @@ impl LocalGpuRunner {
         Ok(())
     }
 
+    pub(crate) fn exec_step_top64(
+        &mut self,
+        slot_ids: &[i32],
+        positions: &[i32],
+        embed_bf16: &[u16],
+        engram_bf16: &[Vec<u16>; 2],
+        use_engram: bool,
+        use_cuda_graph: bool,
+        out_top64: &mut [ValIdPair],
+    ) -> Result<()> {
+        let eng0 = if use_engram { engram_bf16[0].as_ptr() } else { std::ptr::null() };
+        let eng1 = if use_engram { engram_bf16[1].as_ptr() } else { std::ptr::null() };
+        self.exec_step_ptrs_with_h2d_cb(
+            slot_ids, positions, embed_bf16.as_ptr(), eng0, eng1,
+            use_engram, use_cuda_graph, HeadMode::AllRowsTop64, -1, 0,
+            false, None, None, Some(out_top64), None::<fn() -> Result<()>>,
+        )
+    }
+
     pub(crate) fn exec_step(
         &mut self,
         slot_ids: &[i32],
@@ -421,7 +440,7 @@ impl LocalGpuRunner {
             slot_ids, positions, embed_ptr, eng0_ptr, eng1_ptr,
             use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos,
             rs_half_staged,
-            out_logits_local, out_argmax_global,
+            out_logits_local, out_argmax_global, None,
             None::<fn() -> Result<()>>,
         )
     }
@@ -441,6 +460,7 @@ impl LocalGpuRunner {
         rs_half_staged: bool,
         out_logits_local: Option<&mut [f32]>,
         out_argmax_global: Option<&mut [i32]>,
+        out_top64_local: Option<&mut [ValIdPair]>,
         on_h2d_done: Option<F>,
     ) -> Result<()>
     where
@@ -545,7 +565,21 @@ impl LocalGpuRunner {
             }
 
             match head_mode {
-                HeadMode::PrefillOnly | HeadMode::AllRowsTop64 => {}
+                HeadMode::PrefillOnly => {}
+                HeadMode::AllRowsTop64 => {
+                    if let Some(dst) = out_top64_local {
+                        cuda_check(
+                            cudaMemcpyAsync(
+                                dst.as_mut_ptr() as *mut c_void,
+                                s.d_argmax_part as *const c_void,
+                                mu * 64 * std::mem::size_of::<ValIdPair>(),
+                                CUDA_MEMCPY_DEVICE_TO_HOST,
+                                self.stream,
+                            ),
+                            "d2h top64 inline",
+                        )?;
+                    }
+                }
                 HeadMode::LastLogits => {
                     if let Some(dst) = out_logits_local {
                         cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_logits_local as *const c_void, self.weights.vocab_local * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h logits last")?;
@@ -846,7 +880,7 @@ impl LocalGpuRunner {
         Ok(())
     }
 
-    pub(crate) fn exec_commit_tree_b(&mut self, slot_id: i32, base_pos: i32, k_b_acc: i32, new_len: i32) -> Result<()> {
+    pub(crate) fn exec_commit_tree_b(&mut self, slot_id: i32, base_pos: i32, b_offset: i32, k_b_acc: i32, new_len: i32) -> Result<()> {
         if k_b_acc <= 0 {
             return Ok(());
         }
@@ -868,6 +902,7 @@ impl LocalGpuRunner {
                     s.carry_cgate as *mut c_void,
                     slot_id,
                     base_pos,
+                    b_offset,
                     k_b_acc,
                     new_len,
                     local_num_layers,
@@ -893,6 +928,7 @@ impl LocalGpuRunner {
         k: i32,
         chain_mode: i32,
         use_cuda_graph: bool,
+        sample_params: DsparkSampleParams,
         out_draft: Option<&mut [i32]>,
         out_conf: Option<&mut [f32]>,
     ) -> Result<()> {
@@ -909,6 +945,7 @@ impl LocalGpuRunner {
             cuda_check(cudaMemcpyAsync(s.d_dspark_prev_toks as *mut c_void, prev_toks.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp prev")?;
             cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, draft_positions.as_ptr() as *const c_void, m_d * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp pos")?;
             cuda_check(cudaMemcpyAsync(s.d_x_norm as *mut c_void, embed_bf16.as_ptr() as *const c_void, m_d * tc.hidden_size * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp emb")?;
+            cuda_check(cudaMemcpyAsync(s.d_dspark_sample_params as *mut c_void, &sample_params as *const DsparkSampleParams as *const c_void, std::mem::size_of::<DsparkSampleParams>(), CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp sp")?;
 
             if use_cuda_graph && m_d <= 80 {
                 let key = (b, blk, k, chain_mode);
@@ -934,7 +971,7 @@ impl LocalGpuRunner {
                 emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, b, blk, k, chain_mode)?;
             }
 
-            let out_cnt = if chain_mode == 2 && b == 1 { 8usize } else { bu * (k as usize) };
+            let out_cnt = if chain_mode == 2 && b == 1 { 12usize } else { bu * (k as usize) };
             if let Some(dst) = out_draft {
                 cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_dspark_draft_out as *const c_void, out_cnt * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h dsp draft")?;
             }
