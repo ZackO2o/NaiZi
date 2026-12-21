@@ -79,27 +79,29 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 
 ### 3.1 C1 Single-Stream Streaming Decode (`2× GB10`, Full Workload Spectrum)
 
-| Workload | Regime & Sampling | Output | TTFT | Pure Decode Throughput |
-| :--- | :---: | :---: | :---: | :---: |
-| **Multi-Turn Agent Prose (EN)** | `SpecMem` Warm · `T=0.6` | `256` tok | `289.2 ms` | **`187.02 tok/s`** |
-| **Multi-Turn Agent Prose (CN)** | `SpecMem` Warm · `T=0.6` | `256` tok | `219.9 ms` | **`174.11 tok/s`** *(peak `202.03`)* |
-| **Verbatim Copy / Repeat** | `T=0.0` | `120` tok | `110.2 ms` | **`179.64 tok/s`** |
-| **Sequential Counting (`1..300`)** | Cold · `T=0.0` | `500` tok | `108.9 ms` | **`121.20 tok/s`** |
-| **Math Reasoning (Multi-Step)** | Cold · `T=0.0` | `220` tok | `119.0 ms` | **`98.48 tok/s`** *(peak `104.47`)* |
-| **Python LRU Cache Code** | Cold · `T=0.6` | `256` tok | `100.5 ms` | **`83.70 tok/s`** *(peak `95.42`)* |
-| **Chinese Literary Prose (Cold)** | Cold (`SpecMem` Miss) · `T=0.6` | `256` tok | `105.6 ms` | **`56.44 tok/s`** *(`T=0.0`: `56.37` / peak `62.86`)* |
-| **English Literary Prose (Cold)** | Cold (`SpecMem` Miss) · `T=0.0` / `T=0.6` | `256` tok | `109.7 ms` | **`56.06 / 55.30 tok/s`** |
+| Workload | Regime & Sampling | Output | TTFT | Pure Decode Throughput | Per-GPU Efficiency |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Multi-Turn Agent Prose (CN)** | `SpecMem` Warm · `T=0.6` | `256` tok | `219.9 ms` | **`202.03 tok/s`** *(steady `174.11`)* | **`101.0 tok/s/GPU`** |
+| **Multi-Turn Agent Prose (EN)** | `SpecMem` Warm · `T=0.6` | `256` tok | `289.2 ms` | **`187.02 tok/s`** | **`93.5 tok/s/GPU`** |
+| **Verbatim Copy / Repeat** | `T=0.0` | `120` tok | `110.2 ms` | **`179.64 tok/s`** | **`89.8 tok/s/GPU`** |
+| **Sequential Counting (`1..300`)** | Cold · `T=0.0` | `500` tok | `108.9 ms` | **`121.20 tok/s`** | **`60.6 tok/s/GPU`** |
+| **Math Reasoning (Multi-Step)** | Cold · `T=0.0` | `220` tok | `119.0 ms` | **`104.47 tok/s`** *(steady `98.48`)* | **`52.2 tok/s/GPU`** |
+| **Python LRU Cache Code** | Cold · `T=0.6` | `256` tok | `100.5 ms` | **`95.42 tok/s`** *(steady `83.70`)* | **`47.7 tok/s/GPU`** |
+| **OpenAPI 3.1 YAML Spec / Rust SPSC** | Cold · `T=0.0` | `320` tok | `110.6 ms` | **`79.34 / 75.26 tok/s`** | **`39.7 tok/s/GPU`** |
+| **English Technical Prose (Cold)** | Cold (`SpecMem` Miss) · `T=0.0` / `T=0.6` | `300` tok | `115.3 ms` | **`67.41 / 62.62 tok/s`** | **`33.7 tok/s/GPU`** |
+| **Chinese Technical Prose (Cold)** | Cold (`SpecMem` Miss) · `T=0.0` / `T=0.6` | `300` tok | `112.9 ms` | **`63.75 / 60.60 tok/s`** | **`31.9 tok/s/GPU`** |
+| **Creative Literary Prose (EN/CN Cold)** | Cold (`SpecMem` Miss) · `T=0.6` | `256` tok | `105.6 ms` | **`56.44 / 55.30 tok/s`** | **`28.2 tok/s/GPU`** |
 
 ### 3.2 Multi-Session Uncached Concurrency Scaling (`C1 → C16`, `T=0.6`)
 
 Each concurrent slot receives an independent systems-engineering topic with a unique request nonce (`0%` prefix reuse):
 
-| Concurrency | Success Rate | Wall Time | Total Output | Aggregate Throughput | Per-Request Mean |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| **`C=1`** | `1 / 1` (`100%`) | `4.54 s` | `256` tok | **`56.44 tok/s`** | `56.44 tok/s` |
-| **`C=4`** | `4 / 4` (`100%`) | `4.34 s` | `512` tok | **`117.89 tok/s`** | `29.47 tok/s` |
-| **`C=8`** | `8 / 8` (`100%`) | `5.79 s` | `1,024` tok | **`176.97 tok/s`** | `22.12 tok/s` |
-| **`C=16`** | `16 / 16` (`100%`) | `8.32 s` | `1,941` tok | **`233.36 tok/s`** | `14.59 tok/s` |
+| Concurrency | Success Rate | Wall Time | Total Output | Aggregate Throughput | Per-Request Mean | Per-GPU Efficiency |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`C=1`** *(Tech Prose)* | `1 / 1` (`100%`) | `4.45 s` | `300` tok | **`67.41 tok/s`** | `67.41 tok/s` | `33.7 tok/s/GPU` |
+| **`C=4`** | `4 / 4` (`100%`) | `4.34 s` | `512` tok | **`117.89 tok/s`** | `29.47 tok/s` | `58.9 tok/s/GPU` |
+| **`C=8`** | `8 / 8` (`100%`) | `5.79 s` | `1,024` tok | **`176.97 tok/s`** | `22.12 tok/s` | `88.5 tok/s/GPU` |
+| **`C=16`** | `16 / 16` (`100%`) | `8.32 s` | `1,941` tok | **`233.36 tok/s`** | `14.59 tok/s` | **`116.7 tok/s/GPU`** |
 
 ### 3.3 Cold Prefill Curve & 100% Exact NIAH Recall (`27K → 1,001,654` Tokens)
 
