@@ -7,6 +7,33 @@
 #include <mutex>
 #include <unordered_map>
 
+__device__ __forceinline__ void rdma_pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
+__device__ __forceinline__ void rdma_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;");
+#endif
+}
+
+template <typename KernelT, typename... Args>
+static inline void rdma_launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, KernelT kernel, Args... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
 __device__ __forceinline__ void rdma_st_cs_f4(void* addr, float4 val) {
     asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(addr), "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w) : "memory");
 }
@@ -450,6 +477,7 @@ __global__ void dgx_rdma_stage_wait_only_kernel(
     const uint32_t seq = s_seq;
     const uint32_t slot = seq & 1u;
     __nv_bfloat16* tx_s = slot ? tx1 : tx0;
+    rdma_pdl_wait();
     if constexpr (INPUT_F32) {
         const uint32_t n2 = num_elems >> 1;
         const float2* src2 = reinterpret_cast<const float2*>(local_in);
@@ -473,6 +501,8 @@ __global__ void dgx_rdma_stage_wait_only_kernel(
         st_release_sys_u32(&ctrl->gpu_req_seq, seq);
         rdma_spin_wait_seq(ctrl, seq);
     }
+    __syncthreads();
+    rdma_pdl_launch_dependents();
 }
 
 //Fused Decode (M <= 8) Single-CTA RoCE AllReduce + mHC Post-Combine + Current Pre-Collapse RMSNorm!
@@ -661,6 +691,19 @@ void dgx_rdma_mhc_post_and_pre_norm_multi_cta_kernel(
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31;
 
+    const float* cm = comb_mix + m * 16;
+    const float* pm = post_mix + m * 4;
+    const float pr0 = in_pre_cur[m * 4 + 0];
+    const float pr1 = in_pre_cur[m * 4 + 1];
+    const float pr2 = in_pre_cur[m * 4 + 2];
+    const float pr3 = in_pre_cur[m * 4 + 3];
+    const float pm0 = pm[0], pm1 = pm[1], pm2 = pm[2], pm3 = pm[3];
+    const float c00 = cm[0],  c10 = cm[4],  c20 = cm[8],  c30 = cm[12];
+    const float c01 = cm[1],  c11 = cm[5],  c21 = cm[9],  c31 = cm[13];
+    const float c02 = cm[2],  c12 = cm[6],  c22 = cm[10], c32 = cm[14];
+    const float c03 = cm[3],  c13 = cm[7],  c23 = cm[11], c33 = cm[15];
+
+    rdma_pdl_wait();
     if (tid == 0) {
         s_slot = ld_acquire_sys_u32(&ctrl->gpu_seq_counter) & 1u;
     }
@@ -673,18 +716,6 @@ void dgx_rdma_mhc_post_and_pre_norm_multi_cta_kernel(
     const __nv_bfloat162* rx2 = reinterpret_cast<const __nv_bfloat162*>(slot ? rx1 : rx0) + base2;
     const __nv_bfloat162* nw2 = reinterpret_cast<const __nv_bfloat162*>(next_norm_w);
     __nv_bfloat162* xm = reinterpret_cast<__nv_bfloat162*>(out_x_norm) + base2;
-
-    const float* cm = comb_mix + m * 16;
-    const float* pm = post_mix + m * 4;
-    const float pr0 = in_pre_cur[m * 4 + 0];
-    const float pr1 = in_pre_cur[m * 4 + 1];
-    const float pr2 = in_pre_cur[m * 4 + 2];
-    const float pr3 = in_pre_cur[m * 4 + 3];
-    const float pm0 = pm[0], pm1 = pm[1], pm2 = pm[2], pm3 = pm[3];
-    const float c00 = cm[0],  c10 = cm[4],  c20 = cm[8],  c30 = cm[12];
-    const float c01 = cm[1],  c11 = cm[5],  c21 = cm[9],  c31 = cm[13];
-    const float c02 = cm[2],  c12 = cm[6],  c22 = cm[10], c32 = cm[14];
-    const float c03 = cm[3],  c13 = cm[7],  c23 = cm[11], c33 = cm[15];
 
     const __nv_bfloat162* r0p = reinterpret_cast<const __nv_bfloat162*>(res_h4 + (static_cast<size_t>(m) * 4 + 0) * H);
     const __nv_bfloat162* r1p = reinterpret_cast<const __nv_bfloat162*>(res_h4 + (static_cast<size_t>(m) * 4 + 1) * H);
@@ -753,6 +784,7 @@ void dgx_rdma_mhc_post_and_pre_norm_multi_cta_kernel(
         float2 xv = (d2 < 2560u) ? s_x2[d2] : __bfloat1622float2(xm[d2]);
         xm[d2] = __floats2bfloat162_rn(xv.x * ir * wv.x, xv.y * ir * wv.y);
     }
+    rdma_pdl_launch_dependents();
 }
 
 __device__ __forceinline__ uint4 rdma_ld_ef_u4(const void* ptr, uint64_t pol) {
@@ -4262,21 +4294,24 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
             }
             dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
         } else if (input_is_f32) {
-            dgx_rdma_stage_wait_only_kernel<true><<<1, 512, 0, stream>>>(
+            rdma_launch_pdl(
+                dim3(1), dim3(512), stream, dgx_rdma_stage_wait_only_kernel<true>,
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                 ctrl_dev, num_elems
             );
         } else {
-            dgx_rdma_stage_wait_only_kernel<false><<<1, 512, 0, stream>>>(
+            rdma_launch_pdl(
+                dim3(1), dim3(512), stream, dgx_rdma_stage_wait_only_kernel<false>,
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                 ctrl_dev, num_elems
             );
         }
-        dgx_rdma_mhc_post_and_pre_norm_multi_cta_kernel<<<M, 512, 0, stream>>>(
+        rdma_launch_pdl(
+            dim3(M), dim3(512), stream, dgx_rdma_mhc_post_and_pre_norm_multi_cta_kernel,
             reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
             reinterpret_cast<const __nv_bfloat16*>(tx_buf0_dev),
             reinterpret_cast<const __nv_bfloat16*>(tx_buf1_dev),

@@ -1167,6 +1167,10 @@ extern "C" {
         src_bf16: *const c_void, row_ids: *const i32, dst_bf16: *mut c_void,
         count: c_int, row_elems: c_int, stream: CudaStream,
     ) -> c_int;
+    pub fn mz_compact_blk_rows_bf16(
+        src_bf16: *const c_void, dst_bf16: *mut c_void,
+        b: c_int, blk: c_int, k: c_int, row_elems: c_int, stream: CudaStream,
+    ) -> c_int;
     pub fn dgx_rdma_open(
         num_rails: c_int,
         dev_names: *const *const c_char,
@@ -1420,6 +1424,7 @@ mod non_linux_stubs {
     pub unsafe fn mz_spec_win_ring_restore_bf16(_snap_buf: *const c_void, _win_ring: *mut c_void, _slot_id: c_int, _base_pos: c_int, _new_len: c_int, _restore_cnt: c_int, _num_layers: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn mz_spec_carry_restore_bf16(_even_ring_ckv: *const c_void, _even_ring_cgate: *const c_void, _carry_ckv: *mut c_void, _carry_cgate: *mut c_void, _slot_id: c_int, _max_slots: c_int, _new_len: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn mz_gather_rows_bf16(_src_bf16: *const c_void, _row_ids: *const i32, _dst_bf16: *mut c_void, _count: c_int, _row_elems: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn mz_compact_blk_rows_bf16(_src_bf16: *const c_void, _dst_bf16: *mut c_void, _b: c_int, _blk: c_int, _k: c_int, _row_elems: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_rdma_open(_num_rails: c_int, _dev_names: *const *const c_char, _gid_indices: *const c_int, _uma_host_ptr: *mut c_void, _uma_bytes: size_t, _rx0_offset: size_t, _rx1_offset: size_t, _out_local_eps: *mut DgxRailEndpoint) -> *mut DgxRdmaCtx { std::ptr::null_mut() }
     pub unsafe fn dgx_rdma_connect(_ctx: *mut DgxRdmaCtx, _remote_eps: *const DgxRailEndpoint) -> c_int { -99 }
     pub unsafe fn dgx_rdma_exchange(_ctx: *mut DgxRdmaCtx, _local_tx_offset: size_t, _slot: u32, _bytes: u32, _seq: u32) -> c_int { -99 }

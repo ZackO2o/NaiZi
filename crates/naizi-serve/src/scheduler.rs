@@ -355,6 +355,8 @@ struct SchedulerLoop {
     waiting: VecDeque<PendingRequest>,
     active: Vec<ActiveSlot>,
     ver_ms_ema: [f32; 97],
+    ver_ms_ema_b1: [f32; 17],
+    nospec_ms_ema: [f32; 17],
     draft_ms_ema: [f32; 17],
     spec_tps_ema: [[f32; 17]; 2],
     spec_samples: [[u32; 17]; 2],
@@ -1704,7 +1706,9 @@ impl SchedulerLoop {
                     let mut pred_gain_vec = vec![0.0f32; b];
                     if adaptive_on && !all_lookup_hit {
                         let step_cost_ms = |q: usize| -> f32 {
-                            let t_ver = if q < self.ver_ms_ema.len() {
+                            let t_ver = if b == 1 && q < self.ver_ms_ema_b1.len() {
+                                self.ver_ms_ema_b1[q]
+                            } else if q < self.ver_ms_ema.len() {
                                 self.ver_ms_ema[q]
                             } else {
                                 self.ver_ms_ema[96] + 1.85f32 * ((q - 96) as f32)
@@ -2039,9 +2043,18 @@ impl SchedulerLoop {
                         self.tree_steps_cnt += 1;
                     }
                     let vms = ver_ms as f32;
-                    let max_ok = if total_m_ver <= 8 { (self.ver_ms_ema[total_m_ver] * 1.65f32).min(95.0f32) } else { 240.0f32 };
-                    if total_m_ver < self.ver_ms_ema.len() && vms < max_ok {
-                        self.ver_ms_ema[total_m_ver] = 0.78f32 * self.ver_ms_ema[total_m_ver] + 0.22f32 * vms;
+                    if b == 1 {
+                        if total_m_ver < self.ver_ms_ema_b1.len() {
+                            let max_ok = (self.ver_ms_ema_b1[total_m_ver] * 1.55f32).min(65.0f32);
+                            if vms > 1.0f32 && vms < max_ok {
+                                self.ver_ms_ema_b1[total_m_ver] = 0.78f32 * self.ver_ms_ema_b1[total_m_ver] + 0.22f32 * vms;
+                            }
+                        }
+                    } else if total_m_ver < self.ver_ms_ema.len() {
+                        let max_ok = if total_m_ver <= 8 { (self.ver_ms_ema[total_m_ver] * 1.65f32).min(95.0f32) } else { 240.0f32 };
+                        if vms > 1.0f32 && vms < max_ok {
+                            self.ver_ms_ema[total_m_ver] = 0.78f32 * self.ver_ms_ema[total_m_ver] + 0.22f32 * vms;
+                        }
                     }
                     if trace_dec {
                         self.trace_step_cnt += 1;
@@ -2382,8 +2395,11 @@ impl SchedulerLoop {
                     }
                     (out, vms)
                 };
-                if step_ver_ms > 1.0 && step_ver_ms < 200.0 && b < self.ver_ms_ema.len() {
-                    self.ver_ms_ema[b] = 0.78f32 * self.ver_ms_ema[b] + 0.22f32 * (step_ver_ms as f32);
+                if step_ver_ms > 1.0 && step_ver_ms < 200.0 && b < self.nospec_ms_ema.len() {
+                    let max_ok = (self.nospec_ms_ema[b] * 1.65f32).min(180.0f32);
+                    if (step_ver_ms as f32) < max_ok {
+                        self.nospec_ms_ema[b] = 0.78f32 * self.nospec_ms_ema[b] + 0.22f32 * (step_ver_ms as f32);
+                    }
                 }
 
                 // Keep DSpark SWA seeded in ONE batched RPC (~0.2ms) so Dinkelbach Auto-Bypass can seamlessly
@@ -2482,7 +2498,7 @@ impl SchedulerLoop {
                     self.bypass_step_cnt = self.bypass_step_cnt.wrapping_add(1);
                     let is_probe = (self.bypass_step_cnt % 64) == 0;
                     if self.spec_samples[mode_i][b] >= 3 && !is_probe {
-                        let t_nospec = self.ver_ms_ema[b].max(15.0f32);
+                        let t_nospec = self.nospec_ms_ema[b].max(15.0f32);
                         let u_nospec = (b as f32) / t_nospec;
                         if u_nospec >= self.spec_tps_ema[mode_i][b] * 1.00f32 {
                             bypass_spec = true;
@@ -2562,6 +2578,24 @@ pub(crate) fn spawn_scheduler_thread(
                 34.5f32 + 1.50f32 * ((q - 8) as f32)
             } else {
                 46.5f32 + 1.32f32 * ((q - 16) as f32)
+            }
+        }),
+        ver_ms_ema_b1: std::array::from_fn(|q| {
+            if q <= 1 {
+                18.0f32
+            } else {
+                18.0f32 + 1.10f32 * ((q - 1) as f32)
+            }
+        }),
+        nospec_ms_ema: std::array::from_fn(|b| {
+            if b <= 1 {
+                18.0f32
+            } else if b <= 4 {
+                18.0f32 + 5.50f32 * ((b - 1) as f32)
+            } else if b <= 8 {
+                34.5f32 + 2.25f32 * ((b - 4) as f32)
+            } else {
+                43.5f32 + 1.70f32 * ((b - 8) as f32)
             }
         }),
         draft_ms_ema: std::array::from_fn(|b| 3.0f32 + 0.35f32 * (b as f32)),

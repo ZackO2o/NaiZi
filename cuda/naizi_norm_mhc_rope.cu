@@ -2172,6 +2172,41 @@ int mz_top64_rows_f32(
     return (int)cudaGetLastError();
 }
 
+__global__ __launch_bounds__(256)
+void compact_blk_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int B, int blk, int K, int row_elems
+) {
+    const int n8 = row_elems >> 3;
+    const size_t total8 = static_cast<size_t>(B * K) * n8;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total8) return;
+    const int dst_row = static_cast<int>(idx / n8);
+    const int col8 = static_cast<int>(idx % n8);
+    const int bi = dst_row / K;
+    const int j = dst_row % K;
+    const int src_row = bi * blk + j;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src + static_cast<size_t>(src_row) * row_elems);
+    uint4* d4 = reinterpret_cast<uint4*>(dst + static_cast<size_t>(dst_row) * row_elems);
+    d4[col8] = __ldg(s4 + col8);
+}
+
+int mz_compact_blk_rows_bf16(
+    const void* src_bf16, void* dst_bf16,
+    int B, int blk, int K, int row_elems, cudaStream_t stream
+) {
+    if (B <= 0 || K <= 0 || row_elems <= 0) return 0;
+    const size_t total8 = static_cast<size_t>(B * K) * (row_elems >> 3);
+    int grid = static_cast<int>((total8 + 255u) / 256u);
+    compact_blk_rows_bf16_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src_bf16),
+        reinterpret_cast<__nv_bfloat16*>(dst_bf16),
+        B, blk, K, row_elems
+    );
+    return (int)cudaGetLastError();
+}
+
 int mz_expand_embed_mhc4_bf16(
     const void* emb_bf16, void* out_h4_bf16, float* out_pre_mix,
     int M, int H, cudaStream_t stream

@@ -308,6 +308,11 @@ int mz_spec_win_ring_restore_bf16(
     int slot_id, int base_pos, int new_len, int restore_cnt, int num_layers, cudaStream_t stream
 );
 
+int mz_compact_blk_rows_bf16(
+    const void* src_bf16, void* dst_bf16,
+    int B, int blk, int K, int row_elems, cudaStream_t stream
+);
+
 int mz_spec_carry_restore_bf16(
     const void* even_ring_ckv, const void* even_ring_cgate,
     void* carry_ckv, void* carry_cgate,
