@@ -4243,7 +4243,25 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
     if (M <= 0) return 0;
     if (M > 1) {
         const uint32_t num_elems = static_cast<uint32_t>(M * H);
-        if (input_is_f32) {
+        if (M >= 17) {
+            // Multi-CTA staging for M=17..96 (saturates all 48 SMs instead of 1 CTA!) + 1-thread RDMA wait
+            if (input_is_f32) {
+                dgx_rdma_stage_large_ex_kernel<true><<<48, 256, 0, stream>>>(
+                    local_in,
+                    reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
+                    reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
+                    ctrl_dev, num_elems
+                );
+            } else {
+                dgx_rdma_stage_large_ex_kernel<false><<<48, 256, 0, stream>>>(
+                    local_in,
+                    reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
+                    reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
+                    ctrl_dev, num_elems
+                );
+            }
+            dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
+        } else if (input_is_f32) {
             dgx_rdma_stage_wait_only_kernel<true><<<1, 512, 0, stream>>>(
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
@@ -5249,6 +5267,46 @@ int dgx_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cu
 int dgx_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream) {
     dgx_flush_l2_readonly_kernel<<<192, 256, 0, stream>>>(
         reinterpret_cast<const float4*>(buf), bytes >> 4
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+//Non-blocking hardware L2 cache line prefetch (runs on aux_stream during CX-7 RDMA flight!)
+__global__ __launch_bounds__(256)
+void dgx_l2_prefetch_3ptrs_kernel(
+    const uint8_t* __restrict__ p0, size_t b0,
+    const uint8_t* __restrict__ p1, size_t b1,
+    const uint8_t* __restrict__ p2, size_t b2
+) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x * 128ull;
+    if (p0 && b0) {
+        for (size_t off = tid * 128ull; off < b0; off += stride) {
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p0 + off));
+        }
+    }
+    if (p1 && b1) {
+        for (size_t off = tid * 128ull; off < b1; off += stride) {
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p1 + off));
+        }
+    }
+    if (p2 && b2) {
+        for (size_t off = tid * 128ull; off < b2; off += stride) {
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p2 + off));
+        }
+    }
+}
+
+int dgx_l2_prefetch_3ptrs(
+    const void* p0, size_t b0,
+    const void* p1, size_t b1,
+    const void* p2, size_t b2,
+    cudaStream_t stream
+) {
+    dgx_l2_prefetch_3ptrs_kernel<<<4, 256, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(p0), b0,
+        reinterpret_cast<const uint8_t*>(p1), b1,
+        reinterpret_cast<const uint8_t*>(p2), b2
     );
     return static_cast<int>(cudaGetLastError());
 }

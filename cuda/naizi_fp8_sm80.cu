@@ -801,7 +801,7 @@ int mz_fp8_linear_bf16(
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
 
-    const bool engram_fast_m = (M <= 24 && N >= 8192 && K >= 4096);
+    const bool engram_fast_m = (M <= 32 && N >= 8192 && K >= 4096);
     if (M <= 8 || engram_fast_m || scratch_bf16 == nullptr) {
         static bool smem96_configured = false;
         static size_t g_max_smem = 49152;
@@ -819,19 +819,25 @@ int mz_fp8_linear_bf16(
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<8, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             if (e == cudaSuccess) g_max_smem = 98304;
         }
-        if (M > 8 && M <= 16 && N >= 2048 && (K % 16 == 0)) {
+        if (M > 8 && M <= 32 && N >= 2048 && (K % 16 == 0)) {
             const int grid_ctas = (N >= 1536 * 2) ? 192 : ((N + 7) / 8);
+            const size_t y_elem_bytes = out_f32 ? sizeof(float) : sizeof(__nv_bfloat16);
             #define LAUNCH_L2X(MM) do { \
                 if (out_f32 && accum_f32) { \
-                    fp8_block32_sm121_l2x_kernel<MM, true, true><<<grid_ctas, 256, 0, stream>>>(x, w_fp8, w_scale, y_out, M, N, K); \
+                    fp8_block32_sm121_l2x_kernel<MM, true, true><<<grid_ctas, 256, 0, stream>>>(xm, w_fp8, w_scale, ym, cur_m, N, K); \
                 } else if (out_f32) { \
-                    fp8_block32_sm121_l2x_kernel<MM, true, false><<<grid_ctas, 256, 0, stream>>>(x, w_fp8, w_scale, y_out, M, N, K); \
+                    fp8_block32_sm121_l2x_kernel<MM, true, false><<<grid_ctas, 256, 0, stream>>>(xm, w_fp8, w_scale, ym, cur_m, N, K); \
                 } else { \
-                    fp8_block32_sm121_l2x_kernel<MM, false, false><<<grid_ctas, 256, 0, stream>>>(x, w_fp8, w_scale, y_out, M, N, K); \
+                    fp8_block32_sm121_l2x_kernel<MM, false, false><<<grid_ctas, 256, 0, stream>>>(xm, w_fp8, w_scale, ym, cur_m, N, K); \
                 } \
             } while(0)
-            if (M <= 12) { LAUNCH_L2X(12); }
-            else         { LAUNCH_L2X(16); }
+            for (int m0 = 0; m0 < M; m0 += 16) {
+                const int cur_m = (M - m0 < 16) ? (M - m0) : 16;
+                const __nv_bfloat16* xm = x + static_cast<size_t>(m0) * K;
+                void* ym = static_cast<uint8_t*>(y_out) + static_cast<size_t>(m0) * N * y_elem_bytes;
+                if (cur_m <= 12) { LAUNCH_L2X(12); }
+                else             { LAUNCH_L2X(16); }
+            }
             #undef LAUNCH_L2X
             return (int)cudaGetLastError();
         }

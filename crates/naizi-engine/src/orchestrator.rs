@@ -1884,8 +1884,14 @@ impl NaiZiEngine {
     ) -> Result<(Vec<i32>, Vec<f32>, Vec<ValIdPair>, f64)> {
         let tc = &self.cfg.text_config;
         let b = items.len();
-        // For B=2..4 with k_steps<=4, blk=4 keeps B=2 at m_d=8 (SMALL_M=true, M_CAP=8, PDL router!) and B=4 at m_d=16 (m_blocks=1)!
-        let blk = if (2..=4).contains(&b) && k_steps <= 4 && tc.dspark_block_size >= 4 { 4 } else { tc.dspark_block_size };
+        // Keep B=2 at m_d=8 (SMALL_M=true, M_CAP=8, PDL router!), B=3..4 at m_d<=16, and B>=5 tight at m_d<=48!
+        let blk = if b >= 5 {
+            k_steps.clamp(3, tc.dspark_block_size)
+        } else if (2..=4).contains(&b) && k_steps <= 4 && tc.dspark_block_size >= 4 {
+            4
+        } else {
+            tc.dspark_block_size
+        };
         let k = k_steps.clamp(1, blk);
         let h = tc.hidden_size;
         let noise_tok = tc.dspark_noise_token_id;

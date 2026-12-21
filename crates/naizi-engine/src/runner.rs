@@ -98,6 +98,25 @@ impl LocalGpuRunner {
                 "prepack dsp markov_head_fp4",
             )?;
         }
+        let want_head_int3 = std::env::var("NAIZI_HEAD_INT3").map(|v| v == "1").unwrap_or(false)
+            || std::env::var("NAIZI_HEAD_CERT2").map(|v| v == "1").unwrap_or(false);
+        if want_head_int3 && weights.has_head && weights.head.rate_x2 == 12 && weights.head.codebook == 2 {
+            // SAFETY: `weights.head` is live on the active CUDA device for the lifetime of this runner.
+            cuda_check(
+                unsafe {
+                    dgx_exl3_head_int3_init(
+                        weights.head.trellis,
+                        weights.head.svh,
+                        weights.head.n,
+                        weights.head.k,
+                        weights.head.rate_x2,
+                        weights.head.codebook,
+                        stream,
+                    )
+                },
+                "prepack head_int3_cert2",
+            )?;
+        }
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         cuda_check(unsafe { cudaStreamSynchronize(stream) }, "prepack hc_fn sync")?;
         let mut kv_src_ratios = [2usize; 4];
@@ -132,7 +151,7 @@ impl LocalGpuRunner {
             graph_cap: std::env::var("NAIZI_GRAPH_CAP")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(64)
+                .unwrap_or(128)
                 .max(8),
             dspark_graphs: HashMap::new(),
             host_page_table,
@@ -507,7 +526,7 @@ impl LocalGpuRunner {
 
             let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
             let prof_bypass_graph = self.weights.rank == 0 && std::path::Path::new("/tmp/naizi_prof").exists();
-            if use_cuda_graph && !prof_bypass_graph && m <= 96 && head_mode != HeadMode::LastLogits && yoco_keep < 0 && yoco_swa_min_pos == 0 {
+            if use_cuda_graph && !prof_bypass_graph && m <= 96 && head_mode != HeadMode::LastLogits && head_mode != HeadMode::PrefillOnly && yoco_keep < 0 && yoco_swa_min_pos == 0 {
                 //5-tier context-bucketed CUDA Graph key:
                 //  b0 (<512):   skip all 24 Indexers (iota, -62MB DRAM & -120 launches/step!)
                 //  b1 (<1024):  skip 18 ratio=2 Indexers (-46MB DRAM & -90 launches/step!)

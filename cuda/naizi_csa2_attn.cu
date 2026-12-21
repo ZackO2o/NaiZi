@@ -2701,6 +2701,7 @@ void csa2_flash_attn_prefill_tc_gqa32_kernel(
     const int32_t* __restrict__ positions,
     const float* __restrict__ inv_freqs,
     __nv_bfloat16* __restrict__ out_bf16,
+    const CsaTreeState* __restrict__ tree,
     int M, int H_local, int layer_id, int num_layers,
     int kv_src_idx, int max_comp_len, int max_pages, int ratio, int index_topk, int swa_window, int swa_min_pos
 ) {
@@ -2716,6 +2717,9 @@ void csa2_flash_attn_prefill_tc_gqa32_kernel(
 
     const int slot = slot_ids[m];
     const int pos  = positions[m];
+    const bool tree_on = (tree != nullptr && tree->active != 0 && m < 16);
+    const uint32_t mask_m = tree_on ? tree->mask[m] : 0xFFFFFFFFu;
+    const int b_flag = tree_on ? tree->b_idx[m] : -1;
     constexpr float kLog2E = 1.4426950408889634f;
     const float scale = rsqrtf(static_cast<float>(kHeadDim)) * kLog2E;
 
@@ -2777,12 +2781,13 @@ void csa2_flash_attn_prefill_tc_gqa32_kernel(
         const int p = win_start + tid;
         int found = -1;
         int guess = m - (pos - p);
-        if (guess >= 0 && guess <= m && slot_ids[guess] == slot && positions[guess] == p) {
+        if (!tree_on && guess >= 0 && guess <= m && slot_ids[guess] == slot && positions[guess] == p) {
             found = guess;
         } else if (slot_ids[0] == slot && p < positions[0]) {
             found = -1;
         } else {
             for (int j = m; j >= 0; --j) {
+                if (tree_on && j < 16 && (((mask_m >> j) & 1u) == 0u)) continue;
                 if (slot_ids[j] == slot && positions[j] == p) { found = j; break; }
             }
         }
@@ -2880,8 +2885,21 @@ void csa2_flash_attn_prefill_tc_gqa32_kernel(
                     } else {
                         int c_idx = tk_row[ki - win_len];
                         if (c_idx >= 0) {
-                            const size_t entry = csa_paged_entry(kv_page_table, slot, kv_src_idx, max_pages, c_idx);
-                            const uint32_t sf = csa_dequant_paged_comp_kv_to_f8_warp(pool_ckv_q, pool_ckv_sf, entry, &s_kv_f8[j][0], lane);
+                            int b_hit = -1;
+                            if (b_flag >= 0) {
+                                #pragma unroll
+                                for (int bi = 0; bi < kTreeMaxB; ++bi) {
+                                    if (bi <= b_flag && tree->b_cpos[kv_src_idx][bi] == c_idx) b_hit = bi;
+                                }
+                            }
+                            uint32_t sf;
+                            if (b_hit >= 0) {
+                                const size_t bent = static_cast<size_t>(kv_src_idx) * kTreeMaxB + b_hit;
+                                sf = csa_dequant_paged_comp_kv_to_f8_warp(tree->ckv_q, tree->ckv_sf, bent, &s_kv_f8[j][0], lane);
+                            } else {
+                                const size_t entry = csa_paged_entry(kv_page_table, slot, kv_src_idx, max_pages, c_idx);
+                                sf = csa_dequant_paged_comp_kv_to_f8_warp(pool_ckv_q, pool_ckv_sf, entry, &s_kv_f8[j][0], lane);
+                            }
                             if (lane == 0) { s_k_sf[j] = static_cast<uint8_t>(sf); s_k_scale[j] = __uint_as_float(sf << 23); s_valid[j] = 1u; }
                         } else {
                             *reinterpret_cast<uint4*>(&s_kv_f8[j][d16_lane]) = make_uint4(0u, 0u, 0u, 0u);
@@ -3954,6 +3972,7 @@ int mz_csa2_flash_attn_bf16(
             w_f8, w_sf, r_f8, r_sf, c_f8, c_sf, meta_ptr,
             topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
             reinterpret_cast<__nv_bfloat16*>(out_bf16),
+            (M <= 16) ? g_d_tree : nullptr,
             M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_pages, ratio, index_topk, swa_window, swa_min_pos
         );
         return (int)cudaGetLastError();

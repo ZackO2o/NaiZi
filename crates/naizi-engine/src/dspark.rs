@@ -35,7 +35,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
     let freqs = w.inv_freqs_swa;
 
     let _ = (aux_stream, aux_start_ev, aux_done_ev);
-    let fuse_dspark = rdma.is_some() && m_d <= 16;
+    let fuse_dspark = rdma.is_some() && m_d <= 96;
 
     // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
     unsafe {
@@ -78,7 +78,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                 ),
                 "dspark_fused_qkv",
             )?;
-            if m_d <= 16 && (lw.wq_b.k & 127) == 0 && lw.wq_b.k <= 2048 {
+            if m_d <= 96 && (lw.wq_b.k & 127) == 0 && lw.wq_b.k <= 2048 {
                 cuda_check(
                     dgx_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
                         s.d_qr as *const c_void, lw.q_norm as *const c_void, lw.wq_b.suh,
@@ -150,7 +150,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             )?;
 
             let sl0 = &lw.wo_a_slices[0];
-            if m_d <= 16 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 {
+            if m_d <= 96 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 {
                 if let WoBWeight::Exl3(wb) = lw.wo_b {
                     cuda_check(
                         dgx_exl3_grouped_wo_a_to_wob_prehad_ex(
@@ -332,14 +332,29 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             )?;
         }
         let m_head = if chain_mode == 2 && b == 1 { k.clamp(3, m_d) } else { m_d };
-        cuda_check(
-            dgx_exl3_linear_bf16_ex(
-                s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
-                s.d_logits_local as *mut c_void, s.d_a_had, std::ptr::null_mut(),
-                m_head, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, 0, 1.0, stream,
-            ),
-            "dspark_lm_head",
-        )?;
+        static HEAD_INT3_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_head_int3 = *HEAD_INT3_ON.get_or_init(|| {
+            std::env::var("NAIZI_HEAD_INT3").map(|v| v == "1").unwrap_or(false)
+        });
+        if use_head_int3 && m_head <= 8 && w.head.rate_x2 == 12 && w.head.codebook == 2 {
+            cuda_check(
+                dgx_exl3_head_int3_linear(
+                    s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
+                    s.d_logits_local, s.d_a_had,
+                    m_head, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, stream,
+                ),
+                "dspark_lm_head_int3",
+            )?;
+        } else {
+            cuda_check(
+                dgx_exl3_linear_bf16_ex(
+                    s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
+                    s.d_logits_local as *mut c_void, s.d_a_had, std::ptr::null_mut(),
+                    m_head, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, 0, 1.0, stream,
+                ),
+                "dspark_lm_head",
+            )?;
+        }
 
         if let (2, 1, Some(r)) = (chain_mode, b, rdma) {
             r.dspark_markov_tree_2rank(

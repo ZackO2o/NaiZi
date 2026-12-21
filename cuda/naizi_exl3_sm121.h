@@ -40,6 +40,46 @@ int dgx_exl3_reconstruct_f16(
     cudaStream_t stream
 );
 
+//Pre-pack 6bpw LM-Head into 3-bit block-32 screening table + exact Cauchy-Schwarz L2 residuals r_v[N]
+int dgx_exl3_head_int3_init(
+    const uint16_t* trellis,
+    const void* svh_f16,
+    int N, int K,
+    int rate_x2,
+    int codebook,
+    cudaStream_t stream
+);
+
+//Fast 3-bit block-32 LM-Head GEMV (for DSpark drafter: 144 MB vs 248 MB, -0.57ms/step, 0 IQ loss!)
+int dgx_exl3_head_int3_linear(
+    const void* x_bf16,
+    const uint16_t* trellis,
+    const void* suh_f16,
+    const void* svh_f16,
+    float* logits_f32_out,
+    void* a_had_scratch_f16,
+    int M, int N, int K,
+    int rate_x2,
+    int codebook,
+    cudaStream_t stream
+);
+
+//CERT=2 Exact Cauchy-Schwarz LM-Head (Pass 1 3-bit screen + Pass 2 exact 6bpw EXL3 on surviving blocks!)
+//top_k_mode: 1 = exact Argmax, 64 = exact Top-64 (100% bit-exact mathematical identity!)
+int dgx_exl3_head_cert2_linear(
+    const void* x_bf16,
+    const uint16_t* trellis,
+    const void* suh_f16,
+    const void* svh_f16,
+    float* logits_f32_out,
+    void* a_had_scratch_f16,
+    int M, int N, int K,
+    int rate_x2,
+    int codebook,
+    int top_k_mode,
+    cudaStream_t stream
+);
+
 //Blackwell sm_121a Tuned EXL3 Linear (auto-selects cp.async Double-Buffered Decode / Split-K / GEMM!):
 //  - M <= 8 & small N (N <= 2304): Split-K=4/8 cp.async kernel -> saturates all 48 SMs!
 //  - Otherwise: cp.async 2-stage double-buffered Tensor Core GEMM + in-block H_128 + svh epilogue!

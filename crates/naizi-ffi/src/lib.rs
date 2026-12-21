@@ -619,6 +619,15 @@ extern "C" {
         bytes: size_t,
         stream: CudaStream,
     ) -> c_int;
+    pub fn dgx_l2_prefetch_3ptrs(
+        p0: *const c_void,
+        b0: size_t,
+        p1: *const c_void,
+        b1: size_t,
+        p2: *const c_void,
+        b2: size_t,
+        stream: CudaStream,
+    ) -> c_int;
     pub fn dgx_exl3_reconstruct_f16(
         trellis: *const u16,
         out_f16: *mut c_void,
@@ -626,6 +635,44 @@ extern "C" {
         n: c_int,
         rate_x2: c_int,
         codebook: c_int,
+        stream: CudaStream,
+    ) -> c_int;
+    pub fn dgx_exl3_head_int3_init(
+        trellis: *const u16,
+        svh_f16: *const c_void,
+        n: c_int,
+        k: c_int,
+        rate_x2: c_int,
+        codebook: c_int,
+        stream: CudaStream,
+    ) -> c_int;
+    pub fn dgx_exl3_head_int3_linear(
+        x_bf16: *const c_void,
+        trellis: *const u16,
+        suh_f16: *const c_void,
+        svh_f16: *const c_void,
+        logits_f32_out: *mut c_float,
+        a_had_scratch_f16: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        rate_x2: c_int,
+        codebook: c_int,
+        stream: CudaStream,
+    ) -> c_int;
+    pub fn dgx_exl3_head_cert2_linear(
+        x_bf16: *const c_void,
+        trellis: *const u16,
+        suh_f16: *const c_void,
+        svh_f16: *const c_void,
+        logits_f32_out: *mut c_float,
+        a_had_scratch_f16: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        rate_x2: c_int,
+        codebook: c_int,
+        top_k_mode: c_int,
         stream: CudaStream,
     ) -> c_int;
     pub fn dgx_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
@@ -1308,7 +1355,11 @@ mod non_linux_stubs {
     pub unsafe fn dgx_dspark_confidence_head_tree(_draft_hidden_bf16: *const c_void, _prev_toks: *const i32, _draft_ids: *const i32, _markov_embed_bf16: *const c_void, _conf_proj_f32: *const c_float, _out_conf_f32: *mut c_float, _h: c_int, _markov_rank: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_fill_bf16_pattern(_dst_bf16: *mut c_void, _num_elems: u32, _base_val: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_flush_l2_readonly(_buf: *const c_void, _bytes: size_t, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn dgx_l2_prefetch_3ptrs(_p0: *const c_void, _b0: size_t, _p1: *const c_void, _b1: size_t, _p2: *const c_void, _b2: size_t, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_exl3_reconstruct_f16(_trellis: *const u16, _out_f16: *mut c_void, _k: c_int, _n: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn dgx_exl3_head_int3_init(_trellis: *const u16, _svh_f16: *const c_void, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn dgx_exl3_head_int3_linear(_x_bf16: *const c_void, _trellis: *const u16, _suh_f16: *const c_void, _svh_f16: *const c_void, _logits_f32_out: *mut c_float, _a_had_scratch_f16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn dgx_exl3_head_cert2_linear(_x_bf16: *const c_void, _trellis: *const u16, _suh_f16: *const c_void, _svh_f16: *const c_void, _logits_f32_out: *mut c_float, _a_had_scratch_f16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _top_k_mode: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_exl3_rmsnorm_pre_hadamard_bf16_to_f16(_x_bf16: *const c_void, _norm_w_bf16: *const c_void, _suh_f16: *const c_void, _out_f16: *mut c_void, _m: c_int, _k: c_int, _eps: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_exl3_linear_prehad_ex(_a_had_f16: *const c_void, _trellis: *const u16, _svh_f16: *const c_void, _y_out: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _out_f32: c_int, _accum_f32: c_int, _scale: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn dgx_exl3_linear_bf16_ex(_x_bf16: *const c_void, _trellis: *const u16, _suh_f16: *const c_void, _svh_f16: *const c_void, _y_out: *mut c_void, _a_had_scratch_f16: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _out_f32: c_int, _accum_f32: c_int, _scale: c_float, _stream: CudaStream) -> c_int { -99 }

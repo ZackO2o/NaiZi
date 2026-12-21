@@ -404,6 +404,12 @@ int dgx_argmax_extract_ids_1rank(
 //Helper kernel to fill BF16 test tensor on GPU for microbenchmark verification
 int dgx_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cudaStream_t stream);
 int dgx_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream);
+int dgx_l2_prefetch_3ptrs(
+    const void* p0, size_t b0,
+    const void* p1, size_t b1,
+    const void* p2, size_t b2,
+    cudaStream_t stream
+);
 
 #ifdef __cplusplus
 }

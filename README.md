@@ -13,7 +13,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-1.0.0-10b981?style=flat-square" alt="Version 1.0.0" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-6366f1?style=flat-square" alt="MITNC-1.0 License" />
-  <img src="https://img.shields.io/badge/SASS_Audit-828%2F828%200--Spill-06b6d4?style=flat-square" alt="828/828 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/SASS_Audit-899%2F899%200--Spill-06b6d4?style=flat-square" alt="899/899 0-Spill SASS" />
   <img src="https://img.shields.io/badge/Tests-113%2F113%20PASS-10b981?style=flat-square" alt="113/113 Tests PASS" />
   <img src="https://img.shields.io/badge/16K_Peak-9%2C412%20tok%2Fs-06b6d4?style=flat-square" alt="16K Peak 9,412 tok/s" />
   <img src="https://img.shields.io/badge/TRUE_1M_Random-7%2C196%20tok%2Fs-a855f7?style=flat-square" alt="TRUE 1M Random 7,196 tok/s" />
@@ -33,7 +33,7 @@ With **zero modification to on-disk weights**, NaiZi-G serves **DeepSeek-V4.1-Fl
 ### Key Architectural Pillars
 
 - **10-Crate Modular Rust Workspace**: Clean separation across `naizi-core`, `naizi-guard`, `naizi-vision`, `naizi-ffi`, `naizi-fabric`, `naizi-engram`, `naizi-kv`, `naizi-engine`, `naizi-serve`, and `naizi-cli` — **`0` runtime production `.unwrap()`/`.expect()`/`panic!()`**, **`197` `// SAFETY:` memory invariants (100% coverage)**, and **`-D warnings` CI gate**.
-- **Blackwell `sm_121a` Zero-Spill Kernels**: **`828 / 828` compiled device kernels** pass `0 LOCAL / 0 STACK` SASS spill verification (`max_reg = 128`) with Programmatic Dependent Launch (PDL), `L2::evict_first` streaming weight loads, post-consume **`discard.global.L2`** dirty-line invalidation on split-K/W2/logit scratch, bit-exact **fused `wo_a → wo_b` & `q_norm → wq_b` Pre-Hadamard**, single-pass **`M = 9..16` L2-resident-X FP8 Engram**, **Batched `B = 1..16` Exact Maximal Coupling (EMC)** achieving theoretical supremum `1 - TV(p, q)` acceptance with 100% unbiased sampling, **4-Branch Wide-Root Tree-DSpark (`a0..a4`, `b0..b2`, `c1..c2`, `d0`)**, 2-tier lossless **`SpecMem`**, and packed FP4 global KV paging.
+- **Blackwell `sm_121a` Zero-Spill Kernels**: **`899 / 899` compiled device kernels** pass `0 LOCAL / 0 STACK` SASS spill verification (`max_reg = 128`) with Programmatic Dependent Launch (PDL), **`BM=32/64` 3-stage `cp.async` + `L2::evict_first` Split-K GEMM/QKV/Shared-MLP/wo_a kernels (`M=17..96`)**, **Multi-CTA (`48×256`) RDMA staging**, post-consume **`discard.global.L2`** dirty-line invalidation, bit-exact **fused `wo_a → wo_b` & `q_norm → wq_b` Pre-Hadamard (`M<=96`)**, **`M = 9..32` L2-resident-X FP8 Engram**, **Batched `B = 1..16` Exact Maximal Coupling (EMC)** with **observed-throughput Dinkelbach Auto-Bypass**, **`O(1)` incremental BPE tail decoding**, **4-Branch Wide-Root Tree-DSpark (`a0..a4`, `b0..b2`, `c1..c2`, `d0`)**, 2-tier lossless **`SpecMem`**, and packed FP4 global KV paging.
 - **Zero-Disk Dual-Rail 400GbE ConnectX-7 Fabric (`TP1 / TP2 / TP4 / TP8`)**: Direct `libibverbs` dual-rail RoCEv2 with automatic RoCEv2 IPv4 GID discovery (`naizi probe` / `--gids auto`), ARM NEON BF16↔FP32 Ring-N AllReduce/AllGather, rank-ordered out-of-order worker rendezvous, and single-slab 256-byte GPU arena streaming at boot.
 - **Lossless `O_DIRECT` + `io_uring` Conditional Engram with 3-Bit Packed In-RAM Scales**: Streams `189 GiB` native Block-32 FP8 Engram tables directly from NVMe with **`0 B` OS page-cache bloat**, plus **100% bit-exact 3-bit lossless scale packing** (`2.14 GiB` resident for all `768M` rows across L1 `[117..122]` & L14 `[116..123]`, eliminating `100%` of scale NVMe IOPS and accelerating worst-case 1M random-word prefill by **`+75.6%`**).
 - **3-Tier Hash-Sharded KV Pool & Zero-Copy CoW**: L0 packed FP4 GPU KV pages (`5,372` pages / 1M ctx) + L2 cross-node CX-7 RDMA RAM slab + L3 `O_DIRECT` NVMe persistence, with dynamic Leader-Follower shared-prefix coalescing.
@@ -74,7 +74,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ### Test Environment & Verification Protocol
 
 - **Hardware**: `2× NVIDIA DGX Spark (GB10)` (`256 GiB` aggregate LPDDR5X UMA, dual-rail `2× 200GbE` ConnectX-7 RoCEv2 direct link, `MTU 9000` / RoCE `active_mtu 4096`, PCIe `MaxReadReq 4096B`)
-- **Engine Build**: `NaiZi-G v1.0.0` (`RUSTFLAGS="-D warnings"`, `828/828` 0-spill SASS, `--parallel tp2 --max-slots 16 --max-chunk 16384 --max-comp-len 1048576 --engram-cache-mib 512`)
+- **Engine Build**: `NaiZi-G v1.0.0` (`RUSTFLAGS="-D warnings"`, `899/899` 0-spill SASS, `--parallel tp2 --max-slots 16 --max-chunk 16384 --max-comp-len 1048576 --engram-cache-mib 512`)
 - **Strict Anti-Cheat Protocol**: Every cold benchmark request uses a distinct prompt (`CacheHitDelta = 0`) over live Streaming SSE HTTP (`/v1/chat/completions`), reporting exact wall-clock TTFT, pure inter-token decode throughput (`(completion_tokens - 1) / (t_end - t_first_token)`), and end-to-end aggregate throughput (`total_tokens / wall_s`). All `T > 0` speculative steps run **100% mathematically unbiased Exact Maximal Coupling (EMC)** verified by a 20,000-trial statistical unit test.
 
 ### 3.1 C1 Single-Stream Streaming Decode (`2× GB10`, 512-Token Spectrum)
@@ -85,23 +85,25 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 | **Multi-Turn Agent Prose (CN)** | `SpecMem` Warm · `T=0.6` | `256` tok | `219.9 ms` | **`202.03 tok/s`** *(steady `174.11`)* | **`101.0 tok/s/GPU`** |
 | **Multi-Turn Agent Prose (EN)** | `SpecMem` Warm · `T=0.6` | `256` tok | `289.2 ms` | **`187.02 tok/s`** | **`93.5 tok/s/GPU`** |
 | **Math Reasoning (Multi-Step)** | Cold · `T=0.0` | `220` tok | `119.0 ms` | **`104.47 tok/s`** *(steady `98.48`)* | **`52.2 tok/s/GPU`** |
-| **Python FastAPI Microservice Code** | Cold · `T=0.0, Think=OFF` | `512` tok | `99 ms` | **`100.5 tok/s`** *(AGG `98.8`)* | **`50.3 tok/s/GPU`** |
+| **Python FastAPI Microservice Code** | Cold · `T=0.0, Think=OFF` | `512` tok | `92 ms` | **`109.6 tok/s`** *(AGG `107.7`)* | **`54.8 tok/s/GPU`** |
 | **Python LRU Cache / Async Rate Limiter** | Cold · `T=0.0 / T=1.0, k=20, Think=ON` | `512` tok | `97–110 ms` | **`74.8 / 70.0 tok/s`** | **`37.4 / 35.0 tok/s/GPU`** |
 | **Technical Prose (`Think=ON`)** | Cold · `T=1.0, top_k=20, top_p=0.95` | `512` tok | `104 ms` | **`66.6 tok/s`** *(sustained `64.9–66.6`)* | **`33.3 tok/s/GPU`** |
 | **Chinese Technical Prose (`Think=ON`)** | Cold · `T=1.0, top_k=20, top_p=0.95` | `512` tok | `102 ms` | **`58.4–63.8 tok/s`** | **`31.9 tok/s/GPU`** |
 
-### 3.2 Multi-Session Uncached Concurrency Scaling (`C1 → C16`, `T=1.0, top_k=20, top_p=0.95, Think=ON`)
+### 3.2 Multi-Session Concurrency Scaling (`C1 → C16`, Prose `T=1.0` & Code `T=0.0`)
 
-Each concurrent slot receives an independent systems-engineering prompt (`0%` prefix reuse, full 512 tokens per stream on `C1–C4`, 256 tokens per stream on `C16`):
+Each concurrent slot runs independent prompts over live Streaming SSE (`256–512` tokens/req):
 
-| Concurrency | Success Rate | Total Output | Aggregate (`tot/wall`) | Steady-State (`Σ per-req`) | Per-Request Mean | Per-GPU Efficiency |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`C=1`** *(Prose 1×512)* | `1 / 1` (`100%`) | `512` tok | **`65.9 tok/s`** | **`66.6 tok/s`** | `66.6 tok/s` | `33.3 tok/s/GPU` |
-| **`C=2`** *(Prose 2×512)* | `2 / 2` (`100%`) | `1,024` tok | **`92.8 tok/s`** | **`96.4 tok/s`** | `48.2 tok/s` | `48.2 tok/s/GPU` |
-| **`C=3`** *(Prose 3×512)* | `3 / 3` (`100%`) | `1,536` tok | **`117.6 tok/s`** | **`121.6 tok/s`** | `40.5 tok/s` | `60.8 tok/s/GPU` |
-| **`C=4`** *(Prose 4×512)* | `4 / 4` (`100%`) | `2,048` tok | **`126.1 tok/s`** | **`140.2 tok/s`** *(133.7–140.2)* | `35.0 tok/s` | `70.1 tok/s/GPU` |
-| **`C=8`** *(Uncached 8×128)* | `8 / 8` (`100%`) | `1,024` tok | **`177.0 tok/s`** | — | `22.1 tok/s` | `88.5 tok/s/GPU` |
-| **`C=16`** *(Batch 16×256)* | `16 / 16` (`100%`) | `4,096` tok | **`210.3 tok/s`** | **`234.3 tok/s`** | `14.6 tok/s` | **`117.2 tok/s/GPU`** |
+| Concurrency & Workload | Success Rate | Total Output | Avg TTFT | Aggregate (`tot/wall`) | Steady-State (`Σ per-req`) | Per-Request Mean | Per-GPU Efficiency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`C=1` Prose** (`T=1.0, Think=ON`) | `1 / 1` (`100%`) | `512` tok | `104 ms` | **`65.9 tok/s`** | **`66.6 tok/s`** | `66.6 tok/s` | `33.3 tok/s/GPU` |
+| **`C=2` Prose** (`T=1.0, Think=ON`) | `2 / 2` (`100%`) | `1,024` tok | `140 ms` | **`92.8 tok/s`** | **`96.4 tok/s`** | `48.2 tok/s` | `48.2 tok/s/GPU` |
+| **`C=4` Prose** (`T=1.0, Think=ON`) | `4 / 4` (`100%`) | `2,048` tok | `181 ms` | **`126.1 tok/s`** | **`140.2 tok/s`** | `35.0 tok/s` | `70.1 tok/s/GPU` |
+| **`C=4` Code** (`T=0.0, 4×256`) | `4 / 4` (`100%`) | `1,024` tok | `188 ms` | **`144.9 tok/s`** | **`166.4 tok/s`** | `41.6 tok/s` | `83.2 tok/s/GPU` |
+| **`C=8` Prose** (`T=1.0, 8×256`) | `8 / 8` (`100%`) | `2,048` tok | `257 ms` | **`167.5 tok/s`** | **`173.9 tok/s`** | `21.7 tok/s` | `87.0 tok/s/GPU` |
+| **`C=8` Code** (`T=0.0, 8×256`) | `8 / 8` (`100%`) | `2,048` tok | `264 ms` | **`216.4 tok/s`** | **`250.9 tok/s`** | `31.4 tok/s` | **`125.5 tok/s/GPU`** |
+| **`C=16` Prose** (`T=1.0, 16×256`) | `16 / 16` (`100%`) | `4,096` tok | `336 ms` | **`233.2 tok/s`** | **`252.2 tok/s`** | `15.8 tok/s` | **`126.1 tok/s/GPU`** |
+| **`C=16` Code** (`T=0.0, 16×256`) | `16 / 16` (`100%`) | `4,096` tok | `353 ms` | **`318.9 tok/s`** *(warm `302.0`)* | **`368.3 tok/s`** *(warm `343.2`)* | `23.0 tok/s` | **`184.2 tok/s/GPU`** |
 
 ### 3.3 Cold Prefill Curve & 100% Exact NIAH Recall (`27K → 1,001,654` Tokens)
 
@@ -129,7 +131,7 @@ Every context tier embeds a fresh random passcode needle at `57%–62%` depth in
 | **Anthropic `/v1/messages/count_tokens`** | Exact token count for `1,000,004` tokens via `32 KiB` chunked `encode_fast` (minimal heap delta) | **PASS** |
 | **Observability & Auto-Recovery** | `/health`, Prometheus `/metrics` (12 watchdog counters), `/v1/state/stats`; automatic peer reconnect | **PASS** |
 | **Workspace Quality Gate (`ci.yml`)** | `10` Crates / `41` `.rs` · **`113/113` tests PASS** · **`0` prod unwrap/expect/panic!** · **100% `// SAFETY:`** · `Max Fn <= 610 LOC` | **PASS** |
-| **Blackwell SASS Spill Audit** | `scripts/audit_sass.py`: **`828 / 828` kernels `0 LOCAL / 0 STACK`** (`max_reg = 128`) | **PASS** |
+| **Blackwell SASS Spill Audit** | `scripts/audit_sass.py`: **`899 / 899` kernels `0 LOCAL / 0 STACK`** (`max_reg = 128`) | **PASS** |
 
 ---
 

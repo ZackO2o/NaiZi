@@ -18,6 +18,8 @@ pub(crate) struct ActiveSlot {
     pub(crate) dspark_seeded: bool,
     pub(crate) generated_ids: Vec<i32>,
     pub(crate) decoded_len: usize,
+    pub(crate) decode_tok_anchor: usize,
+    pub(crate) stop_tail: String,
     pub(crate) in_thinking: bool,
     pub(crate) force_close_think: bool,
     pub(crate) thinking_tokens: usize,
@@ -549,6 +551,44 @@ impl ActiveSlot {
         self.thinking_tokens >= cap
     }
 
+    ///O(1) incremental BPE tail decode using a 1-token prefix anchor (eliminates O(N^2) full-sequence re-decode!).
+    #[inline]
+    fn decode_incremental_tail(&self, tokenizer: &tokenizers::Tokenizer) -> (String, usize) {
+        let ids = &self.generated_ids;
+        let anchor = self.decode_tok_anchor.min(ids.len());
+        if anchor == 0 {
+            return (decode_visible_text(ids, tokenizer), 0);
+        }
+        // Keep 1 visible prefix token before `anchor` so any BPE/Metaspace spacing rule is 100% preserved
+        let mut p_idx = anchor;
+        while p_idx > 0 {
+            p_idx -= 1;
+            let t = ids[p_idx];
+            if t != TOK_THINK_START && t != TOK_THINK_END {
+                let prefix_str = decode_visible_text(&ids[p_idx..anchor], tokenizer);
+                let full_tail = decode_visible_text(&ids[p_idx..], tokenizer);
+                return (full_tail, prefix_str.len());
+            }
+        }
+        (decode_visible_text(&ids[anchor..], tokenizer), 0)
+    }
+
+    #[inline]
+    fn append_stop_tail(&mut self, s: &str) {
+        if self.params.stop.is_empty() || s.is_empty() {
+            return;
+        }
+        self.stop_tail.push_str(s);
+        let max_keep = self.params.stop.iter().map(|x| x.len()).max().unwrap_or(0).saturating_add(64);
+        if self.stop_tail.len() > max_keep * 2 {
+            let mut cut = self.stop_tail.len().saturating_sub(max_keep);
+            while cut < self.stop_tail.len() && !self.stop_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.stop_tail.drain(..cut);
+        }
+    }
+
     ///Emit a newly accepted token, returning true if the sequence finished (EOS/max_tokens/stop/loop/disconnected).
     pub(crate) fn emit_token(
         &mut self,
@@ -563,9 +603,10 @@ impl ActiveSlot {
         }
         if tok == eos || tok == TOK_EOT {
             //Flush any pending clean UTF-8 suffix before Done (never emit U+FFFD!)
-            let full_text = decode_visible_text(&self.generated_ids, tokenizer);
-            if full_text.len() > self.decoded_len && full_text.is_char_boundary(self.decoded_len) {
-                let tail = full_text[self.decoded_len..].replace('\u{fffd}', "");
+            let (tail_text, prefix_bytes) = self.decode_incremental_tail(tokenizer);
+            let start = prefix_bytes + self.decoded_len;
+            if tail_text.len() > start && tail_text.is_char_boundary(start) {
+                let tail = tail_text[start..].replace('\u{fffd}', "");
                 if !tail.is_empty() {
                     let _ = self.tx.send(TokenEvent::Token {
                         _token_id: tok,
@@ -573,7 +614,7 @@ impl ActiveSlot {
                         is_reasoning: self.in_thinking,
                     });
                 }
-                self.decoded_len = full_text.len();
+                self.decoded_len = tail_text.len().saturating_sub(prefix_bytes);
             }
             let _ = self.tx.send(TokenEvent::Done {
                 finish_reason: "stop".to_string(),
@@ -588,14 +629,16 @@ impl ActiveSlot {
             self.force_close_think = false;
             self.generated_ids.push(tok);
             self.all_tokens.push(tok);
-            self.decoded_len = decode_visible_text(&self.generated_ids, tokenizer).len();
+            self.decode_tok_anchor = self.generated_ids.len();
+            self.decoded_len = 0;
             return self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx;
         }
         if tok == TOK_THINK_END {
             //Flush any clean pending reasoning text before closing think mode
-            let prev_text = decode_visible_text(&self.generated_ids, tokenizer);
-            if prev_text.len() > self.decoded_len && prev_text.is_char_boundary(self.decoded_len) {
-                let tail = prev_text[self.decoded_len..].replace('\u{fffd}', "");
+            let (prev_text, prefix_bytes) = self.decode_incremental_tail(tokenizer);
+            let start = prefix_bytes + self.decoded_len;
+            if prev_text.len() > start && prev_text.is_char_boundary(start) {
+                let tail = prev_text[start..].replace('\u{fffd}', "");
                 if !tail.is_empty() {
                     let _ = self.tx.send(TokenEvent::Token {
                         _token_id: tok,
@@ -608,7 +651,9 @@ impl ActiveSlot {
             self.force_close_think = false;
             self.generated_ids.push(tok);
             self.all_tokens.push(tok);
-            self.decoded_len = decode_visible_text(&self.generated_ids, tokenizer).len();
+            self.decode_tok_anchor = self.generated_ids.len();
+            self.decoded_len = 0;
+            self.stop_tail.clear();
             return self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx;
         }
 
@@ -618,23 +663,29 @@ impl ActiveSlot {
         self.generated_ids.push(tok);
         self.all_tokens.push(tok);
 
-        let full_text = decode_visible_text(&self.generated_ids, tokenizer);
-        if self.decoded_len > full_text.len() || !full_text.is_char_boundary(self.decoded_len) {
-            //Guard against BPE normalization edge-cases shrinking/shifting boundary
-            let mut safe = self.decoded_len.min(full_text.len());
-            while safe > 0 && !full_text.is_char_boundary(safe) {
+        let (tail_text, prefix_bytes) = self.decode_incremental_tail(tokenizer);
+        let mut start = prefix_bytes + self.decoded_len;
+        if start > tail_text.len() || !tail_text.is_char_boundary(start) {
+            let mut safe = start.min(tail_text.len());
+            while safe > prefix_bytes && !tail_text.is_char_boundary(safe) {
                 safe -= 1;
             }
-            self.decoded_len = safe;
+            start = safe;
+            self.decoded_len = start.saturating_sub(prefix_bytes);
         }
 
         //Check user stop strings BEFORE advancing past stop text; flush any clean prefix before the stop string!
         if !self.params.stop.is_empty() {
+            let pending = &tail_text[start..];
+            let mut check_buf = String::with_capacity(self.stop_tail.len() + pending.len());
+            check_buf.push_str(&self.stop_tail);
+            check_buf.push_str(pending);
             for st in &self.params.stop {
-                if !st.is_empty() && full_text.ends_with(st.as_str()) {
-                    let prefix_end = full_text.len() - st.len();
-                    if prefix_end > self.decoded_len && full_text.is_char_boundary(prefix_end) {
-                        let pre = full_text[self.decoded_len..prefix_end].replace('\u{fffd}', "");
+                if !st.is_empty() && check_buf.ends_with(st.as_str()) {
+                    let emitted_len = self.stop_tail.len();
+                    let prefix_end = check_buf.len() - st.len();
+                    if prefix_end > emitted_len && check_buf.is_char_boundary(prefix_end) {
+                        let pre = check_buf[emitted_len..prefix_end].replace('\u{fffd}', "");
                         if !pre.is_empty() {
                             let _ = self.tx.send(TokenEvent::Token {
                                 _token_id: tok,
@@ -643,7 +694,8 @@ impl ActiveSlot {
                             });
                         }
                     }
-                    self.decoded_len = full_text.len();
+                    self.decode_tok_anchor = self.generated_ids.len();
+                    self.decoded_len = 0;
                     let _ = self.tx.send(TokenEvent::Done {
                         finish_reason: "stop".to_string(),
                         prompt_tokens: self.prompt_len,
@@ -658,8 +710,9 @@ impl ActiveSlot {
         //Hold back trailing incomplete U+FFFD bytes AND any trailing strict prefix of a user stop string
         //so neither garbled UTF-8 nor partial stop markers (e.g. "[END_MARKER") ever leak to the client!
         let mut delta = String::new();
-        if full_text.len() > self.decoded_len {
-            let raw_slice = &full_text[self.decoded_len..];
+        let mut fully_flushed = false;
+        if tail_text.len() > start {
+            let raw_slice = &tail_text[start..];
             let mut clean = raw_slice.trim_end_matches('\u{fffd}');
             if !self.params.stop.is_empty() && !clean.is_empty() {
                 let mut hold_bytes = 0usize;
@@ -678,6 +731,7 @@ impl ActiveSlot {
                 }
             }
             if !clean.is_empty() {
+                fully_flushed = clean.len() == raw_slice.len();
                 delta = if clean.contains('\u{fffd}') {
                     clean.replace('\u{fffd}', "")
                 } else {
@@ -686,8 +740,13 @@ impl ActiveSlot {
                 self.decoded_len += clean.len();
             }
         }
+        if fully_flushed {
+            self.decode_tok_anchor = self.generated_ids.len();
+            self.decoded_len = 0;
+        }
 
         if !delta.is_empty() {
+            self.append_stop_tail(&delta);
             if !self.in_thinking {
                 if let Some(ref mut g) = self.json_grammar {
                     if let Some(nxt) = g.try_advance_str(&delta) {
@@ -722,8 +781,9 @@ impl ActiveSlot {
         }
 
         if self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx {
-            if full_text.len() > self.decoded_len && full_text.is_char_boundary(self.decoded_len) {
-                let tail = full_text[self.decoded_len..].replace('\u{fffd}', "");
+            let flush_start = prefix_bytes + self.decoded_len;
+            if !fully_flushed && tail_text.len() > flush_start && tail_text.is_char_boundary(flush_start) {
+                let tail = tail_text[flush_start..].replace('\u{fffd}', "");
                 if !tail.is_empty() {
                     let _ = self.tx.send(TokenEvent::Token {
                         _token_id: tok,
@@ -731,7 +791,8 @@ impl ActiveSlot {
                         is_reasoning: self.in_thinking,
                     });
                 }
-                self.decoded_len = full_text.len();
+                self.decode_tok_anchor = self.generated_ids.len();
+                self.decoded_len = 0;
             }
             let _ = self.tx.send(TokenEvent::Done {
                 finish_reason: "length".to_string(),
@@ -810,6 +871,8 @@ mod tests {
             dspark_seeded: false,
             generated_ids: vec![50],
             decoded_len: 0,
+            decode_tok_anchor: 0,
+            stop_tail: String::new(),
             in_thinking: false,
             force_close_think: false,
             thinking_tokens: 0,

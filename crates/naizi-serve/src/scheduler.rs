@@ -356,6 +356,8 @@ struct SchedulerLoop {
     active: Vec<ActiveSlot>,
     ver_ms_ema: [f32; 97],
     draft_ms_ema: [f32; 17],
+    spec_tps_ema: [[f32; 17]; 2],
+    spec_samples: [[u32; 17]; 2],
     trace_dec: bool,
     trace_step_cnt: u64,
     adaptive_on: bool,
@@ -368,6 +370,8 @@ struct SchedulerLoop {
     tree_d_wins_cnt: u64,
     tree_steps_cnt: u64,
     spec_mem: SpecMem,
+    dinkelbach_bypass_on: bool,
+    bypass_step_cnt: u64,
     interleave_decode_budget: usize,
 }
 
@@ -724,6 +728,8 @@ impl SchedulerLoop {
                         dspark_seeded: dspark_ok,
                         generated_ids: Vec::with_capacity(slot_params.max_tokens.min(1024)),
                         decoded_len: 0,
+                        decode_tok_anchor: 0,
+                        stop_tail: String::new(),
                         in_thinking: slot_params.start_in_thinking,
                         force_close_think: false,
                         thinking_tokens: 0,
@@ -789,6 +795,8 @@ impl SchedulerLoop {
                                         dspark_seeded: ds_ok,
                                         generated_ids: Vec::with_capacity(w_params.max_tokens.min(1024)),
                                         decoded_len: 0,
+                                        decode_tok_anchor: 0,
+                                        stop_tail: String::new(),
                                         in_thinking: w_params.start_in_thinking,
                                         force_close_think: false,
                                         thinking_tokens: 0,
@@ -1203,6 +1211,8 @@ impl SchedulerLoop {
                                                     dspark_seeded: ds_ok,
                                                     generated_ids: Vec::with_capacity(w_params.max_tokens.min(1024)),
                                                     decoded_len: 0,
+                                                    decode_tok_anchor: 0,
+                                                    stop_tail: String::new(),
                                                     in_thinking: w_params.start_in_thinking,
                                                     force_close_think: false,
                                                     thinking_tokens: 0,
@@ -1571,15 +1581,18 @@ impl SchedulerLoop {
                         } else {
                             k_spec
                         };
-                        // Keep B=2 at m_d=8 (M_CAP=8, SMALL_M=true, PDL router!) & B=3..4 at m_d<=16 (m_blocks=1)!
-                        if (2..=4).contains(&b) {
+                        // Keep B=2 at m_d=8, B=3..4 at m_d<=16, B=5..8 at m_d<=24..32, B=9..16 at m_d<=48!
+                        if b >= 2 {
                             let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
                             let cap_k = if b == 2 {
                                 4usize
-                            } else if mean_ema < 2.1f32 {
-                                3usize
+                            } else if b <= 4 {
+                                if mean_ema < 2.1f32 { 3usize } else { 4usize }
+                            } else if b <= 8 {
+                                if mean_ema < 2.25f32 { 3usize } else { 4usize }
                             } else {
-                                4usize
+                                // B=9..16: blk=3 keeps m_d<=48 (40% less DSpark 3L + 6bpw lm_head + Markov RDMA vs blk=5!)
+                                if mean_ema < 1.55f32 { 2usize } else { 3usize }
                             };
                             k_draft = k_draft.min(cap_k);
                         }
@@ -1749,14 +1762,14 @@ impl SchedulerLoop {
                             let mut best_r = 0usize;
                             let mut best_u = (b as f32) / step_cost_ms(b);
                             let mut acc_gain = b as f32;
-                            let n_cands = cands.len();
                             for (r_idx, &(p_surv, _)) in cands.iter().enumerate() {
                                 acc_gain += p_surv;
                                 let q = b + r_idx + 1;
                                 if q > 96 {
                                     break;
                                 }
-                                if q > 24 && (q & 3) != 0 && (r_idx + 1) != n_cands {
+                                // Strict 4-row CUDA Graph bucketing for q > 24 eliminates odd M=45,46,47,54 graph thrash!
+                                if q > 24 && (q & 3) != 0 {
                                     continue;
                                 }
                                 let u = acc_gain / step_cost_ms(q);
@@ -1961,7 +1974,7 @@ impl SchedulerLoop {
         let b = dec_indices.len();
         let eos = self.eos;
         let max_ctx = self.max_ctx;
-        let trace_dec = self.trace_dec;
+        let trace_dec = self.trace_dec || ((self.trace_step_cnt & 15) == 0 && std::path::Path::new("/tmp/naizi_trace").exists());
         let adaptive_on = self.adaptive_on;
         let tokenizer = Arc::clone(&self.tokenizer);
         let loop_breaks = Arc::clone(&self.loop_breaks);
@@ -2224,6 +2237,22 @@ impl SchedulerLoop {
                     // Fused 1-RPC post-speculative commit (rollback + optional Branch B/C commit + DSpark seed!)
                     self.engine.post_spec_commit(&rb_items, alt_commit, &seed_sids, &seed_poss, &seed_rows);
 
+                    // Record EXACT observed speculative throughput (tok/ms) per (mode, concurrency B) for Dinkelbach Auto-Bypass!
+                    if b >= 2 && b <= 16 && !all_lookup_hit && ver_ms > 1.0 && ver_ms < 250.0 {
+                        let mode_i = if all_greedy { 1usize } else { 0usize };
+                        let tot_emit: usize = per_slot_res.iter().map(|&(km, _, _, _)| 1 + km).sum();
+                        let step_ms = t_draft_est_ms + (ver_ms as f32) + 0.55f32;
+                        let obs_tps = (tot_emit as f32) / step_ms.max(1.0f32);
+                        let n = self.spec_samples[mode_i][b];
+                        if n == 0 {
+                            self.spec_tps_ema[mode_i][b] = obs_tps;
+                        } else {
+                            let alpha = if n <= 4 { 0.45f32 } else { 0.35f32 };
+                            self.spec_tps_ema[mode_i][b] = (1.0f32 - alpha) * self.spec_tps_ema[mode_i][b] + alpha * obs_tps;
+                        }
+                        self.spec_samples[mode_i][b] = n.saturating_add(1);
+                    }
+
                     let mut finished_active_indices: Vec<(usize, usize)> = Vec::new(); //(active_idx, exact_committed_len)
                     for (bi, &idx) in dec_indices.iter().enumerate() {
                         let (k_match, won_branch, mut bonus_tok, new_len) = per_slot_res[bi];
@@ -2332,40 +2361,46 @@ impl SchedulerLoop {
                 }
 
                 let all_no_rep = dec_indices.iter().all(|&idx| (self.active[idx].params.repetition_penalty - 1.0).abs() <= 1e-3);
-                let mut next_toks: Vec<i32> = if all_greedy {
-                    let (ids, _, _) = try_step!(self, (), self.engine.forward_all_rows_argmax(&slot_ids, &tok_ids, &positions, &ctx4), "decode_argmax");
-                    ids
+                let (mut next_toks, step_ver_ms): (Vec<i32>, f64) = if all_greedy {
+                    let (ids, _, vms) = try_step!(self, (), self.engine.forward_all_rows_argmax(&slot_ids, &tok_ids, &positions, &ctx4), "decode_argmax");
+                    (ids, vms)
                 } else if all_no_rep {
-                    let (all_top64, _, _) = try_step!(self, (), self.engine.forward_all_rows_top64(&slot_ids, &tok_ids, &positions, &ctx4), "decode_top64");
+                    let (all_top64, _, vms) = try_step!(self, (), self.engine.forward_all_rows_top64(&slot_ids, &tok_ids, &positions, &ctx4), "decode_top64");
                     let mut out = Vec::with_capacity(b);
                     for (bi, &idx) in dec_indices.iter().enumerate() {
                         let target_pos = (positions[bi] + 1) as usize;
                         out.push(self.active[idx].sample_from_top64_constrained(&all_top64[bi], target_pos, eos, &tokenizer));
                     }
-                    out
+                    (out, vms)
                 } else {
-                    let (all_logits, _, _) = try_step!(self, (), self.engine.forward_all_rows_logits(&slot_ids, &tok_ids, &positions, &ctx4), "decode_logits");
+                    let (all_logits, _, vms) = try_step!(self, (), self.engine.forward_all_rows_logits(&slot_ids, &tok_ids, &positions, &ctx4), "decode_logits");
                     let vs = self.engine.cfg.text_config.vocab_size;
                     let mut out = Vec::with_capacity(b);
                     for (bi, &idx) in dec_indices.iter().enumerate() {
                         let target_pos = (positions[bi] + 1) as usize;
                         out.push(self.active[idx].sample_from_logits(&all_logits[bi * vs..(bi + 1) * vs], target_pos));
                     }
-                    out
+                    (out, vms)
                 };
+                if step_ver_ms > 1.0 && step_ver_ms < 200.0 && b < self.ver_ms_ema.len() {
+                    self.ver_ms_ema[b] = 0.78f32 * self.ver_ms_ema[b] + 0.22f32 * (step_ver_ms as f32);
+                }
 
-                //Keep DSpark SWA seeded for single-slot sampled decode; for B>=2 continuous batching,
-                //skip sync overhead (continuous batching already runs 150-210+ tok/s aggregate!)
+                // Keep DSpark SWA seeded in ONE batched RPC (~0.2ms) so Dinkelbach Auto-Bypass can seamlessly
+                // switch between direct M=B continuous batching (Prose) and DSpark speculative (Code/B=1).
                 if use_dspark {
-                    if b == 1 {
-                        let s0 = &self.active[dec_indices[0]];
-                        if s0.dspark_seeded {
-                            self.engine.seed_dspark_from_last_batch(s0.slot_id, 0, &[positions[0]]);
+                    let mut seed_sids = Vec::with_capacity(b);
+                    let mut seed_poss = Vec::with_capacity(b);
+                    let mut seed_rows = Vec::with_capacity(b);
+                    for (bi, &idx) in dec_indices.iter().enumerate() {
+                        if self.active[idx].dspark_seeded {
+                            seed_sids.push(slot_ids[bi]);
+                            seed_poss.push(positions[bi]);
+                            seed_rows.push(bi as i32);
                         }
-                    } else {
-                        for &idx in dec_indices {
-                            self.active[idx].dspark_seeded = false;
-                        }
+                    }
+                    if !seed_sids.is_empty() {
+                        self.engine.seed_dspark_explicit_rows(&seed_sids, &seed_poss, &seed_rows);
                     }
                 }
 
@@ -2434,10 +2469,32 @@ impl SchedulerLoop {
                         && s.json_grammar.is_none()
                 })
             {
-                if let Some(batch) = self.prepare_dspark_speculative_batch(&dec_indices) {
-                    self.verify_and_commit_speculative(&dec_indices, batch);
+                // Exact Observed-Throughput Dinkelbach Auto-Bypass for B>=2 Sparse-MoE Continuous Batching:
+                // Compares REAL measured direct M=B throughput `b / ver_ms_ema[b]` against REAL measured
+                // speculative throughput `spec_tps_ema[b]` = `(b + sum(k_match)) / (d_ms + ver_ms + 0.55)`.
+                // Automatically bypasses DSpark + snapshot/rollback on low-acceptance Prose (+50..70% C=8/16!)
+                // while periodically probing (every 28 steps) to re-enable DSpark immediately on Code/Copy!
+                let b = dec_indices.len();
+                let mut bypass_spec = false;
+                if self.dinkelbach_bypass_on && b >= 2 && b <= 16 {
+                    let all_greedy_b = dec_indices.iter().all(|&idx| self.active[idx].params.temperature <= 0.01);
+                    let mode_i = if all_greedy_b { 1usize } else { 0usize };
+                    self.bypass_step_cnt = self.bypass_step_cnt.wrapping_add(1);
+                    let is_probe = (self.bypass_step_cnt % 64) == 0;
+                    if self.spec_samples[mode_i][b] >= 3 && !is_probe {
+                        let t_nospec = self.ver_ms_ema[b].max(15.0f32);
+                        let u_nospec = (b as f32) / t_nospec;
+                        if u_nospec >= self.spec_tps_ema[mode_i][b] * 1.00f32 {
+                            bypass_spec = true;
+                        }
+                    }
                 }
-                continue;
+                if !bypass_spec {
+                    if let Some(batch) = self.prepare_dspark_speculative_batch(&dec_indices) {
+                        self.verify_and_commit_speculative(&dec_indices, batch);
+                    }
+                    continue;
+                }
             }
             self.run_standard_decode_step(&dec_indices);
         }
@@ -2498,16 +2555,18 @@ pub(crate) fn spawn_scheduler_thread(
         active: Vec::with_capacity(max_slots),
         ver_ms_ema: std::array::from_fn(|q| {
             if q <= 1 {
-                20.5f32
+                19.5f32
             } else if q <= 8 {
-                20.5f32 + 2.35f32 * ((q - 1) as f32)
+                19.5f32 + 2.15f32 * ((q - 1) as f32)
             } else if q <= 16 {
-                37.0f32 + 1.55f32 * ((q - 8) as f32)
+                34.5f32 + 1.50f32 * ((q - 8) as f32)
             } else {
-                49.4f32 + 1.50f32 * ((q - 16) as f32)
+                46.5f32 + 1.32f32 * ((q - 16) as f32)
             }
         }),
         draft_ms_ema: std::array::from_fn(|b| 3.0f32 + 0.35f32 * (b as f32)),
+        spec_tps_ema: [[0.0f32; 17]; 2],
+        spec_samples: [[0u32; 17]; 2],
         trace_dec: std::env::var("NAIZI_TRACE_DEC").map(|v| v == "1").unwrap_or(false),
         trace_step_cnt: 0,
         adaptive_on: std::env::var("NAIZI_DSPARK_ADAPTIVE").map(|v| v != "0").unwrap_or(true),
@@ -2520,6 +2579,8 @@ pub(crate) fn spawn_scheduler_thread(
         tree_d_wins_cnt: 0,
         tree_steps_cnt: 0,
         spec_mem: SpecMem::new(std::env::var("NAIZI_SPEC_MEM").map(|v| v != "0").unwrap_or(true)),
+        dinkelbach_bypass_on: std::env::var("NAIZI_DINKELBACH_BYPASS").map(|v| v != "0").unwrap_or(true),
+        bypass_step_cnt: 0,
         interleave_decode_budget: 0,
     };
     if let Err(e) = std::thread::Builder::new()

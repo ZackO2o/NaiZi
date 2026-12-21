@@ -24,6 +24,8 @@ static LAGGED_MHC_MAX_M_CFG: OnceLock<i32> = OnceLock::new();
 static SPLIT_QKV_CFG: OnceLock<bool> = OnceLock::new();
 static FUSE_MHC_SMALL_CFG: OnceLock<bool> = OnceLock::new();
 static PROF_ENV_ENABLED: OnceLock<bool> = OnceLock::new();
+static L2_PREFETCH_CFG: OnceLock<bool> = OnceLock::new();
+static HEAD_CERT2_CFG: OnceLock<bool> = OnceLock::new();
 
 struct ForwardProfiler {
     on: bool,
@@ -135,6 +137,8 @@ struct ForwardCtx<'a> {
     lagged_mhc: bool,
     single_stream_fuse_small: bool,
     split_qkv_decode: bool,
+    l2_prefetch: bool,
+    head_cert2: bool,
     aux_pending: bool,
     attn_pre_done: bool,
     h4_cur: *mut u16,
@@ -193,7 +197,7 @@ impl<'a> ForwardCtx<'a> {
                                     ),
                                     "engram wkv mxfp8",
                                 )?;
-                            } else if !rs_active && eng_m <= 16 && rdma.is_some() {
+                            } else if !rs_active && eng_m <= 96 && rdma.is_some() {
                                 //TP2 Half-N Split Decode Engram WKV (150 MiB -> 75 MiB/node, -0.60 ms/step, 100% bit-exact!)
                                 let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
                                 let n_half = 12800usize;
@@ -203,7 +207,7 @@ impl<'a> ForwardCtx<'a> {
                                 let chunk_elems = (eng_m as usize) * n_half;
                                 let my_out = s.d_engram_kv.add(w.rank * chunk_elems);
                                 let peer_out = s.d_engram_kv.add((1 - w.rank) * chunk_elems);
-                                let fp8_tmp = if eng_m > 8 { s.d_splitk as *mut c_void } else { std::ptr::null_mut() };
+                                let fp8_tmp = if eng_m > 32 { s.d_splitk as *mut c_void } else { std::ptr::null_mut() };
                                 cuda_check(
                                     mz_fp8_linear_bf16(
                                         cublas, eng_in_ptr, w_sub, s_sub,
@@ -220,7 +224,7 @@ impl<'a> ForwardCtx<'a> {
                                 )?;
                                 eng_split_tp2 = true;
                             } else {
-                                let fp8_tmp = if eng_m > 8 { s.d_splitk as *mut c_void } else { std::ptr::null_mut() };
+                                let fp8_tmp = if eng_m > 32 { s.d_splitk as *mut c_void } else { std::ptr::null_mut() };
                                 cuda_check(
                                     mz_fp8_linear_bf16(
                                         cublas, eng_in_ptr, w_ptr, s_ptr,
@@ -768,7 +772,7 @@ impl<'a> ForwardCtx<'a> {
                         ),
                         "fused_qkv",
                     )?;
-                    if m <= 16 && (lw.wq_b.k & 127) == 0 && lw.wq_b.k <= 2048 {
+                    if m <= 96 && (lw.wq_b.k & 127) == 0 && lw.wq_b.k <= 2048 {
                         cuda_check(
                             dgx_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
                                 s.d_qr as *const c_void, lw.q_norm as *const c_void, lw.wq_b.suh,
@@ -1348,7 +1352,7 @@ impl<'a> ForwardCtx<'a> {
                 )?;
                 prof_mark!(prof, stream, p_csa_attn);
                 let mut wob_prehad_fused = false;
-                if m <= 16 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 {
+                if m <= 96 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 {
                     if let WoBWeight::Exl3(wb) = lw.wo_b {
                         cuda_check(
                             dgx_exl3_grouped_wo_a_to_wob_prehad_ex(
@@ -1380,7 +1384,7 @@ impl<'a> ForwardCtx<'a> {
                 }
             }
             //Full-M wo_b (avoids 2x EXL3 trellis dequant!) + Zero-Copy 6-Slice RDMA ReduceScatter (0 stage copy!)
-            if !( !use_fused_csa_woa && m <= 16 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 && matches!(lw.wo_b, WoBWeight::Exl3(_)) ) {
+            if !( !use_fused_csa_woa && m <= 96 && sl0.codebook == 2 && (sl0.n / 128) * g_local <= 40 && matches!(lw.wo_b, WoBWeight::Exl3(_)) ) {
             match lw.wo_b {
                 WoBWeight::Exl3(wb) => {
                     cuda_check(
@@ -1441,6 +1445,22 @@ impl<'a> ForwardCtx<'a> {
                     if aux_pending {
                         cuda_check(cudaStreamWaitEvent(stream, aux_done_ev, 0), "wait aux before attn post")?;
                         aux_pending = false;
+                    }
+                    if self.l2_prefetch {
+                        // Gentle 4-CTA L2 prefetch of ONLY Router gate_w (3.93 MB) during Attn RDMA flight
+                        // (fits inside ~22us RDMA window without saturating LPDDR5X or stalling CX-7 DMA!)
+                        let rtr_bytes = (tc.n_routed_experts * tc.hidden_size * 2) as usize;
+                        cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start pf_ffn")?;
+                        cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start pf_ffn")?;
+                        cuda_check(
+                            dgx_l2_prefetch_3ptrs(
+                                lw.gate_w_bf16 as *const c_void, rtr_bytes,
+                                std::ptr::null(), 0,
+                                std::ptr::null(), 0,
+                                aux_stream,
+                            ),
+                            "l2_prefetch_ffn",
+                        )?;
                     }
                     r.allreduce_mhc_post_and_pre_norm_small(
                         s.d_attn_partial as *const c_void, false,
@@ -1872,6 +1892,26 @@ impl<'a> ForwardCtx<'a> {
                     let can_fuse_next_small = (local_lid + 1) < w.layers.len()
                         && !(use_engram && cfg.engram_idx(next_lid).is_some() && w.layers[local_lid + 1].engram.is_some())
                         && !(has_dspark && (37..=39).contains(&next_lid));
+                    if lagged_mhc && self.l2_prefetch && (local_lid + 1) < w.layers.len() {
+                        // Gentle 4-CTA L2 prefetch of ONLY next-layer wq_a (4.1 MB) during FFN RDMA flight!
+                        let lw_next = &w.layers[local_lid + 1];
+                        let wqa_bytes = ((lw_next.wq_a.k as usize) * (lw_next.wq_a.n as usize) * (lw_next.wq_a.rate_x2 as usize)) >> 4;
+                        cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start pf_attn")?;
+                        cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start pf_attn")?;
+                        cuda_check(
+                            dgx_l2_prefetch_3ptrs(
+                                lw_next.wq_a.trellis as *const c_void, wqa_bytes,
+                                std::ptr::null(), 0,
+                                std::ptr::null(), 0,
+                                aux_stream,
+                            ),
+                            "l2_prefetch_next_attn",
+                        )?;
+                        if !can_fuse_next_small {
+                            cuda_check(cudaEventRecord(aux_done_ev, aux_stream), "rec aux_done pf_attn")?;
+                            aux_pending = true;
+                        }
+                    }
                     if can_fuse_next_small {
                         let lw_next = &w.layers[local_lid + 1];
                         r.allreduce_mhc_post_and_pre_norm_small(
@@ -2002,14 +2042,25 @@ impl<'a> ForwardCtx<'a> {
             }
             HeadMode::AllRowsArgmax => {
                 assert!(mu <= MAX_HEAD_ROWS);
-                cuda_check(
-                    dgx_exl3_linear_bf16_ex(
-                        s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
-                        s.d_logits_local as *mut c_void, s.d_a_had, std::ptr::null_mut(),
-                        m, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, 0, 1.0, stream,
-                    ),
-                    "lm_head_all",
-                )?;
+                if self.head_cert2 && m <= 8 && w.head.rate_x2 == 12 && w.head.codebook == 2 {
+                    cuda_check(
+                        dgx_exl3_head_cert2_linear(
+                            s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
+                            s.d_logits_local, s.d_a_had,
+                            m, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, stream,
+                        ),
+                        "lm_head_cert2_argmax",
+                    )?;
+                } else {
+                    cuda_check(
+                        dgx_exl3_linear_bf16_ex(
+                            s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
+                            s.d_logits_local as *mut c_void, s.d_a_had, std::ptr::null_mut(),
+                            m, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, 0, 1.0, stream,
+                        ),
+                        "lm_head_all",
+                    )?;
+                }
                 cuda_check(
                     mz_argmax_rows_f32(
                         s.d_logits_local, s.d_argmax_part as *mut c_void, s.d_argmax_local as *mut c_void,
@@ -2039,14 +2090,25 @@ impl<'a> ForwardCtx<'a> {
             }
             HeadMode::AllRowsTop64 => {
                 assert!(mu <= MAX_HEAD_ROWS);
-                cuda_check(
-                    dgx_exl3_linear_bf16_ex(
-                        s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
-                        s.d_logits_local as *mut c_void, s.d_a_had, std::ptr::null_mut(),
-                        m, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, 0, 1.0, stream,
-                    ),
-                    "lm_head_all_top64",
-                )?;
+                if self.head_cert2 && m <= 8 && w.head.rate_x2 == 12 && w.head.codebook == 2 {
+                    cuda_check(
+                        dgx_exl3_head_cert2_linear(
+                            s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
+                            s.d_logits_local, s.d_a_had,
+                            m, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 64, stream,
+                        ),
+                        "lm_head_cert2_top64",
+                    )?;
+                } else {
+                    cuda_check(
+                        dgx_exl3_linear_bf16_ex(
+                            s.d_x_norm as *const c_void, w.head.trellis, w.head.suh, w.head.svh,
+                            s.d_logits_local as *mut c_void, s.d_a_had, std::ptr::null_mut(),
+                            m, w.head.n, w.head.k, w.head.rate_x2, w.head.codebook, 1, 0, 1.0, stream,
+                        ),
+                        "lm_head_all_top64",
+                    )?;
+                }
                 cuda_check(
                     mz_top64_rows_f32(
                         s.d_logits_local, s.d_argmax_part as *mut c_void,
@@ -2094,21 +2156,27 @@ pub(crate) fn emit_40_layers_and_head(
     let prof_on = w.rank == 0
         && layer_lo == 0
         && layer_hi >= w.layers.len()
-        && ((prof_env && m_in >= 1024) || (prof_dec && m_in <= 16));
+        && ((prof_env && m_in >= 1024) || (prof_dec && m_in <= 96));
     let lagged_mhc_env = *LAGGED_MHC_CFG.get_or_init(|| {
         std::env::var("NAIZI_LAGGED_MHC").map(|v| v != "0").unwrap_or(true)
     });
     let lagged_mhc_max_m: i32 = *LAGGED_MHC_MAX_M_CFG.get_or_init(|| {
-        std::env::var("NAIZI_LAGGED_MHC_MAX_M").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+        std::env::var("NAIZI_LAGGED_MHC_MAX_M").ok().and_then(|v| v.parse().ok()).unwrap_or(96)
     });
     let lagged_mhc = lagged_mhc_env && rdma.is_some() && !aux_stream.is_null() && m_in <= lagged_mhc_max_m && w.layer_start == 0;
     let fuse_mhc_small_env = *FUSE_MHC_SMALL_CFG.get_or_init(|| {
         std::env::var("NAIZI_FUSE_MHC_SMALL").map(|v| v != "0").unwrap_or(true)
     });
-    let single_stream_fuse_small = fuse_mhc_small_env && rdma.is_some() && !lagged_mhc && m_in >= 2 && m_in <= 16 && w.layer_start == 0;
+    let single_stream_fuse_small = fuse_mhc_small_env && rdma.is_some() && !lagged_mhc && m_in >= 2 && m_in <= 31 && w.layer_start == 0;
     let split_qkv_decode = *SPLIT_QKV_CFG.get_or_init(|| {
-        std::env::var("NAIZI_SPLIT_QKV").map(|v| v != "0").unwrap_or(true)
+        std::env::var("NAIZI_SPLIT_QKV").map(|v| v == "1").unwrap_or(false)
     }) && !rs_active && m_in <= 16 && rdma.is_some() && w.world_size == 2;
+    let l2_prefetch = *L2_PREFETCH_CFG.get_or_init(|| {
+        std::env::var("NAIZI_L2_PREFETCH").map(|v| v == "1").unwrap_or(false)
+    }) && !rs_active && !aux_stream.is_null() && m_in <= 32;
+    let head_cert2 = *HEAD_CERT2_CFG.get_or_init(|| {
+        std::env::var("NAIZI_HEAD_CERT2").map(|v| v == "1").unwrap_or(false)
+    });
 
     // SAFETY: `dgx_exl3_blackwell_prefill_mode` reads immutable static mode flag; all GPU pointers
     // inside `w` and `s` are allocated for at least `m_in` tokens on the active CUDA device.
@@ -2145,6 +2213,8 @@ pub(crate) fn emit_40_layers_and_head(
             lagged_mhc,
             single_stream_fuse_small,
             split_qkv_decode,
+            l2_prefetch,
+            head_cert2,
             aux_pending: false,
             attn_pre_done: false,
             h4_cur: s.d_h4_a,
