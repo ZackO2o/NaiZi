@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title desc">
+  <title id="title">NaiZi-G Logo — Orbit Core</title>
+  <desc>Minimal geometric mark uniting dual-rail RoCEv2 orbital rings with a hexagonal Blackwell core and N/G monogram.</desc>
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0B0F17"/>
+    </linearGradient>
+    <linearGradient id="ringCyanEmerald" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="55%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="ringCyanViolet" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="50%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="50%" cy="50%" r="46%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#A855F7" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0D1117" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded Squircle Dark Canvas -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="2"/>
+  <circle cx="128" cy="128" r="102" fill="url(#ambientGlow)"/>
+
+  <!-- Dual-Rail 400GbE RoCEv2 Orbital Rings -->
+  <g transform="rotate(-28 128 128)" filter="url(#softGlow)">
+    <ellipse cx="128" cy="128" rx="92" ry="38" fill="none" stroke="url(#ringCyanViolet)" stroke-width="7" stroke-linecap="round" stroke-dasharray="260 64"/>
+    <circle cx="212" cy="112" r="6" fill="#A855F7"/>
+  </g>
+  <g transform="rotate(28 128 128)" filter="url(#softGlow)">
+    <ellipse cx="128" cy="128" rx="92" ry="38" fill="none" stroke="url(#ringCyanEmerald)" stroke-width="7" stroke-linecap="round" stroke-dasharray="260 64"/>
+    <circle cx="44" cy="112" r="6" fill="#06B6D4"/>
+  </g>
+
+  <!-- Hexagonal Blackwell sm_121a Die Shield -->
+  <polygon points="128,50 194,89 194,167 128,206 62,167 62,89"
+           fill="#0D1117" fill-opacity="0.92"
+           stroke="url(#coreGrad)" stroke-width="6" stroke-linejoin="round"/>
+
+  <!-- Subtle Inner Die Hairline -->
+  <polygon points="128,64 182,96 182,160 128,192 74,160 74,96"
+           fill="none" stroke="#1E293B" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Stylized N Monogram (bold for 32x32 legibility) -->
+  <path d="M96 160 V96 L156 160 V96"
+        fill="none" stroke="#F8FAFC" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Forward-slant G accent spark node inside N diagonal -->
+  <path d="M138 112 H160 V134"
+        fill="none" stroke="url(#ringCyanEmerald)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="7" fill="#06B6D4" filter="url(#softGlow)"/>
+</svg>

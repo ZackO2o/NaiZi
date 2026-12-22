@@ -1,0 +1,920 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NaiZi-G · 二次元并发破防 Live2D 监控舱 (单发单手嘲讽 → 高并发双手崩坏)</title>
+  <style>
+    :root {
+      --bg: #0B0F17;
+      --panel: #111827;
+      --card: #0D1320;
+      --border: #1E293B;
+      --text: #F8FAFC;
+      --muted: #94A3B8;
+      --cyan: #06B6D4;
+      --emerald: #10B981;
+      --violet: #A855F7;
+      --pink: #F472B6;
+      --amber: #F59E0B;
+    }
+    * { box-sizing: border-box; user-select: none; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at 30% 18%, #16213A 0%, var(--bg) 70%);
+      color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 18px;
+    }
+    .topbar {
+      width: 100%; max-width: 1240px;
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 12px;
+      padding: 13px 20px;
+      background: rgba(17, 24, 39, 0.92);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      margin-bottom: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .dot {
+      width: 11px; height: 11px; border-radius: 50%;
+      background: var(--amber); box-shadow: 0 0 12px var(--amber);
+    }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 800; }
+    .grad {
+      background: linear-gradient(90deg, var(--cyan), var(--amber), var(--pink));
+      -webkit-background-clip: text; color: transparent;
+    }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+    .tab-btn {
+      background: #0B1120; color: var(--muted);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 8px 14px; font-size: 12.5px; font-weight: 700;
+      cursor: pointer; transition: all 0.16s;
+    }
+    .tab-btn:hover { border-color: #475569; color: #fff; }
+    .tab-btn.active {
+      color: #09101D;
+      background: linear-gradient(90deg, var(--cyan), var(--emerald));
+      border-color: transparent;
+      box-shadow: 0 0 16px rgba(6, 182, 212, 0.35);
+    }
+
+    .grid {
+      width: 100%; max-width: 1240px;
+      display: grid; grid-template-columns: 600px 1fr;
+      gap: 20px; align-items: start;
+    }
+    @media (max-width: 1060px) { .grid { grid-template-columns: 1fr; } }
+
+    .stage-card {
+      background: linear-gradient(180deg, #111827 0%, #0B0F18 100%);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 16px 18px;
+      box-shadow: 0 22px 55px rgba(0, 0, 0, 0.65);
+    }
+    .stage-head {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 10px;
+    }
+    .pill {
+      font-size: 12px; font-weight: 700; padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(6, 182, 212, 0.14);
+      border: 1px solid rgba(6, 182, 212, 0.5);
+      color: #67E8F9;
+    }
+    .mono-tag { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: #94A3B8; }
+    .canvas-wrap {
+      position: relative;
+      width: 100%; aspect-ratio: 1 / 1;
+      border-radius: 15px; overflow: hidden;
+      background: #0B0F17; border: 1px solid #1E293B;
+      cursor: grab; touch-action: none;
+    }
+    .canvas-wrap:active { cursor: grabbing; }
+    canvas#liveCanvas { width: 100%; height: 100%; display: block; }
+    .dialogue-bar {
+      margin-top: 10px;
+      padding: 9px 14px;
+      border-radius: 11px;
+      background: #0D1322;
+      border: 1px solid #1E293B;
+      font-size: 13px;
+      color: #F1F5F9;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .dialogue-bar b { color: #F9A8D4; }
+
+    .side { display: flex; flex-direction: column; gap: 14px; }
+    .box {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 18px; padding: 16px 19px;
+    }
+    .box-title {
+      margin: 0 0 12px; font-size: 14px; font-weight: 700;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+
+    .conc-grid {
+      display: grid; grid-template-columns: repeat(2, 1fr);
+      gap: 9px; margin-bottom: 12px;
+    }
+    .c-btn {
+      padding: 10px 12px; border-radius: 11px;
+      border: 1.5px solid var(--border); background: var(--card);
+      color: var(--text); font-size: 12.5px; font-weight: 700;
+      cursor: pointer; display: flex; flex-direction: column; gap: 3px;
+      text-align: left; transition: all 0.15s;
+    }
+    .c-btn:hover { border-color: var(--cyan); transform: translateY(-1px); }
+    .c-btn.active {
+      border-color: var(--amber);
+      background: linear-gradient(135deg, rgba(245,158,11,0.18), rgba(244,114,182,0.18));
+      box-shadow: 0 0 15px rgba(245, 158, 11, 0.22);
+    }
+    .c-btn small { font-size: 11px; color: var(--muted); font-weight: 500; }
+    .c-btn.burst {
+      grid-column: span 2; flex-direction: row; justify-content: center; align-items: center; gap: 8px;
+      padding: 11px; font-size: 13.5px; font-weight: 800;
+      background: linear-gradient(90deg, rgba(245,158,11,0.25), rgba(244,114,182,0.28));
+      border-color: var(--pink); color: #FFF1F2;
+    }
+
+    .layer-switches {
+      display: grid; grid-template-columns: repeat(3, 1fr);
+      gap: 9px;
+    }
+    @media (max-width: 640px) { .layer-switches { grid-template-columns: 1fr; } }
+    .layer-btn {
+      padding: 10px 10px;
+      border-radius: 11px;
+      border: 1.5px solid #293548;
+      background: #0D1320;
+      color: #94A3B8;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex; flex-direction: column; gap: 4px; align-items: flex-start;
+      transition: all 0.16s ease;
+    }
+    .layer-btn:hover { border-color: #64748B; color: #F8FAFC; }
+    .layer-btn.on-amber {
+      background: linear-gradient(135deg, rgba(245,158,11,0.24), rgba(16,185,129,0.20));
+      border-color: #F59E0B; color: #FEF3C7;
+    }
+    .layer-btn.on-pink {
+      background: linear-gradient(135deg, rgba(244,114,182,0.28), rgba(244,63,94,0.22));
+      border-color: #F472B6; color: #FFF1F2;
+    }
+    .layer-btn.on-cyan {
+      background: linear-gradient(135deg, rgba(6,182,212,0.26), rgba(168,85,247,0.24));
+      border-color: #22D3EE; color: #ECFEFF;
+    }
+    .state-chip {
+      font-size: 10.5px; font-family: ui-monospace, monospace;
+      padding: 2px 7px; border-radius: 999px;
+      background: rgba(11, 15, 25, 0.75); color: #CBD5E1;
+    }
+
+    .s-row { margin-bottom: 10px; }
+    .s-head {
+      display: flex; justify-content: space-between;
+      font-size: 12px; color: #CBD5E1; margin-bottom: 4px;
+    }
+    .s-head span.v { font-family: ui-monospace, monospace; color: #FBBF24; font-weight: 700; }
+    input[type="range"] { width: 100%; accent-color: var(--amber); cursor: pointer; }
+
+    .metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .m-card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 10px 13px;
+    }
+    .mk { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
+    .mv { margin-top: 3px; font-size: 20px; font-weight: 800; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <div class="dot"></div>
+      <h1><span class="grad">NaiZi-G</span> · 并发破防 Live2D 监控舱（单发单手嘲讽 → 双发+双手狂揉崩坏）</h1>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" id="tab_mascot" onclick="switchArt('mascot')">🐱 露脸看板娘（嘲讽→潮红→崩坏 + 外人手）</button>
+      <button class="tab-btn" id="tab_closeup" onclick="switchArt('closeup')">🙌 黄金胸口特写（POV 外人单/双手狂揉）</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <!-- Left Live2D Stage -->
+    <div class="stage-card">
+      <div class="stage-head">
+        <span class="pill" id="topBadge">C=1 SINGLE · 单发单手摸 (嘲讽中)</span>
+        <span class="mono-tag" id="topTps">TP4 · 19,400 tok/s ·FPS: <span id="fpsTxt">--</span></span>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="liveCanvas" width="768" height="768"></canvas>
+      </div>
+      <div class="dialogue-bar">
+        <span id="girlLine">💬 <b>看板娘：</b>「切~ 就单发 1 个请求、一只手？杂鱼并发连热身都不够呢~❤」</span>
+      </div>
+    </div>
+
+    <!-- Right Controls -->
+    <div class="side">
+      <!-- Concurrency -> Single Hand vs Dual Hands + 4-Stage Face Progression! -->
+      <div class="box" style="border-color:rgba(245,158,11,0.5);">
+        <div class="box-title">
+          <span>⚡ 并发档位切换（单发 = 1只外人手 · 双发以上 = 双手齐抓狂揉）</span>
+          <label style="font-size:12px;color:#34D399;cursor:pointer;display:flex;align-items:center;gap:5px;">
+            <input type="checkbox" id="chkAuto" checked /> 自动爬升破防剧情循环
+          </label>
+        </div>
+
+        <div class="conc-grid">
+          <button class="c-btn" id="cbtn1" onclick="selectConcurrency(1, 0.20)">
+            <span>☝️ C=1 单发请求（单个手摸）</span>
+            <small>阶段 1：小虎牙高傲嘲讽脸 · 单手轻抓</small>
+          </button>
+          <button class="c-btn" id="cbtn2" onclick="selectConcurrency(2, 0.48)">
+            <span>✌️ C=2 双发并发（双手齐上!）</span>
+            <small>阶段 2：第2只手伸入 · 嘲讽破功惊羞脸</small>
+          </button>
+          <button class="c-btn" id="cbtn8" onclick="selectConcurrency(8, 0.74)">
+            <span>🔥 C=8~16 高压并发（双手深揉）</span>
+            <small>阶段 3：满脸潮红发烫 · 眼泛泪花咬牙忍耐</small>
+          </button>
+          <button class="c-btn" id="cbtn32" onclick="selectConcurrency(32, 0.98)">
+            <span>💗 C=32 满并发极限（双手鬼畜狂搓）</span>
+            <small>阶段 4：20K+ tok/s 彻底蹬爆 · 爱心眼吐舌崩坏脸!</small>
+          </button>
+          <button class="c-btn burst" onclick="triggerWildGrope()">
+            🙌 猥琐猛抓狠揉一把！(双手交替画圈往上托挤深沟 + 暴击果冻乱颤)
+          </button>
+        </div>
+
+        <div class="s-row">
+          <div class="s-head">
+            <span>并发压力 / 破防进度滑块 (左拉单发单手嘲讽 ↔ 右拉高并发双手崩坏)</span>
+            <span class="v" id="lblLoad">85%</span>
+          </div>
+          <input type="range" id="rngLoad" min="0" max="100" value="85" />
+        </div>
+
+        <div class="s-row" style="margin-bottom:0;">
+          <div class="s-head">
+            <span>猥琐揉搓幅度 &amp; 陷肉鼓胀感 (Lewd Kneading &amp; Bulge Amplitude)</span>
+            <span class="v" id="lblKnead">1.35x</span>
+          </div>
+          <input type="range" id="rngKnead" min="40" max="230" value="135" />
+        </div>
+      </div>
+
+      <!-- Modular Tech Layer Buttons (Safe Clothed by Default!) -->
+      <div class="box">
+        <div class="box-title">
+          <span>🗂️ 模块化图层开关（默认穿衣不露点 · 技术层做成独立按钮按需开启）</span>
+          <span style="font-size:11px;color:#38BDF8;font-family:monospace;">SAFE BY DEFAULT</span>
+        </div>
+        <div class="layer-switches">
+          <button class="layer-btn on-amber" id="btnHandsMode" onclick="cycleHandsMode()">
+            <span>🙌 外人 POV 咸猪手</span>
+            <span class="state-chip" id="chipHands">AUTO · 单发1/双发2</span>
+          </button>
+          <button class="layer-btn" id="btnNippleLayer" onclick="toggleNippleLayer()">
+            <span>🔒 高斯融肤樱桃层</span>
+            <span class="state-chip" id="chipNipple">OFF · 默认隐藏</span>
+          </button>
+          <button class="layer-btn" id="btnMilkLayer" onclick="toggleMilkLayer()">
+            <span>💦 高压喷牛奶流体层</span>
+            <span class="state-chip" id="chipMilk">OFF · 默认关闭</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Live Telemetry -->
+      <div class="box">
+        <div class="box-title"><span>📊 引擎实时并发与表情状态遥测</span></div>
+        <div class="metrics">
+          <div class="m-card">
+            <div class="mk">ACTIVE CONCURRENCY &amp; HANDS</div>
+            <div class="mv" id="mConc" style="color:#FBBF24;">C=32 · 双手狂揉</div>
+          </div>
+          <div class="m-card">
+            <div class="mk">FACIAL EXPRESSION STATE</div>
+            <div class="mv" id="mExpr" style="color:#F472B6;">STAGE 4 · 崩坏脸</div>
+          </div>
+          <div class="m-card">
+            <div class="mk">PREFILL THROUGHPUT</div>
+            <div class="mv" id="mTps" style="color:#22D3EE;">19,840 tok/s</div>
+          </div>
+          <div class="m-card">
+            <div class="mk">BLACKWELL SASS AUDIT</div>
+            <div class="mv" style="color:#34D399;">809/809 0-Spill</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+const ASSETS = {
+  mascot: {
+    faces: [
+      './naizi_mascot_expr1_smug.png?v=trueCG',   // 0: Smug fang laugh
+      './naizi_mascot_expr1b_wink.png?v=trueCG',  // 1: Smug cheeky wink + :3 smirk
+      './naizi_mascot_expr2_gasp.png?v=trueCG',   // 2: Startled gasp blush
+      './naizi_mascot_expr3_flush.png?v=trueCG',  // 3: Heavy flush teary biting-lip enduring
+      './naizi_mascot_expr4_pant.png?v=trueCG',   // 4: Authentic CG teary open-mouth panting + sweat
+      './naizi_mascot_expr4_ahegao.png?v=trueCG', // 5: Authentic CG upturned teary eyes + soft tongue mind-break!
+      './naizi_mascot_expr_wince.png?v=trueCG'    // 6: Sensitive tightly-closed teary wince/blink eyes!
+    ],
+    nippleSrc: './naizi_layer_nipple_mascot.png?v=gauss5',
+    handLSrc:  './naizi_pov_left_hand_mascot.png?v=2',
+    handRSrc:  './naizi_pov_right_hand_mascot.png?v=2',
+    cxL: 0.410, cyL: 0.648, cxR: 0.582, cyR: 0.648,
+    rx: 0.114, ry: 0.126,
+    roi: { u0: 0.23, u1: 0.77, v0: 0.46, v1: 0.84 },
+    tipOnL:  { u: 0.384, v: 0.658 }, tipOnR:  { u: 0.608, v: 0.658 },
+    tipOffL: { u: 0.392, v: 0.660 }, tipOffR: { u: 0.600, v: 0.660 }
+  },
+  closeup: {
+    faces: [ './naizi_anime_closeup.png' ],
+    nippleSrc: './naizi_layer_nipple_closeup.png?v=gauss5',
+    handLSrc:  './naizi_pov_left_hand_closeup.png?v=2',
+    handRSrc:  './naizi_pov_right_hand_closeup.png?v=2',
+    cxL: 0.372, cyL: 0.525, cxR: 0.628, cyR: 0.525,
+    rx: 0.156, ry: 0.176,
+    roi: { u0: 0.15, u1: 0.85, v0: 0.28, v1: 0.80 },
+    tipOnL:  { u: 0.332, v: 0.539 }, tipOnR:  { u: 0.668, v: 0.539 },
+    tipOffL: { u: 0.348, v: 0.542 }, tipOffR: { u: 0.652, v: 0.542 }
+  }
+};
+
+let currentArt = 'mascot';
+// handsMode: 'auto' (C=1 -> 1 hand, C>=2 -> 2 hands) | 'two' | 'one' | 'off'
+let handsMode = 'auto';
+let showNippleLayer = false; // Safe by default!
+let showMilkLayer = false;   // Safe by default!
+
+const loaded = {};
+for (const k of Object.keys(ASSETS)) {
+  loaded[k] = {
+    faces: ASSETS[k].faces.map(src => { const im = new Image(); im.src = src; return im; }),
+    nip:   (() => { const im = new Image(); im.src = ASSETS[k].nippleSrc; return im; })(),
+    handL: (() => { const im = new Image(); im.src = ASSETS[k].handLSrc;  return im; })(),
+    handR: (() => { const im = new Image(); im.src = ASSETS[k].handRSrc;  return im; })()
+  };
+}
+
+const compCanvas = document.createElement('canvas');
+compCanvas.width = 1024;
+compCanvas.height = 1024;
+const compCtx = compCanvas.getContext('2d');
+
+const canvas = document.getElementById('liveCanvas');
+const ctx = canvas.getContext('2d');
+
+const L = { x: 0, y: 0, vx: 0, vy: 0 };
+const R = { x: 0, y: 0, vx: 0, vy: 0 };
+const droplets = [];
+const splashes = [];
+
+let targetLoad = 0.20;
+let smoothLoad = 0.20;
+let leftHandSlide = 0.0; // 0 = hidden below screen (Single-shot 1 hand), 1 = fully gripping left breast (Dual-shot 2 hands!)
+let rightHandSlide = 1.0;
+let autoClock = 0;
+let wildBoost = 0;
+let milkPoolLevel = 0.045;
+let spurtClock = 0;
+
+const rngLoad = document.getElementById('rngLoad');
+const rngKnead = document.getElementById('rngKnead');
+const chkAuto = document.getElementById('chkAuto');
+
+rngLoad.addEventListener('input', () => {
+  chkAuto.checked = false;
+  targetLoad = Number(rngLoad.value) / 100;
+});
+rngKnead.addEventListener('input', () => {
+  document.getElementById('lblKnead').textContent = (Number(rngKnead.value) / 100).toFixed(2) + 'x';
+});
+
+function switchArt(k) {
+  currentArt = k;
+  document.getElementById('tab_mascot').classList.toggle('active', k === 'mascot');
+  document.getElementById('tab_closeup').classList.toggle('active', k === 'closeup');
+  triggerWildGrope(0.7);
+}
+
+function selectConcurrency(c, loadVal) {
+  chkAuto.checked = false;
+  targetLoad = loadVal;
+  rngLoad.value = Math.round(loadVal * 100);
+  triggerWildGrope(c >= 8 ? 1.0 : 0.6);
+}
+
+function cycleHandsMode() {
+  const order = ['auto', 'two', 'one', 'off'];
+  const labels = {
+    auto: 'AUTO · 单发1/双发2',
+    two:  'FORCE 2 · 强制双手',
+    one:  'FORCE 1 · 强制单手',
+    off:  'OFF · 移开咸猪手'
+  };
+  handsMode = order[(order.indexOf(handsMode) + 1) % order.length];
+  document.getElementById('chipHands').textContent = labels[handsMode];
+  document.getElementById('btnHandsMode').classList.toggle('on-amber', handsMode !== 'off');
+}
+
+function toggleNippleLayer() {
+  showNippleLayer = !showNippleLayer;
+  document.getElementById('btnNippleLayer').classList.toggle('on-pink', showNippleLayer);
+  document.getElementById('btnNippleLayer').querySelector('span').textContent = showNippleLayer ? '🔓 高斯融肤樱桃层' : '🔒 高斯融肤樱桃层';
+  document.getElementById('chipNipple').textContent = showNippleLayer ? 'ON · 已解锁显示' : 'OFF · 默认隐藏';
+  L.vy -= 0.14; R.vy -= 0.14;
+}
+
+function toggleMilkLayer() {
+  showMilkLayer = !showMilkLayer;
+  document.getElementById('btnMilkLayer').classList.toggle('on-cyan', showMilkLayer);
+  document.getElementById('chipMilk').textContent = showMilkLayer ? 'ON · 喷涌开启' : 'OFF · 默认关闭';
+  if (!showMilkLayer) { droplets.length = 0; splashes.length = 0; }
+}
+
+function triggerWildGrope(pwr = 1.0) {
+  wildBoost = Math.min(1.5, wildBoost + 1.0 * pwr);
+  L.vy -= 0.25 * pwr; R.vy -= 0.27 * pwr;
+  L.vx += 0.09 * pwr; R.vx -= 0.09 * pwr;
+}
+
+// Mouse / Touch interactive groping directly on canvas!
+let dragging = false, dragSide = 'R', lastPt = null;
+function getNormPt(e) {
+  const rect = canvas.getBoundingClientRect();
+  return { u: (e.clientX - rect.left) / rect.width, v: (e.clientY - rect.top) / rect.height };
+}
+canvas.addEventListener('pointerdown', (e) => {
+  const p = getNormPt(e);
+  const cfg = ASSETS[currentArt];
+  dragging = true;
+  canvas.setPointerCapture(e.pointerId);
+  lastPt = p;
+  dragSide = p.u < 0.5 ? 'L' : 'R';
+  wildBoost = Math.min(1.4, wildBoost + 0.85);
+  if (dragSide === 'L') { L.vy -= 0.20; L.vx += 0.08; }
+  else { R.vy -= 0.20; R.vx -= 0.08; }
+});
+canvas.addEventListener('pointermove', (e) => {
+  const p = getNormPt(e);
+  if (lastPt) {
+    const du = p.u - lastPt.u, dv = p.v - lastPt.v;
+    if (dragging) {
+      if (dragSide === 'L') {
+        L.x = Math.max(-0.07, Math.min(0.07, L.x + du * 0.6));
+        L.y = Math.max(-0.08, Math.min(0.08, L.y + dv * 0.6));
+      } else {
+        R.x = Math.max(-0.07, Math.min(0.07, R.x + du * 0.6));
+        R.y = Math.max(-0.08, Math.min(0.08, R.y + dv * 0.6));
+      }
+      if (Math.hypot(du, dv) > 0.007) wildBoost = Math.min(1.4, wildBoost + 0.14);
+    } else if (p.v > 0.35 && p.v < 0.85) {
+      if (p.u < 0.5) { L.vx += du * 1.6; L.vy += dv * 1.7; }
+      else { R.vx += du * 1.6; R.vy += dv * 1.7; }
+    }
+  }
+  lastPt = p;
+});
+window.addEventListener('pointerup', () => { dragging = false; });
+
+// Autonomous live micro-expression timers (works continuously EVEN WHEN CONCURRENCY STAYS FIXED!)
+let blinkTimer = 1.8;
+let winceAmount = 0.0; // [0..1] eye-squeeze / blink intensity
+
+function drawPartialOverlay(img, alpha, yStartRatio, yEndRatio, TW, TH) {
+  if (!img || !img.complete || !img.naturalWidth || alpha <= 0.01) return;
+  compCtx.save();
+  compCtx.globalAlpha = Math.min(1, alpha);
+  const y0 = Math.floor(TH * yStartRatio);
+  const hBand = Math.floor(TH * (yEndRatio - yStartRatio));
+  compCtx.drawImage(img, 0, y0, TW, hBand, 0, y0, TW, hBand);
+  compCtx.restore();
+}
+
+// Build composited body texture with continuous intra-state live facial changes (winking, mouth panting, eye blinking/wincing!)
+function composeBodyFrame(loadVal, nowSec, dt) {
+  const set = loaded[currentArt];
+  const f0 = set.faces[0];
+  if (!f0 || !f0.complete || !f0.naturalWidth) return false;
+
+  const TW = f0.naturalWidth, TH = f0.naturalHeight;
+  if (compCanvas.width !== TW) { compCanvas.width = TW; compCanvas.height = TH; }
+  compCtx.clearRect(0, 0, TW, TH);
+  compCtx.globalAlpha = 1.0;
+
+  // Periodic natural eye blink / sensitive wince reaction (active in EVERY state!)
+  blinkTimer -= dt;
+  if (blinkTimer <= 0) {
+    winceAmount = 1.0;
+    // Faster quivering blinks under heavy load, playful occasional wink at low load
+    blinkTimer = (1.6 + Math.random() * 2.4) * (1.15 - 0.45 * loadVal);
+  }
+  if (wildBoost > 0.55) winceAmount = Math.max(winceAmount, Math.min(1.0, wildBoost * 0.85));
+  winceAmount = Math.max(0, winceAmount - dt * (loadVal > 0.6 ? 3.2 : 4.5));
+
+  if (set.faces.length === 7) {
+    const [fSmug, fWink, fGasp, fFlushBite, fPant, fMindBreak, fWince] = set.faces;
+
+    if (loadVal < 0.30) {
+      // STAGE 1 (Single-shot Smug): Even at fixed C=1, she rhythmically shifts between fang-laugh, :3 cheeky smirk & playful winks!
+      const teaseWave = Math.pow(0.5 - 0.5 * Math.cos(nowSec * 1.45), 1.4);
+      const winkMix = Math.min(1, teaseWave * 0.85 + winceAmount * 0.9);
+      compCtx.drawImage(fSmug, 0, 0, TW, TH);
+      if (winkMix > 0.02 && fWink.complete) {
+        compCtx.globalAlpha = winkMix;
+        compCtx.drawImage(fWink, 0, 0, TW, TH);
+        compCtx.globalAlpha = 1.0;
+      }
+    } else if (loadVal < 0.58) {
+      // STAGE 2 (Dual-shot Startled/Blushing): Mouth alternates between startled gasp & biting lip; eyes blink/wince shyly!
+      const breathWave = 0.5 + 0.5 * Math.sin(nowSec * 3.2);
+      const stageBlend = (loadVal - 0.30) / 0.28;
+      const biteWeight = Math.min(1, 0.25 + 0.55 * stageBlend + 0.35 * breathWave);
+      compCtx.drawImage(fGasp, 0, 0, TW, TH);
+      if (fFlushBite.complete) {
+        compCtx.globalAlpha = biteWeight;
+        compCtx.drawImage(fFlushBite, 0, 0, TW, TH);
+        compCtx.globalAlpha = 1.0;
+      }
+      // Upper-face teary eye blink (y: 0.19 .. 0.315)
+      drawPartialOverlay(fWince, winceAmount * 0.92, 0.19, 0.315, TW, TH);
+    } else if (loadVal < 0.84) {
+      // STAGE 3 (High Load Heavy Flush): Continuously struggles between biting lip tightly & opening mouth to pant breathlessly + teary wince!
+      const pantCycle = Math.pow(0.5 + 0.5 * Math.sin(nowSec * 4.6), 1.25);
+      compCtx.drawImage(fFlushBite, 0, 0, TW, TH);
+      if (fPant.complete) {
+        compCtx.globalAlpha = 0.25 + 0.72 * pantCycle;
+        compCtx.drawImage(fPant, 0, 0, TW, TH);
+        compCtx.globalAlpha = 1.0;
+      }
+      drawPartialOverlay(fWince, winceAmount * 0.95, 0.19, 0.315, TW, TH);
+    } else {
+      // STAGE 4 (Max Concurrency Authentic CG Mind-Break): Rapid breathless panting between open-mouth gasp & soft protruding tongue + quivering teary eyelids!
+      const rapidPant = 0.5 + 0.5 * Math.sin(nowSec * 6.8);
+      const breakDepth = Math.min(1, 0.38 + 0.62 * rapidPant);
+      compCtx.drawImage(fPant, 0, 0, TW, TH);
+      if (fMindBreak.complete) {
+        compCtx.globalAlpha = breakDepth;
+        compCtx.drawImage(fMindBreak, 0, 0, TW, TH);
+        compCtx.globalAlpha = 1.0;
+      }
+      // Quivering sensitive eye-squeeze pulses on heavy squeezes
+      drawPartialOverlay(fWince, winceAmount * 0.88, 0.19, 0.315, TW, TH);
+    }
+  } else {
+    compCtx.drawImage(f0, 0, 0, TW, TH);
+  }
+
+  if (showNippleLayer && set.nip.complete && set.nip.naturalWidth > 0) {
+    compCtx.drawImage(set.nip, 0, 0, TW, TH);
+  }
+  return true;
+}
+
+function deformBreastUV(u, v, cfg, inf, hL, hR) {
+  let outU = u, outV = v;
+
+  // Left Breast + Left Hand Squeeze/Bulge
+  const dxL = (u - cfg.cxL) / cfg.rx, dyL = (v - cfg.cyL) / cfg.ry;
+  const d2L = dxL * dxL + dyL * dyL;
+  if (d2L < 1) {
+    const t = 1 - d2L;
+    const w = t * t * Math.sqrt(t);
+    const gy = Math.max(0.25, Math.min(1.36, 0.66 + 0.54 * dyL));
+    const sq = 1 + L.y * 2.2;
+    outU += w * ((u - cfg.cxL) * (inf * sq) + 0.015 * inf + L.x * gy + hL.dx * 1.15 * leftHandSlide);
+    outV += w * ((v - cfg.cyL) * (inf / sq) + 0.008 * inf + L.y * gy + hL.dy * 1.25 * leftHandSlide);
+  }
+  // Upper soft flesh bulge pushed up by Left Hand!
+  if (leftHandSlide > 0.05) {
+    const byL = cfg.cyL - cfg.ry * 0.52;
+    const db2L = Math.pow((u - (cfg.cxL + 0.012)) / (cfg.rx * 0.86), 2) + Math.pow((v - byL) / (cfg.ry * 0.64), 2);
+    if (db2L < 1) {
+      const wb = Math.pow(1 - db2L, 2.0) * leftHandSlide;
+      outU += wb * (0.015 * hL.pinch);
+      outV += wb * (-0.032 * hL.pinch);
+    }
+  }
+
+  // Right Breast + Right Hand Squeeze/Bulge
+  const dxR = (u - cfg.cxR) / cfg.rx, dyR = (v - cfg.cyR) / cfg.ry;
+  const d2R = dxR * dxR + dyR * dyR;
+  if (d2R < 1) {
+    const t = 1 - d2R;
+    const w = t * t * Math.sqrt(t);
+    const gy = Math.max(0.25, Math.min(1.36, 0.66 + 0.54 * dyR));
+    const sq = 1 + R.y * 2.2;
+    outU += w * ((u - cfg.cxR) * (inf * sq) - 0.015 * inf + R.x * gy + hR.dx * 1.15 * rightHandSlide);
+    outV += w * ((v - cfg.cyR) * (inf / sq) + 0.008 * inf + R.y * gy + hR.dy * 1.25 * rightHandSlide);
+  }
+  if (rightHandSlide > 0.05) {
+    const byR = cfg.cyR - cfg.ry * 0.52;
+    const db2R = Math.pow((u - (cfg.cxR - 0.012)) / (cfg.rx * 0.86), 2) + Math.pow((v - byR) / (cfg.ry * 0.64), 2);
+    if (db2R < 1) {
+      const wb = Math.pow(1 - db2R, 2.0) * rightHandSlide;
+      outU += wb * (-0.015 * hR.pinch);
+      outV += wb * (-0.032 * hR.pinch);
+    }
+  }
+
+  return { u: outU, v: outV };
+}
+
+function drawTexturedTri(srcImg, sx0, sy0, sx1, sy1, sx2, sy2, dx0, dy0, dx1, dy1, dx2, dy2) {
+  const cx = (dx0 + dx1 + dx2) / 3, cy = (dy0 + dy1 + dy2) / 3;
+  const ex0 = dx0 + (dx0 - cx) * 0.024, ey0 = dy0 + (dy0 - cy) * 0.024;
+  const ex1 = dx1 + (dx1 - cx) * 0.024, ey1 = dy1 + (dy1 - cy) * 0.024;
+  const ex2 = dx2 + (dx2 - cx) * 0.024, ey2 = dy2 + (dy2 - cy) * 0.024;
+  const denom = sx0 * (sy1 - sy2) + sx1 * (sy2 - sy0) + sx2 * (sy0 - sy1);
+  if (Math.abs(denom) < 1e-5) return;
+  const a = (dx0 * (sy1 - sy2) + dx1 * (sy2 - sy0) + dx2 * (sy0 - sy1)) / denom;
+  const b = (dy0 * (sy1 - sy2) + dy1 * (sy2 - sy0) + dy2 * (sy0 - sy1)) / denom;
+  const c = (dx0 * (sx2 - sx1) + dx1 * (sx0 - sx2) + dx2 * (sx1 - sx0)) / denom;
+  const d = (dy0 * (sx2 - sx1) + dy1 * (sx0 - sx2) + dy2 * (sx1 - sx0)) / denom;
+  const e = (dx0 * (sx1 * sy2 - sx2 * sy1) + dx1 * (sx2 * sy0 - sx0 * sy2) + dx2 * (sx0 * sy1 - sx1 * sy0)) / denom;
+  const f = (dy0 * (sx1 * sy2 - sx2 * sy1) + dy1 * (sx2 * sy0 - sx0 * sy2) + dy2 * (sx0 * sy1 - sx1 * sy0)) / denom;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(ex0, ey0); ctx.lineTo(ex1, ey1); ctx.lineTo(ex2, ey2);
+  ctx.closePath();
+  ctx.clip();
+  ctx.transform(a, b, c, d, e, f);
+  ctx.drawImage(srcImg, 0, 0);
+  ctx.restore();
+}
+
+function emitMilk(ox, oy, dir, count) {
+  if (!showMilkLayer) return;
+  for (let i = 0; i < count; i++) {
+    const spd = 230 + Math.random() * 320;
+    const ang = (dir < 0 ? Math.PI * 0.75 : Math.PI * 0.25) + (Math.random() - 0.5) * 0.5;
+    droplets.push({
+      x: ox, y: oy,
+      vx: Math.cos(ang) * spd + dir * 70,
+      vy: Math.sin(ang) * spd * 0.45 - (120 + Math.random() * 130),
+      r: 2.8 + Math.random() * 4.6
+    });
+  }
+}
+
+function drawMilkOverlay(W, H, tips, nowSec, dt) {
+  if (!showMilkLayer) return;
+  const pressure = Math.max(0.2, smoothLoad) + wildBoost * 0.8;
+  const poolY = H - milkPoolLevel * H;
+  const str = Math.min(1.4, pressure);
+
+  function stream(ox, oy, dir, ph) {
+    const reachX = ox + dir * (145 + 100 * str) + Math.sin(nowSec * 14 + ph) * 15;
+    const ctrlX = ox + dir * (85 + 50 * str);
+    const ctrlY = oy - (40 + 48 * str);
+    ctx.save(); ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(100, 120, 158, 0.72)'; ctx.lineWidth = 8.5 * str;
+    ctx.beginPath(); ctx.moveTo(ox, oy); ctx.quadraticCurveTo(ctrlX, ctrlY, reachX, poolY + 4); ctx.stroke();
+    ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 5.2 * str;
+    ctx.beginPath(); ctx.moveTo(ox, oy); ctx.quadraticCurveTo(ctrlX, ctrlY, reachX, poolY + 4); ctx.stroke();
+    ctx.restore();
+    milkPoolLevel = Math.min(0.14, milkPoolLevel + dt * 0.005 * str);
+  }
+  stream(tips.Lx, tips.Ly, -1, 0);
+  stream(tips.Rx, tips.Ry, +1, 1.8);
+
+  for (let i = droplets.length - 1; i >= 0; i--) {
+    const d = droplets[i];
+    d.vy += 700 * dt; d.x += d.vx * dt; d.y += d.vy * dt;
+    if (d.y >= poolY || d.x < -30 || d.x > W + 30) { droplets.splice(i, 1); continue; }
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2); ctx.fill();
+  }
+
+  ctx.save();
+  ctx.beginPath(); ctx.moveTo(0, H);
+  for (let x = 0; x <= W; x += 16) ctx.lineTo(x, poolY + Math.sin(x * 0.025 + nowSec * 5.5) * 4);
+  ctx.lineTo(W, H); ctx.closePath();
+  ctx.fillStyle = 'rgba(252,254,255,0.94)'; ctx.fill();
+  ctx.restore();
+}
+
+let lastT = performance.now();
+let fpsAcc = 0, fpsCnt = 0;
+
+function updateStatusUI(loadVal, activeHands) {
+  const pct = Math.round(loadVal * 100);
+  document.getElementById('lblLoad').textContent = pct + '%';
+  const tps = Math.round(2200 + 18600 * Math.pow(loadVal, 1.14));
+  document.getElementById('mTps').textContent = tps.toLocaleString() + ' tok/s';
+  document.getElementById('topTps').innerHTML = `TP4 · ${tps.toLocaleString()} tok/s · FPS: <span id="fpsTxt">${document.getElementById('fpsTxt')?.textContent || '--'}</span>`;
+
+  let concNum = 1, exprName = 'STAGE 1 · 嘲讽脸', lineHtml = '', badgeTxt = '';
+  if (loadVal < 0.32) {
+    concNum = 1;
+    exprName = 'STAGE 1 · 雌小鬼嘲讽';
+    badgeTxt = `C=1 SINGLE · 单发单手摸 (${pct}%)`;
+    lineHtml = '💬 <b>看板娘：</b>「切~ 就单发 1 个请求、一只手？杂鱼算力连预热都不够呢~❤」';
+  } else if (loadVal < 0.58) {
+    concNum = 4;
+    exprName = 'STAGE 2 · 破功惊羞红脸';
+    badgeTxt = `C=4 DUAL-HAND · 双发双手齐上! (${pct}%)`;
+    lineHtml = '💬 <b>看板娘：</b>「等、等等？！怎么突然变双发、两只别人的手一起摸上来了啊？！」';
+  } else if (loadVal < 0.84) {
+    concNum = 16;
+    exprName = 'STAGE 3 · 深潮红泪目忍耐';
+    badgeTxt = `C=16 HIGH-LOAD · 双手深抓狂揉 (${pct}%)`;
+    lineHtml = '💬 <b>看板娘：</b>「呜……脸色全红透了……两只手揉得太猥琐了、快撑不住并发了……」';
+  } else {
+    concNum = 32;
+    exprName = 'STAGE 4 · 彻底破防崩坏❤';
+    badgeTxt = `C=32 MAX OVERDRIVE · 双手蹬爆崩坏! (${pct}%)`;
+    lineHtml = '💬 <b>看板娘：</b>「哈啊……20,800 tok/s 彻底蹬满了……爱心眼要翻过去了喵❤」';
+  }
+
+  document.getElementById('cbtn1').classList.toggle('active', concNum === 1);
+  document.getElementById('cbtn2').classList.toggle('active', concNum === 4);
+  document.getElementById('cbtn8').classList.toggle('active', concNum === 16);
+  document.getElementById('cbtn32').classList.toggle('active', concNum === 32);
+
+  document.getElementById('mConc').textContent = `C=${concNum} · ${activeHands === 2 ? '双手齐抓' : (activeHands === 1 ? '单手抓摸' : '无手观察')}`;
+  document.getElementById('mExpr').textContent = currentArt === 'mascot' ? exprName : 'CLOSEUP · 聚焦特写';
+  document.getElementById('topBadge').textContent = badgeTxt;
+  document.getElementById('girlLine').innerHTML = lineHtml;
+}
+
+function loop(now) {
+  const dt = Math.min(0.033, (now - lastT) / 1000);
+  lastT = now;
+  const nowSec = now * 0.001;
+
+  fpsAcc += dt; fpsCnt++;
+  if (fpsAcc >= 0.4) {
+    const el = document.getElementById('fpsTxt');
+    if (el) el.textContent = Math.round(fpsCnt / fpsAcc);
+    fpsAcc = 0; fpsCnt = 0;
+  }
+
+  // Automatic progression story cycle: C=1 Smug (1 hand) -> C=4 Gasp (2 hands) -> C=16 Teary Blush -> C=32 Ahegao Mind-Break!
+  if (chkAuto.checked) {
+    autoClock = (autoClock + dt * 0.115) % 1.0; // ~8.7s full dramatic story arc!
+    if (autoClock < 0.25) targetLoad = 0.20;
+    else if (autoClock < 0.46) targetLoad = 0.46;
+    else if (autoClock < 0.68) targetLoad = 0.72;
+    else if (autoClock < 0.92) targetLoad = 0.98;
+    else targetLoad = 0.20;
+    rngLoad.value = Math.round(targetLoad * 100);
+  }
+
+  smoothLoad += (targetLoad - smoothLoad) * Math.min(1, dt * 4.5);
+  wildBoost = Math.max(0, wildBoost - dt * 1.5);
+
+  // Determine how many outsider hands should be groping right now!
+  // Rule: Single-shot (load < 0.32) = 1 Hand! Dual-shot & above (load >= 0.32) = 2 Hands!
+  let wantLeft = 0, wantRight = 1;
+  if (handsMode === 'auto') {
+    wantRight = 1;
+    wantLeft = smoothLoad >= 0.32 ? 1 : 0;
+  } else if (handsMode === 'two') {
+    wantLeft = 1; wantRight = 1;
+  } else if (handsMode === 'one') {
+    wantLeft = 0; wantRight = 1;
+  } else {
+    wantLeft = 0; wantRight = 0;
+  }
+
+  leftHandSlide  += (wantLeft - leftHandSlide) * Math.min(1, dt * 7.5);
+  rightHandSlide += (wantRight - rightHandSlide) * Math.min(1, dt * 7.5);
+  const activeHandCount = (wantLeft ? 1 : 0) + (wantRight ? 1 : 0);
+  updateStatusUI(smoothLoad, activeHandCount);
+
+  // Lewd circular & alternating lift-squeeze hand kinematics!
+  const kneadMult = Number(rngKnead.value) / 100;
+  const speed = 3.2 + smoothLoad * 7.8; // gets wild & frantic at C=32 max concurrency!
+  const angR = nowSec * speed;
+  const angL = nowSec * speed + Math.PI * 0.85; // alternating opposite-hand circular kneading!
+
+  const power = (0.45 + 0.65 * smoothLoad + 0.45 * wildBoost) * kneadMult;
+  const pinchR = 0.5 + 0.5 * Math.sin(angR);
+  const pinchL = 0.5 + 0.5 * Math.sin(angL);
+
+  const hR = {
+    pinch: pinchR * power,
+    dx: (-0.015 * pinchR + 0.012 * Math.cos(angR)) * power + R.x * 0.5,
+    dy: (-0.026 * pinchR + 0.006 * Math.sin(angR * 2)) * power + R.y * 0.5
+  };
+  const hL = {
+    pinch: pinchL * power,
+    dx: ( 0.015 * pinchL + 0.012 * Math.cos(angL)) * power + L.x * 0.5,
+    dy: (-0.026 * pinchL + 0.006 * Math.sin(angL * 2)) * power + L.y * 0.5
+  };
+
+  // Spring-damper secondary jiggle
+  const k = 150, dmp = 4.2, cpl = 22;
+  if (!dragging) {
+    const freeWave = (1 - leftHandSlide) * Math.sin(nowSec * 4.5) * 0.14;
+    L.vx += (-k * L.x - dmp * L.vx + cpl * (R.x - L.x)) * dt;
+    L.vy += (-k * L.y - dmp * L.vy + cpl * (R.y - L.y) + freeWave) * dt;
+    R.vx += (-k * R.x - dmp * R.vx + cpl * (L.x - R.x)) * dt;
+    R.vy += (-k * R.y - dmp * R.vy + cpl * (L.y - R.y)) * dt;
+    L.x += L.vx * dt; L.y += L.vy * dt;
+    R.x += R.vx * dt; R.y += R.vy * dt;
+  }
+
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  if (composeBodyFrame(smoothLoad, nowSec, dt)) {
+    const cfg = ASSETS[currentArt];
+    const inf = (0.02 + 0.16 * Math.pow(smoothLoad, 1.2)) * kneadMult;
+
+    // Subtle Live2D Head Sway, Breathing Nod & Shiver so her head/face feels alive even at a fixed concurrency!
+    ctx.save();
+    if (currentArt === 'mascot') {
+      const swaySpeed = smoothLoad < 0.30 ? 1.5 : (2.6 + smoothLoad * 4.2);
+      const headTilt = Math.sin(nowSec * swaySpeed) * (0.014 + 0.012 * smoothLoad)
+                     + (Math.random() - 0.5) * 0.004 * (smoothLoad > 0.78 ? 1 : 0);
+      const headBobY = -Math.sin(nowSec * (2.2 + smoothLoad * 3.5)) * (2.2 + 3.5 * smoothLoad) - wildBoost * 4.5;
+      // Rotate gently around neck pivot (0.5*W, 0.48*H) for natural head tilt, keeping body anchored
+      ctx.translate(W * 0.5, H * 0.48 + headBobY * 0.45);
+      ctx.rotate(headTilt * 0.55);
+      ctx.translate(-W * 0.5, -H * 0.48);
+    }
+
+    // 1. Draw full crisp girl with live micro-animated facial expression
+    ctx.drawImage(compCanvas, 0, 0, W, H);
+
+    // 2. Soft-body mesh warp on both breasts responding to the groping hands!
+    const NX = 28, NY = 24;
+    const { u0, u1, v0, v1 } = cfg.roi;
+    const sG = [], dG = [];
+    for (let j = 0; j <= NY; j++) {
+      const sr = [], dr = [];
+      const v = v0 + (v1 - v0) * (j / NY);
+      for (let i = 0; i <= NX; i++) {
+        const u = u0 + (u1 - u0) * (i / NX);
+        sr.push({ x: u * compCanvas.width, y: v * compCanvas.height });
+        const dp = deformBreastUV(u, v, cfg, inf, hL, hR);
+        dr.push({ x: dp.u * W, y: dp.v * H });
+      }
+      sG.push(sr); dG.push(dr);
+    }
+    for (let j = 0; j < NY; j++) {
+      for (let i = 0; i < NX; i++) {
+        drawTexturedTri(compCanvas, sG[j][i].x, sG[j][i].y, sG[j][i+1].x, sG[j][i+1].y, sG[j+1][i+1].x, sG[j+1][i+1].y,
+                        dG[j][i].x, dG[j][i].y, dG[j][i+1].x, dG[j][i+1].y, dG[j+1][i+1].x, dG[j+1][i+1].y);
+        drawTexturedTri(compCanvas, sG[j][i].x, sG[j][i].y, sG[j+1][i+1].x, sG[j+1][i+1].y, sG[j+1][i].x, sG[j+1][i].y,
+                        dG[j][i].x, dG[j][i].y, dG[j+1][i+1].x, dG[j+1][i+1].y, dG[j+1][i].x, dG[j+1][i].y);
+      }
+    }
+    ctx.restore();
+
+    // 3. Draw Outsider POV Hands reaching up from bottom foreground & kneading in real time!
+    const set = loaded[currentArt];
+    if (rightHandSlide > 0.01 && set.handR.complete && set.handR.naturalWidth > 0) {
+      const slideOffsetR = (1 - rightHandSlide) * H * 0.42;
+      ctx.drawImage(set.handR, hR.dx * W, hR.dy * H + slideOffsetR, W, H);
+    }
+    if (leftHandSlide > 0.01 && set.handL.complete && set.handL.naturalWidth > 0) {
+      const slideOffsetL = (1 - leftHandSlide) * H * 0.42;
+      ctx.drawImage(set.handL, hL.dx * W, hL.dy * H + slideOffsetL, W, H);
+    }
+
+    // 4. Optional Milk Spray Layer
+    const tL = showNippleLayer ? cfg.tipOnL : cfg.tipOffL;
+    const tR = showNippleLayer ? cfg.tipOnR : cfg.tipOffR;
+    const pL = deformBreastUV(tL.u, tL.v, cfg, inf, hL, hR);
+    const pR = deformBreastUV(tR.u, tR.v, cfg, inf, hL, hR);
+    const tips = { Lx: pL.u * W, Ly: pL.v * H, Rx: pR.u * W, Ry: pR.v * H };
+
+    spurtClock += dt * (2 + smoothLoad * 5);
+    if (spurtClock >= 1) {
+      spurtClock = 0;
+      if (showMilkLayer) { emitMilk(tips.Lx, tips.Ly, -1, 5); emitMilk(tips.Rx, tips.Ry, 1, 5); }
+    }
+    drawMilkOverlay(W, H, tips, nowSec, dt);
+  }
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

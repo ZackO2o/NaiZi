@@ -1,0 +1,835 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NaiZi-G · Live Engine Load Visualizer Prototype</title>
+  <style>
+    :root {
+      --bg: #0D1117;
+      --surface: #111827;
+      --surface-2: #0F172A;
+      --border: #1E293B;
+      --border-hi: #334155;
+      --text: #F8FAFC;
+      --muted: #94A3B8;
+      --dim: #64748B;
+      --cyan: #06B6D4;
+      --emerald: #10B981;
+      --violet: #A855F7;
+      --amber: #F59E0B;
+      --rose: #F43F5E;
+      --load-color: #06B6D4;
+      --load-color-2: #10B981;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: radial-gradient(circle at 20% 0%, #111B2E 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+    }
+    .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .wrap {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px 24px 36px;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      background: linear-gradient(135deg, rgba(17,24,39,0.92), rgba(13,17,23,0.96));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px 20px;
+      margin-bottom: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand svg { width: 46px; height: 46px; flex-shrink: 0; }
+    .brand h1 {
+      margin: 0;
+      font-size: 21px;
+      letter-spacing: -0.4px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(16,185,129,0.45);
+      background: rgba(16,185,129,0.12);
+      color: #34D399;
+      letter-spacing: 0.3px;
+    }
+    .pill.cyan { border-color: rgba(6,182,212,0.45); background: rgba(6,182,212,0.12); color: #22D3EE; }
+    .pill.violet { border-color: rgba(168,85,247,0.45); background: rgba(168,85,247,0.12); color: #C084FC; }
+    .pill.rose { border-color: rgba(244,63,94,0.55); background: rgba(244,63,94,0.15); color: #FB7185; }
+    .subtitle { margin-top: 2px; font-size: 12px; color: var(--muted); }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button.btn {
+      background: #0F172A;
+      color: #CBD5E1;
+      border: 1px solid var(--border-hi);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+    button.btn:hover { border-color: var(--cyan); color: #fff; }
+    button.btn.active {
+      background: linear-gradient(135deg, rgba(6,182,212,0.22), rgba(16,185,129,0.18));
+      border-color: var(--cyan);
+      color: #F8FAFC;
+      box-shadow: 0 0 12px rgba(6,182,212,0.22);
+    }
+    button.btn.fault.active {
+      background: rgba(244,63,94,0.2);
+      border-color: var(--rose);
+      color: #FDA4AF;
+    }
+
+    /* Main Grid */
+    .grid {
+      display: grid;
+      grid-template-columns: 1.08fr 1.25fr;
+      gap: 16px;
+    }
+    @media (max-width: 980px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: linear-gradient(180deg, rgba(17,24,39,0.9), rgba(13,17,23,0.94));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px 20px;
+      position: relative;
+      overflow: hidden;
+    }
+    .card-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.9px;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    /* Reactor Stage */
+    .reactor-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 6px 0 4px;
+    }
+    #reactorSvg {
+      width: 100%;
+      max-width: 410px;
+      height: auto;
+      display: block;
+    }
+    .slider-row {
+      width: 100%;
+      margin-top: 10px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .slider-row input[type="range"] {
+      flex: 1;
+      accent-color: var(--load-color);
+      cursor: pointer;
+    }
+    .load-badge {
+      min-width: 84px;
+      text-align: right;
+      font-size: 18px;
+      font-weight: 800;
+      color: var(--load-color);
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .kpi {
+      background: rgba(15,23,42,0.72);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--cyan);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .kpi.emerald { border-left-color: var(--emerald); }
+    .kpi.violet { border-left-color: var(--violet); }
+    .kpi.amber { border-left-color: var(--amber); }
+    .kpi-label { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.7px; }
+    .kpi-val { font-size: 26px; font-weight: 800; margin-top: 4px; letter-spacing: -0.5px; }
+    .kpi-sub { font-size: 11px; color: var(--dim); margin-top: 3px; }
+
+    /* Progress Bars */
+    .bar-block { margin-bottom: 14px; }
+    .bar-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      margin-bottom: 6px;
+      color: #CBD5E1;
+    }
+    .bar-track {
+      height: 11px;
+      background: #0B1220;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      transition: width 0.35s cubic-bezier(.22,1,.36,1), background 0.35s ease;
+    }
+    .kv-legend {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 7px;
+    }
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+
+    /* Watchdog 12-path matrix */
+    .watchdog-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 7px;
+      margin-top: 8px;
+    }
+    @media (max-width: 600px) {
+      .watchdog-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .wd-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 10.5px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(15,23,42,0.75);
+      border: 1px solid var(--border);
+      color: #CBD5E1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .wd-item.tripped {
+      border-color: rgba(244,63,94,0.7);
+      background: rgba(244,63,94,0.16);
+      color: #FECDD3;
+    }
+
+    /* Live endpoint bar */
+    .poll-bar {
+      margin-top: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: rgba(15,23,42,0.7);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 12px;
+    }
+    .poll-bar input[type="text"] {
+      background: #090D16;
+      color: var(--text);
+      border: 1px solid var(--border-hi);
+      border-radius: 7px;
+      padding: 5px 10px;
+      width: 260px;
+      font-size: 12px;
+    }
+    .footer-note {
+      margin-top: 14px;
+      font-size: 11px;
+      color: var(--dim);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="brand">
+        <svg viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="hdCE" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#06B6D4"/>
+              <stop offset="100%" stop-color="#10B981"/>
+            </linearGradient>
+            <linearGradient id="hdCV" x1="0%" y1="100%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#06B6D4"/>
+              <stop offset="100%" stop-color="#A855F7"/>
+            </linearGradient>
+          </defs>
+          <rect x="8" y="8" width="240" height="240" rx="52" fill="#0D1117" stroke="#1E293B" stroke-width="6"/>
+          <g transform="rotate(-28 128 128)"><ellipse cx="128" cy="128" rx="92" ry="38" fill="none" stroke="url(#hdCV)" stroke-width="9" stroke-dasharray="260 64"/></g>
+          <g transform="rotate(28 128 128)"><ellipse cx="128" cy="128" rx="92" ry="38" fill="none" stroke="url(#hdCE)" stroke-width="9" stroke-dasharray="260 64"/></g>
+          <polygon points="128,50 194,89 194,167 128,206 62,167 62,89" fill="#0D1117" stroke="url(#hdCE)" stroke-width="8" stroke-linejoin="round"/>
+          <path d="M96 160 V96 L156 160 V96" fill="none" stroke="#F8FAFC" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="128" cy="128" r="7" fill="#06B6D4"/>
+        </svg>
+        <div>
+          <h1>NaiZi-G Engine Pulse <span class="pill" id="statusPill">NOMINAL</span> <span class="pill cyan mono">TP2 / TP4</span></h1>
+          <div class="subtitle">根据负载动态「能量饱胀 / 波纹脉冲」可视化原型 · 对齐 naizi-serve Prometheus <span class="mono">/metrics</span></div>
+        </div>
+      </div>
+
+      <div class="controls" id="presetButtons">
+        <button class="btn" data-preset="idle">Idle</button>
+        <button class="btn" data-preset="c1">C1 Decode</button>
+        <button class="btn active" data-preset="c8">C8 Heavy</button>
+        <button class="btn" data-preset="prefill1m">1M Cold Prefill</button>
+        <button class="btn" data-preset="peak">C16 Peak</button>
+        <button class="btn fault" data-preset="fault">Watchdog Fault</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <!-- Left: Energy Core Reactor -->
+      <div class="card">
+        <div class="card-title">
+          <span>Dynamic Load Core · 能量饱胀与波纹脉冲</span>
+          <span class="mono" id="regimeLabel" style="color:#22D3EE;">BALANCED · 62%</span>
+        </div>
+        <div class="reactor-stage">
+          <svg id="reactorSvg" viewBox="0 0 420 420" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <radialGradient id="plasmaGrad" cx="50%" cy="50%" r="50%">
+                <stop id="pg0" offset="0%" stop-color="#F0F9FF" stop-opacity="0.95"/>
+                <stop id="pg1" offset="28%" stop-color="#06B6D4" stop-opacity="0.88"/>
+                <stop id="pg2" offset="68%" stop-color="#10B981" stop-opacity="0.45"/>
+                <stop id="pg3" offset="100%" stop-color="#A855F7" stop-opacity="0"/>
+              </radialGradient>
+              <filter id="coreGlow" x="-40%" y="-40%" width="180%" height="180%">
+                <feGaussianBlur id="glowBlur" stdDeviation="10" result="blur"/>
+                <feMerge>
+                  <feMergeNode in="blur"/>
+                  <feMergeNode in="SourceGraphic"/>
+                </feMerge>
+              </filter>
+            </defs>
+
+            <!-- Subtle concentric telemetry ticks -->
+            <circle cx="210" cy="210" r="186" fill="none" stroke="#1E293B" stroke-width="1" stroke-dasharray="3 9"/>
+            <circle cx="210" cy="210" r="158" fill="none" stroke="#1E293B" stroke-width="1.2"/>
+
+            <!-- 16 Concurrent Slot Nodes Ring (injected by JS) -->
+            <g id="slotRing"></g>
+
+            <!-- Expanding Ripple Waves -->
+            <circle id="rip1" cx="210" cy="210" r="82" fill="none" stroke="#06B6D4" stroke-width="2" opacity="0.5"/>
+            <circle id="rip2" cx="210" cy="210" r="82" fill="none" stroke="#10B981" stroke-width="1.8" opacity="0.4"/>
+            <circle id="rip3" cx="210" cy="210" r="82" fill="none" stroke="#A855F7" stroke-width="1.4" opacity="0.3"/>
+
+            <!-- Dual-Rail 400GbE CX-7 RoCEv2 Orbits -->
+            <g id="orbitGroup1" filter="url(#coreGlow)">
+              <g transform="rotate(-28 210 210)">
+                <ellipse id="orbE1" cx="210" cy="210" rx="136" ry="52" fill="none" stroke="#06B6D4" stroke-width="3" stroke-dasharray="240 56" stroke-linecap="round"/>
+                <circle id="pkt1" cx="346" cy="210" r="5" fill="#22D3EE"/>
+              </g>
+            </g>
+            <g id="orbitGroup2" filter="url(#coreGlow)">
+              <g transform="rotate(28 210 210)">
+                <ellipse id="orbE2" cx="210" cy="210" rx="136" ry="52" fill="none" stroke="#A855F7" stroke-width="3" stroke-dasharray="240 56" stroke-linecap="round"/>
+                <circle id="pkt2" cx="74" cy="210" r="5" fill="#C084FC"/>
+              </g>
+            </g>
+
+            <!-- Organic Swelling Energy Core ("饱胀球体") -->
+            <g id="plasmaCore" filter="url(#coreGlow)">
+              <path id="blobOuter" d="" fill="url(#plasmaGrad)" opacity="0.72"/>
+              <path id="blobInner" d="" fill="url(#plasmaGrad)" opacity="0.96"/>
+            </g>
+
+            <!-- Central Precision Hex Die -->
+            <g id="hexDie">
+              <polygon points="210,158 255,184 255,236 210,262 165,236 165,184"
+                       fill="#0B1120" fill-opacity="0.82" stroke="#22D3EE" stroke-width="2.5" stroke-linejoin="round" id="hexStroke"/>
+              <text id="corePctText" x="210" y="212" text-anchor="middle" dominant-baseline="middle"
+                    font-family="JetBrains Mono, ui-monospace, monospace" font-size="30" font-weight="800" fill="#F8FAFC">62%</text>
+              <text id="coreSubText" x="210" y="236" text-anchor="middle"
+                    font-family="JetBrains Mono, ui-monospace, monospace" font-size="10" letter-spacing="1.2" fill="#94A3B8">LOAD INDEX</text>
+            </g>
+          </svg>
+        </div>
+        <div class="slider-row">
+          <span class="mono" style="font-size:11px;color:var(--muted);">MANUAL LOAD</span>
+          <input type="range" id="loadSlider" min="0" max="100" value="62" />
+          <span class="load-badge mono" id="loadSliderVal">62%</span>
+        </div>
+      </div>
+
+      <!-- Right: Real naizi-serve Metrics Panels -->
+      <div class="card">
+        <div class="card-title">
+          <span>Telemetry Snapshot · 对接 naizi-serve /metrics</span>
+          <span class="mono" id="engramPill" style="color:#34D399;">ENGRAM: WARM</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label">Throughput (Est.)</div>
+            <div class="kpi-val mono" id="kpiTok" style="color:#22D3EE;">138.6 <span style="font-size:13px;font-weight:600;color:#64748B;">tok/s</span></div>
+            <div class="kpi-sub mono" id="kpiTokSub">Prefill peak: 8,705 tok/s</div>
+          </div>
+          <div class="kpi emerald">
+            <div class="kpi-label">Active / Waiting Slots</div>
+            <div class="kpi-val mono" id="kpiSlots" style="color:#34D399;">8 / 1 <span style="font-size:13px;font-weight:600;color:#64748B;">/ 16 max</span></div>
+            <div class="kpi-sub mono" id="kpiReqTotal">naizi_requests_total: 1,428</div>
+          </div>
+          <div class="kpi violet">
+            <div class="kpi-label">Prefix Cache Saved</div>
+            <div class="kpi-val mono" id="kpiPrefix" style="color:#C084FC;">412K <span style="font-size:13px;font-weight:600;color:#64748B;">tok</span></div>
+            <div class="kpi-sub mono" id="kpiCow">Hits: 84 · CoW shared: 2,140 pg</div>
+          </div>
+          <div class="kpi amber">
+            <div class="kpi-label">UMA Headroom (GB10)</div>
+            <div class="kpi-val mono" id="kpiUma" style="color:#FBBF24;">24.6 <span style="font-size:13px;font-weight:600;color:#64748B;">GiB</span></div>
+            <div class="kpi-sub mono" id="kpiUmaSub">256 GiB UMA · min_free auto-heal OK</div>
+          </div>
+        </div>
+
+        <!-- 3-Tier KV Pool Bar -->
+        <div class="bar-block">
+          <div class="bar-head">
+            <span><strong>L0 FP4 GPU KV Pool</strong> (<span class="mono">naizi_kv_pool_used_pages</span>)</span>
+            <span class="mono" id="kvText">19,660 / 65,536 pg (30.0%)</span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-fill" id="kvBar" style="width:30%;background:linear-gradient(90deg,#06B6D4,#10B981,#A855F7);"></div>
+          </div>
+          <div class="kv-legend mono">
+            <span><i class="dot" style="background:#06B6D4;"></i>L2 Local: <b id="kvL2Local">142</b></span>
+            <span><i class="dot" style="background:#10B981;"></i>L2 CX-7 RDMA: <b id="kvL2Rdma">68</b></span>
+            <span><i class="dot" style="background:#A855F7;"></i>L3 NVMe: <b id="kvL3Nvme">19</b></span>
+            <span><i class="dot" style="background:#F59E0B;"></i>L2 Saves: <b id="kvL2Saves">301</b></span>
+          </div>
+        </div>
+
+        <!-- Dual-Rail RoCEv2 Bandwidth Bar -->
+        <div class="bar-block">
+          <div class="bar-head">
+            <span><strong>Dual-Rail 400GbE CX-7 RoCEv2</strong> Fabric Utilization</span>
+            <span class="mono" id="rdmaText">218 Gbps / 400 Gbps</span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-fill" id="rdmaBar" style="width:54%;background:linear-gradient(90deg,#06B6D4,#6366F1,#A855F7);"></div>
+          </div>
+        </div>
+
+        <!-- 12-Path Fatal Watchdog Matrix -->
+        <div class="card-title" style="margin-top:16px;margin-bottom:6px;">
+          <span>12-Path Fatal Watchdog</span>
+          <span class="mono" id="wdSummary" style="color:#34D399;">TRIPPED: 0</span>
+        </div>
+        <div class="watchdog-grid mono" id="wdGrid"></div>
+      </div>
+    </div>
+
+    <!-- Optional Live Prometheus /metrics Polling -->
+    <div class="poll-bar">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span class="pill violet">LIVE MODE</span>
+        <span style="color:var(--muted);">可直连真实 <span class="mono">naizi-serve</span> Prometheus 端点：</span>
+        <input type="text" id="metricsUrl" class="mono" value="http://127.0.0.1:8100/metrics" />
+        <button class="btn" id="pollToggle">Start Polling</button>
+      </div>
+      <span class="mono" id="pollStatus" style="color:var(--dim);">Simulated mode active (zero network calls)</span>
+    </div>
+
+    <div class="footer-note mono">
+      <span>NaiZi-G Design Prototype · MITNC-1.0</span>
+      <span>Palette aligned with naizi_g_v1_benchmarks.png (#0D1117 / #06B6D4 / #10B981 / #A855F7)</span>
+    </div>
+  </div>
+
+  <script>
+    const WATCHDOG_PATHS = [
+      ["cuda_xid_or_sticky_error", "CUDA Xid"],
+      ["cuda_illegal_address", "CUDA Addr"],
+      ["cuda_oom", "CUDA OOM"],
+      ["rdma_poll_error", "RDMA Poll"],
+      ["rdma_exchange_timeout", "RDMA Timeout"],
+      ["worker_rpc_disconnect", "Worker RPC"],
+      ["kv_pool_exhausted", "KV Exhaust"],
+      ["uma_critical_low", "UMA Crit Low"],
+      ["thermal_shutdown", "Thermal"],
+      ["graph_capture_failure", "Graph Cap"],
+      ["engram_io_failure", "Engram IO"],
+      ["scheduler_invariant_violation", "Sched Inv"],
+    ];
+
+    const PRESETS = {
+      idle:      { load: 8,  active: 0,  waiting: 0, tok: "0.0",     sub: "Standing by · 0 active", kv: 4,   rdma: 6,  uma: 62.4, req: 1428, fault: null, mode: "decode" },
+      c1:        { load: 28, active: 1,  waiting: 0, tok: "75.8",    sub: "Rust Code (T=0.0) · TTFT 173ms", kv: 12, rdma: 22, uma: 51.0, req: 1429, fault: null, mode: "decode" },
+      c8:        { load: 62, active: 8,  waiting: 1, tok: "138.6",   sub: "Prefill peak: 8,705 tok/s", kv: 30, rdma: 54, uma: 24.6, req: 1460, fault: null, mode: "decode" },
+      prefill1m: { load: 86, active: 2,  waiting: 0, tok: "7,176.4", sub: "TRUE 1M Cold Prefill · 1,001,654 tok", kv: 82, rdma: 78, uma: 6.2, req: 1462, fault: null, mode: "prefill" },
+      peak:      { load: 96, active: 16, waiting: 4, tok: "176.7",   sub: "16/16 Uncached OK · 809/809 0-Spill", kv: 91, rdma: 94, uma: 8.8, req: 1510, fault: null, mode: "decode" },
+      fault:     { load: 99, active: 0,  waiting: 6, tok: "0.0",     sub: "HALTED · Watchdog tripped", kv: 95, rdma: 0, uma: 3.1, req: 1511, fault: "rdma_exchange_timeout", mode: "fault" },
+    };
+
+    const state = {
+      targetLoad: 62,
+      displayLoad: 62,
+      active: 8,
+      waiting: 1,
+      tok: "138.6",
+      sub: "Prefill peak: 8,705 tok/s",
+      kvPct: 30,
+      rdmaPct: 54,
+      uma: 24.6,
+      req: 1460,
+      fault: null,
+      l2Local: 142,
+      l2Rdma: 68,
+      l3Nvme: 19,
+      l2Saves: 301,
+      prefixHits: 84,
+      prefixTokens: 412000,
+      cowShared: 2140,
+      engramWarm: true,
+    };
+
+    // Build 16 slot nodes around ring
+    const slotRing = document.getElementById("slotRing");
+    const slotEls = [];
+    for (let i = 0; i < 16; i++) {
+      const ang = (i / 16) * Math.PI * 2 - Math.PI / 2;
+      const x = 210 + Math.cos(ang) * 158;
+      const y = 210 + Math.sin(ang) * 158;
+      const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      c.setAttribute("cx", x.toFixed(1));
+      c.setAttribute("cy", y.toFixed(1));
+      c.setAttribute("r", "5.5");
+      c.setAttribute("fill", "#1E293B");
+      c.setAttribute("stroke", "#334155");
+      c.setAttribute("stroke-width", "1.4");
+      slotRing.appendChild(c);
+      slotEls.push(c);
+    }
+
+    // Build 12-path watchdog grid
+    const wdGrid = document.getElementById("wdGrid");
+    const wdEls = {};
+    WATCHDOG_PATHS.forEach(([key, label]) => {
+      const div = document.createElement("div");
+      div.className = "wd-item";
+      div.title = key;
+      div.innerHTML = `<span class="dot" style="background:#10B981;"></span><span>${label}</span>`;
+      wdGrid.appendChild(div);
+      wdEls[key] = div;
+    });
+
+    function paletteFor(load, fault) {
+      if (fault) return { c1: "#F43F5E", c2: "#FB7185", c3: "#9F1239", label: "WATCHDOG FAULT" };
+      if (load < 25) return { c1: "#06B6D4", c2: "#38BDF8", c3: "#10B981", label: "IDLE" };
+      if (load < 55) return { c1: "#06B6D4", c2: "#10B981", c3: "#34D399", label: "NOMINAL" };
+      if (load < 80) return { c1: "#10B981", c2: "#06B6D4", c3: "#A855F7", label: "BALANCED" };
+      if (load < 92) return { c1: "#A855F7", c2: "#6366F1", c3: "#EC4899", label: "HIGH PRESSURE" };
+      return { c1: "#F59E0B", c2: "#F43F5E", c3: "#A855F7", label: "SATURATED" };
+    }
+
+    function applyUI() {
+      const load = Math.round(state.targetLoad);
+      const pal = paletteFor(load, state.fault);
+
+      document.documentElement.style.setProperty("--load-color", pal.c1);
+      document.getElementById("loadSlider").value = load;
+      document.getElementById("loadSliderVal").textContent = `${load}%`;
+      document.getElementById("corePctText").textContent = `${load}%`;
+      document.getElementById("coreSubText").textContent = state.fault ? "TRIPPED" : "LOAD INDEX";
+      document.getElementById("regimeLabel").textContent = `${pal.label} · ${load}%`;
+      document.getElementById("regimeLabel").style.color = pal.c1;
+
+      const sp = document.getElementById("statusPill");
+      sp.textContent = state.fault ? "HALTED" : (load >= 90 ? "PEAK" : "NOMINAL");
+      sp.className = "pill " + (state.fault ? "rose" : (load >= 80 ? "violet" : (load < 25 ? "cyan" : "")));
+
+      document.getElementById("kpiTok").innerHTML = `${state.tok} <span style="font-size:13px;font-weight:600;color:#64748B;">tok/s</span>`;
+      document.getElementById("kpiTokSub").textContent = state.sub;
+      document.getElementById("kpiSlots").innerHTML = `${state.active} / ${state.waiting} <span style="font-size:13px;font-weight:600;color:#64748B;">/ 16 max</span>`;
+      document.getElementById("kpiReqTotal").textContent = `naizi_requests_total: ${state.req.toLocaleString()}`;
+      document.getElementById("kpiPrefix").innerHTML = `${Math.round(state.prefixTokens / 1000)}K <span style="font-size:13px;font-weight:600;color:#64748B;">tok</span>`;
+      document.getElementById("kpiCow").textContent = `Hits: ${state.prefixHits} · CoW shared: ${state.cowShared.toLocaleString()} pg`;
+      document.getElementById("kpiUma").innerHTML = `${state.uma.toFixed(1)} <span style="font-size:13px;font-weight:600;color:#64748B;">GiB</span>`;
+      document.getElementById("engramPill").textContent = state.engramWarm ? "ENGRAM: WARM" : "ENGRAM: COLD";
+
+      const kvUsed = Math.round((state.kvPct / 100) * 65536);
+      document.getElementById("kvText").textContent = `${kvUsed.toLocaleString()} / 65,536 pg (${state.kvPct.toFixed(1)}%)`;
+      document.getElementById("kvBar").style.width = `${Math.min(100, state.kvPct)}%`;
+      document.getElementById("kvBar").style.background = state.fault
+        ? "#F43F5E"
+        : `linear-gradient(90deg, ${pal.c1}, ${pal.c2}, ${pal.c3})`;
+
+      document.getElementById("kvL2Local").textContent = state.l2Local;
+      document.getElementById("kvL2Rdma").textContent = state.l2Rdma;
+      document.getElementById("kvL3Nvme").textContent = state.l3Nvme;
+      document.getElementById("kvL2Saves").textContent = state.l2Saves;
+
+      const gbps = Math.round((state.rdmaPct / 100) * 400);
+      document.getElementById("rdmaText").textContent = `${gbps} Gbps / 400 Gbps`;
+      document.getElementById("rdmaBar").style.width = `${Math.min(100, state.rdmaPct)}%`;
+
+      // Update plasma colors
+      document.getElementById("pg1").setAttribute("stop-color", pal.c1);
+      document.getElementById("pg2").setAttribute("stop-color", pal.c2);
+      document.getElementById("pg3").setAttribute("stop-color", pal.c3);
+      document.getElementById("orbE1").setAttribute("stroke", pal.c1);
+      document.getElementById("orbE2").setAttribute("stroke", pal.c3);
+      document.getElementById("pkt1").setAttribute("fill", pal.c1);
+      document.getElementById("pkt2").setAttribute("fill", pal.c3);
+      document.getElementById("hexStroke").setAttribute("stroke", pal.c1);
+      document.getElementById("rip1").setAttribute("stroke", pal.c1);
+      document.getElementById("rip2").setAttribute("stroke", pal.c2);
+      document.getElementById("rip3").setAttribute("stroke", pal.c3);
+
+      // Update 16 slot nodes
+      slotEls.forEach((el, idx) => {
+        if (state.fault && idx < 4) {
+          el.setAttribute("fill", "#F43F5E");
+          el.setAttribute("stroke", "#FDA4AF");
+        } else if (idx < state.active) {
+          el.setAttribute("fill", pal.c1);
+          el.setAttribute("stroke", "#F8FAFC");
+        } else {
+          el.setAttribute("fill", "#1E293B");
+          el.setAttribute("stroke", "#334155");
+        }
+      });
+
+      // Update watchdog grid
+      WATCHDOG_PATHS.forEach(([key]) => {
+        const el = wdEls[key];
+        const dot = el.querySelector(".dot");
+        if (state.fault === key) {
+          el.classList.add("tripped");
+          dot.style.background = "#F43F5E";
+        } else {
+          el.classList.remove("tripped");
+          dot.style.background = "#10B981";
+        }
+      });
+      const wdSum = document.getElementById("wdSummary");
+      wdSum.textContent = state.fault ? `TRIPPED: 1 (${state.fault})` : "TRIPPED: 0";
+      wdSum.style.color = state.fault ? "#FB7185" : "#34D399";
+    }
+
+    // Smooth organic blob path ("能量饱胀" core)
+    function makeBlobPath(cx, cy, baseR, amp, phase, lobes) {
+      const pts = 48;
+      let d = "";
+      for (let i = 0; i <= pts; i++) {
+        const a = (i / pts) * Math.PI * 2;
+        const r = baseR
+          + Math.sin(a * lobes + phase) * amp
+          + Math.cos(a * (lobes + 2) - phase * 1.4) * (amp * 0.45);
+        const x = cx + Math.cos(a) * r;
+        const y = cy + Math.sin(a) * r;
+        d += (i === 0 ? "M" : "L") + x.toFixed(1) + "," + y.toFixed(1) + " ";
+      }
+      return d + "Z";
+    }
+
+    let t0 = performance.now();
+    let ang1 = 0, ang2 = 0;
+    const blobOuter = document.getElementById("blobOuter");
+    const blobInner = document.getElementById("blobInner");
+    const orbitGroup1 = document.getElementById("orbitGroup1");
+    const orbitGroup2 = document.getElementById("orbitGroup2");
+    const hexDie = document.getElementById("hexDie");
+    const rips = [document.getElementById("rip1"), document.getElementById("rip2"), document.getElementById("rip3")];
+    const glowBlur = document.getElementById("glowBlur");
+
+    function animate(now) {
+      const dt = Math.min(0.05, (now - t0) / 1000);
+      t0 = now;
+      state.displayLoad += (state.targetLoad - state.displayLoad) * 0.08;
+      const n = state.displayLoad / 100; // 0..1
+
+      const time = now * 0.001;
+      const speed = state.fault ? 0.4 : (0.6 + n * 3.8);
+      ang1 = (ang1 + dt * (18 + n * 85) * (state.fault ? 0.15 : 1)) % 360;
+      ang2 = (ang2 - dt * (14 + n * 65) * (state.fault ? 0.15 : 1)) % 360;
+      orbitGroup1.setAttribute("transform", `rotate(${ang1.toFixed(2)} 210 210)`);
+      orbitGroup2.setAttribute("transform", `rotate(${ang2.toFixed(2)} 210 210)`);
+
+      // Swelling ("饱胀感") directly mapped to load 0..100%
+      const breathe = Math.sin(time * speed) * (4 + n * 10);
+      const outerR = 72 + n * 58 + breathe;
+      const innerR = 54 + n * 34 + breathe * 0.65;
+      const amp = 3.5 + n * 10.5;
+      blobOuter.setAttribute("d", makeBlobPath(210, 210, outerR, amp, time * speed * 1.1, 4));
+      blobInner.setAttribute("d", makeBlobPath(210, 210, innerR, amp * 0.55, -time * speed * 1.4, 3));
+
+      const hexScale = 0.94 + n * 0.14 + Math.sin(time * speed) * (0.01 + n * 0.025);
+      hexDie.setAttribute("transform", `translate(210 210) scale(${hexScale.toFixed(3)}) translate(-210 -210)`);
+      glowBlur.setAttribute("stdDeviation", (6 + n * 14).toFixed(1));
+
+      // Expanding ripple rings
+      rips.forEach((rip, i) => {
+        const p = (time * (0.28 + n * 0.65) + i / 3) % 1;
+        rip.setAttribute("r", (66 + p * (92 + n * 38)).toFixed(1));
+        rip.setAttribute("opacity", ((1 - p) * (0.18 + n * 0.52)).toFixed(2));
+        rip.setAttribute("stroke-width", (1.2 + (1 - p) * (1.2 + n * 1.8)).toFixed(2));
+      });
+
+      requestAnimationFrame(animate);
+    }
+
+    // Preset buttons
+    document.querySelectorAll("#presetButtons button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#presetButtons button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const p = PRESETS[btn.dataset.preset];
+        state.targetLoad = p.load;
+        state.active = p.active;
+        state.waiting = p.waiting;
+        state.tok = p.tok;
+        state.sub = p.sub;
+        state.kvPct = p.kv;
+        state.rdmaPct = p.rdma;
+        state.uma = p.uma;
+        state.req = p.req;
+        state.fault = p.fault;
+        applyUI();
+      });
+    });
+
+    // Manual slider
+    document.getElementById("loadSlider").addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      state.targetLoad = v;
+      state.fault = null;
+      state.active = Math.min(16, Math.round((v / 100) * 16));
+      state.waiting = v > 85 ? Math.round((v - 80) / 5) : 0;
+      state.kvPct = Math.round(v * 0.92);
+      state.rdmaPct = Math.round(v * 0.96);
+      state.uma = Math.max(4.5, 64 - v * 0.58);
+      state.tok = v === 0 ? "0.0" : (v * 1.85).toFixed(1);
+      state.sub = `Interactive manual simulation (${state.active}/16 slots)`;
+      document.querySelectorAll("#presetButtons button").forEach((b) => b.classList.remove("active"));
+      applyUI();
+    });
+
+    // Optional live Prometheus /metrics parser
+    let pollTimer = null;
+    function parseProm(text) {
+      const out = {};
+      text.split(/\r?\n/).forEach((line) => {
+        if (!line || line.startsWith("#")) return;
+        const m = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*(?:\{[^}]*\})?)\s+([0-9eE.+-]+)$/);
+        if (m) out[m[1]] = Number(m[2]);
+      });
+      return out;
+    }
+
+    async function pollMetrics() {
+      const url = document.getElementById("metricsUrl").value.trim();
+      const status = document.getElementById("pollStatus");
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        const txt = await res.text();
+        const m = parseProm(txt);
+        state.active = m.naizi_requests_active ?? state.active;
+        state.waiting = m.naizi_requests_waiting ?? state.waiting;
+        state.req = m.naizi_requests_total ?? state.req;
+        const used = m.naizi_kv_pool_used_pages ?? 0;
+        const total = m.naizi_kv_pool_total_pages || 65536;
+        state.kvPct = Math.min(100, (used / total) * 100);
+        state.l2Local = m.naizi_kv_l2_local_hits_total ?? state.l2Local;
+        state.l2Rdma = m.naizi_kv_l2_rdma_hits_total ?? state.l2Rdma;
+        state.l3Nvme = m.naizi_kv_l3_nvme_hits_total ?? state.l3Nvme;
+        state.l2Saves = m.naizi_kv_l2_saves_total ?? state.l2Saves;
+        state.prefixHits = m.naizi_prefix_cache_hits_total ?? state.prefixHits;
+        state.prefixTokens = m.naizi_prefix_tokens_saved_total ?? state.prefixTokens;
+        state.cowShared = m.naizi_cow_pages_shared_total ?? state.cowShared;
+        state.engramWarm = (m.naizi_engram_warm ?? 1) > 0;
+        state.targetLoad = Math.min(100, Math.round((state.active / 16) * 70 + state.kvPct * 0.3));
+        state.fault = (m.naizi_watchdog_tripped ?? 0) > 0 ? "cuda_xid_or_sticky_error" : null;
+        for (const [k] of WATCHDOG_PATHS) {
+          if ((m[`naizi_watchdog_faults_total{kind="${k}"}`] ?? 0) > 0) state.fault = k;
+        }
+        status.textContent = `Live OK @ ${new Date().toLocaleTimeString()}`;
+        status.style.color = "#34D399";
+        applyUI();
+      } catch (err) {
+        status.textContent = `Cannot reach ${url} (CORS or server offline)`;
+        status.style.color = "#F59E0B";
+      }
+    }
+
+    document.getElementById("pollToggle").addEventListener("click", (e) => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        e.target.textContent = "Start Polling";
+        e.target.classList.remove("active");
+        document.getElementById("pollStatus").textContent = "Simulated mode active";
+        document.getElementById("pollStatus").style.color = "#64748B";
+      } else {
+        pollMetrics();
+        pollTimer = setInterval(pollMetrics, 1500);
+        e.target.textContent = "Stop Polling";
+        e.target.classList.add("active");
+      }
+    });
+
+    applyUI();
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

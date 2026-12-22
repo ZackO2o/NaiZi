@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" width="320" height="320" role="img" aria-label="NaiZi-G Engine Core Pulse">
+  <defs>
+    <radialGradient id="corePlasma" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="28%" stop-color="#06B6D4"/>
+      <stop offset="68%" stop-color="#10B981" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#A855F7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="orbitA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="orbitB" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <style>
+      .breathe {
+        transform-origin: 160px 160px;
+        animation: swell 2.6s ease-in-out infinite;
+      }
+      .ripple {
+        transform-origin: 160px 160px;
+        animation: wave 2.6s ease-out infinite;
+      }
+      .ripple2 {
+        transform-origin: 160px 160px;
+        animation: wave 2.6s ease-out 1.3s infinite;
+      }
+      .spin-cw {
+        transform-origin: 160px 160px;
+        animation: rotCW 7s linear infinite;
+      }
+      .spin-ccw {
+        transform-origin: 160px 160px;
+        animation: rotCCW 9s linear infinite;
+      }
+      @keyframes swell {
+        0%, 100% { transform: scale(0.92); opacity: 0.92; }
+        50% { transform: scale(1.10); opacity: 1; }
+      }
+      @keyframes wave {
+        0% { transform: scale(0.75); opacity: 0.65; }
+        100% { transform: scale(1.55); opacity: 0; }
+      }
+      @keyframes rotCW {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      @keyframes rotCCW {
+        from { transform: rotate(360deg); }
+        to { transform: rotate(0deg); }
+      }
+    </style>
+  </defs>
+
+  <rect width="320" height="320" rx="28" fill="#0D1117" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Expanding Energy Ripples -->
+  <circle cx="160" cy="160" r="68" fill="none" stroke="#06B6D4" stroke-width="2" class="ripple"/>
+  <circle cx="160" cy="160" r="68" fill="none" stroke="#10B981" stroke-width="1.6" class="ripple2"/>
+
+  <!-- Outer Precision Scale Ring -->
+  <circle cx="160" cy="160" r="126" fill="none" stroke="#1E293B" stroke-width="1.5" stroke-dasharray="4 8"/>
+
+  <!-- Dual-Rail CX-7 RoCEv2 Orbits -->
+  <g class="spin-cw" filter="url(#glow)">
+    <g transform="rotate(-28 160 160)">
+      <ellipse cx="160" cy="160" rx="108" ry="44" fill="none" stroke="url(#orbitA)" stroke-width="3.2" stroke-dasharray="180 46" stroke-linecap="round"/>
+      <circle cx="268" cy="160" r="5" fill="#A855F7"/>
+    </g>
+  </g>
+  <g class="spin-ccw" filter="url(#glow)">
+    <g transform="rotate(28 160 160)">
+      <ellipse cx="160" cy="160" rx="108" ry="44" fill="none" stroke="url(#orbitB)" stroke-width="3.2" stroke-dasharray="180 46" stroke-linecap="round"/>
+      <circle cx="52" cy="160" r="5" fill="#06B6D4"/>
+    </g>
+  </g>
+
+  <!-- Central Swelling Energy Core -->
+  <g class="breathe" filter="url(#glow)">
+    <circle cx="160" cy="160" r="62" fill="url(#corePlasma)"/>
+    <polygon points="160,114 200,137 200,183 160,206 120,183 120,137" fill="#0D1117" fill-opacity="0.78" stroke="#22D3EE" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M141 178 V142 L179 178 V142" fill="none" stroke="#F8FAFC" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="160" cy="160" r="4" fill="#10B981"/>
+  </g>
+
+  <text x="160" y="294" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="1.6" fill="#64748B">NAIZI-G · SM_121A CORE PULSE</text>
+</svg>
