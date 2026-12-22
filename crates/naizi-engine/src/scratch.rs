@@ -6,7 +6,7 @@ use naizi_core::ModelConfig;
 use naizi_fabric::DualRailRdmaAllReduce;
 use naizi_ffi::*;
 
-pub(crate) const MAX_HEAD_ROWS: usize = 96;
+pub(crate) const MAX_HEAD_ROWS: usize = 192;
 pub(crate) const MAX_SNAP_SLOTS: usize = 16;
 pub(crate) const PP2_ACT_BUF_STRIDE: usize = 161 * 1024 * 1024; //161 MiB per double-buffer slot (covers M_micro <= 4096 h4 + d_pre_mix!)
 
@@ -99,6 +99,33 @@ pub(crate) fn will_row_shard_prefill(
         && yoco_keep <= (m / 2)
 }
 
+/// 4-Node Sequence-Parallel (SP4) Native Lossless Prefill activation guard:
+/// Each rank owns `m_q = m / 4` rows (`[rank*m_q .. (rank+1)*m_q)`) for Engram, mHC, full 64-head FP8 FlashAttn,
+/// full Shared MLP, and 4-buffer packed MXFP4 AllGather + 800GbE Direct-Target Reduce-Scatter!
+pub(crate) fn will_sp4_prefill(
+    world_size: usize,
+    has_sp4_weights: bool,
+    has_rdma: bool,
+    layer_start: usize,
+    m: i32,
+    yoco_keep: i32,
+    single_slot: bool,
+) -> bool {
+    let sp4_env = std::env::var("NAIZI_SP4_PREFILL").map(|v| v != "0").unwrap_or(true);
+    sp4_env
+        && world_size == 4
+        && has_sp4_weights
+        && has_rdma
+        && layer_start == 0
+        && single_slot
+        && m >= 1024
+        && (m & 15) == 0
+        && (m / 4) >= 256
+        && yoco_keep >= 0
+        && yoco_keep <= (m / 4)
+        && yoco_keep <= 2048
+}
+
 //// Ultra-lightweight TCP trigger after 400GbE One-Sided CX-7 RDMA_WRITE of embed+engram!
 ///When `rs_half_staged == true`, Rank 0 sends ONLY Rank 1's `[m/2..m)` half (272 MiB at 16K <= 304 MiB staging!).
 
@@ -175,6 +202,14 @@ pub(crate) struct GpuScratch {
     pub(crate) d_moe_gate: *mut u16,
     pub(crate) d_moe_up: *mut u16,
     pub(crate) d_moe_accum_f32: *mut f32,
+
+    //SP4 4-Node Sequence-Parallel Prefill Scratch (allocated only when world_size == 4)
+    pub(crate) d_sp4_x_q4: *mut u8,
+    pub(crate) d_sp4_x_sf: *mut u8,
+    pub(crate) d_sp4_x_fp8: *mut u8,
+    pub(crate) d_sp4_x_fp8_sf: *mut u8,
+    pub(crate) d_sp4_shared_out: *mut u16,
+    pub(crate) d_sp4_swa_tails: *mut u16,
 
     //Head + Argmax
     pub(crate) d_logits_local: *mut f32,
@@ -257,9 +292,10 @@ impl GpuScratch {
             }
             _ => (cuda_alloc_typed::<u16>(max_m * h)?, None),
         };
-        //Row-Sharded Prefill guarantees m > 8192 is sharded to m_half <= 8192 per rank!
-        let m_shard = max_m.min(8192);
-        let moe_gate_elems = max_m * tc.num_experts_per_tok * sh_inter_local;
+        //Row-Sharded / SP4 Prefill guarantees m > 8192 is sharded to <= 8192 rows per rank on TP2 & TP4!
+        let m_shard = if world_size == 2 || world_size == 4 { max_m.min(8192) } else { max_m };
+        let moe_gate_elems = (max_m * tc.num_experts_per_tok * sh_inter_local)
+            .max(256 * tc.num_experts_per_tok * tc.moe_intermediate_size);
         //Disjoint-phase VRAM Aliasing (enables --max-chunk 16384 with ~0 MiB extra UMA!):
         //  - d_q (512 MiB) <-> d_moe_gate + d_moe_up (432 MiB) <-> d_wo_mid (64 MiB)
         //  - d_attn_out (512 MiB) <-> d_engram_kv (400 MiB) <-> d_iq (256 MiB) <-> d_sh_gate + d_sh_up (72 MiB)
@@ -325,7 +361,7 @@ impl GpuScratch {
             //Covers M<128 FP16 pre-Had path (M>=128 uses Blackwell MXFP8/NVFP4!) -> saves 504 MiB UMA at M=16384!
             d_a_had: cuda_alloc_typed::<u16>(max_m.min(256) * 16384)? as *mut c_void,
             d_splitk: cuda_alloc_typed::<f32>((max_m.min(256) * 16384).max(4 * 1024 * 1024).max(vocab_local * 4))?,
-            d_moe_group_scratch: cuda_alloc_zeroed::<u8>(256 * 1024)? as *mut c_void,
+            d_moe_group_scratch: cuda_alloc_zeroed::<u8>((512 * 1024).max(262_144 + max_m * tc.num_experts_per_tok * 12))? as *mut c_void,
             d_fp8_scratch: if has_fp8_overlay {
                 cuda_alloc_typed::<u16>(5120 * 4096)? as *mut c_void
             } else {
@@ -367,11 +403,17 @@ impl GpuScratch {
             d_sh_up: d_sh_up_ptr,
             d_moe_gate: d_moe_gate_ptr,
             d_moe_up: d_moe_up_ptr,
-            //M>1024 uses Pure-BF16 d_sub_out fusion -> saves 300 MiB UMA at M=16384!
-            d_moe_accum_f32: cuda_alloc_typed::<f32>(max_m.min(1024) * h)?,
+            //TP2 EXL3 uses Pure-BF16 d_sub_out fusion for M>1024; TP4 SP4 uses prequant MXFP4->BF16 for M>=1024!
+            d_moe_accum_f32: cuda_alloc_typed::<f32>(if world_size == 2 { max_m.min(1024) * h } else { max_m.min(8192) * h })?,
+            d_sp4_x_q4: if world_size == 4 { cuda_alloc_typed::<u8>(max_m * (h / 2))? } else { std::ptr::null_mut() },
+            d_sp4_x_sf: if world_size == 4 { cuda_alloc_typed::<u8>(max_m * (h / 32))? } else { std::ptr::null_mut() },
+            d_sp4_x_fp8: if world_size == 4 { cuda_alloc_typed::<u8>(m_shard * h)? } else { std::ptr::null_mut() },
+            d_sp4_x_fp8_sf: if world_size == 4 { cuda_alloc_typed::<u8>(((m_shard + 127) & !127) * (((h >> 5) + 3) & !3))? } else { std::ptr::null_mut() },
+            d_sp4_shared_out: if world_size == 4 { cuda_alloc_typed::<u16>(m_shard * h)? } else { std::ptr::null_mut() },
+            d_sp4_swa_tails: if world_size == 4 { cuda_alloc_typed::<u16>(4 * tc.sliding_window * tc.head_dim)? } else { std::ptr::null_mut() },
 
             d_logits_local: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * vocab_local)?,
-            d_argmax_part: cuda_alloc_typed::<ValIdPair>((MAX_HEAD_ROWS * 64).max(16 * 64 * 8))?,
+            d_argmax_part: cuda_alloc_typed::<ValIdPair>((MAX_HEAD_ROWS * 64).max(32 * 64 * 8))?,
             d_argmax_local: cuda_alloc_typed::<ValIdPair>(MAX_HEAD_ROWS)?,
             d_global_argmax_ids: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
 
@@ -383,11 +425,11 @@ impl GpuScratch {
             pool_ik_sf: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 4)?,
             carry_ckv: cuda_alloc_zeroed::<u16>(4 * max_slots * tc.head_dim)?,
             carry_cgate: cuda_alloc_zeroed::<u16>(4 * max_slots * tc.head_dim)?,
-            even_ring_ckv: cuda_alloc_zeroed::<u16>(4 * max_slots * 8 * tc.head_dim)?,
-            even_ring_cgate: cuda_alloc_zeroed::<u16>(4 * max_slots * 8 * tc.head_dim)?,
+            even_ring_ckv: cuda_alloc_zeroed::<u16>(4 * max_slots * 16 * tc.head_dim)?,
+            even_ring_cgate: cuda_alloc_zeroed::<u16>(4 * max_slots * 16 * tc.head_dim)?,
             snap_win_ring: cuda_alloc_zeroed::<u16>(max_slots * local_num_layers * MAX_SNAP_SLOTS * tc.head_dim)?,
 
-            d_batch_taps: cuda_alloc_typed::<u16>(max_m.min(512) * 3 * h)?,
+            d_batch_taps: cuda_alloc_typed::<u16>(max_m.min(1024) * 3 * h)?,
             dspark_win_kv: [
                 cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
                 cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
@@ -405,7 +447,7 @@ impl GpuScratch {
             d_dspark_draft_out: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS * 10)?,
             d_dspark_conf_out: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * 10)?,
             d_dspark_sample_params: cuda_alloc_zeroed::<DsparkSampleParams>(MAX_HEAD_ROWS)?,
-            d_dspark_draft_top32: cuda_alloc_zeroed::<ValIdPair>(16 * 8 * 32)?,
+            d_dspark_draft_top32: cuda_alloc_zeroed::<ValIdPair>(32 * 8 * 32)?,
             d_image_mask: cuda_alloc_zeroed::<u8>(max_m)?,
             active_image_mask: std::sync::atomic::AtomicBool::new(false),
         })

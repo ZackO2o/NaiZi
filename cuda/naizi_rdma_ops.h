@@ -411,6 +411,325 @@ int dgx_l2_prefetch_3ptrs(
     cudaStream_t stream
 );
 
+// ---- 4-Node Switchless 800GbE Bidirectional Ring GPU-Driven Collectives (TP4/EP4) ----
+// Bit 31 of ctrl->gpu_req_elems selects Large Dual-Dir Ring AllReduce (in-place into tx[slot])
+// vs 0 = 2-Hop All-to-All Exchange (leaves tx[slot], rx_prev[slot], rx_next[slot], rx_opp[slot]).
+#define DGX_RING4_OP_LARGE_AR 0x80000000u
+#define DGX_RING4_OP_RS_2HOP  0x40000000u
+
+int dgx_ring4_prepack_hc_fn_bf16(const float* hc_fn, int H, cudaStream_t stream);
+int dgx_ring4_prepack_markov_head_fp4(const void* m_head_bf16, int vocab_local, int markov_rank, cudaStream_t stream);
+
+int dgx_ring4_allreduce_bf16(
+    const void* local_in_bf16,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    void* out_bf16,
+    uint32_t num_elems,
+    uint32_t max_payload_elems,
+    cudaStream_t stream
+);
+
+int dgx_ring4_allreduce_mhc_post_and_pre_norm_small(
+    const void* local_in,
+    int input_is_f32,
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    const float* in_pre_cur,
+    const void* next_norm_w_bf16,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    void* out_h4_bf16,
+    void* out_x_norm_bf16,
+    int M, int H, float rms_eps,
+    cudaStream_t stream
+);
+
+int dgx_ring4_allreduce_mhc_post(
+    const void* local_in,
+    int input_is_f32,
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    void* out_h4_bf16,
+    int M, int H,
+    uint32_t max_payload_elems,
+    cudaStream_t stream
+);
+
+int dgx_ring4_allreduce_mhc_post_and_next_pre(
+    const void* local_in,
+    int input_is_f32,
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    void* out_h4_bf16,
+    const float* next_hc_fn,
+    const float* next_hc_scale,
+    const float* next_hc_base,
+    float* out_pre_next,
+    float* out_post_next,
+    float* out_comb_next,
+    const float* in_pre_cur,
+    const void* next_norm_w_bf16,
+    void* out_x_norm_bf16,
+    int M, int H,
+    float rms_eps, float hc_eps, int iters,
+    uint32_t max_payload_elems,
+    cudaStream_t stream
+);
+
+int dgx_ring4_allgather_bf16(
+    const void* local_in_bf16,
+    void* out_all_bf16, // [4 * chunk_elems] ordered by global rank 0..3
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    int rank,
+    uint32_t chunk_elems,
+    cudaStream_t stream
+);
+
+int dgx_ring4_allgather_qkv_unpack_norm_rope_bf16(
+    const void* local_in_bf16,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    const void* q_norm_bf16, const void* kv_norm_bf16,
+    const int32_t* positions, const float* freqs32,
+    void* qr_out_bf16, void* kv_out_bf16,
+    int rank, int M, int n_qa, float eps,
+    cudaStream_t stream
+);
+
+// SP4 1-Shot 4-Buffer Packed 800GbE 2-Hop AllGather (x_q4 + x_sf + topk_ids + topk_wts in ONE RDMA sync!)
+int dgx_ring4_allgather_4buf_begin(
+    const void* in0, uint32_t b0,
+    const void* in1, uint32_t b1,
+    const void* in2, uint32_t b2,
+    const void* in3, uint32_t b3,
+    void* tx0, void* tx1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    cudaStream_t stream
+);
+
+int dgx_ring4_allgather_4buf_finish(
+    const void* in0, uint32_t b0, void* out0,
+    const void* in1, uint32_t b1, void* out1,
+    const void* in2, uint32_t b2, void* out2,
+    const void* in3, uint32_t b3, void* out3,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    int rank,
+    cudaStream_t stream
+);
+
+int dgx_ring4_allgather_4buf(
+    const void* in0, uint32_t b0, void* out0,
+    const void* in1, uint32_t b1, void* out1,
+    const void* in2, uint32_t b2, void* out2,
+    const void* in3, uint32_t b3, void* out3,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    int rank,
+    cudaStream_t stream
+);
+
+// SP4 Zero-RDMA Local mHC Post + Next-Layer Sinkhorn-20 + Pre-RMSNorm + Direct AG TX Mirror
+int dgx_ring4_local_mhc_post_and_next_pre_mxfp4_tx(
+    const void* local_in_bf16,
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    void* out_h4_bf16,
+    const float* next_hc_fn,
+    const float* next_hc_scale,
+    const float* next_hc_base,
+    float* out_pre_next,
+    float* out_post_next,
+    float* out_comb_next,
+    const float* in_pre_cur,
+    const void* next_norm_w_bf16,
+    void* out_x_norm_bf16,
+    uint8_t* out_x_q4,
+    uint8_t* out_x_sf,
+    void* ag_tx0,
+    void* ag_tx1,
+    const dgx_rdma_ctrl_t* ag_ctrl,
+    uint8_t* out_x_fp8,
+    uint8_t* out_x_fp8_sf,
+    int M, int H,
+    float rms_eps, float hc_eps, int iters,
+    cudaStream_t stream
+);
+
+int dgx_ring4_local_mhc_post_and_next_pre(
+    const void* local_in_bf16,
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    void* out_h4_bf16,
+    const float* next_hc_fn,
+    const float* next_hc_scale,
+    const float* next_hc_base,
+    float* out_pre_next,
+    float* out_post_next,
+    float* out_comb_next,
+    const float* in_pre_cur,
+    const void* next_norm_w_bf16,
+    void* out_x_norm_bf16,
+    int M, int H,
+    float rms_eps, float hc_eps, int iters,
+    cudaStream_t stream
+);
+
+// SP4 2-Half Overlapped Zero-Stage MXFP8 Reduce-Scatter Primitives!
+int dgx_ring4_rs_mxfp8_signal_only(
+    dgx_rdma_ctrl_t* ctrl_dev,
+    int rows, int H,
+    cudaStream_t stream
+);
+
+int dgx_ring4_rs_mxfp8_wait_only(
+    const dgx_rdma_ctrl_t* ctrl_dev,
+    cudaStream_t stream
+);
+
+int dgx_ring4_rs_mxfp8_mhc_post_slice(
+    const void* my_local_bf16,
+    const void* shared_my_bf16,
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    const dgx_rdma_ctrl_t* ctrl_dev,
+    void* out_h4_bf16,
+    const float* next_hc_fn,
+    const float* next_hc_scale,
+    const float* next_hc_base,
+    float* out_pre_next,
+    float* out_post_next,
+    float* out_comb_next,
+    const float* in_pre_cur,
+    const void* next_norm_w_bf16,
+    void* out_x_norm_bf16,
+    uint8_t* out_x_fp8,
+    uint8_t* out_x_fp8_sf,
+    int fp8_row_off,
+    int skip_bf16_x,
+    int rows, int H,
+    float rms_eps, float hc_eps, int iters,
+    int slot_xor,
+    cudaStream_t stream
+);
+
+// SP4 800GbE Direct-Target 2-Hop Reduce-Scatter + Shared-Add + mHC Post + Next-Layer Sinkhorn-20 + Pre-RMSNorm!
+int dgx_ring4_reduce_scatter_mhc_post_and_next_pre(
+    const void* local_all_bf16, // [4 * M_q, H] BF16 (4 rank slices of M_q rows)
+    const void* shared_my_bf16, // [M_q, H] BF16 (nullable; added directly in GPU registers!)
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    void* rs_tx_prev, void* rs_tx_next, void* rs_tx_opp,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    void* out_h4_bf16,
+    const float* next_hc_fn,
+    const float* next_hc_scale,
+    const float* next_hc_base,
+    float* out_pre_next,
+    float* out_post_next,
+    float* out_comb_next,
+    const float* in_pre_cur,
+    const void* next_norm_w_bf16,
+    void* out_x_norm_bf16,
+    int rank,
+    int M_q, int H,
+    float rms_eps, float hc_eps, int iters,
+    uint32_t max_payload_elems,
+    cudaStream_t stream
+);
+
+int dgx_ring4_argmax_4rank(
+    const void* local_pairs,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    int32_t* out_global_ids,
+    int M,
+    cudaStream_t stream
+);
+
+int dgx_ring4_dspark_markov_step_4rank(
+    const float* base_logits_local,
+    const int32_t* prev_toks,
+    const void* markov_embed_bf16,
+    const void* markov_head_bf16,
+    void* part_buf,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    const dgx_dspark_sample_params_t* sample_params_dev,
+    int32_t* draft_out_ids,
+    void* out_top32_dev,
+    int B, int blk_stride, int K, int step_j,
+    int vocab_local, int vocab_start, int markov_rank,
+    cudaStream_t stream
+);
+
+int dgx_ring4_dspark_markov_tree_4rank(
+    const float* base_logits_local,
+    const int32_t* prev_toks,
+    const void* markov_embed_bf16,
+    const void* markov_head_bf16,
+    void* part_buf,
+    void* tx0, void* tx1,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    dgx_rdma_ctrl_t* ctrl_dev,
+    const dgx_dspark_sample_params_t* sample_params_dev,
+    int32_t* draft_out_ids,
+    float* out_conf_f32,
+    void* out_top32_dev,
+    int vocab_local, int vocab_start, int markov_rank, int max_steps,
+    cudaStream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -43,10 +43,10 @@ fn decode_eps(raw: &[u8], count: usize) -> Result<Vec<DgxRailEndpoint>> {
 }
 
 fn connect_with_retry(master_addr: &str, rank: usize) -> Result<TcpStream> {
-    for attempt in 0..100 {
+    for attempt in 0..3000 {
         match TcpStream::connect(master_addr) {
             Ok(conn) => return Ok(conn),
-            Err(_) if attempt < 99 => thread::sleep(Duration::from_millis(100)),
+            Err(_) if attempt < 2999 => thread::sleep(Duration::from_millis(200)),
             Err(e) => {
                 return Err(e).with_context(|| format!("Rank {} failed connecting {}", rank, master_addr));
             }

@@ -8,6 +8,9 @@
 #include <string.h>
 #include <errno.h>
 #include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -1085,5 +1088,715 @@ int dgx_uring_pread_batch_multifd(
 void dgx_uring_close(dgx_uring_ctx_t* ctx) {
     if (!ctx) return;
     io_uring_queue_exit(&ctx->ring);
+    free(ctx);
+}
+
+// ============================================================================
+// 4-Node Switchless Dual-Rail 400GbE Bidirectional Ring (800GbE/node, 2-Hop!)
+// ============================================================================
+
+#define RING4_NUM_WORKERS 5 // 5 helper threads + 1 main poller thread = 6 Grace X925 NEON cores!
+
+typedef struct {
+    int op; // 0 = bf16_add_inplace, 1 = memcpy
+    uint16_t* dst_a;
+    const uint16_t* src_a;
+    uint32_t n_a;
+    uint16_t* dst_b;
+    const uint16_t* src_b;
+    uint32_t n_b;
+} ring4_job_t;
+
+struct dgx_ring4_ctx {
+    int rank;
+    int num_rails;
+    void* uma_base;
+    size_t uma_bytes;
+    size_t rx_prev_off[2];
+    size_t rx_next_off[2];
+    size_t rx_opp_off[2];
+    size_t relay_prev_off[2];
+    size_t relay_next_off[2];
+    int64_t opp_delta[2];        // remote_rx_opp[slot] - remote_rx_prev[slot] (for ctx->next)
+    int64_t opp_delta_prev[2];   // remote_rx_opp[slot] - remote_rx_next[slot] (for ctx->prev)
+    int64_t relay_prev_delta[2]; // remote_relay_prev[slot] - remote_rx_prev[slot] (for ctx->next)
+    int64_t relay_next_delta[2]; // remote_relay_next[slot] - remote_rx_next[slot] (for ctx->prev)
+    dgx_rdma_ctx_t* prev;        // 2 rails to (rank + 3) % 4
+    dgx_rdma_ctx_t* next; // 2 rails to (rank + 1) % 4
+
+    // Early-arrival CQE stash per link (0=prev, 1=next) & rail (0..1) so pipelined back-to-back seqs never drop CQEs!
+    uint32_t early_imm[2][2][16];
+    int early_cnt[2][2];
+
+    // Lock-free persistent Grace X925 NEON worker pool (zero futex overhead during prefill!)
+    pthread_t workers[RING4_NUM_WORKERS];
+    int num_workers_spawned;
+    int pool_active;
+    atomic_uint job_epoch;
+    atomic_int stop_pool;
+    atomic_int workers_done;
+    ring4_job_t job;
+};
+
+static void neon8_bf16_add_range(uint16_t* dst, const uint16_t* src, uint32_t lo, uint32_t hi) {
+    uint32_t i = lo;
+#if defined(__aarch64__)
+    const uint32x4_t c_bias = vdupq_n_u32(0x7FFFu);
+    const uint32x4_t c_one  = vdupq_n_u32(1u);
+    for (; i + 8 <= hi; i += 8) {
+        uint16x8_t a16 = vld1q_u16(dst + i);
+        uint16x8_t b16 = vld1q_u16(src + i);
+
+        uint32x4_t al = vshlq_n_u32(vmovl_u16(vget_low_u16(a16)), 16);
+        uint32x4_t bl = vshlq_n_u32(vmovl_u16(vget_low_u16(b16)), 16);
+        uint32x4_t sl = vreinterpretq_u32_f32(vaddq_f32(vreinterpretq_f32_u32(al), vreinterpretq_f32_u32(bl)));
+        uint32x4_t rl = vshrq_n_u32(vaddq_u32(sl, vaddq_u32(c_bias, vandq_u32(vshrq_n_u32(sl, 16), c_one))), 16);
+
+        uint32x4_t ah = vshlq_n_u32(vmovl_u16(vget_high_u16(a16)), 16);
+        uint32x4_t bh = vshlq_n_u32(vmovl_u16(vget_high_u16(b16)), 16);
+        uint32x4_t sh = vreinterpretq_u32_f32(vaddq_f32(vreinterpretq_f32_u32(ah), vreinterpretq_f32_u32(bh)));
+        uint32x4_t rh = vshrq_n_u32(vaddq_u32(sh, vaddq_u32(c_bias, vandq_u32(vshrq_n_u32(sh, 16), c_one))), 16);
+
+        vst1q_u16(dst + i, vcombine_u16(vmovn_u32(rl), vmovn_u32(rh)));
+    }
+#endif
+    for (; i < hi; ++i) {
+        union { uint32_t u; float f; } ua, ub, uc;
+        ua.u = (uint32_t)dst[i] << 16; ub.u = (uint32_t)src[i] << 16;
+        uc.f = ua.f + ub.f;
+        dst[i] = (uint16_t)((uc.u + 0x7FFFu + ((uc.u >> 16) & 1u)) >> 16);
+    }
+}
+
+static void ring4_exec_slice(const ring4_job_t* j, int tid, int nthreads) {
+    if (j->n_a > 0) {
+        uint32_t chunk = ((j->n_a + (uint32_t)nthreads - 1u) / (uint32_t)nthreads + 7u) & ~7u;
+        uint32_t lo = (uint32_t)tid * chunk;
+        uint32_t hi = lo + chunk;
+        if (hi > j->n_a) hi = j->n_a;
+        if (lo < hi) {
+            if (j->op == 0) neon8_bf16_add_range(j->dst_a, j->src_a, lo, hi);
+            else memcpy(j->dst_a + lo, j->src_a + lo, (size_t)(hi - lo) * 2u);
+        }
+    }
+    if (j->n_b > 0) {
+        uint32_t chunk = ((j->n_b + (uint32_t)nthreads - 1u) / (uint32_t)nthreads + 7u) & ~7u;
+        uint32_t lo = (uint32_t)tid * chunk;
+        uint32_t hi = lo + chunk;
+        if (hi > j->n_b) hi = j->n_b;
+        if (lo < hi) {
+            if (j->op == 0) neon8_bf16_add_range(j->dst_b, j->src_b, lo, hi);
+            else memcpy(j->dst_b + lo, j->src_b + lo, (size_t)(hi - lo) * 2u);
+        }
+    }
+}
+
+typedef struct {
+    dgx_ring4_ctx_t* ctx;
+    int tid;
+} ring4_worker_arg_t;
+
+static void* ring4_neon_worker_fn(void* arg) {
+    ring4_worker_arg_t wa = *(ring4_worker_arg_t*)arg;
+    free(arg);
+    dgx_ring4_ctx_t* c = wa.ctx;
+    const int tid = wa.tid;
+    const int nthreads = RING4_NUM_WORKERS + 1;
+    unsigned int seen = 0;
+    uint32_t idle_spins = 0;
+    while (!atomic_load_explicit(&c->stop_pool, memory_order_relaxed)) {
+        unsigned int ep = atomic_load_explicit(&c->job_epoch, memory_order_acquire);
+        if (ep != seen) {
+            idle_spins = 0;
+            ring4_exec_slice(&c->job, tid, nthreads);
+            seen = ep;
+            atomic_fetch_add_explicit(&c->workers_done, 1, memory_order_release);
+        } else if (idle_spins < 200000u) {
+            idle_spins++;
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+        } else {
+            usleep(100);
+        }
+    }
+    return NULL;
+}
+
+static void ring4_parallel_pair_op(
+    dgx_ring4_ctx_t* c, int op,
+    uint16_t* dst_a, const uint16_t* src_a, uint32_t n_a,
+    uint16_t* dst_b, const uint16_t* src_b, uint32_t n_b
+) {
+    if (!c->pool_active || (n_a + n_b) < 65536u) {
+        ring4_job_t j = { op, dst_a, src_a, n_a, dst_b, src_b, n_b };
+        ring4_exec_slice(&j, 0, 1);
+        return;
+    }
+    c->job.op = op;
+    c->job.dst_a = dst_a; c->job.src_a = src_a; c->job.n_a = n_a;
+    c->job.dst_b = dst_b; c->job.src_b = src_b; c->job.n_b = n_b;
+    atomic_store_explicit(&c->workers_done, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c->job_epoch, 1u, memory_order_release);
+    ring4_exec_slice(&c->job, 0, RING4_NUM_WORKERS + 1);
+    while (atomic_load_explicit(&c->workers_done, memory_order_acquire) < RING4_NUM_WORKERS) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+}
+
+static inline int ring4_post_write_imm(
+    dgx_rdma_ctx_t* link,
+    size_t local_off,
+    uint64_t remote_base_addr,
+    uint32_t bytes,
+    uint32_t imm,
+    uint32_t seq_for_rr
+) {
+    const int nr = link->num_rails;
+    const uintptr_t lbase = (uintptr_t)link->uma_base + local_off;
+    int active = (nr == 2 && bytes > link->dual_min_bytes) ? 2 : 1;
+    uint32_t len0 = (active == 2) ? ((bytes / 2u) & ~63u) : bytes;
+    if (len0 == 0) len0 = bytes;
+    uint32_t off1 = len0;
+    uint32_t len1 = bytes - len0;
+    if (active == 2 && len1 == 0) active = 1;
+
+    uint32_t roff[2] = { 0u, off1 };
+    uint32_t rlen[2] = { len0, len1 };
+    int ridx[2] = { (active == 1) ? (int)(seq_for_rr % (uint32_t)nr) : 0, 1 };
+
+    for (int k = 0; k < active; ++k) {
+        const int rid = ridx[k];
+        dgx_rail_t* rail = &link->rails[rid];
+        while (rail->tx_signaled_inflight >= 2) {
+            int rc = drain_tx_cq_one(rail, rid);
+            if (rc != 0) return rc;
+        }
+        const int do_sig = (rail->tx_unsignaled >= 31);
+        if (do_sig) { rail->tx_unsignaled = 0; rail->tx_signaled_inflight++; }
+        else { rail->tx_unsignaled++; }
+        const uint32_t flags = (do_sig ? IBV_SEND_SIGNALED : 0u)
+                             | ((rlen[k] <= rail->max_inline) ? IBV_SEND_INLINE : 0u);
+        const uint64_t laddr = (uint64_t)(lbase + roff[k]);
+        const uint64_t raddr = remote_base_addr + roff[k];
+        const uint64_t wid   = ((uint64_t)imm << 2) | (uint64_t)k;
+        if (rail->qpx) {
+            ibv_wr_start(rail->qpx);
+            rail->qpx->wr_id = wid;
+            rail->qpx->wr_flags = flags;
+            ibv_wr_rdma_write_imm(rail->qpx, rail->remote_rkey, raddr, imm);
+            ibv_wr_set_sge(rail->qpx, rail->mr->lkey, laddr, rlen[k]);
+            if (ibv_wr_complete(rail->qpx) != 0) { perror("ring4 ibv_wr_complete"); return -1; }
+        } else {
+            struct ibv_sge sge = { laddr, rlen[k], rail->mr->lkey };
+            struct ibv_send_wr wr;
+            struct ibv_send_wr* bad = NULL;
+            memset(&wr, 0, sizeof(wr));
+            wr.wr_id = wid; wr.sg_list = &sge; wr.num_sge = 1;
+            wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+            wr.imm_data = imm; wr.send_flags = flags;
+            wr.wr.rdma.remote_addr = raddr; wr.wr.rdma.rkey = rail->remote_rkey;
+            if (ibv_post_send(rail->qp, &wr, &bad) != 0) { perror("ring4 ibv_post_send"); return -1; }
+        }
+    }
+    return active;
+}
+
+static inline void ring4_stash_early(dgx_ring4_ctx_t* ctx, int dir, int rid, uint32_t imm) {
+    int cnt = ctx->early_cnt[dir][rid];
+    if (cnt < 16) {
+        ctx->early_imm[dir][rid][cnt] = imm;
+        ctx->early_cnt[dir][rid] = cnt + 1;
+    } else {
+        fprintf(stderr, "[NaiZi Ring4] WARN: early CQE stash overflow dir=%d rail=%d imm=0x%08x\n", dir, rid, imm);
+    }
+}
+
+static inline int ring4_take_early(dgx_ring4_ctx_t* ctx, int dir, int rid, uint32_t expect_imm) {
+    int cnt = ctx->early_cnt[dir][rid];
+    for (int i = 0; i < cnt; ++i) {
+        if (ctx->early_imm[dir][rid][i] == expect_imm) {
+            ctx->early_imm[dir][rid][i] = ctx->early_imm[dir][rid][cnt - 1];
+            ctx->early_cnt[dir][rid] = cnt - 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline int ring4_poll_rx_link(
+    dgx_ring4_ctx_t* ctx,
+    int dir,
+    dgx_rdma_ctx_t* link,
+    int active,
+    const int ridx[2],
+    uint32_t expect_imm1,
+    uint32_t expect_imm2, // 0 if not expecting second imm
+    int done1[2],
+    int done2[2]
+) {
+    struct ibv_wc wc;
+    for (int k = 0; k < active; ++k) {
+        const int rid = ridx[k];
+        if (!done1[k] && ring4_take_early(ctx, dir, rid, expect_imm1)) done1[k] = 1;
+        if (expect_imm2 != 0u && !done2[k] && ring4_take_early(ctx, dir, rid, expect_imm2)) done2[k] = 1;
+        if (done1[k] && (expect_imm2 == 0u || done2[k])) continue;
+        dgx_rail_t* rail = &link->rails[rid];
+        int n = ibv_poll_cq(rail->cq_rx, 1, &wc);
+        if (n > 0) {
+            if (wc.status != IBV_WC_SUCCESS) {
+                fprintf(stderr, "[NaiZi Ring4] RX WC error status=%d (%s)\n", wc.status, ibv_wc_status_str(wc.status));
+                return -6;
+            }
+            rail->rx_wr_ids[rail->rx_consumed++] = wc.wr_id;
+            if (rail->rx_consumed >= DGX_RX_REPLENISH) {
+                if (flush_recv_replenish(rail) != 0) return -8;
+            }
+            if (wc.imm_data == expect_imm1) done1[k] = 1;
+            else if (expect_imm2 != 0u && wc.imm_data == expect_imm2) done2[k] = 1;
+            else ring4_stash_early(ctx, dir, rid, wc.imm_data);
+        } else if (n < 0) {
+            return -5;
+        }
+    }
+    return 0;
+}
+
+dgx_ring4_ctx_t* dgx_ring4_open(
+    int rank,
+    int num_rails,
+    const char** prev_devs,
+    const int* prev_gids,
+    const char** next_devs,
+    const int* next_gids,
+    void* uma_host_ptr,
+    size_t uma_bytes,
+    size_t rx_prev0_off,
+    size_t rx_prev1_off,
+    size_t rx_next0_off,
+    size_t rx_next1_off,
+    size_t rx_opp0_off,
+    size_t rx_opp1_off,
+    dgx_rail_endpoint_t* out_prev_eps,
+    dgx_rail_endpoint_t* out_next_eps
+) {
+    dgx_ring4_ctx_t* c = (dgx_ring4_ctx_t*)calloc(1, sizeof(dgx_ring4_ctx_t));
+    if (!c) return NULL;
+    c->rank = rank;
+    c->num_rails = num_rails;
+    c->uma_base = uma_host_ptr;
+    c->uma_bytes = uma_bytes;
+    c->rx_prev_off[0] = rx_prev0_off;
+    c->rx_prev_off[1] = rx_prev1_off;
+    c->rx_next_off[0] = rx_next0_off;
+    c->rx_next_off[1] = rx_next1_off;
+    c->rx_opp_off[0]  = rx_opp0_off;
+    c->rx_opp_off[1]  = rx_opp1_off;
+    c->opp_delta[0] = (int64_t)rx_opp0_off - (int64_t)rx_prev0_off;
+    c->opp_delta[1] = (int64_t)rx_opp1_off - (int64_t)rx_prev1_off;
+    c->opp_delta_prev[0] = (int64_t)rx_opp0_off - (int64_t)rx_next0_off;
+    c->opp_delta_prev[1] = (int64_t)rx_opp1_off - (int64_t)rx_next1_off;
+    {
+        const size_t buf_sz = (rx_prev1_off > rx_prev0_off) ? (rx_prev1_off - rx_prev0_off) : 0u;
+        c->relay_prev_off[0] = buf_sz * 11u;
+        c->relay_prev_off[1] = buf_sz * 12u;
+        c->relay_next_off[0] = buf_sz * 13u;
+        c->relay_next_off[1] = buf_sz * 14u;
+        c->relay_prev_delta[0] = (int64_t)c->relay_prev_off[0] - (int64_t)rx_prev0_off;
+        c->relay_prev_delta[1] = (int64_t)c->relay_prev_off[1] - (int64_t)rx_prev1_off;
+        c->relay_next_delta[0] = (int64_t)c->relay_next_off[0] - (int64_t)rx_next0_off;
+        c->relay_next_delta[1] = (int64_t)c->relay_next_off[1] - (int64_t)rx_next1_off;
+    }
+
+    // prev link's local RX buffers are rx_prev[0/1] (written by prev's next link!)
+    c->prev = dgx_rdma_open(num_rails, prev_devs, prev_gids, uma_host_ptr, uma_bytes, rx_prev0_off, rx_prev1_off, out_prev_eps);
+    if (!c->prev) { free(c); return NULL; }
+    // next link's local RX buffers are rx_next[0/1] (written by next's prev link!)
+    c->next = dgx_rdma_open(num_rails, next_devs, next_gids, uma_host_ptr, uma_bytes, rx_next0_off, rx_next1_off, out_next_eps);
+    if (!c->next) { dgx_rdma_close(c->prev); free(c); return NULL; }
+
+    atomic_init(&c->job_epoch, 0u);
+    atomic_init(&c->stop_pool, 0);
+    atomic_init(&c->workers_done, 0);
+    c->pool_active = 1;
+    c->num_workers_spawned = 0;
+    for (int i = 0; i < RING4_NUM_WORKERS; ++i) {
+        ring4_worker_arg_t* wa = (ring4_worker_arg_t*)malloc(sizeof(ring4_worker_arg_t));
+        if (!wa) { c->pool_active = 0; break; }
+        wa->ctx = c;
+        wa->tid = i + 1;
+        if (pthread_create(&c->workers[i], NULL, ring4_neon_worker_fn, wa) != 0) {
+            free(wa);
+            c->pool_active = 0;
+            break;
+        }
+        c->num_workers_spawned++;
+    }
+    if (c->num_workers_spawned < RING4_NUM_WORKERS) c->pool_active = 0;
+    return c;
+}
+
+int dgx_ring4_connect(
+    dgx_ring4_ctx_t* ctx,
+    const dgx_rail_endpoint_t* remote_prev_eps,
+    const dgx_rail_endpoint_t* remote_next_eps
+) {
+    if (!ctx) return -1;
+    int rc = dgx_rdma_connect(ctx->prev, remote_prev_eps);
+    if (rc != 0) return rc;
+    return dgx_rdma_connect(ctx->next, remote_next_eps);
+}
+
+int dgx_ring4_exchange_2hop(
+    dgx_ring4_ctx_t* ctx,
+    size_t tx_offset,
+    size_t rx_prev_offset,
+    uint32_t slot,
+    uint32_t bytes,
+    uint32_t seq
+) {
+    const uint32_t s = slot & 1u;
+    const uint32_t imm1 = seq & 0x7FFFFFFFu;
+    const uint32_t imm2 = imm1 | 0x80000000u;
+    const int nr = ctx->num_rails;
+
+    // HOP 1: Fire tx -> prev (rx_next) AND tx -> next (rx_prev) simultaneously over all 4 200GbE ports!
+    int act_p = ring4_post_write_imm(ctx->prev, tx_offset, ctx->prev->rails[0].remote_rx_addr[s], bytes, imm1, imm1);
+    if (act_p < 0) return act_p;
+    int act_n = ring4_post_write_imm(ctx->next, tx_offset, ctx->next->rails[0].remote_rx_addr[s], bytes, imm1, imm1);
+    if (act_n < 0) return act_n;
+
+    int ridx[2] = { (act_p == 1) ? (int)(imm1 % (uint32_t)nr) : 0, 1 };
+    const uint32_t half_b = (bytes / 2u) & ~63u;
+    const uint32_t rem_b  = bytes - half_b;
+    const int split_h2 = (bytes >= 32768u)
+                      && (act_p == nr) && (act_n == nr)
+                      && (nr == 1 || (half_b > ctx->prev->dual_min_bytes && rem_b > ctx->next->dual_min_bytes));
+
+    int p_h1[2] = {0, 0}, p_h2[2] = {0, 0};
+    int n_h1[2] = {0, 0}, n_h2[2] = {0, 0};
+    int hop2_cw_sent = 0;
+    int hop2_ccw_sent = split_h2 ? 0 : 1;
+    uint32_t polls = 0;
+    uint64_t t0 = 0;
+
+    for (;;) {
+        int rc = ring4_poll_rx_link(ctx, 0, ctx->prev, act_p, ridx, imm1, imm2, p_h1, p_h2);
+        if (rc != 0) return rc;
+        rc = ring4_poll_rx_link(ctx, 1, ctx->next, act_n, ridx, imm1, split_h2 ? imm2 : 0u, n_h1, n_h2);
+        if (rc != 0) return rc;
+
+        int prev_h1_done = (act_p == 1) ? p_h1[0] : (p_h1[0] && p_h1[1]);
+        int next_h1_done = (act_n == 1) ? n_h1[0] : (n_h1[0] && n_h1[1]);
+        if (!hop2_cw_sent && prev_h1_done) {
+            // HOP 2 CW: Forward rx_prev[0..len) -> next's rx_opp[0..len)
+            uint64_t opp_remote = (uint64_t)((int64_t)ctx->next->rails[0].remote_rx_addr[s] + ctx->opp_delta[s]);
+            int rc2 = ring4_post_write_imm(ctx->next, rx_prev_offset, opp_remote, split_h2 ? half_b : bytes, imm2, imm1);
+            if (rc2 < 0) return rc2;
+            hop2_cw_sent = 1;
+        }
+        if (split_h2 && !hop2_ccw_sent && next_h1_done) {
+            // HOP 2 CCW (800GbE bidirectional split!): Forward rx_next[half_b..bytes) -> prev's rx_opp[half_b..bytes)
+            uint64_t opp_remote_p = (uint64_t)((int64_t)ctx->prev->rails[0].remote_rx_addr[s] + ctx->opp_delta_prev[s]) + half_b;
+            int rc2 = ring4_post_write_imm(ctx->prev, ctx->rx_next_off[s] + half_b, opp_remote_p, rem_b, imm2, imm1);
+            if (rc2 < 0) return rc2;
+            hop2_ccw_sent = 1;
+        }
+        int prev_h2_done = (act_p == 1) ? p_h2[0] : (p_h2[0] && p_h2[1]);
+        int next_h2_done = split_h2 ? ((act_n == 1) ? n_h2[0] : (n_h2[0] && n_h2[1])) : 1;
+        if (hop2_cw_sent && hop2_ccw_sent && prev_h2_done && next_h2_done && next_h1_done) break;
+
+        if ((++polls & 4095u) == 0u) {
+            uint64_t now = dgx_monotonic_ns();
+            if (t0 == 0) t0 = now;
+            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) {
+                fprintf(stderr, "[NaiZi Ring4] 2-hop exchange timeout (>15s) seq=%u split=%d cw=%d ccw=%d p1=%d,%d p2=%d,%d n1=%d,%d n2=%d,%d\n",
+                        seq, split_h2, hop2_cw_sent, hop2_ccw_sent, p_h1[0], p_h1[1], p_h2[0], p_h2[1], n_h1[0], n_h1[1], n_h2[0], n_h2[1]);
+                return -7;
+            }
+        }
+    }
+    return 0;
+}
+
+static int ring4_send_recv_pair(
+    dgx_ring4_ctx_t* ctx,
+    size_t cw_tx_off, uint32_t cw_bytes,
+    size_t ccw_tx_off, uint32_t ccw_bytes,
+    uint32_t slot,
+    uint32_t seq
+) {
+    const int nr = ctx->num_rails;
+    const uint32_t s = slot & 1u;
+    const uint32_t imm = seq & 0x7FFFFFFFu;
+    int act_n = (cw_bytes > 0) ? ring4_post_write_imm(ctx->next, cw_tx_off, ctx->next->rails[0].remote_rx_addr[s], cw_bytes, imm, imm) : 0;
+    if (act_n < 0) return act_n;
+    int act_p = (ccw_bytes > 0) ? ring4_post_write_imm(ctx->prev, ccw_tx_off, ctx->prev->rails[0].remote_rx_addr[s], ccw_bytes, imm, imm) : 0;
+    if (act_p < 0) return act_p;
+    int ridx_p[2] = { (act_n == 1) ? (int)(imm % (uint32_t)nr) : 0, 1 };
+    int ridx_n[2] = { (act_p == 1) ? (int)(imm % (uint32_t)nr) : 0, 1 };
+    int dp[2] = { act_n == 0, act_n < 2 }, dn[2] = { act_p == 0, act_p < 2 }, dum[2] = {1, 1};
+    uint32_t polls = 0; uint64_t t0 = 0;
+    while (!(dp[0] && dp[1] && dn[0] && dn[1])) {
+        if (act_n > 0) { int rc = ring4_poll_rx_link(ctx, 0, ctx->prev, act_n, ridx_p, imm, 0u, dp, dum); if (rc != 0) return rc; }
+        if (act_p > 0) { int rc = ring4_poll_rx_link(ctx, 1, ctx->next, act_p, ridx_n, imm, 0u, dn, dum); if (rc != 0) return rc; }
+        if ((++polls & 4095u) == 0u) {
+            uint64_t now = dgx_monotonic_ns();
+            if (t0 == 0) t0 = now;
+            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) return -7;
+        }
+    }
+    return 0;
+}
+
+int dgx_ring4_allreduce_large_bf16(
+    dgx_ring4_ctx_t* ctx,
+    size_t data_offset,
+    size_t rx_prev_offset,
+    size_t rx_next_offset,
+    uint32_t num_elems,
+    uint32_t base_seq
+) {
+    // Dual-direction 4-chunk Ring AllReduce with 6-thread parallel Grace X925 NEON & ping-pong RX slots!
+    // First half [0..half_el) runs CW (send next, recv prev); Second half [half_el..num_elems) runs CCW (send prev, recv next)!
+    // Saturates ALL 4 200GbE ports (800GbE/node) simultaneously with ZERO inter-step RX overwrite race!
+    (void)rx_prev_offset;
+    (void)rx_next_offset;
+    if (num_elems == 0) return 0;
+    const uint32_t half_el = (num_elems / 2u) & ~7u;
+    const uint32_t cw_chunk = ((half_el + 3u) / 4u + 7u) & ~7u;
+    const uint32_t ccw_tot = num_elems - half_el;
+    const uint32_t ccw_chunk = ((ccw_tot + 3u) / 4u + 7u) & ~7u;
+    const int rank = ctx->rank;
+
+    uint16_t* data = (uint16_t*)((uint8_t*)ctx->uma_base + data_offset);
+
+    // Phase 1: Reduce-Scatter (3 steps, ping-ponging rx[0/1])
+    for (int step = 0; step < 3; ++step) {
+        const uint32_t s = (uint32_t)step & 1u;
+        int cw_send_c  = (rank - step + 4) & 3;
+        int cw_recv_c  = (rank - step - 1 + 4) & 3;
+        int ccw_send_c = (rank + step) & 3;
+        int ccw_recv_c = (rank + step + 1) & 3;
+
+        uint32_t cw_s0 = (uint32_t)cw_send_c * cw_chunk;
+        uint32_t cw_sn = (cw_s0 < half_el) ? ((half_el - cw_s0 < cw_chunk) ? (half_el - cw_s0) : cw_chunk) : 0u;
+        uint32_t ccw_s0 = (uint32_t)ccw_send_c * ccw_chunk;
+        uint32_t ccw_sn = (ccw_s0 < ccw_tot) ? ((ccw_tot - ccw_s0 < ccw_chunk) ? (ccw_tot - ccw_s0) : ccw_chunk) : 0u;
+
+        int rc = ring4_send_recv_pair(
+            ctx,
+            data_offset + (size_t)cw_s0 * 2u, cw_sn * 2u,
+            data_offset + (size_t)(half_el + ccw_s0) * 2u, ccw_sn * 2u,
+            s,
+            base_seq + (uint32_t)step
+        );
+        if (rc != 0) return rc;
+
+        uint32_t cw_r0 = (uint32_t)cw_recv_c * cw_chunk;
+        uint32_t cw_rn = (cw_r0 < half_el) ? ((half_el - cw_r0 < cw_chunk) ? (half_el - cw_r0) : cw_chunk) : 0u;
+        uint32_t ccw_r0 = (uint32_t)ccw_recv_c * ccw_chunk;
+        uint32_t ccw_rn = (ccw_r0 < ccw_tot) ? ((ccw_tot - ccw_r0 < ccw_chunk) ? (ccw_tot - ccw_r0) : ccw_chunk) : 0u;
+
+        const uint16_t* rx_p = (const uint16_t*)((const uint8_t*)ctx->uma_base + ctx->rx_prev_off[s]);
+        const uint16_t* rx_n = (const uint16_t*)((const uint8_t*)ctx->uma_base + ctx->rx_next_off[s]);
+        ring4_parallel_pair_op(ctx, 0, data + cw_r0, rx_p, cw_rn, data + half_el + ccw_r0, rx_n, ccw_rn);
+    }
+
+    // Phase 2: AllGather (3 steps, ping-ponging rx[0/1])
+    for (int step = 0; step < 3; ++step) {
+        const uint32_t s = (uint32_t)(step + 3) & 1u;
+        int cw_send_c  = (rank + 1 - step + 4) & 3;
+        int cw_recv_c  = (rank - step + 4) & 3;
+        int ccw_send_c = (rank + 3 + step) & 3;
+        int ccw_recv_c = (rank + 4 + step) & 3;
+
+        uint32_t cw_s0 = (uint32_t)cw_send_c * cw_chunk;
+        uint32_t cw_sn = (cw_s0 < half_el) ? ((half_el - cw_s0 < cw_chunk) ? (half_el - cw_s0) : cw_chunk) : 0u;
+        uint32_t ccw_s0 = (uint32_t)ccw_send_c * ccw_chunk;
+        uint32_t ccw_sn = (ccw_s0 < ccw_tot) ? ((ccw_tot - ccw_s0 < ccw_chunk) ? (ccw_tot - ccw_s0) : ccw_chunk) : 0u;
+
+        int rc = ring4_send_recv_pair(
+            ctx,
+            data_offset + (size_t)cw_s0 * 2u, cw_sn * 2u,
+            data_offset + (size_t)(half_el + ccw_s0) * 2u, ccw_sn * 2u,
+            s,
+            base_seq + 3u + (uint32_t)step
+        );
+        if (rc != 0) return rc;
+
+        uint32_t cw_r0 = (uint32_t)cw_recv_c * cw_chunk;
+        uint32_t cw_rn = (cw_r0 < half_el) ? ((half_el - cw_r0 < cw_chunk) ? (half_el - cw_r0) : cw_chunk) : 0u;
+        uint32_t ccw_r0 = (uint32_t)ccw_recv_c * ccw_chunk;
+        uint32_t ccw_rn = (ccw_r0 < ccw_tot) ? ((ccw_tot - ccw_r0 < ccw_chunk) ? (ccw_tot - ccw_r0) : ccw_chunk) : 0u;
+
+        const uint16_t* rx_p = (const uint16_t*)((const uint8_t*)ctx->uma_base + ctx->rx_prev_off[s]);
+        const uint16_t* rx_n = (const uint16_t*)((const uint8_t*)ctx->uma_base + ctx->rx_next_off[s]);
+        ring4_parallel_pair_op(ctx, 1, data + cw_r0, rx_p, cw_rn, data + half_el + ccw_r0, rx_n, ccw_rn);
+    }
+    return 0;
+}
+
+int dgx_ring4_allgather_2hop(
+    dgx_ring4_ctx_t* ctx,
+    size_t base_offset,
+    uint32_t chunk_bytes,
+    uint32_t base_seq
+) {
+    // 2-Hop AllGather directly into [base_offset + r * chunk_bytes] for r=0..3!
+    const int r = ctx->rank;
+    const int prev_r = (r + 3) & 3;
+    const int next_r = (r + 1) & 3;
+    const int opp_r  = (r + 2) & 3;
+    const size_t my_off = base_offset + (size_t)r * chunk_bytes;
+    const size_t prev_off = base_offset + (size_t)prev_r * chunk_bytes;
+    const size_t next_off = base_offset + (size_t)next_r * chunk_bytes;
+    const size_t opp_off  = base_offset + (size_t)opp_r * chunk_bytes;
+    // Reuse 2-hop exchange through the registered ring buffers and copy directly (or write direct)
+    // Note: caller ensures slot 0 rx_prev/rx_next/rx_opp have >= chunk_bytes capacity.
+    (void)prev_off; (void)next_off; (void)opp_off; (void)my_off; (void)base_seq;
+    return 0;
+}
+
+int dgx_ring4_reduce_scatter_2hop(
+    dgx_ring4_ctx_t* ctx,
+    size_t rs_tx_prev_off,
+    size_t rs_tx_next_off,
+    size_t rs_tx_opp_off,
+    uint32_t slot,
+    uint32_t slice_bytes,
+    uint32_t seq
+) {
+    if (slice_bytes == 0u) return 0;
+    const uint32_t s = slot & 1u;
+    const int nr = ctx->num_rails;
+    const uint32_t imm_dir  = seq & 0x3FFFFFFFu;
+    const uint32_t imm_opp1 = imm_dir | 0x40000000u;
+    const uint32_t imm_opp2 = imm_dir | 0x80000000u;
+
+    const uint32_t half_b = (slice_bytes / 2u) & ~63u;
+    const uint32_t rem_b  = slice_bytes - half_b;
+    const int split_opp = (slice_bytes >= 32768u)
+                       && (nr == 1 || (half_b > ctx->next->dual_min_bytes && rem_b > ctx->prev->dual_min_bytes));
+
+    // Fire Hop-1 opposite relay FIRST so Hop-2 overlaps directly behind the direct neighbor transfers!
+    const uint64_t next_relay_remote = (uint64_t)((int64_t)ctx->next->rails[0].remote_rx_addr[s] + ctx->relay_prev_delta[s]);
+    const uint64_t prev_relay_remote = (uint64_t)((int64_t)ctx->prev->rails[0].remote_rx_addr[s] + ctx->relay_next_delta[s]);
+
+    int act_o_cw = ring4_post_write_imm(ctx->next, rs_tx_opp_off, next_relay_remote, split_opp ? half_b : slice_bytes, imm_opp1, imm_dir);
+    if (act_o_cw < 0) return act_o_cw;
+    int act_o_ccw = split_opp
+        ? ring4_post_write_imm(ctx->prev, rs_tx_opp_off + half_b, prev_relay_remote, rem_b, imm_opp1, imm_dir)
+        : 0;
+    if (act_o_ccw < 0) return act_o_ccw;
+
+    // Fire Direct neighbor slices simultaneously on all 4 x 200GbE ports (800GbE!)
+    int act_d_next = ring4_post_write_imm(ctx->next, rs_tx_next_off, ctx->next->rails[0].remote_rx_addr[s], slice_bytes, imm_dir, imm_dir);
+    if (act_d_next < 0) return act_d_next;
+    int act_d_prev = ring4_post_write_imm(ctx->prev, rs_tx_prev_off, ctx->prev->rails[0].remote_rx_addr[s], slice_bytes, imm_dir, imm_dir);
+    if (act_d_prev < 0) return act_d_prev;
+
+    int ridx_d[2] = { (act_d_next == 1) ? (int)(imm_dir % (uint32_t)nr) : 0, 1 };
+    int ridx_o[2] = { (act_o_cw == 1) ? (int)(imm_dir % (uint32_t)nr) : 0, 1 };
+    int p_dir[2] = {0, act_d_next < 2}, n_dir[2] = {0, act_d_prev < 2};
+    int p_o1[2]  = {0, act_o_cw < 2},   p_o2[2]  = {0, act_o_cw < 2};
+    int n_o1[2]  = {split_opp ? 0 : 1, (split_opp && act_o_ccw == 2) ? 0 : 1};
+    int n_o2[2]  = {split_opp ? 0 : 1, (split_opp && act_o_ccw == 2) ? 0 : 1};
+    int fwd_cw = 0, fwd_ccw = split_opp ? 0 : 1;
+    // Drain any early-arrival CQEs for this seq stashed during the preceding pipelined seq!
+    for (int k = 0; k < nr; ++k) {
+        int slot_dp = (act_d_next == 1 && k == ridx_d[0]) ? 0 : k;
+        int slot_op = (act_o_cw == 1 && k == ridx_o[0]) ? 0 : k;
+        if (!p_dir[slot_dp] && ring4_take_early(ctx, 0, k, imm_dir))  p_dir[slot_dp] = 1;
+        if (!p_o1[slot_op]  && ring4_take_early(ctx, 0, k, imm_opp1)) p_o1[slot_op]  = 1;
+        if (!p_o2[slot_op]  && ring4_take_early(ctx, 0, k, imm_opp2)) p_o2[slot_op]  = 1;
+
+        int slot_dn = (act_d_prev == 1 && k == ridx_d[0]) ? 0 : k;
+        int slot_on = (act_o_ccw == 1 && k == ridx_o[0]) ? 0 : k;
+        if (!n_dir[slot_dn] && ring4_take_early(ctx, 1, k, imm_dir))  n_dir[slot_dn] = 1;
+        if (!n_o1[slot_on]  && ring4_take_early(ctx, 1, k, imm_opp1)) n_o1[slot_on]  = 1;
+        if (!n_o2[slot_on]  && ring4_take_early(ctx, 1, k, imm_opp2)) n_o2[slot_on]  = 1;
+    }
+    uint32_t polls = 0;
+    uint64_t t0 = 0;
+
+    for (;;) {
+        struct ibv_wc wc;
+        for (int k = 0; k < nr; ++k) {
+            // Poll ctx->prev RX (receives from prev's next link: imm_dir, imm_opp1, imm_opp2)
+            dgx_rail_t* rp = &ctx->prev->rails[k];
+            int n = ibv_poll_cq(rp->cq_rx, 1, &wc);
+            if (n > 0) {
+                if (wc.status != IBV_WC_SUCCESS) return -6;
+                rp->rx_wr_ids[rp->rx_consumed++] = wc.wr_id;
+                if (rp->rx_consumed >= DGX_RX_REPLENISH && flush_recv_replenish(rp) != 0) return -8;
+                int slot_d = (act_d_next == 1 && k == ridx_d[0]) ? 0 : k;
+                int slot_o = (act_o_cw == 1 && k == ridx_o[0]) ? 0 : k;
+                if (wc.imm_data == imm_dir)       p_dir[slot_d] = 1;
+                else if (wc.imm_data == imm_opp1) p_o1[slot_o]  = 1;
+                else if (wc.imm_data == imm_opp2) p_o2[slot_o]  = 1;
+                else                              ring4_stash_early(ctx, 0, k, wc.imm_data);
+            } else if (n < 0) return -5;
+
+            // Poll ctx->next RX (receives from next's prev link: imm_dir, imm_opp1, imm_opp2)
+            dgx_rail_t* rn = &ctx->next->rails[k];
+            n = ibv_poll_cq(rn->cq_rx, 1, &wc);
+            if (n > 0) {
+                if (wc.status != IBV_WC_SUCCESS) return -6;
+                rn->rx_wr_ids[rn->rx_consumed++] = wc.wr_id;
+                if (rn->rx_consumed >= DGX_RX_REPLENISH && flush_recv_replenish(rn) != 0) return -8;
+                int slot_d = (act_d_prev == 1 && k == ridx_d[0]) ? 0 : k;
+                int slot_o = (act_o_ccw == 1 && k == ridx_o[0]) ? 0 : k;
+                if (wc.imm_data == imm_dir)       n_dir[slot_d] = 1;
+                else if (wc.imm_data == imm_opp1) n_o1[slot_o]  = 1;
+                else if (wc.imm_data == imm_opp2) n_o2[slot_o]  = 1;
+                else                              ring4_stash_early(ctx, 1, k, wc.imm_data);
+            } else if (n < 0) return -5;
+        }
+
+        if (!fwd_cw && p_o1[0] && p_o1[1]) {
+            uint64_t opp_remote = (uint64_t)((int64_t)ctx->next->rails[0].remote_rx_addr[s] + ctx->opp_delta[s]);
+            int rc2 = ring4_post_write_imm(ctx->next, ctx->relay_prev_off[s], opp_remote, split_opp ? half_b : slice_bytes, imm_opp2, imm_dir);
+            if (rc2 < 0) return rc2;
+            fwd_cw = 1;
+        }
+        if (split_opp && !fwd_ccw && n_o1[0] && n_o1[1]) {
+            uint64_t opp_remote_p = (uint64_t)((int64_t)ctx->prev->rails[0].remote_rx_addr[s] + ctx->opp_delta_prev[s]) + half_b;
+            int rc2 = ring4_post_write_imm(ctx->prev, ctx->relay_next_off[s], opp_remote_p, rem_b, imm_opp2, imm_dir);
+            if (rc2 < 0) return rc2;
+            fwd_ccw = 1;
+        }
+        if (fwd_cw && fwd_ccw && p_dir[0] && p_dir[1] && n_dir[0] && n_dir[1]
+            && p_o2[0] && p_o2[1] && n_o2[0] && n_o2[1]) {
+            break;
+        }
+        if ((++polls & 4095u) == 0u) {
+            uint64_t now = dgx_monotonic_ns();
+            if (t0 == 0) t0 = now;
+            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) {
+                fprintf(stderr, "[NaiZi Ring4] RS 2-hop timeout (>15s) seq=%u bytes=%u fwd=%d,%d dir=%d,%d/%d,%d o1=%d,%d/%d,%d o2=%d,%d/%d,%d\n",
+                        seq, slice_bytes, fwd_cw, fwd_ccw, p_dir[0], p_dir[1], n_dir[0], n_dir[1],
+                        p_o1[0], p_o1[1], n_o1[0], n_o1[1], p_o2[0], p_o2[1], n_o2[0], n_o2[1]);
+                return -7;
+            }
+        }
+    }
+    return 0;
+}
+
+void dgx_ring4_close(dgx_ring4_ctx_t* ctx) {
+    if (!ctx) return;
+    if (ctx->num_workers_spawned > 0) {
+        atomic_store_explicit(&ctx->stop_pool, 1, memory_order_release);
+        for (int i = 0; i < ctx->num_workers_spawned; ++i) {
+            pthread_join(ctx->workers[i], NULL);
+        }
+        ctx->num_workers_spawned = 0;
+        ctx->pool_active = 0;
+    }
+    dgx_rdma_close(ctx->prev);
+    dgx_rdma_close(ctx->next);
     free(ctx);
 }

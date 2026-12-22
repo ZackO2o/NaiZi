@@ -35,6 +35,15 @@ int mz_bf16_linear(
     cudaStream_t stream
 );
 
+int dgx_bf16_mma_binv_linear(
+    const void* x_bf16,
+    const void* w_bf16,
+    void* y_out,
+    int M, int N, int K,
+    int out_bf16,
+    cudaStream_t stream
+);
+
 int mz_act_quant_dequant_fp4_bf16(void* x_bf16, int M, int K, int block_size, int use_e4m3_scale, cudaStream_t stream);
 
 //---- Norm, mHC Sinkhorn-20, Engram, RoPE, Router, SwiGLU ----
@@ -77,6 +86,11 @@ int mz_engram_gate_add_bf16(
 );
 int mz_engram_gate_add_split_bf16(
     void* h4_bf16, const void* kv_lo_bf16, const void* kv_hi_bf16,
+    const void* q_weight_bf16, const void* k_weight_bf16,
+    int M, int H, float eps, cudaStream_t stream
+);
+int mz_engram_gate_add_split4_bf16(
+    void* h4_bf16, const void* kv_all_bf16,
     const void* q_weight_bf16, const void* k_weight_bf16,
     int M, int H, float eps, cudaStream_t stream
 );
@@ -208,6 +222,17 @@ int mz_csa2_iota_topk_i32(
     int M, int max_comp_len, int ratio, int index_topk, cudaStream_t stream
 );
 
+int mz_csa2_indexer_topk_qrope_bf16(
+    const void* iq_bf16, const void* iw_bf16,
+    const int32_t* kv_page_table, const uint8_t* pool_ik_q, const uint8_t* pool_ik_sf,
+    const int32_t* slot_ids, const int32_t* positions, const float* inv_freqs,
+    float* scratch_scores_f32,
+    int32_t* out_topk_idxs, uint8_t* cand_mask,
+    int M, int kv_src_idx, int max_comp_len, int max_pages, int score_stride, int ratio,
+    int index_topk, int is_cand_src, int use_cand_mask,
+    int cand_topk_blocks, int cand_block_size, cudaStream_t stream
+);
+
 int mz_csa2_indexer_topk_bf16(
     const void* iq_bf16, const void* iw_bf16,
     const int32_t* kv_page_table, const uint8_t* pool_ik_q, const uint8_t* pool_ik_sf,
@@ -227,6 +252,26 @@ int mz_csa2_flash_attn_bf16(
     void* out_bf16, int M, int H_local, int layer_id, int num_layers,
     int kv_src_idx, int max_comp_len, int max_pages, int ratio, int index_topk, int swa_window,
     int swa_min_pos, cudaStream_t stream
+);
+
+int mz_csa2_flash_attn_qrope_bf16(
+    const void* q_bf16, const void* kv_win_cur, const void* win_ring_bf16,
+    const int32_t* kv_page_table, const uint8_t* pool_ckv_q, const uint8_t* pool_ckv_sf,
+    const int32_t* topk_idxs, const float* attn_sink,
+    const int32_t* slot_ids, const int32_t* positions, const float* inv_freqs,
+    void* out_bf16, int M, int H_local, int layer_id, int num_layers,
+    int kv_src_idx, int max_comp_len, int max_pages, int ratio, int index_topk, int swa_window,
+    int swa_min_pos, int fuse_q_rope, cudaStream_t stream
+);
+
+int mz_csa2_flash_attn_sp4_mxfp8_woa(
+    const void* q_bf16, const void* kv_win_cur, const void* win_ring_bf16,
+    const int32_t* kv_page_table, const uint8_t* pool_ckv_q, const uint8_t* pool_ckv_sf,
+    const int32_t* topk_idxs, const float* attn_sink,
+    const int32_t* slot_ids, const int32_t* positions, const float* inv_freqs,
+    void* out_woa_mxfp8_packed, int M, int layer_id, int num_layers,
+    int kv_src_idx, int max_comp_len, int max_pages, int ratio, int index_topk, int swa_window,
+    int swa_min_pos, int fuse_q_rope, cudaStream_t stream
 );
 
 //+ Fused CSA2 Attention (Paged Packed FP4 KV) + Q-RoPE + wo_a Pre-Hadamard + NVFP4 Quantization!
@@ -263,6 +308,14 @@ int mz_capture_mhc_mean_tap_bf16(
 
 int mz_qkv_half_unpack_norm_rope_bf16(
     const void* qkv_lo_bf16, const void* qkv_hi_bf16,
+    const void* q_norm_bf16, const void* kv_norm_bf16,
+    const int32_t* positions, const float* freqs32,
+    void* qr_out_bf16, void* kv_out_bf16,
+    int M, int n_qa, float eps, cudaStream_t stream
+);
+
+int mz_qkv_split4_unpack_norm_rope_bf16(
+    const void* qkv_4rank_bf16,
     const void* q_norm_bf16, const void* kv_norm_bf16,
     const int32_t* positions, const float* freqs32,
     void* qr_out_bf16, void* kv_out_bf16,

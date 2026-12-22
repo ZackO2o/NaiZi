@@ -6,12 +6,14 @@ use crate::loader::{
     load_full_model_pp2_rank0_and_stream, load_full_model_rank0_and_stream, load_vision_weights,
     VisionGpuWeights,
 };
+use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local};
 use crate::rpc::*;
 use crate::runner::LocalGpuRunner;
 use crate::scratch::{
-    compute_yoco_chunk_plan, rdma_poller_core, will_row_shard_prefill, HeadMode, KV_PAGE_SIZE,
-    PP2_ACT_BUF_STRIDE,
+    compute_yoco_chunk_plan, rdma_poller_core, will_row_shard_prefill, will_sp4_prefill, HeadMode,
+    KV_PAGE_SIZE, PP2_ACT_BUF_STRIDE,
 };
+use crate::worker::{default_ring4_rails_for_rank, Ring4Rails};
 use anyhow::{Context, Result};
 use libc::{c_int, c_void};
 use naizi_core::{FatalWatchdog, ModelConfig, ParallelMode};
@@ -24,7 +26,7 @@ use naizi_kv::{
     PrefixHash128, ShardedKvStore,
 };
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -48,6 +50,7 @@ pub struct NaiZiEngine {
     prefetched_rdma_chunk_sig: Option<u64>,
     rank0_emb_buf: Vec<u16>,
     rank0_eng_buf: Option<[Vec<u16>; 2]>,
+    use_local_token_rpc: bool,
     pub parallel_mode: ParallelMode,
     pub max_m: usize,
     pub max_slots: usize,
@@ -68,6 +71,42 @@ impl NaiZiEngine {
         rdma_bind_addr: &str,
         rail_devs: &[String],
         gid_indices: &[i32],
+        max_m: usize,
+        max_slots: usize,
+        max_comp_len: usize,
+        use_cuda_graph: bool,
+        load_dspark: bool,
+        engram_cache_mib: usize,
+        parallel_mode: ParallelMode,
+    ) -> Result<Self> {
+        Self::load_rank0_with_ring4(
+            model_dir,
+            engram_dir,
+            dwm_overlay_dir,
+            ctrl_bind_addr,
+            rdma_bind_addr,
+            rail_devs,
+            gid_indices,
+            None,
+            max_m,
+            max_slots,
+            max_comp_len,
+            use_cuda_graph,
+            load_dspark,
+            engram_cache_mib,
+            parallel_mode,
+        )
+    }
+
+    pub fn load_rank0_with_ring4(
+        model_dir: &Path,
+        engram_dir: Option<&Path>,
+        dwm_overlay_dir: Option<&Path>,
+        ctrl_bind_addr: &str,
+        rdma_bind_addr: &str,
+        rail_devs: &[String],
+        gid_indices: &[i32],
+        ring4_rails: Option<&Ring4Rails>,
         max_m: usize,
         max_slots: usize,
         max_comp_len: usize,
@@ -99,10 +138,9 @@ impl NaiZiEngine {
             }
         };
 
-        // 1. Accept (world_size - 1) worker control connections (0 for TP1, 1 for TP2/PP2, N-1 for TP4/TP8)
+        // 1. Accept (world_size - 1) worker control connections ordered by rank (0 for TP1, 1 for TP2/PP2, N-1 for TP4/TP8)
         let world_size = parallel_mode.world_size();
-        let mut worker_streams: Vec<TcpStream> = Vec::with_capacity(world_size.saturating_sub(1));
-        if world_size > 1 {
+        let mut workers = if world_size > 1 {
             let listener = TcpListener::bind(ctrl_bind_addr)
                 .with_context(|| format!("Rank 0 failed binding control addr {}", ctrl_bind_addr))?;
             eprintln!(
@@ -111,13 +149,12 @@ impl NaiZiEngine {
                 ctrl_bind_addr,
                 parallel_mode
             );
-            for wi in 1..world_size {
-                let (s, peer) = listener.accept()?;
-                s.set_nodelay(true)?;
-                eprintln!("[NaiZi Rank 0] Worker {} connected from {}!", wi, peer);
-                worker_streams.push(s);
-            }
-        }
+            let pool = WorkerRpcPool::accept_ordered(&listener, world_size)?;
+            eprintln!("[NaiZi Rank 0] All {} worker(s) connected & rank-ordered!", pool.len());
+            pool
+        } else {
+            WorkerRpcPool::empty()
+        };
 
         let kv_pool_enabled = std::env::var("NAIZI_KV_POOL").map(|v| v != "0").unwrap_or(true);
         let min_ratio = cfg.text_config.compress_ratios.iter().copied().filter(|&r| r > 0).min().unwrap_or(1);
@@ -140,27 +177,102 @@ impl NaiZiEngine {
                 eprintln!("[NaiZi] TP1 single-node ready in {:.2}s!", t_all.elapsed().as_secs_f64());
                 Ok(Self {
                     cfg, tokenizer, embed_host, engram, vision, runner,
-                    workers: WorkerRpcPool::empty(),
+                    workers,
                     watchdog,
                     rpc_tx_buf: Vec::with_capacity(64 * 1024),
                     kv_store: None, pp2_pipe: None, pp2_kv: None,
                     last_pp2_mb_offset: 0, last_yoco_tail_offset: 0,
                     prefetched_rdma_chunk_sig: None,
                     rank0_emb_buf: Vec::new(), rank0_eng_buf: None,
+                    use_local_token_rpc: false,
                     parallel_mode, max_m, max_slots, max_comp_len, use_cuda_graph, has_dspark,
                 })
             }
-            ParallelMode::Tp4 | ParallelMode::Tp8 => {
+            ParallelMode::Tp4 => {
+                if !is_native_mxfp_model_dir(model_dir) {
+                    anyhow::bail!(
+                        "TP4 requires official unquantized MXFP8+MXFP4+BF16 weights in {}",
+                        model_dir.display()
+                    );
+                }
+                let (weights, embed_host) = load_native_mxfp_local(model_dir, &cfg, 0, 4, load_dspark)?;
+                let has_dspark = weights.dspark.is_some();
+
+                let default_r4 = default_ring4_rails_for_rank(0);
+                let r4 = ring4_rails.unwrap_or(&default_r4);
+                let max_payload = 80 * 1024 * 1024;
+                let poller_core = rdma_poller_core();
+                let rdma = DualRailRdmaAllReduce::init_ring4_with_watchdog(
+                    0,
+                    rdma_bind_addr,
+                    &r4.prev_devs,
+                    &r4.prev_gids,
+                    &r4.next_devs,
+                    &r4.next_gids,
+                    max_payload,
+                    poller_core,
+                    Some(Arc::clone(&watchdog)),
+                )?;
+
+                let runner = LocalGpuRunner::new(
+                    cfg.clone(), weights, Some(rdma), max_m, max_slots, max_comp_len, false,
+                )?;
+                let vision = if std::env::var("NAIZI_DISABLE_VISION").map(|v| v == "1").unwrap_or(false) {
+                    None
+                } else {
+                    match load_vision_weights(model_dir, &cfg) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("[NaiZi Vision] Warning: vision tower disabled ({})", e);
+                            None
+                        }
+                    }
+                };
+                eprintln!(
+                    "[NaiZi Cluster] 4x DGX Spark READY in {:.1}s! (Native Lossless MXFP8+MXFP4+BF16 TP4, Ring-4 800GbE, DSpark={}, Local-Engram={}, Vision={})",
+                    t_all.elapsed().as_secs_f64(),
+                    has_dspark,
+                    engram.is_some(),
+                    vision.is_some()
+                );
+                Ok(Self {
+                    cfg,
+                    tokenizer,
+                    embed_host,
+                    engram,
+                    vision,
+                    runner,
+                    workers,
+                    watchdog,
+                    rpc_tx_buf: Vec::with_capacity(512 * 1024),
+                    kv_store: None,
+                    pp2_pipe: None,
+                    pp2_kv: None,
+                    last_pp2_mb_offset: 0,
+                    last_yoco_tail_offset: 0,
+                    prefetched_rdma_chunk_sig: None,
+                    rank0_emb_buf: Vec::new(),
+                    rank0_eng_buf: None,
+                    use_local_token_rpc: true,
+                    parallel_mode,
+                    max_m,
+                    max_slots,
+                    max_comp_len,
+                    use_cuda_graph,
+                    has_dspark,
+                })
+            }
+            ParallelMode::Tp8 => {
                 let sh_local = cfg.text_config.moe_intermediate_size / world_size;
                 anyhow::bail!(
-                    "EXL3 128-dim Hadamard backend cannot shard moe_intermediate_size={} across TP={} (local={} not divisible by 128); use EP{} or pluggable FP8/NVFP4 ForwardBackend via RingNFabric",
-                    cfg.text_config.moe_intermediate_size, world_size, sh_local, world_size
+                    "TP8 sharding (moe_intermediate_size={} -> local={}) is not yet enabled; use TP4 or TP2",
+                    cfg.text_config.moe_intermediate_size, sh_local
                 );
             }
             ParallelMode::Tp2 => {
                 //2. Load Rank 0 + stream Rank 1 pre-sharded single-slab arenas in ONE NVMe pass
                 let (weights, embed_host) = load_full_model_rank0_and_stream(
-                    model_dir, dwm_overlay_dir, engram_dir, &cfg, 2, load_dspark, worker_streams.first_mut(),
+                    model_dir, dwm_overlay_dir, engram_dir, &cfg, 2, load_dspark, workers.primary_mut(),
                 )?;
                 let has_dspark = weights.dspark.is_some();
 
@@ -236,7 +348,7 @@ impl NaiZiEngine {
                     engram,
                     vision,
                     runner,
-                    workers: WorkerRpcPool::from_streams(worker_streams),
+                    workers,
                     watchdog,
                     rpc_tx_buf: Vec::with_capacity(max_m.min(1024) * 24 * 1024),
                     kv_store,
@@ -247,6 +359,7 @@ impl NaiZiEngine {
                     prefetched_rdma_chunk_sig: None,
                     rank0_emb_buf,
                     rank0_eng_buf: None,
+                    use_local_token_rpc: false,
                     parallel_mode,
                     max_m,
                     max_slots,
@@ -258,7 +371,7 @@ impl NaiZiEngine {
             ParallelMode::Pp2 => {
                 //2. Asymmetric PP2: Stage 0 (node0 = L0..20 + local Engram) + Stage 1 (node1 = L20..40 + full Head + full 3L DSpark)
                 let (weights, embed_host, has_dspark) = load_full_model_pp2_rank0_and_stream(
-                    model_dir, dwm_overlay_dir, engram_dir, &cfg, 20, load_dspark, worker_streams.first_mut().ok_or_else(|| anyhow::anyhow!("PP2 requires rank 1 worker"))?,
+                    model_dir, dwm_overlay_dir, engram_dir, &cfg, 20, load_dspark, workers.primary_mut().ok_or_else(|| anyhow::anyhow!("PP2 requires rank 1 worker"))?,
                 )?;
 
                 //3. Dual-Rail 400GbE One-Sided CX-7 Activation Pipeline (328 MiB >= 2 x 161 MiB double-buffer!)
@@ -294,7 +407,7 @@ impl NaiZiEngine {
                     engram,
                     vision: None,
                     runner,
-                    workers: WorkerRpcPool::from_streams(worker_streams),
+                    workers,
                     watchdog,
                     rpc_tx_buf: Vec::with_capacity(max_m.min(1024) * 16 * 1024),
                     kv_store: None,
@@ -305,6 +418,7 @@ impl NaiZiEngine {
                     prefetched_rdma_chunk_sig: None,
                     rank0_emb_buf: Vec::new(),
                     rank0_eng_buf: None,
+                    use_local_token_rpc: false,
                     parallel_mode,
                     max_m,
                     max_slots,
@@ -426,7 +540,7 @@ impl NaiZiEngine {
         let mask_opt = if any_img { Some(image_mask.as_slice()) } else { None };
         let head_mode = if need_logits { HeadMode::LastLogits } else { HeadMode::PrefillOnly };
         let t_gpu = Instant::now();
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             send_rpc_step_vl(
                 s, &mut self.rpc_tx_buf, slot_ids, positions, &embed_bf16, &engram_full,
                 mask_opt, use_engram, false, head_mode, -1, 0,
@@ -441,8 +555,9 @@ impl NaiZiEngine {
                 slot_ids, positions, &embed_bf16, &engram_full, use_engram, false,
                 head_mode, -1, 0, Some(&mut full_logits[..v_local]), None,
             ).context("Rank 0 VL exec_step failed")?;
-            if let Some(s) = self.workers.primary_mut() {
-                read_f32_slice(s, &mut full_logits[v_local..]).context("Rank 1 VL logits recv failed")?;
+            for (wi, s) in self.workers.iter_mut().enumerate() {
+                let off = (wi + 1) * v_local;
+                read_f32_slice(s, &mut full_logits[off..off + v_local]).context("Worker VL logits recv failed")?;
             }
             (Some(full_logits), engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0)
         } else {
@@ -644,21 +759,21 @@ impl NaiZiEngine {
     }
 
     pub fn reset_slot(&mut self, slot: i32) {
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_reset_slot(s, &mut self.rpc_tx_buf, slot);
         }
         let _ = self.runner.exec_reset_slot(slot);
     }
 
-    ///Zero-Copy L0 CoW Prefix Fork on BOTH ranks in lockstep (0 B RDMA, ~0.03 ms, 1x physical FP4 pages!).
+    ///Zero-Copy L0 CoW Prefix Fork on ALL ranks in lockstep (0 B RDMA, ~0.03 ms, 1x physical FP4 pages!).
     ///Returns `Some(shared_pages)` on success.
     pub fn fork_slot_kv(&mut self, src_slot: i32, dst_slot: i32, seq_len: usize) -> Option<usize> {
         if src_slot == dst_slot || seq_len == 0 {
             return None;
         }
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             if let Err(e) = send_rpc_fork_slot_kv(s, &mut self.rpc_tx_buf, src_slot, dst_slot, seq_len) {
-                eprintln!("[NaiZi CoW] rank1 rpc fork error: {}", e);
+                eprintln!("[NaiZi CoW] worker rpc fork error: {}", e);
                 return None;
             }
         }
@@ -680,14 +795,14 @@ impl NaiZiEngine {
     }
 
     pub fn snapshot_kv(&mut self, slot_id: i32, base_pos: i32, snap_cnt: i32) {
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_snapshot_kv(s, &mut self.rpc_tx_buf, slot_id, base_pos, snap_cnt);
         }
         let _ = self.runner.exec_snapshot_kv(slot_id, base_pos, snap_cnt);
     }
 
     pub fn rollback_kv(&mut self, slot_id: i32, base_pos: i32, new_len: i32, restore_cnt: i32) {
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_rollback_kv(s, &mut self.rpc_tx_buf, slot_id, base_pos, new_len, restore_cnt);
         }
         let _ = self.runner.exec_rollback_kv(slot_id, base_pos, new_len, restore_cnt);
@@ -874,6 +989,350 @@ impl NaiZiEngine {
         )
     }
 
+    fn forward_prefill_chunk_pp2(
+        &mut self,
+        slot_ids: &[i32],
+        token_ids: &[i32],
+        positions: &[i32],
+        ctx4_batch: &[[i32; 4]],
+        need_logits: bool,
+        next_ctx4: Option<Vec<[i32; 4]>>,
+    ) -> Result<(Option<Vec<f32>>, f64, f64)> {
+        //Double-Buffered Micro-Batch Pipelined Prefill across Stage 0 (L0-19) & Stage 1 (L20-39)!
+        //Power-of-2 adaptive sizing: hits cuBLASLt auto-tune (pow2), atomic-free W2 (M>1024), and BM=128 (M>=3072)!
+        let total = token_ids.len();
+        let mb_target = match std::env::var("NAIZI_PP2_MICRO_BATCH").ok().as_deref() {
+            Some(s) if !s.is_empty() && s != "auto" => s.parse::<usize>().unwrap_or(2048).clamp(256, self.max_m),
+            _ => {
+                if total >= 12288 && self.max_m >= 4096 {
+                    4096
+                } else if total >= 3584 && self.max_m >= 2048 {
+                    2048
+                } else if total >= 1536 {
+                    1024
+                } else {
+                    self.max_m
+                }
+            }
+        };
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        if total <= mb_target {
+            if total >= 512 && total <= 2048 {
+                let mid = total / 2;
+                ranges.push((0, mid));
+                ranges.push((mid, total));
+            } else if total > 2048 {
+                let mid = total / 2;
+                ranges.push((0, mid));
+                ranges.push((mid, total));
+            } else {
+                ranges.push((0, total));
+            }
+        } else {
+            let mut off = 0usize;
+            while off < total {
+                let end = (off + mb_target).min(total);
+                ranges.push((off, end));
+                off = end;
+            }
+            if let Some(&(s_last, e_last)) = ranges.last() {
+                if ranges.len() >= 2 && (e_last - s_last) < 512 {
+                    let _ = ranges.pop();
+                    if let Some((s_prev, _e_prev)) = ranges.pop() {
+                        let combined = e_last - s_prev;
+                        if combined <= self.max_m {
+                            ranges.push((s_prev, e_last));
+                        } else {
+                            let mid = s_prev + combined / 2;
+                            ranges.push((s_prev, mid));
+                            ranges.push((mid, e_last));
+                        }
+                    }
+                }
+            }
+        }
+
+        let t_all = Instant::now();
+        let mut tot_engram_ms = 0.0;
+        let mut pending_acks = 0usize;
+        let num_mb = ranges.len();
+        let pipe_ptr = self.pp2_pipe.as_ref().context("pp2_pipe missing")?.staging_ptr();
+
+        for (mb_idx, &(s_idx, e_idx)) in ranges.iter().enumerate() {
+            let (embed_bf16, engram_r0, use_engram, e_ms) =
+                self.prepare_inputs(&token_ids[s_idx..e_idx], &ctx4_batch[s_idx..e_idx]);
+            tot_engram_ms += e_ms;
+
+            //Overlap NEXT micro-batch's (or next chunk's) NVMe Engram gather behind THIS Stage 0 GPU forward!
+            if mb_idx + 1 < num_mb {
+                let (ns, ne) = ranges[mb_idx + 1];
+                if let Some(eng) = self.engram.as_mut() {
+                    eng.prefetch(ctx4_batch[ns..ne].to_vec());
+                }
+            } else if let (Some(eng), Some(nxt)) = (self.engram.as_mut(), next_ctx4.as_ref()) {
+                let prefetch_end = nxt.len().min(mb_target);
+                eng.prefetch(nxt[..prefetch_end].to_vec());
+            }
+
+            let buf_slot = (mb_idx & 1) as u8;
+            let buf_off = (mb_idx & 1) * PP2_ACT_BUF_STRIDE;
+            // SAFETY: Pointer and FFI invariants are upheld by the owning struct's lifecycle and bounds checks.
+            let out_ptr = unsafe { pipe_ptr.add(buf_off) };
+            let xfer_bytes = self
+                .runner
+                .exec_pp2_stage0(
+                    &slot_ids[s_idx..e_idx],
+                    &positions[s_idx..e_idx],
+                    &embed_bf16,
+                    &engram_r0,
+                    use_engram,
+                    self.use_cuda_graph,
+                    out_ptr,
+                )
+                .context("PP2 Stage 0 failed")?;
+
+            //Ensure remote double-buffer `buf_slot` has been consumed by Stage 1 (mb_idx - 2 H2D ACK)
+            if pending_acks >= 2 {
+                let s = self.workers.primary_mut().context("rank1_rpc missing")?;
+                let _ = read_u8(s).context("PP2 Stage 1 H2D ACK failed")?;
+                pending_acks -= 1;
+            }
+
+            //Dual-Rail 400GbE One-Sided CX-7 RDMA_WRITE (~0.9ms for M=1024!) + 16-byte RPC trigger!
+            self.pp2_pipe
+                .as_ref()
+                .context("pp2_pipe missing")?
+                .write_to_remote(buf_off, buf_off, xfer_bytes)
+                .context("PP2 CX-7 RDMA_WRITE failed")?;
+            let is_last_mb = mb_idx + 1 == num_mb;
+            let head_mode = if is_last_mb && need_logits {
+                HeadMode::LastLogits
+            } else {
+                HeadMode::PrefillOnly
+            };
+            let s = self.workers.primary_mut().context("rank1_rpc missing")?;
+            send_rpc_pp2_stage1(
+                s,
+                &mut self.rpc_tx_buf,
+                buf_slot,
+                &slot_ids[s_idx..e_idx],
+                &positions[s_idx..e_idx],
+                self.use_cuda_graph,
+                head_mode,
+            )
+            .context("PP2 Stage 1 RPC send failed")?;
+            pending_acks += 1;
+        }
+
+        //Drain remaining H2D ACKs
+        let s = self.workers.primary_mut().context("rank1_rpc missing")?;
+        while pending_acks > 0 {
+            let _ = read_u8(s).context("PP2 Stage 1 drain ACK failed")?;
+            pending_acks -= 1;
+        }
+
+        self.last_pp2_mb_offset = ranges.last().map(|r| r.0).unwrap_or(0);
+        if need_logits {
+            let mut full_logits = vec![0.0f32; self.cfg.text_config.vocab_size];
+            read_f32_slice(s, &mut full_logits).context("PP2 Stage 1 logits recv failed")?;
+            return Ok((Some(full_logits), tot_engram_ms, t_all.elapsed().as_secs_f64() * 1000.0));
+        }
+        Ok((None, tot_engram_ms, t_all.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    fn forward_prefill_chunk_local_token_rpc(
+        &mut self,
+        slot_ids: &[i32],
+        token_ids: &[i32],
+        positions: &[i32],
+        ctx4_batch: &[[i32; 4]],
+        need_logits: bool,
+        next_ctx4: Option<Vec<[i32; 4]>>,
+        yoco_keep: i32,
+        yoco_swa_min_pos: i32,
+        next_yoco_keep: i32,
+        use_engram_cfg: bool,
+        head_mode: HeadMode,
+    ) -> Result<(Option<Vec<f32>>, f64, f64)> {
+        let m_chunk = token_ids.len();
+        let h = self.cfg.text_config.hidden_size;
+        // TP4 Zero-TCP-Overhead Token Broadcast: send ONLY (slot_ids, positions, tok_ids, ctx4)
+        // BEFORE Rank 0's own embed+Engram lookup so all 4 NVMe drives run in parallel!
+        let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
+        let has_sp4 = self.runner.weights.layers.first().map(|l| l.sp4_full.is_some()).unwrap_or(false);
+        let sp4_staged = will_sp4_prefill(
+            self.runner.weights.world_size,
+            has_sp4,
+            self.runner.rdma.is_some(),
+            self.runner.weights.layer_start,
+            m_chunk as i32,
+            yoco_keep,
+            single_slot,
+        );
+        let next_sp4 = next_ctx4.as_ref().map(|nxt| {
+            will_sp4_prefill(
+                self.runner.weights.world_size,
+                has_sp4,
+                self.runner.rdma.is_some(),
+                self.runner.weights.layer_start,
+                nxt.len() as i32,
+                next_yoco_keep,
+                true,
+            )
+        }).unwrap_or(false);
+        let is_contiguous_pos = sp4_staged
+            && single_slot
+            && self.workers.len() == 3
+            && !positions.is_empty()
+            && {
+                let p0 = positions[0];
+                positions.iter().enumerate().all(|(i, &p)| p == p0 + i as i32)
+            };
+        let use_split_l0_tp4 = is_contiguous_pos
+            && use_engram_cfg
+            && !need_logits
+            && m_chunk >= 4096
+            && self.runner.weights.layer_start == 0
+            && self.runner.weights.layers.len() > 14
+            && self.engram.as_ref().map(|e| !e.is_prefetched(&ctx4_batch[..m_chunk / 4])).unwrap_or(false);
+        if is_contiguous_pos {
+            let slot0 = slot_ids[0];
+            let pos0 = positions[0];
+            let mut payloads: Vec<Vec<u8>> = (0..3).map(|_| Vec::with_capacity(72 * 1024)).collect();
+            for (wi, buf) in payloads.iter_mut().enumerate() {
+                encode_rpc_step_tokens_compact_for_rank(
+                    buf,
+                    wi + 1,
+                    m_chunk,
+                    slot0,
+                    pos0,
+                    token_ids,
+                    ctx4_batch,
+                    use_engram_cfg,
+                    self.use_cuda_graph,
+                    head_mode,
+                    yoco_keep,
+                    yoco_swa_min_pos,
+                    next_ctx4.as_deref(),
+                    next_sp4,
+                    use_split_l0_tp4,
+                );
+            }
+            self.workers.send_per_worker_parallel(&payloads).context("TP4 compact token parallel send failed")?;
+        } else {
+            encode_rpc_step_tokens_with_prefetch(
+                &mut self.rpc_tx_buf,
+                slot_ids,
+                positions,
+                token_ids,
+                ctx4_batch,
+                use_engram_cfg,
+                self.use_cuda_graph,
+                head_mode,
+                yoco_keep,
+                yoco_swa_min_pos,
+                next_ctx4.as_deref(),
+                next_sp4,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 token broadcast failed")?;
+        }
+        if use_split_l0_tp4 {
+            // 3-Phase Async Split-Engram on TP4 (hides L1 behind L0 ~82ms, hides 100% of L14 + Chunk-1 behind L1..13 ~1,050ms!)
+            let m_q = m_chunk / 4;
+            let vmax = (self.cfg.text_config.vocab_size - 1) as i32;
+            let t_prep = Instant::now();
+            if let Some(eng) = self.engram.as_mut() {
+                eng.start_split_l1_l14(ctx4_batch[..m_q].to_vec());
+            }
+            if self.rank0_emb_buf.len() < m_q * h {
+                self.rank0_emb_buf.resize(m_q * h, 0);
+            }
+            Self::stage_embed_only_parallel(&mut self.rank0_emb_buf[..m_q * h], &self.embed_host, h, vmax, &token_ids[..m_q]);
+            let emb_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+            let t_gpu = Instant::now();
+            self.runner.exec_split_l0_start(
+                slot_ids, positions, self.rank0_emb_buf.as_ptr(), yoco_keep, yoco_swa_min_pos, true,
+            ).context("Rank 0 TP4 split_l0_start failed")?;
+            let e0 = self.engram.as_mut().context("engram worker missing")?.recv_split_layer()?;
+            self.runner.exec_split_l0_mid(
+                m_chunk, e0.as_ptr(), yoco_keep, yoco_swa_min_pos, true,
+            ).context("Rank 0 TP4 split_l0_mid failed")?;
+            let e1 = self.engram.as_mut().context("engram worker missing")?.recv_split_layer()?;
+            if let (Some(eng), Some(nxt)) = (self.engram.as_mut(), next_ctx4) {
+                if next_sp4 {
+                    eng.prefetch(nxt[..nxt.len() / 4].to_vec());
+                } else {
+                    eng.prefetch(nxt);
+                }
+            }
+            self.runner.exec_split_l0_finish(
+                m_chunk, e1.as_ptr(), yoco_keep, yoco_swa_min_pos, true, None::<fn() -> Result<()>>,
+            ).context("Rank 0 TP4 split_l0_finish failed")?;
+            if let Some(eng) = self.engram.as_ref() {
+                eng.recycle([e0, e1]);
+            }
+            return Ok((None, emb_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
+        }
+        let (tok_slice, ctx_slice) = if sp4_staged {
+            let m_q = m_chunk / 4;
+            (&token_ids[..m_q], &ctx4_batch[..m_q])
+        } else {
+            (token_ids, ctx4_batch)
+        };
+        let t_prep = Instant::now();
+        let stage_m = tok_slice.len();
+        let vmax = (self.cfg.text_config.vocab_size - 1) as i32;
+        if self.rank0_emb_buf.len() < stage_m * h {
+            self.rank0_emb_buf.resize(stage_m * h, 0);
+        }
+        Self::stage_embed_only_parallel(&mut self.rank0_emb_buf[..stage_m * h], &self.embed_host, h, vmax, tok_slice);
+        let mut engram_opt: Option<[Vec<u16>; 2]> = None;
+        let use_engram = if let Some(eng) = self.engram.as_mut() {
+            let (full, _wait_ms) = eng.take_or_fetch(ctx_slice);
+            if let Some(nxt) = next_ctx4 {
+                if next_sp4 {
+                    eng.prefetch(nxt[..nxt.len() / 4].to_vec());
+                } else {
+                    eng.prefetch(nxt);
+                }
+            }
+            engram_opt = Some(full);
+            true
+        } else {
+            false
+        };
+        let engram_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+        let (eng0_ptr, eng1_ptr) = match engram_opt.as_ref() {
+            Some(full) => (full[0].as_ptr(), full[1].as_ptr()),
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        let t_gpu = Instant::now();
+        let res = if need_logits {
+            let v_local = self.runner.weights.vocab_local;
+            let v_full = self.cfg.text_config.vocab_size;
+            let mut full_logits = vec![0.0f32; v_full];
+            self.runner.exec_step_ptrs(
+                slot_ids, positions, self.rank0_emb_buf.as_ptr(), eng0_ptr, eng1_ptr, use_engram, self.use_cuda_graph,
+                head_mode, yoco_keep, yoco_swa_min_pos, sp4_staged, Some(&mut full_logits[..v_local]), None,
+            ).context("Rank 0 TP4 exec_step failed")?;
+            for (wi, s) in self.workers.iter_mut().enumerate() {
+                let off = (wi + 1) * v_local;
+                read_f32_slice(s, &mut full_logits[off..off + v_local]).context("TP4 worker logits recv failed")?;
+            }
+            Ok((Some(full_logits), engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0))
+        } else {
+            self.runner.exec_step_ptrs(
+                slot_ids, positions, self.rank0_emb_buf.as_ptr(), eng0_ptr, eng1_ptr, use_engram, self.use_cuda_graph,
+                head_mode, yoco_keep, yoco_swa_min_pos, sp4_staged, None, None,
+            ).context("Rank 0 TP4 exec_step failed")?;
+            Ok((None, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0))
+        };
+        if let (Some(eng), Some(full)) = (self.engram.as_ref(), engram_opt) {
+            eng.recycle(full);
+        }
+        res
+    }
+
     pub fn forward_prefill_chunk_yoco_pipelined(
         &mut self,
         slot_ids: &[i32],
@@ -888,146 +1347,7 @@ impl NaiZiEngine {
         next_yoco_keep: i32,
     ) -> Result<(Option<Vec<f32>>, f64, f64)> {
         if self.parallel_mode == ParallelMode::Pp2 {
-            //Double-Buffered Micro-Batch Pipelined Prefill across Stage 0 (L0-19) & Stage 1 (L20-39)!
-            //Power-of-2 adaptive sizing: hits cuBLASLt auto-tune (pow2), atomic-free W2 (M>1024), and BM=128 (M>=3072)!
-            let total = token_ids.len();
-            let mb_target = match std::env::var("NAIZI_PP2_MICRO_BATCH").ok().as_deref() {
-                Some(s) if !s.is_empty() && s != "auto" => s.parse::<usize>().unwrap_or(2048).clamp(256, self.max_m),
-                _ => {
-                    if total >= 12288 && self.max_m >= 4096 {
-                        4096
-                    } else if total >= 3584 && self.max_m >= 2048 {
-                        2048
-                    } else if total >= 1536 {
-                        1024
-                    } else {
-                        self.max_m
-                    }
-                }
-            };
-            let mut ranges: Vec<(usize, usize)> = Vec::new();
-            if total <= mb_target {
-                if total >= 512 && total <= 2048 {
-                    let mid = total / 2;
-                    ranges.push((0, mid));
-                    ranges.push((mid, total));
-                } else if total > 2048 {
-                    let mid = total / 2;
-                    ranges.push((0, mid));
-                    ranges.push((mid, total));
-                } else {
-                    ranges.push((0, total));
-                }
-            } else {
-                let mut off = 0usize;
-                while off < total {
-                    let end = (off + mb_target).min(total);
-                    ranges.push((off, end));
-                    off = end;
-                }
-                if let Some(&(s_last, e_last)) = ranges.last() {
-                    if ranges.len() >= 2 && (e_last - s_last) < 512 {
-                        let _ = ranges.pop();
-                        if let Some((s_prev, _e_prev)) = ranges.pop() {
-                            let combined = e_last - s_prev;
-                            if combined <= self.max_m {
-                                ranges.push((s_prev, e_last));
-                            } else {
-                                let mid = s_prev + combined / 2;
-                                ranges.push((s_prev, mid));
-                                ranges.push((mid, e_last));
-                            }
-                        }
-                    }
-                }
-            }
-
-            let t_all = Instant::now();
-            let mut tot_engram_ms = 0.0;
-            let mut pending_acks = 0usize;
-            let num_mb = ranges.len();
-            let pipe_ptr = self.pp2_pipe.as_ref().context("pp2_pipe missing")?.staging_ptr();
-
-            for (mb_idx, &(s_idx, e_idx)) in ranges.iter().enumerate() {
-                let (embed_bf16, engram_r0, use_engram, e_ms) =
-                    self.prepare_inputs(&token_ids[s_idx..e_idx], &ctx4_batch[s_idx..e_idx]);
-                tot_engram_ms += e_ms;
-
-                //Overlap NEXT micro-batch's (or next chunk's) NVMe Engram gather behind THIS Stage 0 GPU forward!
-                if mb_idx + 1 < num_mb {
-                    let (ns, ne) = ranges[mb_idx + 1];
-                    if let Some(eng) = self.engram.as_mut() {
-                        eng.prefetch(ctx4_batch[ns..ne].to_vec());
-                    }
-                } else if let (Some(eng), Some(nxt)) = (self.engram.as_mut(), next_ctx4.as_ref()) {
-                    let prefetch_end = nxt.len().min(mb_target);
-                    eng.prefetch(nxt[..prefetch_end].to_vec());
-                }
-
-                let buf_slot = (mb_idx & 1) as u8;
-                let buf_off = (mb_idx & 1) * PP2_ACT_BUF_STRIDE;
-                // SAFETY: Pointer and FFI invariants are upheld by the owning struct's lifecycle and bounds checks.
-                let out_ptr = unsafe { pipe_ptr.add(buf_off) };
-                let xfer_bytes = self
-                    .runner
-                    .exec_pp2_stage0(
-                        &slot_ids[s_idx..e_idx],
-                        &positions[s_idx..e_idx],
-                        &embed_bf16,
-                        &engram_r0,
-                        use_engram,
-                        self.use_cuda_graph,
-                        out_ptr,
-                    )
-                    .context("PP2 Stage 0 failed")?;
-
-                //Ensure remote double-buffer `buf_slot` has been consumed by Stage 1 (mb_idx - 2 H2D ACK)
-                if pending_acks >= 2 {
-                    let s = self.workers.primary_mut().context("rank1_rpc missing")?;
-                    let _ = read_u8(s).context("PP2 Stage 1 H2D ACK failed")?;
-                    pending_acks -= 1;
-                }
-
-                //Dual-Rail 400GbE One-Sided CX-7 RDMA_WRITE (~0.9ms for M=1024!) + 16-byte RPC trigger!
-                self.pp2_pipe
-                    .as_ref()
-                    .context("pp2_pipe missing")?
-                    .write_to_remote(buf_off, buf_off, xfer_bytes)
-                    .context("PP2 CX-7 RDMA_WRITE failed")?;
-                let is_last_mb = mb_idx + 1 == num_mb;
-                let head_mode = if is_last_mb && need_logits {
-                    HeadMode::LastLogits
-                } else {
-                    HeadMode::PrefillOnly
-                };
-                let s = self.workers.primary_mut().context("rank1_rpc missing")?;
-                send_rpc_pp2_stage1(
-                    s,
-                    &mut self.rpc_tx_buf,
-                    buf_slot,
-                    &slot_ids[s_idx..e_idx],
-                    &positions[s_idx..e_idx],
-                    self.use_cuda_graph,
-                    head_mode,
-                )
-                .context("PP2 Stage 1 RPC send failed")?;
-                pending_acks += 1;
-            }
-
-            //Drain remaining H2D ACKs
-            let s = self.workers.primary_mut().context("rank1_rpc missing")?;
-            while pending_acks > 0 {
-                let _ = read_u8(s).context("PP2 Stage 1 drain ACK failed")?;
-                pending_acks -= 1;
-            }
-
-            self.last_pp2_mb_offset = ranges.last().map(|r| r.0).unwrap_or(0);
-            if need_logits {
-                let mut full_logits = vec![0.0f32; self.cfg.text_config.vocab_size];
-                read_f32_slice(s, &mut full_logits).context("PP2 Stage 1 logits recv failed")?;
-                return Ok((Some(full_logits), tot_engram_ms, t_all.elapsed().as_secs_f64() * 1000.0));
-            }
-            return Ok((None, tot_engram_ms, t_all.elapsed().as_secs_f64() * 1000.0));
+            return self.forward_prefill_chunk_pp2(slot_ids, token_ids, positions, ctx4_batch, need_logits, next_ctx4);
         }
 
         let m_chunk = token_ids.len();
@@ -1057,6 +1377,13 @@ impl NaiZiEngine {
         } else {
             0
         };
+
+        if self.use_local_token_rpc {
+            return self.forward_prefill_chunk_local_token_rpc(
+                slot_ids, token_ids, positions, ctx4_batch, need_logits, next_ctx4,
+                yoco_keep, yoco_swa_min_pos, next_yoco_keep, use_engram_cfg, head_mode,
+            );
+        }
 
         if use_rdma_direct {
             // Zero-Bubble Overlapped Half-Staged Next-Chunk Staging + 400GbE CX-7 RDMA_WRITE!
@@ -1483,6 +1810,36 @@ impl NaiZiEngine {
             return Ok((lg.ok_or_else(|| anyhow::anyhow!("PP2 prefill missing logits"))?, e_ms, g_ms));
         }
         self.last_yoco_tail_offset = 0;
+        if self.use_local_token_rpc {
+            let use_engram_cfg = self.engram.is_some();
+            encode_rpc_step_tokens(
+                &mut self.rpc_tx_buf,
+                slot_ids,
+                positions,
+                token_ids,
+                ctx4_batch,
+                use_engram_cfg,
+                self.use_cuda_graph,
+                HeadMode::LastLogits,
+                -1,
+                0,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 last_logits RPC broadcast failed")?;
+            let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
+            let t_gpu = Instant::now();
+            let v_local = self.runner.weights.vocab_local;
+            let v_full = self.cfg.text_config.vocab_size;
+            let mut full_logits = vec![0.0f32; v_full];
+            self.runner.exec_step(
+                slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+                HeadMode::LastLogits, -1, 0, Some(&mut full_logits[..v_local]), None,
+            ).context("Rank 0 TP4 exec_step failed")?;
+            for (wi, s) in self.workers.iter_mut().enumerate() {
+                let off = (wi + 1) * v_local;
+                read_f32_slice(s, &mut full_logits[off..off + v_local]).context("TP4 worker logits recv failed")?;
+            }
+            return Ok((full_logits, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
+        }
         let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
         let t_gpu = Instant::now();
         if let Some(s) = self.workers.primary_mut() {
@@ -1513,6 +1870,45 @@ impl NaiZiEngine {
     ) -> Result<(Vec<f32>, f64, f64)> {
         let m = token_ids.len();
         self.last_yoco_tail_offset = 0;
+        if self.use_local_token_rpc {
+            let use_engram_cfg = self.engram.is_some();
+            encode_rpc_step_tokens(
+                &mut self.rpc_tx_buf,
+                slot_ids,
+                positions,
+                token_ids,
+                ctx4_batch,
+                use_engram_cfg,
+                self.use_cuda_graph,
+                HeadMode::AllRowsLogits,
+                -1,
+                0,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 all_rows_logits RPC broadcast failed")?;
+            let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
+            let t_gpu = Instant::now();
+            let v_local = self.runner.weights.vocab_local;
+            let v_full = self.cfg.text_config.vocab_size;
+            let mut r_logits = vec![0.0f32; m * v_local];
+            let mut full_logits = vec![0.0f32; m * v_full];
+            self.runner.exec_step(
+                slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+                HeadMode::AllRowsLogits, -1, 0, Some(&mut r_logits), None,
+            ).context("Rank 0 TP4 all_rows_logits failed")?;
+            for row in 0..m {
+                full_logits[row * v_full..row * v_full + v_local]
+                    .copy_from_slice(&r_logits[row * v_local..(row + 1) * v_local]);
+            }
+            for (wi, s) in self.workers.iter_mut().enumerate() {
+                read_f32_slice(s, &mut r_logits).context("TP4 worker all_rows_logits recv failed")?;
+                let col_off = (wi + 1) * v_local;
+                for row in 0..m {
+                    full_logits[row * v_full + col_off..row * v_full + col_off + v_local]
+                        .copy_from_slice(&r_logits[row * v_local..(row + 1) * v_local]);
+                }
+            }
+            return Ok((full_logits, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
+        }
         let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
         let t_gpu = Instant::now();
         if self.parallel_mode == ParallelMode::Pp2 {
@@ -1567,6 +1963,56 @@ impl NaiZiEngine {
     ) -> Result<(Vec<Vec<(i32, f32)>>, f64, f64)> {
         let m = token_ids.len();
         self.last_yoco_tail_offset = 0;
+        if self.use_local_token_rpc {
+            let use_engram_cfg = self.engram.is_some();
+            encode_rpc_step_tokens(
+                &mut self.rpc_tx_buf,
+                slot_ids,
+                positions,
+                token_ids,
+                ctx4_batch,
+                use_engram_cfg,
+                self.use_cuda_graph,
+                HeadMode::AllRowsTop64,
+                -1,
+                0,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 top64 RPC broadcast failed")?;
+            let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
+            let t_gpu = Instant::now();
+            let mut r0_pairs = vec![ValIdPair::default(); m * 64];
+            self.runner.exec_step_top64(
+                slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+                &mut r0_pairs,
+            ).context("Rank 0 TP4 exec_step_top64 failed")?;
+            let n_workers = self.workers.len();
+            let mut merged: Vec<Vec<(i32, f32)>> = (0..m)
+                .map(|r| {
+                    let mut row = Vec::with_capacity((1 + n_workers) * 64);
+                    for p in &r0_pairs[r * 64..(r + 1) * 64] {
+                        row.push((p.id, p.val));
+                    }
+                    row
+                })
+                .collect();
+            let mut rx_pairs = vec![ValIdPair::default(); m * 64];
+            for s in self.workers.iter_mut() {
+                // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+                let raw = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        rx_pairs.as_mut_ptr() as *mut u8,
+                        rx_pairs.len() * std::mem::size_of::<ValIdPair>(),
+                    )
+                };
+                s.read_exact(raw).context("TP4 worker top64 recv failed")?;
+                for r in 0..m {
+                    for p in &rx_pairs[r * 64..(r + 1) * 64] {
+                        merged[r].push((p.id, p.val));
+                    }
+                }
+            }
+            return Ok((merged, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
+        }
         let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
         let t_gpu = Instant::now();
         if self.parallel_mode == ParallelMode::Pp2 {
@@ -1630,6 +2076,30 @@ impl NaiZiEngine {
     ) -> Result<(Vec<i32>, f64, f64)> {
         let m = token_ids.len();
         self.last_yoco_tail_offset = 0;
+        if self.use_local_token_rpc {
+            let use_engram_cfg = self.engram.is_some();
+            encode_rpc_step_tokens(
+                &mut self.rpc_tx_buf,
+                slot_ids,
+                positions,
+                token_ids,
+                ctx4_batch,
+                use_engram_cfg,
+                self.use_cuda_graph,
+                HeadMode::AllRowsArgmax,
+                -1,
+                0,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 argmax RPC broadcast failed")?;
+            let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
+            let t_gpu = Instant::now();
+            let mut global_ids = vec![0i32; m];
+            self.runner.exec_step(
+                slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+                HeadMode::AllRowsArgmax, -1, 0, None, Some(&mut global_ids),
+            ).context("Rank 0 TP4 argmax exec_step failed")?;
+            return Ok((global_ids, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
+        }
         let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
         let t_gpu = Instant::now();
         if self.parallel_mode == ParallelMode::Pp2 {
@@ -1675,7 +2145,7 @@ impl NaiZiEngine {
             return;
         }
         let adj_start = start_row.saturating_sub(self.last_yoco_tail_offset);
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_seed_dspark(s, &mut self.rpc_tx_buf, &slot_ids, positions, adj_start);
         }
         let _ = self.runner.exec_seed_dspark(&slot_ids, positions, adj_start);
@@ -1713,11 +2183,19 @@ impl NaiZiEngine {
             return Ok((out_draft, t0.elapsed().as_secs_f64() * 1000.0));
         }
         let sp_g = [DsparkSampleParams::greedy()];
-        if let Some(s) = self.workers.primary_mut() {
-            send_rpc_draft_dspark(
-                s, &mut self.rpc_tx_buf, &[slot_id], &[win_start], &[win_count],
-                &draft_positions, &[last_tok], &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, &sp_g,
-            ).context("Rank 0 DraftDspark RPC failed")?;
+        if self.use_local_token_rpc {
+            encode_rpc_draft_dspark_local(
+                &mut self.rpc_tx_buf, &[slot_id], &[win_start], &[win_count],
+                &draft_positions, &[last_tok], blk as i32, k as i32, 0, self.use_cuda_graph, &sp_g,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 DraftDspark broadcast failed")?;
+        } else {
+            for s in self.workers.iter_mut() {
+                send_rpc_draft_dspark(
+                    s, &mut self.rpc_tx_buf, &[slot_id], &[win_start], &[win_count],
+                    &draft_positions, &[last_tok], &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, &sp_g,
+                ).context("Rank 0 DraftDspark RPC failed")?;
+            }
         }
         let mut out_draft = vec![0i32; k];
         self.runner.exec_draft_dspark(
@@ -1771,11 +2249,19 @@ impl NaiZiEngine {
         let sp_arr = [sample_params];
         let need_top32 = sample_params.inv_temp > 0.0 && sample_params.emc_mode != 0;
         let t0 = Instant::now();
-        if let Some(s) = self.workers.primary_mut() {
-            send_rpc_draft_dspark(
-                s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
-                &draft_positions, &prev_toks, &embed_bf16, blk as i32, k_use, 2, self.use_cuda_graph, &sp_arr,
-            ).context("Rank 0 DraftDsparkTree RPC failed")?;
+        if self.use_local_token_rpc {
+            encode_rpc_draft_dspark_local(
+                &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
+                &draft_positions, &prev_toks, blk as i32, k_use, 2, self.use_cuda_graph, &sp_arr,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 DraftDsparkTree broadcast failed")?;
+        } else {
+            for s in self.workers.iter_mut() {
+                send_rpc_draft_dspark(
+                    s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
+                    &draft_positions, &prev_toks, &embed_bf16, blk as i32, k_use, 2, self.use_cuda_graph, &sp_arr,
+                ).context("Rank 0 DraftDsparkTree RPC failed")?;
+            }
         }
         let mut out_draft = [0i32; 12];
         let mut out_conf = [1.0f32; 12];
@@ -1799,7 +2285,7 @@ impl NaiZiEngine {
         mask_16: &[u32; 16],
         b_idx_16: &[i32; 16],
     ) {
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_set_tree_spec(s, &mut self.rpc_tx_buf, active, slot_id, base_pos, k_a, k_b, mask_16, b_idx_16);
         }
         let _ = self.runner.exec_set_tree_spec(active, slot_id, base_pos, k_a, k_b, mask_16, b_idx_16);
@@ -1809,7 +2295,7 @@ impl NaiZiEngine {
         if k_b_acc <= 0 {
             return;
         }
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_commit_tree_b(s, &mut self.rpc_tx_buf, slot_id, base_pos, b_offset, k_b_acc, new_len);
         }
         let _ = self.runner.exec_commit_tree_b(slot_id, base_pos, b_offset, k_b_acc, new_len);
@@ -1844,7 +2330,7 @@ impl NaiZiEngine {
         let s_sids = if do_seed { seed_sids } else { &[] };
         let s_poss = if do_seed { seed_poss } else { &[] };
         let s_rows = if do_seed { seed_rows } else { &[] };
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_post_spec_commit(s, &mut self.rpc_tx_buf, rb_items, alt_commit, s_sids, s_poss, s_rows);
         }
         for &(sl, bp, nl, rc) in rb_items {
@@ -1862,7 +2348,7 @@ impl NaiZiEngine {
         if sids.is_empty() || !self.has_dspark {
             return;
         }
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_seed_dspark_batch(s, &mut self.rpc_tx_buf, sids, poss, rows);
         }
         let _ = self.runner.exec_seed_dspark_rows(sids, poss, rows);
@@ -1884,14 +2370,9 @@ impl NaiZiEngine {
     ) -> Result<(Vec<i32>, Vec<f32>, Vec<ValIdPair>, f64)> {
         let tc = &self.cfg.text_config;
         let b = items.len();
-        // Keep B=2 at m_d=8 (SMALL_M=true, M_CAP=8, PDL router!), B=3..4 at m_d<=16, and B>=5 tight at m_d<=48!
-        let blk = if b >= 5 {
-            k_steps.clamp(3, tc.dspark_block_size)
-        } else if (2..=4).contains(&b) && k_steps <= 4 && tc.dspark_block_size >= 4 {
-            4
-        } else {
-            tc.dspark_block_size
-        };
+        // Always keep full trained bidirectional diffusion block size (blk=5) across B=1..32
+        // so multi-slot DSpark hidden representations never degrade; k_steps controls Markov horizon!
+        let blk = tc.dspark_block_size;
         let k = k_steps.clamp(1, blk);
         let h = tc.hidden_size;
         let noise_tok = tc.dspark_noise_token_id;
@@ -1920,7 +2401,8 @@ impl NaiZiEngine {
             }
         }
 
-        let need_top32 = b <= 16 && sample_params.iter().any(|sp| sp.inv_temp > 0.0 && sp.emc_mode != 0);
+        let max_top32_b = if self.parallel_mode == ParallelMode::Tp4 { 32 } else { 16 };
+        let need_top32 = b <= max_top32_b && sample_params.iter().any(|sp| sp.inv_temp > 0.0 && sp.emc_mode != 0);
         let t0 = Instant::now();
         if self.parallel_mode == ParallelMode::Pp2 {
             let s = self.workers.primary_mut().context("rank1_rpc missing")?;
@@ -1932,11 +2414,19 @@ impl NaiZiEngine {
             read_i32_slice_exact(s, &mut out_draft).context("PP2 DraftDsparkBatch recv failed")?;
             return Ok((out_draft, vec![1.0f32; b * k], Vec::new(), t0.elapsed().as_secs_f64() * 1000.0));
         }
-        if let Some(s) = self.workers.primary_mut() {
-            send_rpc_draft_dspark(
-                s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
-                &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, sample_params,
-            ).context("Rank 0 DraftDsparkBatch RPC failed")?;
+        if self.use_local_token_rpc {
+            encode_rpc_draft_dspark_local(
+                &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
+                &draft_positions, &prev_toks, blk as i32, k as i32, 0, self.use_cuda_graph, sample_params,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 DraftDsparkBatch broadcast failed")?;
+        } else {
+            for s in self.workers.iter_mut() {
+                send_rpc_draft_dspark(
+                    s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
+                    &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 0, self.use_cuda_graph, sample_params,
+                ).context("Rank 0 DraftDsparkBatch RPC failed")?;
+            }
         }
         let mut out_draft = vec![0i32; b * k];
         let mut out_conf = vec![1.0f32; b * k];
@@ -1988,13 +2478,22 @@ impl NaiZiEngine {
             }
         }
 
-        let need_top32 = b <= 16 && sample_params.iter().any(|sp| sp.inv_temp > 0.0 && sp.emc_mode != 0);
+        let max_top32_b = if self.parallel_mode == ParallelMode::Tp4 { 32 } else { 16 };
+        let need_top32 = b <= max_top32_b && sample_params.iter().any(|sp| sp.inv_temp > 0.0 && sp.emc_mode != 0);
         let t0 = Instant::now();
-        if let Some(s) = self.workers.primary_mut() {
-            send_rpc_draft_dspark(
-                s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
-                &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 1, self.use_cuda_graph, sample_params,
-            ).context("Rank 0 DraftDsparkChain2 RPC failed")?;
+        if self.use_local_token_rpc {
+            encode_rpc_draft_dspark_local(
+                &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
+                &draft_positions, &prev_toks, blk as i32, k as i32, 1, self.use_cuda_graph, sample_params,
+            );
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 DraftDsparkChain2 broadcast failed")?;
+        } else {
+            for s in self.workers.iter_mut() {
+                send_rpc_draft_dspark(
+                    s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
+                    &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 1, self.use_cuda_graph, sample_params,
+                ).context("Rank 0 DraftDsparkChain2 RPC failed")?;
+            }
         }
         let mut out_draft = vec![0i32; b * k];
         let mut out_conf = vec![1.0f32; b * k];
@@ -2017,7 +2516,7 @@ impl NaiZiEngine {
             self.snapshot_kv(sl, bp, cnt);
             return;
         }
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_snapshot_kv_batch(s, &mut self.rpc_tx_buf, &items);
         }
         for (sl, base_pos, snap_cnt) in items {
@@ -2034,7 +2533,7 @@ impl NaiZiEngine {
             self.rollback_kv(sl, bp, nl, rc);
             return;
         }
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_rollback_kv_batch(s, &mut self.rpc_tx_buf, &items);
         }
         for (sl, base_pos, new_len, restore_cnt) in items {
@@ -2067,7 +2566,7 @@ impl NaiZiEngine {
         if sids.is_empty() {
             return;
         }
-        if let Some(s) = self.workers.primary_mut() {
+        for s in self.workers.iter_mut() {
             let _ = send_rpc_seed_dspark_batch(s, &mut self.rpc_tx_buf, &sids, &poss, &rows);
         }
         let _ = self.runner.exec_seed_dspark_rows(&sids, &poss, &rows);

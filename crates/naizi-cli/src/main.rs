@@ -2,7 +2,9 @@
 
 use anyhow::{bail, Result};
 use naizi_core::ParallelMode;
-use naizi_engine::{run_rank1_worker, run_worker, NaiZiEngine};
+use naizi_engine::{
+    default_ring4_rails_for_rank, run_rank1_worker, run_worker_with_options, NaiZiEngine, Ring4Rails,
+};
 use naizi_serve::{run_http_server, ServerConfig};
 use std::path::PathBuf;
 
@@ -12,6 +14,37 @@ fn arg_val(args: &[String], flag: &str) -> Option<String> {
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+fn parse_csv_rails(args: &[String], rail_flag: &str, gid_flag: &str, def_rails: &[String], def_gids: &[i32]) -> (Vec<String>, Vec<i32>) {
+    let rails: Vec<String> = match arg_val(args, rail_flag) {
+        Some(s) => s.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect(),
+        None => def_rails.to_vec(),
+    };
+    let gids: Vec<i32> = match arg_val(args, gid_flag) {
+        Some(s) if s.trim().eq_ignore_ascii_case("auto") => vec![-1; rails.len().max(1)],
+        Some(s) => s
+            .split(',')
+            .filter_map(|x| {
+                let t = x.trim();
+                if t.eq_ignore_ascii_case("auto") { Some(-1) } else { t.parse().ok() }
+            })
+            .collect(),
+        None => def_gids.to_vec(),
+    };
+    (rails, gids)
+}
+
+fn parse_ring4_rails(args: &[String], rank: usize) -> Ring4Rails {
+    let def = default_ring4_rails_for_rank(rank);
+    let (prev_devs, prev_gids) = parse_csv_rails(args, "--prev-rails", "--prev-gids", &def.prev_devs, &def.prev_gids);
+    let (next_devs, next_gids) = parse_csv_rails(args, "--next-rails", "--next-gids", &def.next_devs, &def.next_gids);
+    Ring4Rails {
+        prev_devs,
+        prev_gids,
+        next_devs,
+        next_gids,
+    }
 }
 
 fn parse_rails(args: &[String]) -> (Vec<String>, Vec<i32>) {
@@ -102,13 +135,35 @@ fn main() -> Result<()> {
             let ctrl_addr = format!("{}:{}", master, ctrl_port);
             let rdma_addr = format!("{}:{}", master, rdma_port);
             let has_ov = has_flag(&args[2..], "--has-dwm-overlay");
-            run_worker(
+            let model_dir = arg_val(&args[2..], "--model-dir").map(PathBuf::from);
+            let engram_dir = if has_flag(&args[2..], "--no-engram") {
+                None
+            } else {
+                arg_val(&args[2..], "--engram-dir")
+                    .map(PathBuf::from)
+                    .or_else(|| model_dir.clone())
+            };
+            let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(512);
+            let load_dspark = !has_flag(&args[2..], "--no-dspark");
+            let r4 = if world_size == 4 {
+                Some(parse_ring4_rails(&args[2..], rank))
+            } else {
+                None
+            };
+            run_worker_with_options(
                 rank,
                 world_size,
                 &ctrl_addr,
                 &rdma_addr,
                 &rails,
                 &gids,
+                r4.as_ref(),
+                model_dir.as_deref(),
+                engram_dir.as_deref(),
+                engram_cache_mib,
+                load_dspark,
                 max_chunk,
                 max_slots,
                 max_comp_len,
@@ -163,7 +218,12 @@ fn main() -> Result<()> {
             let load_dspark = dspark || verify_dspark;
             let custom_prompt = arg_val(&args[2..], "--prompt");
 
-            let mut eng = NaiZiEngine::load_rank0(
+            let r4 = if parallel_mode == ParallelMode::Tp4 {
+                Some(parse_ring4_rails(&args[2..], 0))
+            } else {
+                None
+            };
+            let mut eng = NaiZiEngine::load_rank0_with_ring4(
                 &model_dir,
                 engram_dir.as_deref(),
                 dwm_overlay.as_deref(),
@@ -171,6 +231,7 @@ fn main() -> Result<()> {
                 &rdma_addr,
                 &rails,
                 &gids,
+                r4.as_ref(),
                 max_chunk,
                 2,
                 max_comp_len,
@@ -288,7 +349,12 @@ fn main() -> Result<()> {
             let use_graph = !has_flag(&args[2..], "--no-cuda-graph");
             let enable_dspark = !has_flag(&args[2..], "--no-dspark");
 
-            let eng = NaiZiEngine::load_rank0(
+            let r4 = if parallel_mode == ParallelMode::Tp4 {
+                Some(parse_ring4_rails(&args[2..], 0))
+            } else {
+                None
+            };
+            let eng = NaiZiEngine::load_rank0_with_ring4(
                 &model_dir,
                 engram_dir.as_deref(),
                 dwm_overlay.as_deref(),
@@ -296,6 +362,7 @@ fn main() -> Result<()> {
                 &rdma_addr,
                 &rails,
                 &gids,
+                r4.as_ref(),
                 max_chunk,
                 max_slots,
                 max_comp_len,

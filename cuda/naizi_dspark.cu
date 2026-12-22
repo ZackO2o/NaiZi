@@ -222,6 +222,115 @@ void qkv_half_unpack_norm_rope_kernel(
 }
 
 //============================================================================
+//2c. Fused TP4 Quarter-N Split QKV Unpack + q_norm + kv_norm/RoPE/FP8-QDQ (1 launch!)
+//    qkv_4rank: 4 contiguous rank slabs of [M * (n_qa/4) | M * 128] BF16!
+//============================================================================
+__global__ __launch_bounds__(256)
+void qkv_split4_unpack_norm_rope_kernel(
+    const __nv_bfloat16* __restrict__ qkv_4rank,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ kv_norm_w,
+    const int32_t* __restrict__ positions,
+    const float* __restrict__ freqs32,
+    __nv_bfloat16* __restrict__ qr_out,
+    __nv_bfloat16* __restrict__ kv_out,
+    int M, int n_qa, float eps
+) {
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int n_qa_q = n_qa >> 2;
+    const int n_kv_q = kHeadDim >> 2; // 128
+    const size_t qa_slab = static_cast<size_t>(M) * n_qa_q;
+    const size_t rank_slab = static_cast<size_t>(M) * (n_qa_q + n_kv_q);
+
+    __shared__ float sm_sq[8];
+
+    if (blockIdx.x == 0) {
+        float sq = 0.0f;
+        for (int d = tid; d < n_qa; d += 256) {
+            const int r = d / n_qa_q;
+            const int c = d - r * n_qa_q;
+            const float v = __bfloat162float(qkv_4rank[r * rank_slab + static_cast<size_t>(m) * n_qa_q + c]);
+            sq = fmaf(v, v, sq);
+        }
+        float ws = warp_reduce_sum(sq);
+        if ((tid & 31) == 0) sm_sq[tid >> 5] = ws;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int i = 0; i < 8; ++i) tot += sm_sq[i];
+            sm_sq[0] = rsqrtf(tot / static_cast<float>(n_qa) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = sm_sq[0];
+        __nv_bfloat16* qdst = qr_out + static_cast<size_t>(m) * n_qa;
+        for (int d = tid; d < n_qa; d += 256) {
+            const int r = d / n_qa_q;
+            const int c = d - r * n_qa_q;
+            const float v = __bfloat162float(qkv_4rank[r * rank_slab + static_cast<size_t>(m) * n_qa_q + c])
+                          * inv_rms * __bfloat162float(__ldg(q_norm_w + d));
+            qdst[d] = __float2bfloat16(v);
+        }
+    } else {
+        __shared__ __align__(16) __nv_bfloat16 sm_x[kHeadDim];
+        const int r0 = tid >> 7, c0 = tid & 127;
+        const int r1 = 2 + r0;
+        const __nv_bfloat16 b0 = qkv_4rank[r0 * rank_slab + qa_slab + static_cast<size_t>(m) * n_kv_q + c0];
+        const __nv_bfloat16 b1 = qkv_4rank[r1 * rank_slab + qa_slab + static_cast<size_t>(m) * n_kv_q + c0];
+        sm_x[tid]       = b0;
+        sm_x[tid + 256] = b1;
+        const float v0 = __bfloat162float(b0);
+        const float v1 = __bfloat162float(b1);
+        float sq = warp_reduce_sum(v0 * v0 + v1 * v1);
+        if ((tid & 31) == 0) sm_sq[tid >> 5] = sq;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int i = 0; i < 8; ++i) tot += sm_sq[i];
+            sm_sq[0] = rsqrtf(tot / static_cast<float>(kHeadDim) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = sm_sq[0];
+        sm_x[tid]       = __float2bfloat16(__bfloat162float(__ldg(kv_norm_w + tid))       * (v0 * inv_rms));
+        sm_x[tid + 256] = __float2bfloat16(__bfloat162float(__ldg(kv_norm_w + tid + 256)) * (v1 * inv_rms));
+        __syncthreads();
+
+        const int pos = __ldg(positions + m);
+        if (tid < 32) {
+            const float angle = static_cast<float>(pos) * __ldg(freqs32 + tid);
+            float sn, cs;
+            sincosf(angle, &sn, &cs);
+            __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(sm_x + (kHeadDim - 64)) + tid;
+            const float2 fv = __bfloat1622float2(*p2);
+            *p2 = __floats2bfloat162_rn(fv.x * cs - fv.y * sn, fv.x * sn + fv.y * cs);
+        }
+        __syncthreads();
+
+        __nv_bfloat16* dst = kv_out + static_cast<size_t>(m) * kHeadDim;
+        const int wid  = tid >> 5;
+        const int lane = tid & 31;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int kb = wid + pass * 8;
+            const int d  = kb * 32 + lane;
+            const float fv = __bfloat162float(sm_x[d]);
+            float amax = fabsf(fv);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            }
+            const float sc = (amax > 0.0f) ? fast_round_scale_pow2(amax / 448.0f) : 1.0f;
+            const float inv_s = 1.0f / sc;
+            dst[d] = __float2bfloat16(quant_dequant_fp8_e4m3_scalar(fv * inv_s) * sc);
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
+//============================================================================
 //3. Bidirectional DSpark Fused Tile Attention + Fused INVERSE RoPE on tail-64 dims
 //   1 warp per (m_d = b*blk + j, hd_local) with vectorized uint4 loads/stores
 //============================================================================
@@ -643,8 +752,8 @@ __global__ void spec_carry_restore_kernel(
     const int kv_src = blockIdx.y; //0, 1, 2 (ratio==2 sources)
     const int d      = blockIdx.x * blockDim.x + threadIdx.x;
     if (kv_src >= 3 || d >= kHeadDim) return;
-    const int e_slot = ((new_len - 1) >> 1) & 7;
-    const size_t src = (((static_cast<size_t>(kv_src) * max_slots + slot_id) * 8) + e_slot) * kHeadDim + d;
+    const int e_slot = ((new_len - 1) >> 1) & 15;
+    const size_t src = (((static_cast<size_t>(kv_src) * max_slots + slot_id) * 16) + e_slot) * kHeadDim + d;
     const size_t dst = (static_cast<size_t>(kv_src) * max_slots + slot_id) * kHeadDim + d;
     carry_ckv[dst]   = even_ring_ckv[src];
     carry_cgate[dst] = even_ring_cgate[src];
@@ -689,6 +798,37 @@ int mz_qkv_half_unpack_norm_rope_bf16(
         &cfg, qkv_half_unpack_norm_rope_kernel,
         reinterpret_cast<const __nv_bfloat16*>(qkv_lo_bf16),
         reinterpret_cast<const __nv_bfloat16*>(qkv_hi_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(kv_norm_bf16),
+        positions, freqs32,
+        reinterpret_cast<__nv_bfloat16*>(qr_out_bf16),
+        reinterpret_cast<__nv_bfloat16*>(kv_out_bf16),
+        M, n_qa, eps
+    );
+    return (int)cudaGetLastError();
+}
+
+int mz_qkv_split4_unpack_norm_rope_bf16(
+    const void* qkv_4rank_bf16,
+    const void* q_norm_bf16, const void* kv_norm_bf16,
+    const int32_t* positions, const float* freqs32,
+    void* qr_out_bf16, void* kv_out_bf16,
+    int M, int n_qa, float eps, cudaStream_t stream
+) {
+    if (M <= 0) return 0;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(2, M);
+    cfg.blockDim = dim3(256);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(
+        &cfg, qkv_split4_unpack_norm_rope_kernel,
+        reinterpret_cast<const __nv_bfloat16*>(qkv_4rank_bf16),
         reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
         reinterpret_cast<const __nv_bfloat16*>(kv_norm_bf16),
         positions, freqs32,

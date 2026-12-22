@@ -116,14 +116,12 @@ pub(crate) fn encode_text_chunked_fast(
         return Ok(());
     }
     let bytes = txt.as_bytes();
+    let mut slices: Vec<&str> = Vec::with_capacity((bytes.len() / TOKENIZE_CHUNK_BYTES) + 2);
     let mut start = 0usize;
     while start < bytes.len() {
         let rem = bytes.len() - start;
         if rem <= TOKENIZE_CHUNK_BYTES {
-            let enc = tokenizer
-                .encode_fast(&txt[start..], false)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-            ids.extend(enc.get_ids().iter().map(|&x| x as i32));
+            slices.push(&txt[start..]);
             break;
         }
         let target = start + TOKENIZE_CHUNK_BYTES;
@@ -165,11 +163,37 @@ pub(crate) fn encode_text_chunked_fast(
                 }
             }
         };
-        let enc = tokenizer
-            .encode_fast(&txt[start..end], false)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        ids.extend(enc.get_ids().iter().map(|&x| x as i32));
+        slices.push(&txt[start..end]);
         start = end;
+    }
+    if slices.len() <= 2 {
+        for s in slices {
+            let enc = tokenizer.encode_fast(s, false).map_err(|e| anyhow::anyhow!("{}", e))?;
+            ids.extend(enc.get_ids().iter().map(|&x| x as i32));
+        }
+        return Ok(());
+    }
+    // Parallel multi-thread BPE tokenization across up to 8 cores (bit-exact chunk order!)
+    let n_workers = slices.len().min(8);
+    let per = (slices.len() + n_workers - 1) / n_workers;
+    let mut results: Vec<Result<Vec<i32>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for chunk in slices.chunks(per) {
+            handles.push(scope.spawn(move || -> Result<Vec<i32>> {
+                let mut local = Vec::with_capacity(chunk.len() * (TOKENIZE_CHUNK_BYTES / 3));
+                for &s in chunk {
+                    let enc = tokenizer.encode_fast(s, false).map_err(|e| anyhow::anyhow!("{}", e))?;
+                    local.extend(enc.get_ids().iter().map(|&x| x as i32));
+                }
+                Ok(local)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer worker panicked")))).collect()
+    });
+    let total_new: usize = results.iter().filter_map(|r| r.as_ref().ok()).map(|v| v.len()).sum();
+    ids.reserve(total_new);
+    for r in results.drain(..) {
+        ids.extend_from_slice(&r?);
     }
     Ok(())
 }

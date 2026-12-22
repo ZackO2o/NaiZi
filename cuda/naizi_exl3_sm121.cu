@@ -1033,7 +1033,7 @@ void exl3_gemm_had_fused_bm64_kernel(
 
 //Fused Dual Shared W1+W3 BM=64 Pre-Had Kernel (144 CTAs at M=512 = exact 3.00 x 48 SMs!)
 template <int bits, int cb, bool half_k>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 2)
 void exl3_shared_w1w3_bm64_prehad_kernel(
     const __half* __restrict__ a_had_w1,
     const __half* __restrict__ a_had_w3,
@@ -3384,7 +3384,7 @@ __global__ void exl3_moe_build_tiles_m32_kernel(
 }
 
 template <int bits, int cb, bool half_k>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 2)
 void exl3_moe_grouped_w1w3_m32_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,
     const MoeGroupPlan32* __restrict__ plan,
@@ -7493,7 +7493,7 @@ __device__ __forceinline__ void atomic_max_f32_head(float* addr, float val) {
 //3-bit Block-32 Warp-Striped Coalesced LM-Head GEMV (0 SMEM, 0 spills, 144.8 MB -> 0.58ms!)
 //CERT_MODE: 0 = pure DSpark logits, 1 = Argmax exact lb, 2 = Top-64 per-CTA top-4 lb candidates
 template <int M_CAP, int CERT_MODE>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 2)
 void head_int3_gemv_kernel(
     const __half* __restrict__ a_had,
     const uint32_t* __restrict__ q3_in,

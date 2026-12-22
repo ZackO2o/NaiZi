@@ -215,6 +215,46 @@ impl SafetensorsIndex {
         }
     }
 
+    pub fn ensure_shards_for_prefix(&mut self, prefix: &str) -> Result<()> {
+        let mut needed: Vec<String> = Vec::new();
+        for (k, sname) in &self.weight_map {
+            if k.starts_with(prefix) && !self.shards.contains_key(sname) && !needed.contains(sname) {
+                needed.push(sname.clone());
+            }
+        }
+        for sname in needed {
+            let view = ShardView::open(&self.dir.join(&sname))?;
+            self.shards.insert(sname, view);
+        }
+        Ok(())
+    }
+
+    pub fn get_bytes_ref(&self, name: &str) -> Result<(&[u8], &TensorMeta)> {
+        let sname = self
+            .weight_map
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("Tensor not in index: {}", name))?;
+        let view = self
+            .shards
+            .get(sname)
+            .ok_or_else(|| anyhow::anyhow!("Shard {} not pre-opened for {}", sname, name))?;
+        view.get_bytes(name)
+    }
+
+    pub fn evict_shards_except_prefix(&mut self, keep_prefix: Option<&str>) {
+        let keys: Vec<String> = self.shards.keys().cloned().collect();
+        for k in keys {
+            let keep = keep_prefix.is_some_and(|kp| {
+                self.weight_map
+                    .iter()
+                    .any(|(tname, sname)| sname == &k && tname.starts_with(kp))
+            });
+            if !keep {
+                self.evict_shard(&k);
+            }
+        }
+    }
+
     pub fn evict_all_shards(&mut self) {
         let keys: Vec<String> = self.shards.keys().cloned().collect();
         for k in keys {
@@ -265,18 +305,18 @@ impl Drop for GpuArena {
     }
 }
 
-struct ArenaBuilder {
+pub(crate) struct ArenaBuilder {
     host_buf: Vec<u8>,
 }
 
 impl ArenaBuilder {
-    fn new(reserve_bytes: usize) -> Self {
+    pub(crate) fn new(reserve_bytes: usize) -> Self {
         Self {
             host_buf: Vec::with_capacity(reserve_bytes),
         }
     }
 
-    fn push_bytes(&mut self, data: &[u8]) -> usize {
+    pub(crate) fn push_bytes(&mut self, data: &[u8]) -> usize {
         let aligned = (self.host_buf.len() + 255) & !255;
         if aligned > self.host_buf.len() {
             self.host_buf.resize(aligned, 0);
@@ -286,11 +326,22 @@ impl ArenaBuilder {
         off
     }
 
-    fn finalize(self) -> Result<GpuArena> {
+    pub(crate) fn alloc_zeroed(&mut self, len: usize) -> usize {
+        let aligned = (self.host_buf.len() + 255) & !255;
+        let off = aligned;
+        self.host_buf.resize(off + len, 0);
+        off
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.host_buf
+    }
+
+    pub(crate) fn finalize(self) -> Result<GpuArena> {
         GpuArena::from_host_slice(&self.host_buf)
     }
 
-    fn into_vec(self) -> Vec<u8> {
+    pub(crate) fn into_vec(self) -> Vec<u8> {
         self.host_buf
     }
 }
@@ -315,6 +366,35 @@ pub struct Fp8Weight {
 }
 
 #[derive(Clone, Copy)]
+pub enum LinearWeight {
+    Exl3(Exl3Weight),
+    MxFp8(Fp8Weight),
+}
+
+impl LinearWeight {
+    #[inline]
+    pub fn n(&self) -> i32 {
+        match *self {
+            Self::Exl3(w) => w.n,
+            Self::MxFp8(w) => w.n,
+        }
+    }
+    #[inline]
+    pub fn k(&self) -> i32 {
+        match *self {
+            Self::Exl3(w) => w.k,
+            Self::MxFp8(w) => w.k,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum HeadWeight {
+    Exl3(Exl3Weight),
+    Bf16 { w: *mut u16, n: i32, k: i32 },
+}
+
+#[derive(Clone, Copy)]
 pub enum WoBWeight {
     Exl3(Exl3Weight),
     NativeFp8(Fp8Weight),
@@ -329,7 +409,7 @@ pub struct CompressorGpuWeights {
 
 #[derive(Clone, Copy)]
 pub struct IndexerGpuWeights {
-    pub wq_b: Exl3Weight,       //EXL3 [1280 -> 4096]
+    pub wq_b: LinearWeight,     //EXL3 or Native MXFP8 [1280 -> 4096]
     pub weights_proj: *mut u16, //BF16 [32, 5120]
     pub wk: *mut u16,           //BF16 [128, 512] (null if not kv_src)
     pub k_norm: *mut u16,       //BF16 [128] (null if not kv_src)
@@ -364,6 +444,23 @@ pub struct Ep2Exl3Experts {
     pub w2_svh_ptrs: *mut *const c_void,
 }
 
+pub struct EpMxFp4Experts {
+    pub exp_start: i32,
+    pub exp_count: i32,
+    pub inter: i32,
+    pub w1_ptrs: *mut *const u8,
+    pub s1_ptrs: *mut *const u8,
+    pub w3_ptrs: *mut *const u8,
+    pub s3_ptrs: *mut *const u8,
+    pub w2_ptrs: *mut *const u8,
+    pub s2_ptrs: *mut *const u8,
+}
+
+pub enum RoutedExpertsWeight {
+    Exl3(Ep2Exl3Experts),
+    MxFp4(EpMxFp4Experts),
+}
+
 pub struct Sp2PeerAttnGpu {
     pub wq_b: Exl3Weight,
     pub attn_sink: *mut f32,
@@ -378,6 +475,22 @@ pub struct Sp2PeerAttnGpu {
 unsafe impl Send for Sp2PeerAttnGpu {}
 unsafe impl Sync for Sp2PeerAttnGpu {}
 
+/// Full-head Attention + Full-width Shared MLP MXFP8 weights for 4-node Sequence-Parallel (SP4) Prefill.
+/// Zero-copy shared with the TP4 row-sharded views (`wq_b`, `attn_sink`, `wo_a`, `shared_w1`, `shared_w3`).
+pub struct Sp4FullAttnGpu {
+    pub wq_b: Fp8Weight,
+    pub attn_sink: *mut f32,
+    pub wo_a: Fp8Weight,
+    pub wo_b: Fp8Weight,
+    pub shared_w1: Fp8Weight,
+    pub shared_w3: Fp8Weight,
+    pub shared_w2: Fp8Weight,
+}
+
+// SAFETY: Device pointers reside inside the owning layer's `GpuArena` for its entire lifetime.
+unsafe impl Send for Sp4FullAttnGpu {}
+unsafe impl Sync for Sp4FullAttnGpu {}
+
 pub struct LayerExl3GpuWeights {
     pub _arena: GpuArena,
     pub _ptr_arena: GpuArena,
@@ -390,18 +503,20 @@ pub struct LayerExl3GpuWeights {
     pub hc_ffn_scale: *mut f32,
     pub hc_ffn_base: *mut f32,
 
-    pub wq_a: Exl3Weight,
+    pub wq_a: LinearWeight,
     pub q_norm: *mut u16,
-    pub wq_b: Exl3Weight,
-    pub wkv: Exl3Weight,
+    pub wq_b: LinearWeight,
+    pub wkv: LinearWeight,
     pub kv_norm: *mut u16,
     pub attn_sink: *mut f32,
     pub wo_a_slices: Vec<Exl3Weight>,
     pub wo_a_trellis_ptrs: *const *const u16,
     pub wo_a_suh_ptrs: *const *const c_void,
     pub wo_a_svh_ptrs: *const *const c_void,
+    pub wo_a_mxfp8: Option<Fp8Weight>,
     pub wo_b: WoBWeight,
     pub sp2_peer: Option<Sp2PeerAttnGpu>,
+    pub sp4_full: Option<Sp4FullAttnGpu>,
 
     pub compressor: Option<CompressorGpuWeights>,
     pub indexer: Option<IndexerGpuWeights>,
@@ -410,10 +525,10 @@ pub struct LayerExl3GpuWeights {
     pub gate_w_bf16: *mut u16,
     pub gate_bias_f32: *mut f32,
     pub gate_bias_vl_f32: *mut f32,
-    pub shared_w1: Exl3Weight,
-    pub shared_w3: Exl3Weight,
-    pub shared_w2: Exl3Weight,
-    pub routed: Ep2Exl3Experts,
+    pub shared_w1: LinearWeight,
+    pub shared_w3: LinearWeight,
+    pub shared_w2: LinearWeight,
+    pub routed: RoutedExpertsWeight,
     pub total_gpu_bytes: usize,
 }
 
@@ -423,12 +538,12 @@ unsafe impl Sync for LayerExl3GpuWeights {}
 
 pub struct DsparkGpuWeights {
     pub _arena: GpuArena,
-    pub main_proj: Exl3Weight,
+    pub main_proj: LinearWeight,
     pub main_norm: *mut u16,
     pub layers: Vec<LayerExl3GpuWeights>,
     pub final_norm: *mut u16,
     pub markov_embed: *mut u16, //BF16 [vocab_full, 256]
-    pub markov_head: *mut u16,  //BF16 [vocab_local, 256] (TP2 sharded!)
+    pub markov_head: *mut u16,  //BF16 [vocab_local, 256] (TP sharded!)
     pub confidence_proj: *mut f32, //FP32 [hidden + markov_rank] (nullable if absent)
     pub markov_rank: i32,
     pub total_gpu_bytes: usize,
@@ -448,7 +563,7 @@ pub struct FullModelGpuWeights {
     pub layers: Vec<LayerExl3GpuWeights>,
     pub dspark: Option<DsparkGpuWeights>,
     pub final_norm: *mut u16,
-    pub head: Exl3Weight,
+    pub head: HeadWeight,
     pub vocab_start: usize,
     pub vocab_local: usize,
     pub inv_freqs_swa: *mut f32,
@@ -1146,7 +1261,7 @@ fn materialize_layer(layout: &LayerArenaLayout, slab: &[u8]) -> Result<LayerExl3
             norm: base.add(c.norm) as *mut u16,
         });
         let indexer = layout.indexer_off.map(|i| IndexerGpuWeights {
-            wq_b: i.wq_b.resolve(base),
+            wq_b: LinearWeight::Exl3(i.wq_b.resolve(base)),
             weights_proj: base.add(i.weights_proj) as *mut u16,
             wk: i.wk.map(|o| base.add(o) as *mut u16).unwrap_or(std::ptr::null_mut()),
             k_norm: i.k_norm.map(|o| base.add(o) as *mut u16).unwrap_or(std::ptr::null_mut()),
@@ -1187,18 +1302,20 @@ fn materialize_layer(layout: &LayerArenaLayout, slab: &[u8]) -> Result<LayerExl3
             hc_ffn_fn: base.add(layout.hc_ffn_fn_off) as *mut f32,
             hc_ffn_scale: base.add(layout.hc_ffn_scale_off) as *mut f32,
             hc_ffn_base: base.add(layout.hc_ffn_base_off) as *mut f32,
-            wq_a: layout.wq_a_off.resolve(base),
+            wq_a: LinearWeight::Exl3(layout.wq_a_off.resolve(base)),
             q_norm: base.add(layout.q_norm_off) as *mut u16,
-            wq_b: layout.wq_b_off.resolve(base),
-            wkv: layout.wkv_off.resolve(base),
+            wq_b: LinearWeight::Exl3(layout.wq_b_off.resolve(base)),
+            wkv: LinearWeight::Exl3(layout.wkv_off.resolve(base)),
             kv_norm: base.add(layout.kv_norm_off) as *mut u16,
             attn_sink: base.add(layout.attn_sink_off) as *mut f32,
             wo_a_slices: layout.wo_a_offs.iter().map(|o| o.resolve(base)).collect(),
             wo_a_trellis_ptrs: pbase.add(wo_a_t_po) as *const *const u16,
             wo_a_suh_ptrs: pbase.add(wo_a_su_po) as *const *const c_void,
             wo_a_svh_ptrs: pbase.add(wo_a_sv_po) as *const *const c_void,
+            wo_a_mxfp8: None,
             wo_b,
             sp2_peer,
+            sp4_full: None,
             compressor,
             indexer,
             engram,
@@ -1208,10 +1325,10 @@ fn materialize_layer(layout: &LayerArenaLayout, slab: &[u8]) -> Result<LayerExl3
                 .gate_bias_vl_off
                 .map(|o| base.add(o) as *mut f32)
                 .unwrap_or(std::ptr::null_mut()),
-            shared_w1: layout.sh_w1_off.resolve(base),
-            shared_w3: layout.sh_w3_off.resolve(base),
-            shared_w2: layout.sh_w2_off.resolve(base),
-            routed: Ep2Exl3Experts {
+            shared_w1: LinearWeight::Exl3(layout.sh_w1_off.resolve(base)),
+            shared_w3: LinearWeight::Exl3(layout.sh_w3_off.resolve(base)),
+            shared_w2: LinearWeight::Exl3(layout.sh_w2_off.resolve(base)),
+            routed: RoutedExpertsWeight::Exl3(Ep2Exl3Experts {
                 exp_start: layout.exp_start as i32,
                 exp_count: layout.exp_count as i32,
                 rate_x2,
@@ -1225,7 +1342,7 @@ fn materialize_layer(layout: &LayerArenaLayout, slab: &[u8]) -> Result<LayerExl3
                 w2_trellis_ptrs: pbase.add(w2_t_po) as *mut *const u16,
                 w2_suh_ptrs: pbase.add(w2_su_po) as *mut *const c_void,
                 w2_svh_ptrs: pbase.add(w2_sv_po) as *mut *const c_void,
-            },
+            }),
             total_gpu_bytes,
         })
     }
@@ -1555,7 +1672,7 @@ pub fn load_full_model_rank0_and_stream(
         unsafe {
             Some(DsparkGpuWeights {
                 _arena: dm0_arena,
-                main_proj: dm0.main_proj_off.resolve(db),
+                main_proj: LinearWeight::Exl3(dm0.main_proj_off.resolve(db)),
                 main_norm: db.add(dm0.main_norm_off) as *mut u16,
                 layers: d_layers,
                 final_norm: db.add(dm0.final_norm_off) as *mut u16,
@@ -1584,7 +1701,7 @@ pub fn load_full_model_rank0_and_stream(
                 layers,
                 dspark,
                 final_norm: hb.add(h0_layout.final_norm_off) as *mut u16,
-                head: h0_layout.head_off.resolve(hb),
+                head: HeadWeight::Exl3(h0_layout.head_off.resolve(hb)),
                 vocab_start: h0_layout.vocab_start,
                 vocab_local: h0_layout.vocab_local,
                 inv_freqs_swa: hb.add(h0_layout.inv_freqs_swa_off) as *mut f32,
@@ -1729,7 +1846,7 @@ pub fn load_full_model_pp2_rank0_and_stream(
                 layers,
                 dspark: None,
                 final_norm: std::ptr::null_mut(),
-                head: Exl3Weight {
+                head: HeadWeight::Exl3(Exl3Weight {
                     trellis: std::ptr::null_mut(),
                     suh: std::ptr::null_mut(),
                     svh: std::ptr::null_mut(),
@@ -1737,7 +1854,7 @@ pub fn load_full_model_pp2_rank0_and_stream(
                     n: 0,
                     rate_x2: 0,
                     codebook: 0,
-                },
+                }),
                 vocab_start: 0,
                 vocab_local: tc.vocab_size,
                 inv_freqs_swa: hb.add(swa_off) as *mut f32,
@@ -1802,7 +1919,7 @@ pub fn recv_full_model_rank1(stream: &mut TcpStream) -> Result<(ModelConfig, Ful
         unsafe {
             Some(DsparkGpuWeights {
                 _arena: dm_arena,
-                main_proj: dm.main_proj_off.resolve(db),
+                main_proj: LinearWeight::Exl3(dm.main_proj_off.resolve(db)),
                 main_norm: db.add(dm.main_norm_off) as *mut u16,
                 layers: d_layers,
                 final_norm: db.add(dm.final_norm_off) as *mut u16,
@@ -1837,7 +1954,7 @@ pub fn recv_full_model_rank1(stream: &mut TcpStream) -> Result<(ModelConfig, Ful
                 layers,
                 dspark,
                 final_norm: hb.add(h_layout.final_norm_off) as *mut u16,
-                head: h_layout.head_off.resolve(hb),
+                head: HeadWeight::Exl3(h_layout.head_off.resolve(hb)),
                 vocab_start: h_layout.vocab_start,
                 vocab_local: h_layout.vocab_local,
                 inv_freqs_swa: hb.add(h_layout.inv_freqs_swa_off) as *mut f32,

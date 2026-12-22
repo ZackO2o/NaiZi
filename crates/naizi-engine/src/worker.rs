@@ -1,17 +1,85 @@
 //! Generic N-Rank Worker Daemon (`run_worker` + `run_rank1_worker` compatibility alias).
 
+use crate::engram_worker::AsyncEngramWorker;
 use crate::loader::recv_full_model_rank1;
+use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local};
 use crate::rpc::*;
 use crate::runner::LocalGpuRunner;
-use crate::scratch::{rdma_poller_core, HeadMode, MAX_HEAD_ROWS, PP2_ACT_BUF_STRIDE};
+use crate::scratch::{rdma_poller_core, will_sp4_prefill, HeadMode, MAX_HEAD_ROWS, PP2_ACT_BUF_STRIDE};
 use anyhow::{bail, Context, Result};
-use naizi_core::FatalWatchdog;
+use naizi_core::{FatalWatchdog, ModelConfig};
+use naizi_engram::UringEngramEngine;
 use naizi_fabric::{add_port_offset, DualRailRdmaAllReduce};
 use naizi_ffi::*;
 use naizi_kv::{KvRdmaTransport, KvSnapshotLayout, Pp2LocalL2Pool};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::time::Duration;
+use tokenizers::Tokenizer;
+
+/// Ring-4 dual-rail HCA configuration for switchless 4-node GB10 clusters.
+#[derive(Clone, Debug)]
+pub struct Ring4Rails {
+    pub prev_devs: Vec<String>,
+    pub prev_gids: Vec<i32>,
+    pub next_devs: Vec<String>,
+    pub next_gids: Vec<i32>,
+}
+
+/// Default GB10 switchless 4-node dual-rail ring wiring (even ranks swap prev/next vs odd ranks).
+pub fn default_ring4_rails_for_rank(rank: usize) -> Ring4Rails {
+    if (rank & 1) == 0 {
+        Ring4Rails {
+            prev_devs: vec!["rocep1s0f0".to_string(), "roceP2p1s0f0".to_string()],
+            prev_gids: vec![-1, -1],
+            next_devs: vec!["rocep1s0f1".to_string(), "roceP2p1s0f1".to_string()],
+            next_gids: vec![-1, -1],
+        }
+    } else {
+        Ring4Rails {
+            prev_devs: vec!["rocep1s0f1".to_string(), "roceP2p1s0f1".to_string()],
+            prev_gids: vec![-1, -1],
+            next_devs: vec!["rocep1s0f0".to_string(), "roceP2p1s0f0".to_string()],
+            next_gids: vec![-1, -1],
+        }
+    }
+}
+
+fn gather_embed_local(dst: &mut [u16], embed_host: &[u16], h: usize, vmax: i32, token_ids: &[i32]) {
+    let m = token_ids.len();
+    if m >= 1024 {
+        let base_addr = dst.as_mut_ptr() as usize;
+        let n_threads = 4usize;
+        let rows_per = (m + n_threads - 1) / n_threads;
+        std::thread::scope(|s| {
+            for tw in 0..n_threads {
+                let r0 = tw * rows_per;
+                let r1 = (r0 + rows_per).min(m);
+                if r0 >= r1 {
+                    continue;
+                }
+                // SAFETY: Non-overlapping row slices inside `dst` of length `m * h`.
+                s.spawn(move || unsafe {
+                    let dst_emb = (base_addr as *mut u16).add(r0 * h);
+                    for (li, &tid) in token_ids[r0..r1].iter().enumerate() {
+                        let t = tid.clamp(0, vmax) as usize;
+                        std::ptr::copy_nonoverlapping(
+                            embed_host.as_ptr().add(t * h),
+                            dst_emb.add(li * h),
+                            h,
+                        );
+                    }
+                });
+            }
+        });
+    } else {
+        for (i, &tid) in token_ids.iter().enumerate() {
+            let t = tid.clamp(0, vmax) as usize;
+            dst[i * h..(i + 1) * h].copy_from_slice(&embed_host[t * h..(t + 1) * h]);
+        }
+    }
+}
 
 /// Backward-compatible Rank-1 worker entry point (delegates to generic `run_worker`).
 pub fn run_rank1_worker(
@@ -40,30 +108,103 @@ pub fn run_worker(
     max_comp_len: usize,
     has_fp8_overlay: bool,
 ) -> Result<()> {
+    run_worker_with_options(
+        rank,
+        world_size,
+        ctrl_master_addr,
+        rdma_master_addr,
+        rail_devs,
+        gid_indices,
+        None,
+        None,
+        None,
+        512,
+        true,
+        max_m,
+        max_slots,
+        max_comp_len,
+        has_fp8_overlay,
+    )
+}
+
+/// Extended N-rank worker daemon supporting local lossless NVMe weight loading + Ring-4 800GbE TP4.
+pub fn run_worker_with_options(
+    rank: usize,
+    world_size: usize,
+    ctrl_master_addr: &str,
+    rdma_master_addr: &str,
+    rail_devs: &[String],
+    gid_indices: &[i32],
+    ring4_rails: Option<&Ring4Rails>,
+    model_dir: Option<&Path>,
+    engram_dir: Option<&Path>,
+    engram_cache_mib: usize,
+    load_dspark: bool,
+    max_m: usize,
+    max_slots: usize,
+    max_comp_len: usize,
+    has_fp8_overlay: bool,
+) -> Result<()> {
     if rank == 0 || rank >= world_size {
         anyhow::bail!("Worker rank {} invalid for world_size {}", rank, world_size);
     }
     // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
     cuda_check(unsafe { cudaSetDevice(0) }, "cudaSetDevice(0)")?;
 
-    let mut rpc = {
+    let mut rpc = if world_size >= 3 {
+        WorkerRpcPool::connect_ranked(ctrl_master_addr, rank, world_size)
+            .with_context(|| format!("Worker rank {} failed connecting {}", rank, ctrl_master_addr))?
+    } else {
         let mut conn = None;
         for attempt in 0..300 {
             match TcpStream::connect(ctrl_master_addr) {
                 Ok(s) => { conn = Some(s); break; }
                 Err(_) if attempt < 299 => std::thread::sleep(Duration::from_millis(200)),
-                Err(e) => return Err(e).with_context(|| format!("Rank 1 failed connecting {}", ctrl_master_addr)),
+                Err(e) => return Err(e).with_context(|| format!("Rank {} failed connecting {}", rank, ctrl_master_addr)),
             }
         }
-        conn.ok_or_else(|| anyhow::anyhow!("Worker {} connect exhausted retries", rank))?
+        let s = conn.ok_or_else(|| anyhow::anyhow!("Worker {} connect exhausted retries", rank))?;
+        s.set_nodelay(true)?;
+        s
     };
-    rpc.set_nodelay(true)?;
-    eprintln!("[NaiZi Rank 1] Connected to Rank 0 at {}! Receiving arenas over 200GbE...", ctrl_master_addr);
 
-    let (cfg, weights) = recv_full_model_rank1(&mut rpc)?;
+    let (cfg, weights, local_embed_host, mut local_engram) = if world_size == 4 {
+        let mdir = model_dir.ok_or_else(|| {
+            anyhow::anyhow!("TP4 worker rank {} requires --model-dir with local official weights", rank)
+        })?;
+        if !is_native_mxfp_model_dir(mdir) {
+            bail!("TP4 worker rank {} requires official MXFP8+MXFP4+BF16 weights in {}", rank, mdir.display());
+        }
+        eprintln!(
+            "[NaiZi Rank {}/4] Connected to Rank 0 at {}! Loading native lossless weights from {}...",
+            rank, ctrl_master_addr, mdir.display()
+        );
+        let cfg = ModelConfig::load(mdir)?;
+        let local_eng = if let Some(edir) = engram_dir {
+            let tok = Tokenizer::from_file(mdir.join("tokenizer.json"))
+                .map_err(|e| anyhow::anyhow!("Worker rank {} failed loading tokenizer.json: {}", rank, e))?;
+            Some(AsyncEngramWorker::spawn(UringEngramEngine::load(
+                edir,
+                &tok,
+                cfg.text_config.engram_pad_token_id,
+                cfg.text_config.engram_compressed_vocab_size,
+                engram_cache_mib,
+            )?)?)
+        } else {
+            None
+        };
+        let (weights, embed_host) = load_native_mxfp_local(mdir, &cfg, rank, world_size, load_dspark)?;
+        (cfg, weights, Some(embed_host), local_eng)
+    } else {
+        eprintln!("[NaiZi Rank 1] Connected to Rank 0 at {}! Receiving arenas over 200GbE...", ctrl_master_addr);
+        let (cfg, weights) = recv_full_model_rank1(&mut rpc)?;
+        (cfg, weights, None, None)
+    };
     let is_pp2 = weights.layer_start > 0;
     let h = cfg.text_config.hidden_size;
     let v_local = weights.vocab_local;
+    let vmax = (cfg.text_config.vocab_size - 1) as i32;
+    let noise_tok = cfg.text_config.dspark_noise_token_id;
     let kv_pool_enabled = std::env::var("NAIZI_KV_POOL").map(|v| v != "0").unwrap_or(true);
     let min_ratio = cfg.text_config.compress_ratios.iter().copied().filter(|&r| r > 0).min().unwrap_or(1);
     let max_ctx_len = max_comp_len * min_ratio;
@@ -85,6 +226,31 @@ pub fn run_worker(
             pk.is_some()
         );
         (runner, None, Some(pipe), pk)
+    } else if world_size == 4 {
+        let default_r4 = default_ring4_rails_for_rank(rank);
+        let r4 = ring4_rails.unwrap_or(&default_r4);
+        let max_payload = 80 * 1024 * 1024;
+        let poller_core = rdma_poller_core();
+        let wd = FatalWatchdog::new(true);
+        let rdma = DualRailRdmaAllReduce::init_ring4_with_watchdog(
+            rank,
+            rdma_master_addr,
+            &r4.prev_devs,
+            &r4.prev_gids,
+            &r4.next_devs,
+            &r4.next_gids,
+            max_payload,
+            poller_core,
+            Some(wd),
+        )?;
+        let runner = LocalGpuRunner::new(cfg, weights, Some(rdma), max_m, max_slots, max_comp_len, false)?;
+        eprintln!(
+            "[NaiZi Rank {}/4] READY & SERVING (Native Lossless TP4 Ring-4 800GbE, Local-Engram={}, A725 core {})!",
+            rank,
+            local_engram.is_some(),
+            poller_core
+        );
+        (runner, None, None, None)
     } else {
         let max_payload = max_m.min(8192) * cfg.text_config.hidden_size * 2;
         let poller_core = rdma_poller_core();
@@ -111,6 +277,9 @@ pub fn run_worker(
     //Pre-allocated zero-allocation hot-path receive buffers!
     let mut slot_ids = Vec::<i32>::with_capacity(max_m);
     let mut positions = Vec::<i32>::with_capacity(max_m);
+    let mut token_ids_rx = Vec::<i32>::with_capacity(max_m);
+    let mut ctx4_flat_rx = Vec::<i32>::with_capacity(max_m * 4);
+    let mut next_ctx4_flat_rx = Vec::<i32>::with_capacity(max_m * 4);
     let mut win_start = Vec::<i32>::with_capacity(MAX_HEAD_ROWS);
     let mut win_count = Vec::<i32>::with_capacity(MAX_HEAD_ROWS);
     let mut prev_toks = Vec::<i32>::with_capacity(MAX_HEAD_ROWS);
@@ -527,12 +696,399 @@ pub fn run_worker(
                 }
                 rpc.write_all(&[0xB5u8])?;
             }
+            RPC_TAG_STEP_TOKENS => {
+                handle_worker_step_tokens(
+                    rank,
+                    h,
+                    v_local,
+                    vmax,
+                    &mut rpc,
+                    &mut runner,
+                    local_embed_host.as_deref(),
+                    &mut local_engram,
+                    &mut slot_ids,
+                    &mut positions,
+                    &mut token_ids_rx,
+                    &mut ctx4_flat_rx,
+                    &mut next_ctx4_flat_rx,
+                    &mut embed_bf16,
+                    &engram_bf16,
+                    &mut logits_buf,
+                )?;
+            }
+            RPC_TAG_STEP_TOKENS_COMPACT => {
+                handle_worker_step_tokens_compact(
+                    rank,
+                    h,
+                    v_local,
+                    vmax,
+                    &mut rpc,
+                    &mut runner,
+                    local_embed_host.as_deref(),
+                    &mut local_engram,
+                    &mut slot_ids,
+                    &mut positions,
+                    &mut token_ids_rx,
+                    &mut next_ctx4_flat_rx,
+                    &mut embed_bf16,
+                    &engram_bf16,
+                    &mut logits_buf,
+                )?;
+            }
+            RPC_TAG_DRAFT_DSPARK_LOCAL => {
+                handle_worker_draft_dspark_local(
+                    h, vmax, noise_tok, &mut rpc, &mut runner, local_embed_host.as_deref(),
+                    &mut slot_ids, &mut win_start, &mut win_count, &mut prev_toks, &mut positions, &mut embed_bf16,
+                )?;
+            }
             RPC_TAG_SHUTDOWN => {
-                eprintln!("[NaiZi Rank 1] Clean shutdown.");
+                eprintln!("[NaiZi Rank {}] Clean shutdown.", rank);
                 break;
             }
             tag => bail!("Unknown binary RPC tag: {}", tag),
         }
+    }
+    Ok(())
+}
+
+fn handle_worker_draft_dspark_local(
+    h: usize,
+    vmax: i32,
+    noise_tok: i32,
+    rpc: &mut TcpStream,
+    runner: &mut LocalGpuRunner,
+    local_embed_host: Option<&[u16]>,
+    slot_ids: &mut Vec<i32>,
+    win_start: &mut Vec<i32>,
+    win_count: &mut Vec<i32>,
+    prev_toks: &mut Vec<i32>,
+    positions: &mut Vec<i32>,
+    embed_bf16: &mut Vec<u16>,
+) -> Result<()> {
+    let b = read_u32(rpc)? as usize;
+    let blk = read_i32(rpc)?;
+    let k = read_i32(rpc)?;
+    let chain_mode = read_i32(rpc)?;
+    let use_cuda_graph = read_u8(rpc)? != 0;
+    let mut sp_vec = Vec::with_capacity(b);
+    for _ in 0..b {
+        sp_vec.push(DsparkSampleParams {
+            seed: read_u64(rpc)?,
+            base_pos: read_i32(rpc)?,
+            inv_temp: f32::from_bits(read_u32(rpc)?),
+            top_p: f32::from_bits(read_u32(rpc)?),
+            top_k: read_i32(rpc)?,
+            q_scale: f32::from_bits(read_u32(rpc)?),
+            emc_mode: read_i32(rpc)?,
+        });
+    }
+    let blk_u = blk as usize;
+    let m_d = b * blk_u;
+    read_i32_vec(rpc, slot_ids, b)?;
+    read_i32_vec(rpc, win_start, b)?;
+    read_i32_vec(rpc, win_count, b)?;
+    read_i32_vec(rpc, prev_toks, b)?;
+    read_i32_vec(rpc, positions, m_d)?;
+    let emb_host = local_embed_host
+        .ok_or_else(|| anyhow::anyhow!("RPC_TAG_DRAFT_DSPARK_LOCAL requires local embed_host on worker"))?;
+    embed_bf16.resize(m_d * h, 0);
+    let nt = noise_tok.clamp(0, vmax) as usize;
+    for bi in 0..b {
+        let t0 = prev_toks[bi].clamp(0, vmax) as usize;
+        for j in 0..blk_u {
+            let t = if j == 0 { t0 } else { nt };
+            let dst_row = bi * blk_u + j;
+            embed_bf16[dst_row * h..(dst_row + 1) * h]
+                .copy_from_slice(&emb_host[t * h..(t + 1) * h]);
+        }
+    }
+    runner.exec_draft_dspark(
+        slot_ids, win_start, win_count, positions, prev_toks,
+        &embed_bf16[..m_d * h], blk, k, chain_mode, use_cuda_graph, &sp_vec, None, None, None,
+    )
+}
+
+fn handle_worker_step_tokens(
+    rank: usize,
+    h: usize,
+    v_local: usize,
+    vmax: i32,
+    rpc: &mut TcpStream,
+    runner: &mut LocalGpuRunner,
+    local_embed_host: Option<&[u16]>,
+    local_engram: &mut Option<AsyncEngramWorker>,
+    slot_ids: &mut Vec<i32>,
+    positions: &mut Vec<i32>,
+    token_ids_rx: &mut Vec<i32>,
+    ctx4_flat_rx: &mut Vec<i32>,
+    next_ctx4_flat_rx: &mut Vec<i32>,
+    embed_bf16: &mut Vec<u16>,
+    engram_bf16: &[Vec<u16>; 2],
+    logits_buf: &mut [f32],
+) -> Result<()> {
+    let m = read_u32(rpc)? as usize;
+    let flags = read_u8(rpc)?;
+    let yoco_keep = read_i32(rpc)?;
+    let yoco_swa_min_pos = read_i32(rpc)?;
+    let use_engram = (flags & 1) != 0;
+    let use_cuda_graph = (flags & 2) != 0;
+    let head_mode = HeadMode::from_u8((flags >> 2) & 7)?;
+    let has_next_pf = (flags & 32) != 0;
+    let next_is_sp4 = (flags & 64) != 0;
+    read_i32_vec(rpc, slot_ids, m)?;
+    read_i32_vec(rpc, positions, m)?;
+    read_i32_vec(rpc, token_ids_rx, m)?;
+    if use_engram {
+        read_i32_vec(rpc, ctx4_flat_rx, m * 4)?;
+    }
+    let next_m = if has_next_pf {
+        let nm = read_u32(rpc)? as usize;
+        read_i32_vec(rpc, next_ctx4_flat_rx, nm * 4)?;
+        nm
+    } else {
+        0
+    };
+    let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
+    let has_sp4 = runner.weights.layers.first().map(|l| l.sp4_full.is_some()).unwrap_or(false);
+    let sp4_staged = will_sp4_prefill(
+        runner.weights.world_size,
+        has_sp4,
+        runner.rdma.is_some(),
+        runner.weights.layer_start,
+        m as i32,
+        yoco_keep,
+        single_slot,
+    );
+    let (r_start, stage_rows) = if sp4_staged {
+        let m_q = m / 4;
+        (rank * m_q, m_q)
+    } else {
+        (0, m)
+    };
+    let emb_host = local_embed_host
+        .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS requires local embed_host on worker"))?;
+    embed_bf16.resize(stage_rows * h, 0);
+    gather_embed_local(&mut embed_bf16[..stage_rows * h], emb_host, h, vmax, &token_ids_rx[r_start..r_start + stage_rows]);
+    let mut local_eng_opt: Option<[Vec<u16>; 2]> = None;
+    let engram_ref: &[Vec<u16>; 2] = if use_engram {
+        let eng = local_engram
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS requested Engram but worker has no local Engram"))?;
+        // SAFETY: `ctx4_flat_rx` has `m * 4` contiguous i32s with alignment >= 4.
+        let ctx4_slice: &[[i32; 4]] = unsafe {
+            std::slice::from_raw_parts(ctx4_flat_rx.as_ptr() as *const [i32; 4], m)
+        };
+        let (full, _) = eng.take_or_fetch(&ctx4_slice[r_start..r_start + stage_rows]);
+        if next_m > 0 {
+            // Kick off next chunk's NVMe Engram prefetch BEFORE launching this chunk on GPU!
+            // SAFETY: `next_ctx4_flat_rx` has `next_m * 4` contiguous i32s with alignment >= 4.
+            let next_slice: &[[i32; 4]] = unsafe {
+                std::slice::from_raw_parts(next_ctx4_flat_rx.as_ptr() as *const [i32; 4], next_m)
+            };
+            let (nr_start, n_rows) = if next_is_sp4 {
+                let nm_q = next_m / 4;
+                (rank * nm_q, nm_q)
+            } else {
+                (0, next_m)
+            };
+            eng.prefetch(next_slice[nr_start..nr_start + n_rows].to_vec());
+        }
+        local_eng_opt = Some(full);
+        local_eng_opt.as_ref().unwrap_or(engram_bf16)
+    } else {
+        engram_bf16
+    };
+    let eng0_ptr = if use_engram { engram_ref[0].as_ptr() } else { std::ptr::null() };
+    let eng1_ptr = if use_engram { engram_ref[1].as_ptr() } else { std::ptr::null() };
+    match head_mode {
+        HeadMode::LastLogits => {
+            runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos, sp4_staged, Some(&mut logits_buf[..v_local]), None)?;
+            write_f32_slice(rpc, &logits_buf[..v_local])?;
+        }
+        HeadMode::AllRowsLogits => {
+            runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos, sp4_staged, Some(&mut logits_buf[..m * v_local]), None)?;
+            write_f32_slice(rpc, &logits_buf[..m * v_local])?;
+        }
+        HeadMode::AllRowsTop64 => {
+            let mut t64 = vec![ValIdPair::default(); m * 64];
+            runner.exec_step_top64(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, &mut t64)?;
+            // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+            let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
+            rpc.write_all(raw)?;
+        }
+        HeadMode::AllRowsArgmax | HeadMode::PrefillOnly => {
+            runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos, sp4_staged, None, None)?;
+        }
+    }
+    if let (Some(eng), Some(old)) = (local_engram.as_ref(), local_eng_opt) {
+        eng.recycle(old);
+    }
+    Ok(())
+}
+
+fn handle_worker_step_tokens_compact(
+    rank: usize,
+    h: usize,
+    v_local: usize,
+    vmax: i32,
+    rpc: &mut TcpStream,
+    runner: &mut LocalGpuRunner,
+    local_embed_host: Option<&[u16]>,
+    local_engram: &mut Option<AsyncEngramWorker>,
+    slot_ids: &mut Vec<i32>,
+    positions: &mut Vec<i32>,
+    token_ids_rx: &mut Vec<i32>,
+    next_ctx4_flat_rx: &mut Vec<i32>,
+    embed_bf16: &mut Vec<u16>,
+    engram_bf16: &[Vec<u16>; 2],
+    logits_buf: &mut [f32],
+) -> Result<()> {
+    let t_rx0 = std::time::Instant::now();
+    let m = read_u32(rpc)? as usize;
+    let flags = read_u8(rpc)?;
+    let yoco_keep = read_i32(rpc)?;
+    let yoco_swa_min_pos = read_i32(rpc)?;
+    let slot0 = read_i32(rpc)?;
+    let start_pos = read_i32(rpc)?;
+    let stage_rows = read_u32(rpc)? as usize;
+    let use_engram = (flags & 1) != 0;
+    let use_cuda_graph = (flags & 2) != 0;
+    let head_mode = HeadMode::from_u8((flags >> 2) & 7)?;
+    let has_next_pf = (flags & 32) != 0;
+    let split_l0_engram = (flags & 128) != 0;
+    let mut pre3 = [0i32; 3];
+    for p in &mut pre3 {
+        *p = read_i32(rpc)?;
+    }
+    read_i32_vec(rpc, token_ids_rx, stage_rows)?;
+    let mut next_pre3 = [0i32; 3];
+    let mut next_rows = 0usize;
+    if has_next_pf {
+        let _next_m = read_u32(rpc)? as usize;
+        next_rows = read_u32(rpc)? as usize;
+        for p in &mut next_pre3 {
+            *p = read_i32(rpc)?;
+        }
+        read_i32_vec(rpc, next_ctx4_flat_rx, next_rows)?;
+    }
+    let rx_ms = t_rx0.elapsed().as_secs_f64() * 1000.0;
+
+    slot_ids.clear();
+    slot_ids.resize(m, slot0);
+    positions.clear();
+    positions.reserve(m);
+    for i in 0..m {
+        positions.push(start_pos + i as i32);
+    }
+
+    let t_emb = std::time::Instant::now();
+    let emb_host = local_embed_host
+        .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS_COMPACT requires local embed_host on worker"))?;
+    embed_bf16.resize(stage_rows * h, 0);
+    gather_embed_local(&mut embed_bf16[..stage_rows * h], emb_host, h, vmax, &token_ids_rx[..stage_rows]);
+    let emb_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
+
+    if split_l0_engram && use_engram {
+        let eng = local_engram
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("split_l0_engram requested but worker has no local Engram"))?;
+        let mut my_ctx4 = Vec::<[i32; 4]>::with_capacity(stage_rows);
+        let mut h1 = pre3[2];
+        let mut h2 = pre3[1];
+        let mut h3 = pre3[0];
+        for &t in &token_ids_rx[..stage_rows] {
+            my_ctx4.push([t, h1, h2, h3]);
+            h3 = h2;
+            h2 = h1;
+            h1 = t;
+        }
+        eng.start_split_l1_l14(my_ctx4);
+        runner.exec_split_l0_start(slot_ids, positions, embed_bf16.as_ptr(), yoco_keep, yoco_swa_min_pos, true)?;
+        let e0 = eng.recv_split_layer()?;
+        runner.exec_split_l0_mid(m, e0.as_ptr(), yoco_keep, yoco_swa_min_pos, true)?;
+        let e1 = eng.recv_split_layer()?;
+        if has_next_pf && next_rows > 0 {
+            let mut nxt_ctx4 = Vec::<[i32; 4]>::with_capacity(next_rows);
+            let mut nh1 = next_pre3[2];
+            let mut nh2 = next_pre3[1];
+            let mut nh3 = next_pre3[0];
+            for &t in &next_ctx4_flat_rx[..next_rows] {
+                nxt_ctx4.push([t, nh1, nh2, nh3]);
+                nh3 = nh2;
+                nh2 = nh1;
+                nh1 = t;
+            }
+            eng.prefetch(nxt_ctx4);
+        }
+        runner.exec_split_l0_finish(m, e1.as_ptr(), yoco_keep, yoco_swa_min_pos, true, None::<fn() -> Result<()>>)?;
+        eng.recycle([e0, e1]);
+        return Ok(());
+    }
+
+    let t_eng = std::time::Instant::now();
+    let mut local_eng_opt: Option<[Vec<u16>; 2]> = None;
+    let engram_ref: &[Vec<u16>; 2] = if use_engram {
+        let eng = local_engram
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS_COMPACT requested Engram but worker has no local Engram"))?;
+        let mut my_ctx4 = Vec::<[i32; 4]>::with_capacity(stage_rows);
+        let mut h1 = pre3[2];
+        let mut h2 = pre3[1];
+        let mut h3 = pre3[0];
+        for &t in &token_ids_rx[..stage_rows] {
+            my_ctx4.push([t, h1, h2, h3]);
+            h3 = h2;
+            h2 = h1;
+            h1 = t;
+        }
+        let (full, _) = eng.take_or_fetch(&my_ctx4);
+        if has_next_pf && next_rows > 0 {
+            let mut nxt_ctx4 = Vec::<[i32; 4]>::with_capacity(next_rows);
+            let mut nh1 = next_pre3[2];
+            let mut nh2 = next_pre3[1];
+            let mut nh3 = next_pre3[0];
+            for &t in &next_ctx4_flat_rx[..next_rows] {
+                nxt_ctx4.push([t, nh1, nh2, nh3]);
+                nh3 = nh2;
+                nh2 = nh1;
+                nh1 = t;
+            }
+            eng.prefetch(nxt_ctx4);
+        }
+        local_eng_opt = Some(full);
+        local_eng_opt.as_ref().unwrap_or(engram_bf16)
+    } else {
+        engram_bf16
+    };
+    let eng_ms = t_eng.elapsed().as_secs_f64() * 1000.0;
+    if std::env::var("NAIZI_PROFILE").map(|v| v == "1").unwrap_or(false) {
+        eprintln!("[W-PREP r={} M={}] rx={:.1}ms emb={:.1}ms eng={:.1}ms", rank, m, rx_ms, emb_ms, eng_ms);
+    }
+
+    let eng0_ptr = if use_engram { engram_ref[0].as_ptr() } else { std::ptr::null() };
+    let eng1_ptr = if use_engram { engram_ref[1].as_ptr() } else { std::ptr::null() };
+    match head_mode {
+        HeadMode::LastLogits => {
+            runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos, true, Some(&mut logits_buf[..v_local]), None)?;
+            write_f32_slice(rpc, &logits_buf[..v_local])?;
+        }
+        HeadMode::AllRowsLogits => {
+            runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos, true, Some(&mut logits_buf[..m * v_local]), None)?;
+            write_f32_slice(rpc, &logits_buf[..m * v_local])?;
+        }
+        HeadMode::AllRowsTop64 => {
+            let mut t64 = vec![ValIdPair::default(); m * 64];
+            runner.exec_step_top64(slot_ids, positions, &embed_bf16[..stage_rows * h], engram_ref, use_engram, use_cuda_graph, &mut t64)?;
+            // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+            let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
+            rpc.write_all(raw)?;
+        }
+        HeadMode::AllRowsArgmax | HeadMode::PrefillOnly => {
+            runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos, true, None, None)?;
+        }
+    }
+    if let (Some(eng), Some(old)) = (local_engram.as_ref(), local_eng_opt) {
+        eng.recycle(old);
     }
     Ok(())
 }

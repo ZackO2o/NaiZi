@@ -15,6 +15,7 @@ pub mod dspark;
 pub mod engram_worker;
 pub mod forward;
 pub mod loader;
+pub mod loader_native;
 pub mod orchestrator;
 pub mod rpc;
 pub mod runner;
@@ -26,7 +27,7 @@ pub use naizi_core::ParallelMode;
 pub use naizi_ffi::{DsparkSampleParams, ValIdPair};
 pub use orchestrator::NaiZiEngine;
 pub use scratch::{compute_yoco_chunk_plan, yoco_keep_tokens, HeadMode};
-pub use worker::{run_rank1_worker, run_worker};
+pub use worker::{default_ring4_rails_for_rank, run_rank1_worker, run_worker, run_worker_with_options, Ring4Rails};
 
 use anyhow::Result;
 

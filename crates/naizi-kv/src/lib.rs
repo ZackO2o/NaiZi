@@ -116,7 +116,7 @@ impl KvSnapshotLayout {
         }
         let win_bytes = local_num_layers * tc.sliding_window * tc.head_dim * 2;
         let carry_one_bytes = 4 * tc.head_dim * 2;
-        let even_one_bytes = 4 * 8 * tc.head_dim * 2;
+        let even_one_bytes = 4 * 16 * tc.head_dim * 2;
         let dspark_one_bytes = tc.sliding_window * tc.head_dim * 2;
 
         let mut total = win_bytes + carry_one_bytes * 2 + even_one_bytes * 2 + dspark_one_bytes * 3;

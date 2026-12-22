@@ -12,11 +12,12 @@ use crate::types::TOK_EOT;
 const SPEC_MEM_BUCKETS: usize = 32_768; // Power of 2; 32768 * 4 ways = 131,072 entries per tier
 const SPEC_MEM_MASK: usize = SPEC_MEM_BUCKETS - 1;
 const SPEC_MEM_WAYS: usize = 4;
-const SPEC_MEM_MAX_CONT: usize = 7; // Capped at 7 -> M = 1 + 7 = 8 stays 100% on fused M<=8 fast path!
+const SPEC_MEM_MAX_CONT: usize = 15; // Up to 15 tokens -> M = 1 + 15 = 16 stays 100% on fast CUDA Graph decode!
 
 #[derive(Clone, Copy)]
 struct SpecEntry4 {
     key: [i32; 4],
+    prompt_sig: u64,
     cont: [i32; SPEC_MEM_MAX_CONT],
     cont_len: u8,
     hits: u16,
@@ -26,6 +27,7 @@ struct SpecEntry4 {
 impl SpecEntry4 {
     const EMPTY: Self = Self {
         key: [0; 4],
+        prompt_sig: 0,
         cont: [0; SPEC_MEM_MAX_CONT],
         cont_len: 0,
         hits: 0,
@@ -117,8 +119,30 @@ impl SpecMem {
         (cbuf, clen)
     }
 
-    /// Record both 4-gram and trailing 3-gram continuation slices (up to 7 tokens, truncated before EOS/EOT).
+    /// Compute a fast 64-bit prompt signature for prompt-scoped Warm SpecMem hits.
+    #[inline]
+    pub(crate) fn prompt_signature(prompt_tokens: &[i32]) -> u64 {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ (prompt_tokens.len() as u64);
+        for &t in prompt_tokens.iter().take(256) {
+            h ^= t as u32 as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        if prompt_tokens.len() > 256 {
+            for &t in prompt_tokens.iter().skip(prompt_tokens.len() - 64) {
+                h ^= t as u32 as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        h.max(1)
+    }
+
+    /// Record both 4-gram and trailing 3-gram continuation slices (up to 15 tokens, truncated before EOS/EOT).
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, key: [i32; 4], cont: &[i32], eos: i32) {
+        self.insert_scoped(key, 0, cont, eos);
+    }
+
+    pub(crate) fn insert_scoped(&mut self, key: [i32; 4], prompt_sig: u64, cont: &[i32], eos: i32) {
         if !self.enabled || cont.is_empty() {
             return;
         }
@@ -126,27 +150,30 @@ impl SpecMem {
         if clen < 2 {
             return;
         }
-        self.insert4_raw(key, cbuf, clen);
+        self.insert4_raw(key, prompt_sig, cbuf, clen);
         self.insert3_raw([key[1], key[2], key[3]], cbuf, clen);
     }
 
-    fn insert4_raw(&mut self, key: [i32; 4], cbuf: [i32; SPEC_MEM_MAX_CONT], clen: usize) {
+    fn insert4_raw(&mut self, key: [i32; 4], prompt_sig: u64, cbuf: [i32; SPEC_MEM_MAX_CONT], clen: usize) {
         let bidx = Self::bucket_idx4(key);
         let ways = &mut self.buckets4[bidx];
         for way in ways.iter_mut() {
-            if way.valid && way.key == key {
-                if way.cont[0] == cbuf[0] {
+            if way.valid && way.key == key && (prompt_sig == 0 || way.prompt_sig == prompt_sig || way.prompt_sig == 0) {
+                if prompt_sig != 0 {
+                    way.prompt_sig = prompt_sig;
+                }
+                let common = clen.min(way.cont_len as usize);
+                if common > 0 && way.cont[..common] == cbuf[..common] {
                     way.hits = way.hits.saturating_add(1);
                     if clen > way.cont_len as usize {
                         way.cont[..clen].copy_from_slice(&cbuf[..clen]);
                         way.cont_len = clen as u8;
                     }
-                } else if way.hits <= 2 {
+                } else {
+                    // Recency-aware overwrite on newly verified divergence (prevents stale T>0 lock-in!)
                     way.cont = cbuf;
                     way.cont_len = clen as u8;
-                    way.hits = 1;
-                } else {
-                    way.hits = way.hits.saturating_sub(1);
+                    way.hits = (way.hits >> 1).max(1);
                 }
                 return;
             }
@@ -172,6 +199,7 @@ impl SpecMem {
         }
         ways[victim] = SpecEntry4 {
             key,
+            prompt_sig,
             cont: cbuf,
             cont_len: clen as u8,
             hits: 1,
@@ -185,18 +213,17 @@ impl SpecMem {
         let ways = &mut self.buckets3[bidx];
         for way in ways.iter_mut() {
             if way.valid && way.key == key {
-                if way.cont[0] == cbuf[0] {
+                let common = clen.min(way.cont_len as usize);
+                if common > 0 && way.cont[..common] == cbuf[..common] {
                     way.hits = way.hits.saturating_add(1);
                     if clen > way.cont_len as usize {
                         way.cont[..clen].copy_from_slice(&cbuf[..clen]);
                         way.cont_len = clen as u8;
                     }
-                } else if way.hits <= 2 {
+                } else {
                     way.cont = cbuf;
                     way.cont_len = clen as u8;
-                    way.hits = 1;
-                } else {
-                    way.hits = way.hits.saturating_sub(1);
+                    way.hits = (way.hits >> 1).max(1);
                 }
                 return;
             }
@@ -230,7 +257,12 @@ impl SpecMem {
     }
 
     /// Record all sliding 4-gram & 3-gram continuations from a completed verified token window (bounded tail).
+    #[cfg(test)]
     pub(crate) fn record_window(&mut self, tokens: &[i32], eos: i32) {
+        self.record_window_scoped(tokens, 0, eos);
+    }
+
+    pub(crate) fn record_window_scoped(&mut self, tokens: &[i32], prompt_sig: u64, eos: i32) {
         if !self.enabled || tokens.len() < 6 {
             return;
         }
@@ -239,39 +271,73 @@ impl SpecMem {
         let limit = slice.len().saturating_sub(5);
         for i in 0..limit {
             let key = [slice[i], slice[i + 1], slice[i + 2], slice[i + 3]];
-            self.insert(key, &slice[i + 4..], eos);
+            self.insert_scoped(key, prompt_sig, &slice[i + 4..], eos);
         }
     }
 
     /// O(1) 2-tier lossless continuation lookup (4-gram primary, 3-gram fallback).
     /// Returns `(tokens, lfu_hits, ngram_order)` where `ngram_order` is `4`, `3`, or `0` on miss.
     pub(crate) fn lookup_tiered(&mut self, key: [i32; 4], max_len: usize, eos: i32) -> (Vec<i32>, u16, u8) {
+        let (toks, hits, ord, _) = self.lookup_tiered_scoped(key, 0, max_len, eos);
+        (toks, hits, ord)
+    }
+
+    /// Prompt-scoped O(1) 2-tier lookup: prefers exact `prompt_sig` match (`same_prompt == true`)
+    /// so Warm SpecMem / Swarm replay hits on replay #1 with ZERO false M=16 hits on unrelated prompts!
+    pub(crate) fn lookup_tiered_scoped(
+        &mut self,
+        key: [i32; 4],
+        prompt_sig: u64,
+        max_len: usize,
+        eos: i32,
+    ) -> (Vec<i32>, u16, u8, bool) {
         if !self.enabled || max_len == 0 {
-            return (Vec::new(), 0, 0);
+            return (Vec::new(), 0, 0, false);
         }
         let cap4 = max_len.min(SPEC_MEM_MAX_CONT);
         let bidx4 = Self::bucket_idx4(key);
-        for way in self.buckets4[bidx4].iter_mut() {
+        let mut fallback_idx: Option<usize> = None;
+        let mut fallback_hits: u16 = 0;
+        for (wi, way) in self.buckets4[bidx4].iter().enumerate() {
             if way.valid && way.key == key {
-                let take_n = (way.cont_len as usize).min(cap4);
-                let mut out = Vec::with_capacity(take_n);
-                for &tok in &way.cont[..take_n] {
-                    if tok == eos || tok == TOK_EOT {
-                        break;
+                if prompt_sig != 0 && way.prompt_sig == prompt_sig {
+                    let take_n = (way.cont_len as usize).min(cap4);
+                    let mut out = Vec::with_capacity(take_n);
+                    for &tok in &way.cont[..take_n] {
+                        if tok == eos || tok == TOK_EOT {
+                            break;
+                        }
+                        out.push(tok);
                     }
-                    out.push(tok);
+                    if !out.is_empty() {
+                        self.total_hits += 1;
+                        return (out, way.hits, 4, true);
+                    }
+                } else if way.hits > fallback_hits {
+                    fallback_hits = way.hits;
+                    fallback_idx = Some(wi);
                 }
-                if !out.is_empty() {
-                    way.hits = way.hits.saturating_add(1);
-                    self.total_hits += 1;
-                    return (out, way.hits, 4);
+            }
+        }
+        if let Some(wi) = fallback_idx {
+            let way = &self.buckets4[bidx4][wi];
+            let take_n = (way.cont_len as usize).min(cap4);
+            let mut out = Vec::with_capacity(take_n);
+            for &tok in &way.cont[..take_n] {
+                if tok == eos || tok == TOK_EOT {
+                    break;
                 }
+                out.push(tok);
+            }
+            if !out.is_empty() {
+                self.total_hits += 1;
+                return (out, way.hits, 4, false);
             }
         }
         let key3 = [key[1], key[2], key[3]];
         let cap3 = max_len.min(5);
         let bidx3 = Self::bucket_idx3(key3);
-        for way in self.buckets3[bidx3].iter_mut() {
+        for way in self.buckets3[bidx3].iter() {
             if way.valid && way.key == key3 {
                 let take_n = (way.cont_len as usize).min(cap3);
                 let mut out = Vec::with_capacity(take_n);
@@ -282,13 +348,12 @@ impl SpecMem {
                     out.push(tok);
                 }
                 if !out.is_empty() {
-                    way.hits = way.hits.saturating_add(1);
                     self.total_hits += 1;
-                    return (out, way.hits, 3);
+                    return (out, way.hits, 3, false);
                 }
             }
         }
-        (Vec::new(), 0, 0)
+        (Vec::new(), 0, 0, false)
     }
 }
 
@@ -303,12 +368,12 @@ mod tests {
         sm.record_window(&seq, 2);
         let (draft, hits, ord) = sm.lookup_tiered([10, 20, 30, 40], 7, 2);
         assert_eq!(draft, vec![50, 60, 70, 80, 90]);
-        assert!(hits >= 2);
+        assert!(hits >= 1);
         assert_eq!(ord, 4);
         // Different prefix token 999 still hits Tier-2 3-gram [20, 30, 40]!
         let (draft3, hits3, ord3) = sm.lookup_tiered([999, 20, 30, 40], 7, 2);
         assert_eq!(draft3, vec![50, 60, 70, 80, 90]);
-        assert!(hits3 >= 2);
+        assert!(hits3 >= 1);
         assert_eq!(ord3, 3);
         let (miss, mhits, mord) = sm.lookup_tiered([99, 98, 97, 96], 6, 2);
         assert!(miss.is_empty());
@@ -335,9 +400,8 @@ mod tests {
     #[test]
     fn spec_mem_lfu_evicts_cold_entries_without_unbounded_growth() {
         let mut sm = SpecMem::new(true);
-        sm.insert([1, 1, 1, 1], &[10, 11, 12], 2);
         for _ in 0..8 {
-            let _ = sm.lookup_tiered([1, 1, 1, 1], 4, 2);
+            sm.insert([1, 1, 1, 1], &[10, 11, 12], 2);
         }
         let mut inserted = 0usize;
         for k in 2..4000i32 {

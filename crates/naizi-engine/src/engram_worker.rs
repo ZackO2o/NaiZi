@@ -82,6 +82,10 @@ impl AsyncEngramWorker {
         Ok(Self { req_tx, resp_rx, split_rx, recycle_tx, in_flight: None })
     }
 
+    pub(crate) fn is_prefetched(&self, ctx4: &[[i32; 4]]) -> bool {
+        self.in_flight.as_deref() == Some(ctx4)
+    }
+
     pub(crate) fn prefetch(&mut self, ctx4: Vec<[i32; 4]>) {
         if self.in_flight.is_none() && !ctx4.is_empty() {
             if self.req_tx.send(EngramWorkerReq::Both(ctx4.clone())).is_ok() {

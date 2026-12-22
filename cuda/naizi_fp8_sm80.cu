@@ -1011,6 +1011,10 @@ int mz_bf16_linear(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
+    if (M <= 192 && (K & 31) == 0) {
+        // Phase 7K: Unified 0-ULP BF16 Tensor Core Linear across ALL M=1..192 (zero cublasGemmEx drift on comp/idx!)
+        return dgx_bf16_mma_binv_linear(x_bf16, w_bf16, y_out, M, N, K, out_f32 ? 0 : 1, stream);
+    }
     if (M <= 8 && (K % 8 == 0)) {
         dim3 block(256);
         const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);

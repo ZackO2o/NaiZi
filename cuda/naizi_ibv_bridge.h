@@ -127,6 +127,77 @@ int dgx_rdma_probe_devices(void);
 
 void dgx_rdma_mesh_close(dgx_rdma_mesh_ctx_t* mesh);
 
+//---- 4-Node Switchless Dual-Rail 400GbE Bidirectional Ring (800GbE/node, 2-Hop AllReduce!) ----
+// Opens 2 rails to prev ((rank+3)%4) + 2 rails to next ((rank+1)%4) = 4 active 200GbE ports/node.
+typedef struct dgx_ring4_ctx dgx_ring4_ctx_t;
+
+dgx_ring4_ctx_t* dgx_ring4_open(
+    int rank,
+    int num_rails,
+    const char** prev_devs,
+    const int* prev_gids,
+    const char** next_devs,
+    const int* next_gids,
+    void* uma_host_ptr,
+    size_t uma_bytes,
+    size_t rx_prev0_off,
+    size_t rx_prev1_off,
+    size_t rx_next0_off,
+    size_t rx_next1_off,
+    size_t rx_opp0_off,
+    size_t rx_opp1_off,
+    dgx_rail_endpoint_t* out_prev_eps, // [num_rails] -> send to prev's next_ctx
+    dgx_rail_endpoint_t* out_next_eps  // [num_rails] -> send to next's prev_ctx
+);
+
+int dgx_ring4_connect(
+    dgx_ring4_ctx_t* ctx,
+    const dgx_rail_endpoint_t* remote_prev_eps, // prev's out_next_eps
+    const dgx_rail_endpoint_t* remote_next_eps  // next's out_prev_eps
+);
+
+// 2-Hop Bidirectional 4-Node All-to-All Exchange (zero CPU data copy, ~7-12us wire latency!).
+// After return, UMA holds all 4 ranks' exact buffers: tx[slot], rx_prev[slot], rx_next[slot], rx_opp[slot].
+int dgx_ring4_exchange_2hop(
+    dgx_ring4_ctx_t* ctx,
+    size_t tx_offset,
+    size_t rx_prev_offset,
+    uint32_t slot,
+    uint32_t bytes,
+    uint32_t seq
+);
+
+// Dual-Direction 4-Node Ring AllReduce (BF16, simultaneous CW + CCW on all 4 200GbE ports = 800GbE/node!).
+int dgx_ring4_allreduce_large_bf16(
+    dgx_ring4_ctx_t* ctx,
+    size_t data_offset,
+    size_t rx_prev_offset,
+    size_t rx_next_offset,
+    uint32_t num_elems,
+    uint32_t base_seq
+);
+
+// Bidirectional 4-Node AllGather (each rank starts with its chunk at `base_offset + rank * chunk_bytes`).
+int dgx_ring4_allgather_2hop(
+    dgx_ring4_ctx_t* ctx,
+    size_t base_offset,
+    uint32_t chunk_bytes,
+    uint32_t base_seq
+);
+
+// 800GbE Direct-Target 2-Hop Reduce-Scatter (sends slice[prev]->prev, slice[next]->next, slice[opp]->opp via 50/50 split relay).
+int dgx_ring4_reduce_scatter_2hop(
+    dgx_ring4_ctx_t* ctx,
+    size_t rs_tx_prev_off,
+    size_t rs_tx_next_off,
+    size_t rs_tx_opp_off,
+    uint32_t slot,
+    uint32_t slice_bytes,
+    uint32_t seq
+);
+
+void dgx_ring4_close(dgx_ring4_ctx_t* ctx);
+
 //---- io_uring O_DIRECT batched async reader for Engram ----
 typedef struct dgx_uring_ctx dgx_uring_ctx_t;
 
