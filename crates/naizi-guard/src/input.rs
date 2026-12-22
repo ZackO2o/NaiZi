@@ -19,9 +19,11 @@ pub fn resolve_valid_model(requested: Option<&str>, configured: &str) -> Option<
             let trimmed = m.trim();
             if trimmed.is_empty()
                 || trimmed.eq_ignore_ascii_case(configured)
+                || trimmed.eq_ignore_ascii_case("deepseek-flash")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214-derisked")
+                || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214-tp4")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214-tp2")
                 || trimmed.eq_ignore_ascii_case("naizi")
             {

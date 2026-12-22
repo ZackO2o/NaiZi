@@ -1,7 +1,10 @@
 //! HTTP/SSE API Handlers: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
 //! `/v1/messages` (Anthropic), and `/v1/responses` (OpenAI Responses).
 
-use crate::template::{collect_message_images, format_deepseek_chat_tokens};
+use crate::template::{
+    collect_message_images, format_deepseek_chat_tokens, format_deepseek_chat_tokens_with_effort,
+    map_reasoning_effort_budget,
+};
 use crate::tool_parser::{parse_tool_calls_from_text, ParsedToolCall, StreamToolParser};
 use crate::types::{
     now_unix, parse_stop, AnthropicCountTokensReq, AnthropicReq, ChatCompletionReq, ChatMessage,
@@ -100,6 +103,18 @@ pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl Into
         "streaming": true,
         "json_mode": true,
     });
+    let supported_thinking = json!([
+        "thinking",
+        "enable_thinking",
+        "reasoning_effort",
+        "max_thinking_tokens",
+        "thinking_budget",
+    ]);
+    let max_output = st.max_ctx.min(393_216);
+    let topo_alias = match st.parallel_mode {
+        ParallelMode::Tp4 => "DeepSeek-V4.1-Flash-1214-TP4",
+        _ => "DeepSeek-V4.1-Flash-1214-TP2",
+    };
     let make_entry = |id: &str| {
         json!({
             "id": id,
@@ -107,8 +122,11 @@ pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl Into
             "created": created,
             "owned_by": "NaiZi",
             "max_model_len": st.max_ctx,
+            "max_input_tokens": st.max_ctx,
+            "max_output_tokens": max_output,
             "modalities": modalities,
             "capabilities": caps,
+            "supported_thinking_params": supported_thinking,
         })
     };
     Json(json!({
@@ -116,7 +134,7 @@ pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl Into
         "data": [
             make_entry(&st.cfg.model_name),
             make_entry("deepseek-v4.1-flash"),
-            make_entry("DeepSeek-V4.1-Flash-1214-TP2"),
+            make_entry(topo_alias),
         ]
     }))
 }
@@ -141,8 +159,31 @@ pub(crate) async fn chat_completions_handler(
         }))).into_response();
     };
 
-    let enable_thinking = req
-        .enable_thinking
+    let thinking_obj_flag = req.thinking.as_ref().and_then(|v| match v {
+        Value::Bool(b) => Some(*b),
+        Value::Object(map) => map.get("type").and_then(|t| t.as_str()).map(|s| {
+            !s.eq_ignore_ascii_case("disabled") && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off")
+        }),
+        Value::String(s) => Some(
+            !s.eq_ignore_ascii_case("disabled") && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off")
+        ),
+        _ => None,
+    });
+    let thinking_obj_budget = req
+        .thinking
+        .as_ref()
+        .and_then(|v| v.get("budget_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let effort_str_owned: Option<String> = req.reasoning_effort.as_ref().and_then(|v| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => n.as_u64().map(|u| {
+            if u <= 50 { "low".to_string() } else if u >= 90 { "max".to_string() } else { "high".to_string() }
+        }),
+        _ => None,
+    });
+    let enable_thinking = thinking_obj_flag
+        .or(req.enable_thinking)
         .or_else(|| {
             req.chat_template_kwargs
                 .as_ref()
@@ -150,12 +191,17 @@ pub(crate) async fn chat_completions_handler(
                 .and_then(|v| v.as_bool())
         })
         .or_else(|| {
-            req.reasoning_effort.as_deref().map(|e| {
-                let t = e.trim();
-                !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.eq_ignore_ascii_case("off")
+            req.reasoning_effort.as_ref().map(|v| match v {
+                Value::String(e) => {
+                    let t = e.trim();
+                    !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.eq_ignore_ascii_case("off")
+                }
+                Value::Number(n) => n.as_u64().unwrap_or(0) > 0,
+                _ => false,
             })
         })
         .unwrap_or(false);
+    let effort_budget = map_reasoning_effort_budget(req.reasoning_effort.as_ref());
     let tools_disabled = req
         .tool_choice
         .as_ref()
@@ -190,7 +236,7 @@ pub(crate) async fn chat_completions_handler(
         }
     };
 
-    let (prompt_tokens, shared_prefix_len, images) = match format_deepseek_chat_tokens(
+    let (prompt_tokens, shared_prefix_len, images) = match format_deepseek_chat_tokens_with_effort(
         &st.tokenizer,
         st.bos_id,
         st.eos_id,
@@ -201,6 +247,7 @@ pub(crate) async fn chat_completions_handler(
         req.tool_choice.as_ref(),
         req.response_format.as_ref(),
         enable_thinking,
+        effort_budget,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -222,8 +269,8 @@ pub(crate) async fn chat_completions_handler(
     let max_thinking_tokens = resolve_thinking_budget(
         enable_thinking,
         max_tokens,
-        req.max_thinking_tokens.or(req.thinking_budget),
-        req.reasoning_effort.as_deref(),
+        req.max_thinking_tokens.or(req.thinking_budget).or(thinking_obj_budget),
+        effort_str_owned.as_deref(),
     );
     let samp = match naizi_guard::validate_sampling_bounds(req.temperature, req.top_p, req.top_k, req.repetition_penalty) {
         Ok(s) => s,
@@ -258,6 +305,7 @@ pub(crate) async fn chat_completions_handler(
         tokio::spawn(async move {
             let mut parser = StreamToolParser::new(has_tools);
             let mut total_tool_calls = 0usize;
+            let mut r_toks = 0usize;
             let mut last_was_reasoning = false;
             let allow_stream_tools = !tools_disabled;
             let make_chunk = |delta: Value, finish_reason: Value, usage: Option<Value>| -> Event {
@@ -281,6 +329,9 @@ pub(crate) async fn chat_completions_handler(
             while let Some(ev) = rx.recv().await {
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, .. } => {
+                        if is_reasoning {
+                            r_toks += 1;
+                        }
                         if !allow_stream_tools {
                             let d = if is_reasoning {
                                 json!({"reasoning_content": text_delta})
@@ -387,7 +438,11 @@ pub(crate) async fn chat_completions_handler(
                         let usage = json!({
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "reasoning_tokens": r_toks,
+                            "completion_tokens_details": {
+                                "reasoning_tokens": r_toks
+                            }
                         });
                         let _ = sse_tx.send(Ok(make_chunk(json!({}), Value::String(final_fr), Some(usage))));
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
@@ -406,11 +461,13 @@ pub(crate) async fn chat_completions_handler(
     let mut finish_reason = "stop".to_string();
     let mut p_toks = 0usize;
     let mut c_toks = 0usize;
+    let mut r_toks = 0usize;
 
     while let Some(ev) = rx.recv().await {
         match ev {
             TokenEvent::Token { text_delta, is_reasoning, .. } => {
                 if is_reasoning {
+                    r_toks += 1;
                     reasoning.push_str(&text_delta);
                 } else {
                     content.push_str(&text_delta);
@@ -466,7 +523,11 @@ pub(crate) async fn chat_completions_handler(
         "usage": {
             "prompt_tokens": p_toks,
             "completion_tokens": c_toks,
-            "total_tokens": p_toks + c_toks
+            "total_tokens": p_toks + c_toks,
+            "reasoning_tokens": r_toks,
+            "completion_tokens_details": {
+                "reasoning_tokens": r_toks
+            }
         }
     }))
     .into_response()

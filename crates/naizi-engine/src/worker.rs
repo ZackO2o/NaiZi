@@ -1020,7 +1020,18 @@ fn handle_worker_step_tokens_compact(
             }
             eng.prefetch(nxt_ctx4);
         }
-        runner.exec_split_l0_finish(m, e1.as_ptr(), yoco_keep, yoco_swa_min_pos, true, None::<fn() -> Result<()>>)?;
+        if head_mode == HeadMode::LastLogits {
+            runner.exec_split_l0_finish_with_head(
+                m, e1.as_ptr(), yoco_keep, yoco_swa_min_pos, true,
+                head_mode, Some(&mut logits_buf[..v_local]), None::<fn() -> Result<()>>,
+            )?;
+            write_f32_slice(rpc, &logits_buf[..v_local])?;
+        } else {
+            runner.exec_split_l0_finish_with_head(
+                m, e1.as_ptr(), yoco_keep, yoco_swa_min_pos, true,
+                head_mode, None, None::<fn() -> Result<()>>,
+            )?;
+        }
         eng.recycle([e0, e1]);
         return Ok(());
     }

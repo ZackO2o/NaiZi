@@ -1190,7 +1190,6 @@ impl NaiZiEngine {
             };
         let use_split_l0_tp4 = is_contiguous_pos
             && use_engram_cfg
-            && !need_logits
             && m_chunk >= 4096
             && self.runner.weights.layer_start == 0
             && self.runner.weights.layers.len() > 14
@@ -1265,13 +1264,30 @@ impl NaiZiEngine {
                     eng.prefetch(nxt);
                 }
             }
-            self.runner.exec_split_l0_finish(
-                m_chunk, e1.as_ptr(), yoco_keep, yoco_swa_min_pos, true, None::<fn() -> Result<()>>,
-            ).context("Rank 0 TP4 split_l0_finish failed")?;
+            let res = if need_logits {
+                let v_local = self.runner.weights.vocab_local;
+                let v_full = self.cfg.text_config.vocab_size;
+                let mut full_logits = vec![0.0f32; v_full];
+                self.runner.exec_split_l0_finish_with_head(
+                    m_chunk, e1.as_ptr(), yoco_keep, yoco_swa_min_pos, true,
+                    head_mode, Some(&mut full_logits[..v_local]), None::<fn() -> Result<()>>,
+                ).context("Rank 0 TP4 split_l0_finish logits failed")?;
+                for (wi, s) in self.workers.iter_mut().enumerate() {
+                    let off = (wi + 1) * v_local;
+                    read_f32_slice(s, &mut full_logits[off..off + v_local]).context("TP4 split_l0 worker logits recv failed")?;
+                }
+                Ok((Some(full_logits), emb_ms, t_gpu.elapsed().as_secs_f64() * 1000.0))
+            } else {
+                self.runner.exec_split_l0_finish_with_head(
+                    m_chunk, e1.as_ptr(), yoco_keep, yoco_swa_min_pos, true,
+                    head_mode, None, None::<fn() -> Result<()>>,
+                ).context("Rank 0 TP4 split_l0_finish failed")?;
+                Ok((None, emb_ms, t_gpu.elapsed().as_secs_f64() * 1000.0))
+            };
             if let Some(eng) = self.engram.as_ref() {
                 eng.recycle([e0, e1]);
             }
-            return Ok((None, emb_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
+            return res;
         }
         let (tok_slice, ctx_slice) = if sp4_staged {
             let m_q = m_chunk / 4;

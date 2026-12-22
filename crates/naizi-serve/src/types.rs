@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+pub(crate) const TOK_SYSTEM: i32 = 128799;
 pub(crate) const TOK_USER: i32 = 128803;
 pub(crate) const TOK_ASSISTANT: i32 = 128804;
 pub(crate) const TOK_EOT: i32 = 128805;
@@ -97,13 +98,15 @@ pub(crate) struct ChatCompletionReq {
     #[serde(default)]
     pub(crate) chat_template_kwargs: Option<Value>,
     #[serde(default)]
+    pub(crate) thinking: Option<Value>,
+    #[serde(default)]
     pub(crate) enable_thinking: Option<bool>,
     #[serde(default)]
     pub(crate) max_thinking_tokens: Option<usize>,
     #[serde(default)]
     pub(crate) thinking_budget: Option<usize>,
     #[serde(default)]
-    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) reasoning_effort: Option<Value>,
     #[serde(default)]
     pub(crate) repetition_penalty: Option<f32>,
 }

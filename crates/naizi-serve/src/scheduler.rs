@@ -1199,8 +1199,8 @@ impl SchedulerLoop {
                             }
                         }
 
-                        //Seed DSpark SWA-128 window from tail of prompt if DSpark enabled
-                        if use_dspark {
+                        //Seed DSpark SWA-128 window from tail of prompt if DSpark enabled and request continues decoding
+                        if use_dspark && !finished_on_first {
                             let seed_min = s.prompt_len.saturating_sub(swa);
                             if end > seed_min {
                                 let sp = start.max(seed_min);

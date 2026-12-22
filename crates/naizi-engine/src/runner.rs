@@ -26,6 +26,7 @@ pub(crate) struct LocalGpuRunner {
     pub(crate) graphs: HashMap<(i32, bool, HeadMode, u8, bool), CudaGraphExec>,
     pub(crate) graph_lru: std::collections::VecDeque<(i32, bool, HeadMode, u8, bool)>,
     pub(crate) graph_cap: usize,
+    pub(crate) transient_graph_hits: HashMap<(i32, bool, HeadMode, u8, bool), u8>,
     pub(crate) dspark_graphs: HashMap<(i32, i32, i32, i32), CudaGraphExec>,
     pub(crate) host_page_table: Vec<i32>,
     pub(crate) free_pages: Vec<i32>,
@@ -214,6 +215,7 @@ impl LocalGpuRunner {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(128)
                 .max(8),
+            transient_graph_hits: HashMap::new(),
             dspark_graphs: HashMap::new(),
             host_page_table,
             free_pages,
@@ -607,12 +609,20 @@ impl LocalGpuRunner {
                 };
                 let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -2, 3 => -3, _ => -1 };
                 let key = (m, use_engram, head_mode, ctx_bucket, single_slot);
-                let exec = if let Some(&ge) = self.graphs.get(&key) {
+                let is_transient_shape = m > 16 && (m & 7) != 0;
+                if let Some(&ge) = self.graphs.get(&key) {
                     if let Some(pos) = self.graph_lru.iter().position(|k| k == &key) {
                         self.graph_lru.remove(pos);
                     }
                     self.graph_lru.push_back(key);
-                    ge
+                    cuda_check(cudaGraphLaunch(ge, self.stream), "graphLaunch")?;
+                } else if is_transient_shape && {
+                    let h = self.transient_graph_hits.entry(key).or_insert(0);
+                    *h = h.saturating_add(1);
+                    *h < 2
+                } {
+                    // Transient batch-drain M (e.g. M=31,30,29) runs ~22ms eager instead of ~65ms throwaway capture; captures on hit #2!
+                    emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, -1, 0, false, single_slot, graph_pos_sentinel, 0, self.weights.layers.len())?;
                 } else {
                     cuda_check(cudaStreamSynchronize(self.stream), "pre-cap sync")?;
                     //Bounded LRU CUDA Graph cache (eliminates unbounded graph growth unbounded UMA growth!)
@@ -637,9 +647,8 @@ impl LocalGpuRunner {
                     if self.weights.rank == 0 {
                         eprintln!("[NaiZi] Captured 40-Layer Dual-Rail RoCE CUDA Graph (M={}, engram={}, mode={:?}, ctx_b={}, cache={}/{})", m, use_engram, head_mode, ctx_bucket, self.graphs.len(), self.graph_cap);
                     }
-                    ge
-                };
-                cuda_check(cudaGraphLaunch(exec, self.stream), "graphLaunch")?;
+                    cuda_check(cudaGraphLaunch(ge, self.stream), "graphLaunch")?;
+                }
             } else {
                 emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, yoco_keep, yoco_swa_min_pos, rs_half_staged, single_slot, max_batch_pos, 0, self.weights.layers.len())?;
             }
@@ -775,6 +784,27 @@ impl LocalGpuRunner {
     where
         F: FnOnce() -> Result<()>,
     {
+        self.exec_split_l0_finish_with_head(
+            mu, eng1_half_ptr, yoco_keep, yoco_swa_min_pos, single_slot,
+            HeadMode::PrefillOnly, None, on_h2d_done,
+        )
+    }
+
+    ///Phase 3 with optional `HeadMode::LastLogits` support (hides 100% of Chunk-0 NVMe Engram behind L0..L13 on single-chunk 4K-32K prefills!).
+    pub(crate) fn exec_split_l0_finish_with_head<F>(
+        &mut self,
+        mu: usize,
+        eng1_half_ptr: *const u16,
+        yoco_keep: i32,
+        yoco_swa_min_pos: i32,
+        single_slot: bool,
+        head_mode: HeadMode,
+        out_logits_local: Option<&mut [f32]>,
+        on_h2d_done: Option<F>,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
         let m = mu as i32;
         let stage_rows = if self.weights.world_size == 4 { mu / 4 } else { mu / 2 };
         let max_batch_pos = self.last_split_max_pos;
@@ -789,8 +819,22 @@ impl LocalGpuRunner {
             emit_40_layers_and_head(
                 &self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas,
                 self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev,
-                m, true, HeadMode::PrefillOnly, yoco_keep, yoco_swa_min_pos, true, single_slot, max_batch_pos, 14, self.weights.layers.len(),
+                m, true, head_mode, yoco_keep, yoco_swa_min_pos, true, single_slot, max_batch_pos, 14, self.weights.layers.len(),
             )?;
+            if head_mode == HeadMode::LastLogits {
+                if let Some(dst) = out_logits_local {
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            dst.as_mut_ptr() as *mut c_void,
+                            s.d_logits_local as *const c_void,
+                            self.weights.vocab_local * 4,
+                            CUDA_MEMCPY_DEVICE_TO_HOST,
+                            self.stream,
+                        ),
+                        "split_l0 d2h logits",
+                    )?;
+                }
+            }
             if let Some(cb) = on_h2d_done {
                 cuda_check(cudaEventSynchronize(self.h2d_done_ev), "split_l0 sync h2d")?;
                 cb()?;
@@ -1068,29 +1112,85 @@ impl LocalGpuRunner {
         let tc = &self.cfg.text_config;
         let b = slot_ids.len() as i32;
         let bu = b as usize;
-        let m_d = (b * blk) as usize;
+        let blku = blk as usize;
         let s = &self.scratch;
+        // Lossless D-Spark CUDA Graph Bucketing: eliminates 22+ cold capture stalls during C=32 batch drain!
+        // exec_draft_dspark is read-only on KV; dummy lanes duplicate lane 0 and are discarded before D2H.
+        let b_pad = if use_cuda_graph && chain_mode == 0 && b > 1 {
+            const BUCKETS: [i32; 8] = [2, 4, 6, 8, 12, 16, 24, 32];
+            BUCKETS
+                .iter()
+                .copied()
+                .find(|&cand| cand >= b && cand <= s.max_slots as i32 && (cand * blk) <= 192)
+                .unwrap_or(b)
+        } else {
+            b
+        };
+        let bpu = b_pad as usize;
+        let m_d = (b_pad * blk) as usize;
+        let pad_slots: Vec<i32>;
+        let pad_ws: Vec<i32>;
+        let pad_wc: Vec<i32>;
+        let pad_prev: Vec<i32>;
+        let pad_pos: Vec<i32>;
+        let pad_emb: Vec<u16>;
+        let pad_sp: Vec<DsparkSampleParams>;
+        let (sl_ref, ws_ref, wc_ref, prev_ref, pos_ref, emb_ref, sp_ref) = if b_pad > b {
+            pad_slots = (0..bpu).map(|i| slot_ids[if i < bu { i } else { 0 }]).collect();
+            pad_ws = (0..bpu).map(|i| win_start[if i < bu { i } else { 0 }]).collect();
+            pad_wc = (0..bpu).map(|i| win_count[if i < bu { i } else { 0 }]).collect();
+            pad_prev = (0..bpu).map(|i| prev_toks[if i < bu { i } else { 0 }]).collect();
+            let mut ppos = Vec::with_capacity(m_d);
+            ppos.extend_from_slice(&draft_positions[..bu * blku]);
+            for _ in bu..bpu {
+                ppos.extend_from_slice(&draft_positions[..blku]);
+            }
+            pad_pos = ppos;
+            let row_elems = blku * tc.hidden_size;
+            let mut pemb = Vec::with_capacity(bpu * row_elems);
+            pemb.extend_from_slice(&embed_bf16[..bu * row_elems]);
+            for _ in bu..bpu {
+                pemb.extend_from_slice(&embed_bf16[..row_elems]);
+            }
+            pad_emb = pemb;
+            pad_sp = if sample_params.is_empty() {
+                Vec::new()
+            } else {
+                (0..bpu).map(|i| sample_params[if i < sample_params.len() { i } else { 0 }]).collect()
+            };
+            (
+                pad_slots.as_slice(),
+                pad_ws.as_slice(),
+                pad_wc.as_slice(),
+                pad_prev.as_slice(),
+                pad_pos.as_slice(),
+                pad_emb.as_slice(),
+                pad_sp.as_slice(),
+            )
+        } else {
+            (slot_ids, win_start, win_count, prev_toks, draft_positions, embed_bf16, sample_params)
+        };
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         unsafe {
-            cuda_check(cudaMemcpyAsync(s.d_dspark_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp slot")?;
-            cuda_check(cudaMemcpyAsync(s.d_dspark_win_start as *mut c_void, win_start.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp ws")?;
-            cuda_check(cudaMemcpyAsync(s.d_dspark_win_count as *mut c_void, win_count.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp wc")?;
-            cuda_check(cudaMemcpyAsync(s.d_dspark_prev_toks as *mut c_void, prev_toks.as_ptr() as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp prev")?;
-            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, draft_positions.as_ptr() as *const c_void, m_d * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp pos")?;
-            cuda_check(cudaMemcpyAsync(s.d_x_norm as *mut c_void, embed_bf16.as_ptr() as *const c_void, m_d * tc.hidden_size * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp emb")?;
-            let sp_cnt = sample_params.len().min(crate::scratch::MAX_HEAD_ROWS);
+            cuda_check(cudaMemcpyAsync(s.d_dspark_slot_ids as *mut c_void, sl_ref.as_ptr() as *const c_void, bpu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp slot")?;
+            cuda_check(cudaMemcpyAsync(s.d_dspark_win_start as *mut c_void, ws_ref.as_ptr() as *const c_void, bpu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp ws")?;
+            cuda_check(cudaMemcpyAsync(s.d_dspark_win_count as *mut c_void, wc_ref.as_ptr() as *const c_void, bpu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp wc")?;
+            cuda_check(cudaMemcpyAsync(s.d_dspark_prev_toks as *mut c_void, prev_ref.as_ptr() as *const c_void, bpu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp prev")?;
+            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, pos_ref.as_ptr() as *const c_void, m_d * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp pos")?;
+            cuda_check(cudaMemcpyAsync(s.d_x_norm as *mut c_void, emb_ref.as_ptr() as *const c_void, m_d * tc.hidden_size * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp emb")?;
+            let sp_cnt = sp_ref.len().min(crate::scratch::MAX_HEAD_ROWS);
             if sp_cnt > 0 {
-                cuda_check(cudaMemcpyAsync(s.d_dspark_sample_params as *mut c_void, sample_params.as_ptr() as *const c_void, sp_cnt * std::mem::size_of::<DsparkSampleParams>(), CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp sp")?;
+                cuda_check(cudaMemcpyAsync(s.d_dspark_sample_params as *mut c_void, sp_ref.as_ptr() as *const c_void, sp_cnt * std::mem::size_of::<DsparkSampleParams>(), CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp sp")?;
             }
 
             if use_cuda_graph && m_d <= 192 {
-                let key = (b, blk, k, chain_mode);
+                let key = (b_pad, blk, k, chain_mode);
                 let exec = if let Some(&ge) = self.dspark_graphs.get(&key) {
                     ge
                 } else {
                     cuda_check(cudaStreamSynchronize(self.stream), "pre-cap dsp")?;
                     cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCap dsp")?;
-                    emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b, blk, k, chain_mode)?;
+                    emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b_pad, blk, k, chain_mode)?;
                     let mut g: CudaGraph = std::ptr::null_mut();
                     cuda_check(cudaStreamEndCapture(self.stream, &mut g), "endCap dsp")?;
                     let mut ge: CudaGraphExec = std::ptr::null_mut();
@@ -1098,13 +1198,13 @@ impl LocalGpuRunner {
                     cuda_check(cudaGraphDestroy(g), "destCap dsp")?;
                     self.dspark_graphs.insert(key, ge);
                     if self.weights.rank == 0 {
-                        eprintln!("[NaiZi] Captured 3-Layer DSpark + Markov-256 FP4 Dual-Rail RDMA CUDA Graph (B={}, K={}, chain={})", b, k, chain_mode);
+                        eprintln!("[NaiZi] Captured 3-Layer DSpark + Markov-256 FP4 Dual-Rail RDMA CUDA Graph (B={}, K={}, chain={})", b_pad, k, chain_mode);
                     }
                     ge
                 };
                 cuda_check(cudaGraphLaunch(exec, self.stream), "launch dsp graph")?;
             } else {
-                emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b, blk, k, chain_mode)?;
+                emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b_pad, blk, k, chain_mode)?;
             }
 
             let out_cnt = if chain_mode == 2 && b == 1 { 12usize } else { bu * (k as usize) };

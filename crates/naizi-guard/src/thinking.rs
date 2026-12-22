@@ -18,15 +18,15 @@ pub struct ThinkingGuardConfig {
 impl Default for ThinkingGuardConfig {
     fn default() -> Self {
         Self {
-            default_budget: 2048,
-            low_budget: 512,
-            medium_budget: 1536,
-            high_budget: 3072,
+            default_budget: 4096,
+            low_budget: 2048,
+            medium_budget: 4096,
+            high_budget: 8192,
             answer_reserve_ratio_num: 1,
             answer_reserve_ratio_den: 4,
             min_answer_reserve: 32,
-            spiral_window: 192,
-            spiral_min_unique_trigrams: 57, // <30% unique 3-grams over 192 tokens
+            spiral_window: 256,
+            spiral_min_unique_trigrams: 48, // <19% unique 3-grams over 256 tokens
         }
     }
 }
@@ -69,9 +69,10 @@ impl ThinkingGuard {
             b
         } else {
             match reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-                Some("low") => self.cfg.low_budget,
+                Some("minimal") | Some("low") => self.cfg.low_budget,
                 Some("medium") => self.cfg.medium_budget,
-                Some("high") => self.cfg.high_budget,
+                Some("high") | Some("xhigh") => self.cfg.high_budget,
+                Some("max") => self.cfg.high_budget.saturating_mul(2),
                 _ => self.cfg.default_budget,
             }
         };
@@ -109,13 +110,13 @@ pub fn has_repetition_loop(ids: &[i32], in_thinking: bool) -> bool {
     }
     for period in 1..=64usize {
         let min_reps = if period <= 2 {
-            16
+            if in_thinking { 16 } else { 20 }
         } else if period <= 8 {
-            if in_thinking { 5 } else { 8 }
+            if in_thinking { 5 } else { 10 }
         } else if in_thinking {
             3
         } else {
-            5
+            6
         };
         let check_len = period * min_reps;
         if n < check_len {
@@ -151,9 +152,9 @@ mod tests {
     #[test]
     fn thinking_budget_respects_efforts_and_reserves_answer_space() {
         assert_eq!(resolve_thinking_budget(false, 1024, None, Some("high")), 0);
-        assert_eq!(resolve_thinking_budget(true, 1024, None, Some("low")), 512);
-        assert_eq!(resolve_thinking_budget(true, 1024, None, Some("high")), 768);
+        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("low")), 2048);
         assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 3072);
+        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("high")), 8192);
         assert_eq!(resolve_thinking_budget(true, 64, None, None), 32);
         assert_eq!(resolve_thinking_budget(true, 12, None, None), 12);
     }
@@ -170,9 +171,9 @@ mod tests {
             cyc16.extend(100..116);
         }
         assert!(has_repetition_loop(&cyc16, true));
-        // Only 3 reps in answer mode is allowed (needs 5)
+        // Only 3 reps in answer mode is allowed (needs 6)
         assert!(!has_repetition_loop(&cyc16, false));
-        for _ in 0..2 {
+        for _ in 0..3 {
             cyc16.extend(100..116);
         }
         assert!(has_repetition_loop(&cyc16, false));

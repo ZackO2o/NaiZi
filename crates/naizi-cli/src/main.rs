@@ -129,7 +129,13 @@ fn main() -> Result<()> {
                 .unwrap_or(1);
             let world_size: usize = arg_val(&args[2..], "--world-size")
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(2);
+                .unwrap_or_else(|| {
+                    if arg_val(&args[2..], "--parallel").is_some() {
+                        parallel_mode.world_size()
+                    } else {
+                        2
+                    }
+                });
             let master =
                 arg_val(&args[2..], "--master").unwrap_or_else(|| "10.10.1.1".to_string());
             let ctrl_addr = format!("{}:{}", master, ctrl_port);

@@ -2590,9 +2590,9 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
     static int   g_protect_anchor = 0;
     static int   g_energy_mode = 1; //default: Energy-proportional raw^2 = softplus(z)!
     static int   g_layer_protect = 2; //KV-Source default: Protect L0,L1,L14,L38,L39 (tier 0) + L19->L20 full-res KV/Candidate feeder on prefill (tier 2)!
-    static float g_entropy_boost = 0.16f;
+    static float g_entropy_boost = 0.25f;
     static float g_entropy_thresh = 0.960f;
-    static int   g_entropy_decode = 0; // Phase 7W-v2 certified default: 0 on decode (L1/L14/L38/L39 already 100% protected!)
+    static int   g_entropy_decode = 1; // Entropy-adaptive needle/abstention protection on low-concurrency decode (M<=16)!
     static float g_dspark_topp = 1.0f; // Optional drafter-only Top-P override via NAIZI_DSPARK_TOPP
     if (!cfg_init) {
         cfg_init = true;
@@ -2698,7 +2698,7 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
         if (g_layer_protect >= 1 && allow_prune == 0) eff_topp = 1.0f;
         if (M >= 256 && ((g_layer_protect >= 2 && allow_prune == 2) || (g_layer_protect >= 3 && allow_prune == 3))) eff_topp = 1.0f;
     }
-    const float eff_entropy_boost = (allow_prune == 4) ? 0.0f : ((M >= 256 || g_entropy_decode != 0) ? g_entropy_boost : 0.0f);
+    const float eff_entropy_boost = (allow_prune == 4) ? 0.0f : ((M >= 256 || (g_entropy_decode != 0 && M <= 16)) ? g_entropy_boost : 0.0f);
     if (M > 192 && num_experts == 384 && topk <= 8) {
         moe_router_topk_warp8_e384_kernel<<<(M + 7) / 8, 256, 0, stream>>>(
             scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,

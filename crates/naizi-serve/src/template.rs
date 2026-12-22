@@ -1,6 +1,6 @@
 //! DeepSeek-V4.1-Flash multimodal chat template, tool schema injection, and image span token expansion.
 
-use crate::types::{ChatMessage, TOK_ASSISTANT, TOK_THINK_END, TOK_THINK_START, TOK_USER};
+use crate::types::{ChatMessage, TOK_ASSISTANT, TOK_SYSTEM, TOK_THINK_END, TOK_THINK_START, TOK_USER};
 use anyhow::Result;
 use serde_json::{json, Value};
 
@@ -231,6 +231,20 @@ pub(crate) fn push_tokenized_with_images(
     Ok(())
 }
 
+/// Map DeepSeek-V4.1 `reasoning_effort` (string or int 1..=100) to the official in-template budget `[1, 100]`.
+pub(crate) fn map_reasoning_effort_budget(effort: Option<&Value>) -> u8 {
+    match effort {
+        Some(Value::Number(n)) => n.as_u64().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "low" => 50,
+            "medium" | "high" | "xhigh" | "none" => 75,
+            "max" => 100,
+            other => other.parse::<u64>().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
+        },
+        _ => 75,
+    }
+}
+
 pub(crate) fn format_deepseek_chat_tokens(
     tokenizer: &tokenizers::Tokenizer,
     bos_id: i32,
@@ -242,6 +256,34 @@ pub(crate) fn format_deepseek_chat_tokens(
     tool_choice: Option<&Value>,
     response_format: Option<&Value>,
     enable_thinking: bool,
+) -> Result<(Vec<i32>, Option<usize>, Vec<(usize, naizi_vision::PreparedImage)>)> {
+    format_deepseek_chat_tokens_with_effort(
+        tokenizer,
+        bos_id,
+        eos_id,
+        image_token_id,
+        messages,
+        prepared_images,
+        tools,
+        tool_choice,
+        response_format,
+        enable_thinking,
+        75,
+    )
+}
+
+pub(crate) fn format_deepseek_chat_tokens_with_effort(
+    tokenizer: &tokenizers::Tokenizer,
+    bos_id: i32,
+    eos_id: i32,
+    image_token_id: i32,
+    messages: &[ChatMessage],
+    prepared_images: &[naizi_vision::PreparedImage],
+    tools: Option<&Value>,
+    tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
+    enable_thinking: bool,
+    effort_budget: u8,
 ) -> Result<(Vec<i32>, Option<usize>, Vec<(usize, naizi_vision::PreparedImage)>)> {
     if messages.is_empty() {
         anyhow::bail!("messages must not be empty");
@@ -299,9 +341,23 @@ pub(crate) fn format_deepseek_chat_tokens(
         }
     }
     let mut shared_prefix_len: Option<usize> = None;
-    if !sys_parts.is_empty() {
-        let sys_str = format!("{}\n\n", sys_parts.join("\n\n"));
-        push_tokenized_with_images(tokenizer, &sys_str, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+    let has_sys = !sys_parts.is_empty();
+    if enable_thinking || has_sys {
+        ids.push(TOK_SYSTEM);
+        let mut sys_body = String::new();
+        if enable_thinking {
+            let b = effort_budget.clamp(1, 100);
+            sys_body.push_str(&format!(
+                "Reasoning Effort: {} (range 1-100, the higher the value, the more thorough the reasoning)\n\n",
+                b
+            ));
+        }
+        if has_sys {
+            sys_body.push_str(&sys_parts.join("\n\n"));
+        }
+        if !sys_body.is_empty() {
+            push_tokenized_with_images(tokenizer, &sys_body, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+        }
         if prepared_images.is_empty() && ids.len() >= 256 {
             shared_prefix_len = Some(ids.len() & !127);
         }
@@ -380,8 +436,6 @@ pub(crate) fn format_deepseek_chat_tokens(
     ids.push(TOK_ASSISTANT);
     if enable_thinking {
         ids.push(TOK_THINK_START);
-        let nl = tokenizer.encode("\n", false).map_err(|e| anyhow::anyhow!("{}", e))?;
-        ids.extend(nl.get_ids().iter().map(|&x| x as i32));
     } else {
         ids.push(TOK_THINK_END);
     }
@@ -433,5 +487,17 @@ mod tests {
         let mut chunked_ids = Vec::new();
         encode_text_chunked_fast(&tok, &big, &mut chunked_ids).unwrap();
         assert_eq!(chunked_ids, ref_ids);
+    }
+
+    #[test]
+    fn reasoning_effort_budget_maps_official_strings_and_ints() {
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("low"))), 50);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("minimal"))), 50);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("medium"))), 75);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("high"))), 75);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("max"))), 100);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!(25))), 25);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!(999))), 100);
+        assert_eq!(map_reasoning_effort_budget(None), 75);
     }
 }

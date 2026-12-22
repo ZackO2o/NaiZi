@@ -14,10 +14,10 @@
   <img src="https://img.shields.io/badge/version-1.0.0-10b981?style=flat-square" alt="Version 1.0.0" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-6366f1?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/SASS_Audit-1%2C107%2F1%2C107%200--Spill-f59e0b?style=flat-square" alt="1107/1107 0-Spill SASS" />
-  <img src="https://img.shields.io/badge/Tests-113%2F113%20PASS-10b981?style=flat-square" alt="113/113 Tests PASS" />
+  <img src="https://img.shields.io/badge/Tests-114%2F114%20PASS-10b981?style=flat-square" alt="114/114 Tests PASS" />
   <img src="https://img.shields.io/badge/TP4_32K_Peak-21%2C700.6%20tok%2Fs-10b981?style=flat-square" alt="TP4 32K Peak 21,700.6 tok/s" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-18%2C785.1%20tok%2Fs-06b6d4?style=flat-square" alt="TRUE 1M Cold 18,785.1 tok/s" />
-  <img src="https://img.shields.io/badge/C%3D32_Swarm-1%2C888.1%20tok%2Fs-a855f7?style=flat-square" alt="C=32 Swarm 1,888.1 tok/s" />
+  <img src="https://img.shields.io/badge/C%3D32_Swarm-2%2C155.3%20tok%2Fs-a855f7?style=flat-square" alt="C=32 Swarm 2,155.3 tok/s" />
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576%20Tokens-a855f7?style=flat-square" alt="1M Context" />
 </p>
 
@@ -31,20 +31,21 @@
 
 From a **single zero-env production binary**, NaiZi-G scales seamlessly across two flagship cluster topologies with **zero modification to on-disk weights**:
 
-- **TP4 + SP4 Flagship (`4× NVIDIA DGX Spark GB10`, 512 GiB UMA)**: Runs **100% unmodified official native lossless DeepSeek-V4.1-Flash-1214 weights** (Block-32 MXFP8 Attention & Shared MLP + Block-32 MXFP4 384-expert MoE + BF16 LM Head + `189 GiB` lossless FP8 Engram + `32L` BF16 Vision) over switchless **16× 200GbE ConnectX-7 Ring-4** with **32 concurrent active slots** and **TRUE `1,048,576` (1M) token context** — reaching **`21,700.6 tok/s`** cold 32K peak, **`18,785.1 tok/s`** (`52.44s`) TRUE 1M cold prefill (`100%` NIAH), **`1,888.1 tok/s`** `C=32` Code Swarm, and **`324.3 tok/s`** `C=1` Warm SpecMem.
+- **TP4 + SP4 Flagship (`4× NVIDIA DGX Spark GB10`, 512 GiB UMA)**: Runs **100% unmodified official native lossless DeepSeek-V4.1-Flash-1214 weights** (Block-32 MXFP8 Attention & Shared MLP + Block-32 MXFP4 384-expert MoE + BF16 LM Head + `189 GiB` lossless FP8 Engram + `32L` BF16 Vision) over switchless **16× 200GbE ConnectX-7 Ring-4** with **32 concurrent active slots** and **TRUE `1,048,576` (1M) token context** — reaching **`21,700.6 tok/s`** cold 32K peak, **`18,785.1 tok/s`** (`52.44s`) TRUE 1M cold prefill (`100%` NIAH), **`2,155.3 tok/s`** `C=32` Code Swarm, and **`324.3 tok/s`** `C=1` Warm SpecMem.
 - **TP2 Dual-Node (`2× NVIDIA DGX Spark GB10`, 256 GiB UMA)**: Runs **unmodified EXL3 2.92 bpw backbone** + **`189 GiB` lossless FP8 Engram** + **`32L` BF16 Vision** over dual-rail **400GbE ConnectX-7 RoCEv2** with **16 active slots**, **TRUE 1M context**, and **`0 GiB` local model disk** on worker nodes — reaching **`9,412.0 tok/s`** 16K peak, **`7,196.0 tok/s`** TRUE 1M random-word prefill, and **`368.3 tok/s`** (`440.7 tok/s` matrix) `C=16` Code decode.
 
 ### Key Architectural Pillars
 
-- **10-Crate Modular Pure-Rust Workspace**: Clean separation across `naizi-core`, `naizi-guard`, `naizi-vision`, `naizi-ffi`, `naizi-fabric`, `naizi-engram`, `naizi-kv`, `naizi-engine`, `naizi-serve`, and `naizi-cli` — **`0` runtime production `.unwrap()`/`.expect()`/`panic!()`**, **`113/113` unit & Axum HTTP integration tests PASS**, and strict `-D warnings` CI gate.
+- **10-Crate Modular Pure-Rust Workspace**: Clean separation across `naizi-core`, `naizi-guard`, `naizi-vision`, `naizi-ffi`, `naizi-fabric`, `naizi-engram`, `naizi-kv`, `naizi-engine`, `naizi-serve`, and `naizi-cli` — **`0` runtime production `.unwrap()`/`.expect()`/`panic!()`**, **`114/114` unit & Axum HTTP integration tests PASS**, and strict `-D warnings` CI gate.
 - **Blackwell `sm_121a` Zero-Spill Kernel Suite (`1,107 / 1,107` 0-Spill SASS)**: Every compiled device kernel passes `0 LOCAL / 0 STACK` SASS verification (`max_reg = 128`):
-  - **Ring-4 800GbE SP4 Pipeline**: 3-slice unequal ping-pong overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, zero-ULP RDMA-overlapped `res_h4` + `tx4` preloading, and 1-shot fused `allgather_qkv_unpack_norm_rope_bf16`.
-  - **Adaptive Quarter-N Split-QKV & Unified Split-K MXFP8/MXFP4 MMA**: 3-stage `cp.async` + `L2::evict_first` Split-K GEMM/QKV/Shared-MLP/wo_a kernels (`M=1..192`) with end-to-end Programmatic Dependent Launch (PDL), post-consume `discard.global.L2`, and `1,024`-row packed non-greedy multi-slot prefill.
-  - **Batched `B = 1..32` Speculative Decoding**: Exact Maximal Coupling (EMC) for `T > 0` (`KL = 0`), 4-Branch Wide-Root Tree-DSpark (`a0..a4`, `b0..b2`, `c1..c2`, `d0`), prompt-scoped 2-tier lossless `SpecMem`, `O(1)` incremental BPE tail decoding, and packed FP4 global KV paging.
+  - **Ring-4 800GbE SP4 Pipeline**: 3-slice unequal ping-pong overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, zero-ULP RDMA-overlapped `res_h4` + `tx4` preloading, 1-shot fused `allgather_qkv_unpack_norm_rope_bf16`, and 3-phase async Split-L0/L1/L14 Engram overlap across both body and `LastLogits` prefill chunks.
+  - **Adaptive Quarter-N Split-QKV & Unified Split-K MXFP8/MXFP4 MMA**: 3-stage `cp.async` + `L2::evict_first` Split-K GEMM/QKV/Shared-MLP/wo_a kernels (`M=1..192`), bucketed D-Spark CUDA Graph padding (`B ∈ {2,4,6,8,12,16,24,32}`) + 2-hit transient main-graph capture gate, end-to-end Programmatic Dependent Launch (PDL), post-consume `discard.global.L2`, and `1,024`-row packed non-greedy multi-slot prefill.
+  - **Batched `B = 1..32` Speculative Decoding**: Exact Maximal Coupling (EMC) for `T > 0` (`KL = 0`), entropy-adaptive decode router protection, 4-Branch Wide-Root Tree-DSpark (`a0..a4`, `b0..b2`, `c1..c2`, `d0`), prompt-scoped 2-tier lossless `SpecMem`, `O(1)` incremental BPE tail decoding, and packed FP4 global KV paging.
 - **Zero-Page-Cache `O_DIRECT` + `io_uring` Conditional Engram**: Streams `189 GiB` native Block-32 FP8 Engram tables directly from NVMe with **`0 B` OS page-cache bloat**, 3-phase async Split-L0/L1/L14 NVMe-GPU overlap, and **100% bit-exact 3-bit packed in-RAM scales** (`2.14 GiB` resident for all `768M` rows).
 - **3-Tier Hash-Sharded KV Pool & Zero-Copy CoW**: L0 packed FP4 GPU KV pages (`1M` context) + L2 cross-node CX-7 RDMA RAM slab + L3 `O_DIRECT` NVMe persistence, with Leader-Follower shared-prefix coalescing.
 - **Full Production API & Safety Hardening**:
-  - OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`
+  - OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models` (full `max_input_tokens`, `max_output_tokens`, `modalities`, `capabilities`, `supported_thinking_params` schema)
+  - Official DeepSeek-V4.1 `chat_template.jinja` parity (`<｜System｜>`, native `Reasoning Effort: 50/75/100` gradient, top-level `thinking: {"type": "disabled" | "enabled"}`, `usage.completion_tokens_details.reasoning_tokens`)
   - Anthropic `/v1/messages`, `/v1/messages/count_tokens`
   - Observability: `/health`, Prometheus `/metrics`, `/v1/state/stats`
   - **12-Path Fatal Watchdog** + GB10 `vm.min_free_kbytes` guard + `32 KiB` streaming `encode_fast` tokenizer
@@ -106,21 +107,22 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 | **`C=8` Diverse Code** | `8` independent streams | **`590.2 tok/s`** | `8 / 8` (`100%`) clean completions |
 | **`C=32` Diverse Prose** | `32` independent `T=0.6` essays | **`769.8 tok/s`** | `3 / 3` runs spotless essays · `0` cross-slot leaks |
 | **`C=32` Diverse Code** | `32` independent coding tasks | **`1,086.4 tok/s`** | `32 / 32` (`100%`) clean code completions |
-| **`C=32` Code Swarm** | `32` concurrent agent workers | **`1,888.1 tok/s`** | **`uniq = 1 / 32`** bit-exact across `3 / 3` consecutive runs |
+| **`C=32` Code Swarm** | `32` concurrent agent workers | **`2,155.3 tok/s`** | **`uniq = 1 / 32`** bit-exact across consecutive runs |
 
-### 3.3 Production Stability & Integrity Certification Matrix (`4× GB10`)
+### 3.3 Production Stability & Golden v2.0 Quality Certification Matrix (`4× GB10`)
 
 | Certification Battery | Verified Real-Silicon Result | Status |
 | :--- | :--- | :---: |
-| **DSML Tool Calling (`Think=ON`)** | `5/5` non-stream + `5/5` SSE stream = **`10 / 10 PASS`** · **`0` raw tag leaks** | **PASS** |
-| **RFC 8259 JSON Grammar Constrained Mode** | **`5 / 5 PASS`** strict valid JSON objects with zero prose wrapper | **PASS** |
-| **Multilingual ZH + UTF-8 + Emoji Streaming** | `bad_utf8 = False` · fluent Chinese output & clean stop boundaries | **PASS** |
-| **16-Slot Concurrent Session Isolation** | **`16 / 16 PASS`** (`0` cross-slot KV or prompt leakage) | **PASS** |
-| **Native 32-Layer BF16 Vision Pipeline** | `dt = 0.61 s` · exact visual grounding (`Left: red, Right: blue.`) | **PASS** |
-| **Concise Reasoning Guard** | `tok = 1` · exact answer (`391`) with zero runaway reasoning loop | **PASS** |
-| **Mathematical & Executable Code IQ** | **`Math = 10 / 10`** · **`Code exec() = 5 / 5`** · **`TRUE 1M NIAH = 3 / 3 (100%)`** | **PASS** |
-| **Silicon, SASS & RoCE Fabric Integrity** | **`1,107 / 1,107` 0-Spill SASS** · **`0` new Xids** · **`0` RoCE errors** · `26–27 GiB` free UMA/node | **PASS** |
-| **CI Workspace Quality Gate (`ci.yml`)** | **`113 / 113` tests PASS** · **`0` prod unwrap/expect/panic!** · `Max Fn = 622 LOC` · `0` secrets | **PASS** |
+| **Tool Calling + Thinking Matrix (15 Tests)** | `auto`, `required`, `none`, specific, parallel, nested JSON, 10-tool, round-trip, stream, think `low/high` -> **`15 / 15 PASS` · `0` DSML leaks** | **PASS** |
+| **Native `Reasoning Effort` Gradient** | `disabled=0`, `low(50)=514`, `high(75)=1,131` (`2.2×`), `max(100)=1,539` (`3.0×`) reasoning tokens | **PASS** |
+| **Fictional Entity Abstention (12-Q)** | **`10 / 12` (`83.3% >= 80%`)** clean abstention (`thinking=disabled`) | **PASS** |
+| **RULER Multi-Needle + TRUE 1M NIAH** | **`32K` `5/5`** · **`128K` `5/5`** (`5/25/50/75/95%`) · **`TRUE 1M` `3/3 (100%)`** | **PASS** |
+| **32-Prompt Repetition & Pelican SVG** | **`0 / 32`** bad 9-gram loops · **Pelican SVG** valid XML (`6,902` chars, `fin=stop`) | **PASS** |
+| **Native 32-Layer BF16 Vision Matrix (9 Tests)** | Colors, shape, counting, layout, solid, multi-image, stream, ZH, Vision+Tool+Think -> **`9 / 9 PASS`** | **PASS** |
+| **RFC 8259 JSON & 16-Slot Isolation** | **`5 / 5` strict JSON PASS** · **`16 / 16` concurrent isolation PASS** (`0` cross-slot leaks) | **PASS** |
+| **Mathematical & Executable Code IQ** | **`Math = 10 / 10`** · **`Code exec() = 5 / 5`** | **PASS** |
+| **Silicon, SASS & RoCE Fabric Integrity** | **`1,107 / 1,107` 0-Spill SASS** · **`0` new Xids** · **`0` loop breaks** · **`0` RoCE errors** · `29 GiB` free UMA/node | **PASS** |
+| **CI Workspace Quality Gate (`ci.yml`)** | **`114 / 114` tests PASS** · **`0` prod unwrap/expect/panic!** · `Max Fn = 622 LOC` · `0` secrets | **PASS** |
 
 ---
 

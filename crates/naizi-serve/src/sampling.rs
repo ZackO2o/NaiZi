@@ -763,22 +763,24 @@ impl ActiveSlot {
         }
 
         //Anti-infinite-repetition & anti-fuzzy-thinking-spiral guard!
-        if naizi_guard::has_repetition_loop(&self.generated_ids, self.in_thinking) {
-            loop_breaks.fetch_add(1, Ordering::Relaxed);
-            if self.in_thinking {
-                //Force-exit thinking on next token so model recovers cleanly with a final answer!
+        if !(self.in_thinking && self.force_close_think) {
+            if naizi_guard::has_repetition_loop(&self.generated_ids, self.in_thinking) {
+                loop_breaks.fetch_add(1, Ordering::Relaxed);
+                if self.in_thinking {
+                    //Force-exit thinking on next token so model recovers cleanly with a final answer!
+                    self.force_close_think = true;
+                } else {
+                    let _ = self.tx.send(TokenEvent::Done {
+                        finish_reason: "stop".to_string(),
+                        prompt_tokens: self.prompt_len,
+                        completion_tokens: self.generated_ids.len(),
+                    });
+                    return true;
+                }
+            } else if self.in_thinking && (self.thinking_tokens >= 256 && naizi_guard::has_fuzzy_thinking_spiral(&self.generated_ids, 256, 48)) {
+                loop_breaks.fetch_add(1, Ordering::Relaxed);
                 self.force_close_think = true;
-            } else {
-                let _ = self.tx.send(TokenEvent::Done {
-                    finish_reason: "stop".to_string(),
-                    prompt_tokens: self.prompt_len,
-                    completion_tokens: self.generated_ids.len(),
-                });
-                return true;
             }
-        } else if self.in_thinking && (self.thinking_tokens >= 192 && naizi_guard::has_fuzzy_thinking_spiral(&self.generated_ids, 192, 57)) {
-            loop_breaks.fetch_add(1, Ordering::Relaxed);
-            self.force_close_think = true;
         }
 
         if self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx {
