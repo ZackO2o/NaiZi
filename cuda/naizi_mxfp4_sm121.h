@@ -240,6 +240,12 @@ int naizi_mxfp4_draft_linear_bf16(
     cudaStream_t stream
 );
 
+int naizi_e4m3_lossless_prepack(
+    const uint8_t* w_fp8,
+    int N, int K,
+    cudaStream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

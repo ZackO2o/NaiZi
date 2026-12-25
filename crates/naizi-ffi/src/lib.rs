@@ -1660,6 +1660,11 @@ extern "C" {
         m: c_int, n: c_int, k: c_int,
         stream: CudaStream,
     ) -> c_int;
+    pub fn naizi_e4m3_lossless_prepack(
+        w_fp8: *const u8,
+        n: c_int, k: c_int,
+        stream: CudaStream,
+    ) -> c_int;
     pub fn naizi_mxfp4_dspark_head_linear_f32(
         cublas: CublasHandle,
         x_bf16: *const c_void,
@@ -1886,6 +1891,7 @@ pub unsafe fn naizi_mxfp4_moe_prequant_mxfp8_w2_stage(_x_q8: *const u8, _x_sf: *
     pub unsafe fn naizi_mxfp4_prepack_dspark_head(_w_bf16: *const c_void, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_prepack_dspark_dense(_w_fp8: *const u8, _s_fp8: *const u8, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_draft_linear_bf16(_x_bf16: *const c_void, _w_fp8: *const u8, _s_fp8: *const u8, _y_bf16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn naizi_e4m3_lossless_prepack(_w_fp8: *const u8, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_dspark_head_linear_f32(_cublas: CublasHandle, _x_bf16: *const c_void, _w_bf16: *const c_void, _y_f32: *mut c_float, _m: c_int, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_cert_head_rescore_top64_bf16(_x_bf16: *const c_void, _w_bf16: *const c_void, _top64_pairs_8b: *const c_void, _stage_pairs_8b: *mut c_void, _out_local_pairs_8b: *mut c_void, _m: c_int, _v_local: c_int, _k: c_int, _vocab_off: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_unpack_4rank_cols_bf16(_src_4rank_bf16: *const c_void, _dst_bf16: *mut c_void, _m: c_int, _n_q: c_int, _stream: CudaStream) -> c_int { -99 }

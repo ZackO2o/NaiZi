@@ -105,8 +105,12 @@ impl LocalGpuRunner {
             if weights.world_size == 4 {
                 cuda_check(unsafe { naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(stream) }, "prewarm_prefill_sp4_lt")?;
             }
+            let pack_e4m3_on = std::env::var("NAIZI_LOSSLESS_E4M3_PACK").map(|v| v == "1").unwrap_or(false);
             let precache_lin = |f: Fp8Weight| -> Result<()> {
                 cuda_check(unsafe { naizi_fp8_block32_mxfp8_precache_wsf(f.s, f.n, f.k, stream) }, "precache_wsf")?;
+                if pack_e4m3_on && (f.n & 31) == 0 && (f.k & 63) == 0 && f.n >= 512 && f.k >= 512 {
+                    cuda_check(unsafe { naizi_e4m3_lossless_prepack(f.w, f.n, f.k, stream) }, "prepack_e4m3_lossless")?;
+                }
                 Ok(())
             };
             for lw in &weights.layers {

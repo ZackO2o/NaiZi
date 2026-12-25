@@ -146,6 +146,26 @@ fn suffix_wide_max_k() -> usize {
 
 /// Returns true iff cached slot image spans match incoming request image spans identically
 /// on `[0..prefix_len)` and no image span straddles `prefix_len`.
+/// Balanced continuation chunk planner: when remaining tokens `prompt_len - st` exceed one
+/// `chunk_cap` by only a tiny non-SP4 tail (`< 1024`), re-split the last two chunks evenly into
+/// `128`-aligned fast chunks `ceil((chunk_cap + tail) / 2)` so the final chunk never falls off
+/// the fast SP4 / large-tile prefill path.
+fn balance_continuation_chunk_end(st: usize, prompt_len: usize, chunk_cap: usize) -> usize {
+    let rem = prompt_len.saturating_sub(st);
+    if rem <= chunk_cap || chunk_cap < 2048 {
+        return (st + chunk_cap).min(prompt_len);
+    }
+    let after_one = rem - chunk_cap;
+    if after_one > 0 && after_one < 1024 {
+        let half = ((rem + 1) / 2 + 127) & !127;
+        let tail = rem.saturating_sub(half);
+        if half >= 1024 && half <= chunk_cap && tail >= 1024 {
+            return st + half;
+        }
+    }
+    (st + chunk_cap).min(prompt_len)
+}
+
 fn mm_prefix_compatible(
     cached_sigs: &[(usize, usize, u128)],
     req_sigs: &[(usize, usize, u128)],
@@ -508,6 +528,8 @@ struct SchedulerLoop {
     slot_image_sigs: Vec<Vec<(usize, usize, u128)>>,
     slot_cached_first_tok: Vec<Option<i32>>,
     slot_dspark_valid: Vec<bool>,
+    slot_lineage: Vec<u64>,
+    next_lineage_id: u64,
     waiting: VecDeque<PendingRequest>,
     active: Vec<ActiveSlot>,
     ver_ms_ema: [f32; 193],
@@ -533,19 +555,40 @@ struct SchedulerLoop {
     dinkelbach_bypass_on: bool,
     bypass_step_cnt: u64,
     interleave_decode_budget: usize,
+    slice_ctrl: crate::pacer::NaiziSliceController,
 }
 
 impl SchedulerLoop {
     fn recover_all_active_slots(&mut self) {
+        let mut tainted_lineages: Vec<u64> = Vec::new();
         for dead in self.active.drain(..) {
             let sid = dead.slot_id as usize;
+            let lin = self.slot_lineage[sid];
+            if lin != 0 && !tainted_lineages.contains(&lin) {
+                tainted_lineages.push(lin);
+            }
             self.slot_cache[sid].clear();
             self.slot_cache_salt[sid] = None;
             self.slot_image_sigs[sid].clear();
             self.slot_cached_first_tok[sid] = None;
             self.slot_dspark_valid[sid] = false;
+            self.slot_lineage[sid] = 0;
             self.engine.reset_slot(dead.slot_id);
             self.free_slots.push_back(dead.slot_id);
+        }
+        // Transitive CoW lineage isolation: invalidate any idle warm slot sharing a faulted lineage
+        if !tainted_lineages.is_empty() {
+            for sid in 0..self.slot_lineage.len() {
+                if self.slot_lineage[sid] != 0 && tainted_lineages.contains(&self.slot_lineage[sid]) {
+                    self.slot_cache[sid].clear();
+                    self.slot_cache_salt[sid] = None;
+                    self.slot_image_sigs[sid].clear();
+                    self.slot_cached_first_tok[sid] = None;
+                    self.slot_dspark_valid[sid] = false;
+                    self.slot_lineage[sid] = 0;
+                    self.engine.reset_slot(sid as i32);
+                }
+            }
         }
         self.active_count.store(0, Ordering::Relaxed);
         self.kv_pool_used_pages.store(self.engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
@@ -894,6 +937,8 @@ impl SchedulerLoop {
         let slot_image_sigs = &mut self.slot_image_sigs;
         let slot_cached_first_tok = &mut self.slot_cached_first_tok;
         let slot_dspark_valid = &mut self.slot_dspark_valid;
+        let slot_lineage = &mut self.slot_lineage;
+        let next_lineage_id = &mut self.next_lineage_id;
         let free_slots = &mut self.free_slots;
         let active_count = &self.active_count;
         let waiting_count = &self.waiting_count;
@@ -1108,6 +1153,11 @@ impl SchedulerLoop {
                                     slot_dspark_valid[dst_sid as usize] = false;
                                 }
                                 if let Some(shared_pgs) = engine.fork_slot_kv(warm_sid, dst_sid, best_hit_len) {
+                                    if slot_lineage[warm_sid as usize] == 0 {
+                                        *next_lineage_id = next_lineage_id.wrapping_add(1).max(1);
+                                        slot_lineage[warm_sid as usize] = *next_lineage_id;
+                                    }
+                                    slot_lineage[dst_sid as usize] = slot_lineage[warm_sid as usize];
                                     cow_fork_hits.fetch_add(1, Ordering::Relaxed);
                                     cow_pages_shared.fetch_add(shared_pgs as u64, Ordering::Relaxed);
                                     prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -1269,6 +1319,9 @@ impl SchedulerLoop {
                         ngram3: std::collections::HashMap::new(),
                         ngram_indexed_len: 0,
                         accept_ema: 2.8f32,
+                        reject_hint_pos: 0,
+                        reject_hint_toks: [-1; 4],
+                        reject_hint_len: 0,
                         json_grammar: req.params.json_mode.map(naizi_guard::JsonGrammarState::new),
                         tx: req.tx,
                     };
@@ -1363,6 +1416,9 @@ impl SchedulerLoop {
                                         ngram3: std::collections::HashMap::new(),
                                         ngram_indexed_len: 0,
                                         accept_ema: 2.8f32,
+                                        reject_hint_pos: 0,
+                                        reject_hint_toks: [-1; 4],
+                                        reject_hint_len: 0,
                                         json_grammar: wreq.params.json_mode.map(naizi_guard::JsonGrammarState::new),
                                         tx: wreq.tx,
                                     });
@@ -1562,6 +1618,13 @@ impl SchedulerLoop {
         let tokenizer = Arc::clone(&self.tokenizer);
         let loop_breaks = Arc::clone(&self.loop_breaks);
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
+        let (sum_acc, n_dec) = self
+            .active
+            .iter()
+            .filter(|x| !x.is_prefilling())
+            .fold((0.0f32, 0usize), |(a, n), x| (a + 1.0 + x.accept_ema, n + 1));
+        let avg_acc = if n_dec > 0 { sum_acc / (n_dec as f32) } else { 2.0 };
+        let n_prefilling = self.active.iter().filter(|x| x.is_prefilling()).count();
                         let s = &mut self.active[p_idx];
                         if s.tx.is_closed() {
                             let dead = self.active.remove(p_idx);
@@ -1577,15 +1640,19 @@ impl SchedulerLoop {
                         }
                         let chunk_cap = if has_decoders {
                             if self.engine.parallel_mode == ParallelMode::Tp4 {
-                                static INTERLEAVE_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-                                let cap = *INTERLEAVE_CHUNK.get_or_init(|| {
+                                static INTERLEAVE_CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                                let explicit_cap = *INTERLEAVE_CHUNK.get_or_init(|| {
                                     std::env::var("NAIZI_INTERLEAVE_CHUNK")
                                         .ok()
                                         .and_then(|v| v.parse::<usize>().ok())
-                                        .unwrap_or(24576)
-                                        .clamp(1024, 32768)
+                                        .map(|c| c.clamp(1024, 32768))
                                 });
-                                self.engine.max_m.min(cap)
+                                let max_cap = self.engine.max_m.min(explicit_cap.unwrap_or(24576));
+                                if explicit_cap.is_some() {
+                                    max_cap
+                                } else {
+                                    self.slice_ctrl.select_interleave_chunk(max_cap, avg_acc, n_prefilling, true)
+                                }
                             } else {
                                 self.engine.max_m.min(2048)
                             }
@@ -1608,7 +1675,7 @@ impl SchedulerLoop {
                             if allow_prefix_align && st == 0 && prompt_len >= 4096 && (prompt_len & 127) != 0 {
                                 return prompt_len & 127;
                             }
-                            let mut en = (st + chunk_cap).min(prompt_len);
+                            let mut en = balance_continuation_chunk_end(st, prompt_len, chunk_cap);
                             if en == prompt_len && (en - st) > 1024 {
                                 //Align In-Chunk YOCO to 128 tokens (m % 128 == 0 && m_half % 64 == 0)!
                                 //Guarantees M_eff == M across all Blackwell cuBLASLt NVFP4/MXFP8 linears
@@ -1697,7 +1764,7 @@ impl SchedulerLoop {
                         let is_final_chunk = end >= s.prompt_len;
                         let chunk_lora_rows = vec![s.params.lora_scale_q8; end - start];
                         try_step!(self, true, self.engine.set_lora_rows(&chunk_lora_rows), "prefill_chunk_lora");
-                        let (logits_opt, _, _) = try_step!(self, true, if s.has_images {
+                        let (logits_opt, _, chunk_ms) = try_step!(self, true, if s.has_images {
                             self.engine.forward_prefill_chunk_multimodal(
                                 &slot_ids,
                                 &s.all_tokens[start..end],
@@ -1759,9 +1826,13 @@ impl SchedulerLoop {
                                 next_yoco_keep,
                             )
                         }, "prefill_chunk");
-
+                        if chunk_len >= 512 {
+                            self.slice_ctrl.observe_prefill(chunk_len, chunk_ms as f32);
+                        }
+                        let s = &mut self.active[p_idx];
                         s.prefill_pos = end;
                         let mut finished_on_first = false;
+                        let mut exact_first_tok: Option<i32> = None;
                         if !s.is_prefilling() {
                             //First-Token-First SSE Flush! Emit the already-computed first token IMMEDIATELY
                             //before DSpark SWA-128 seeding & synchronous L2/RDMA KV-pool snapshot (-80 to -180 ms TTFT!)
@@ -1773,9 +1844,19 @@ impl SchedulerLoop {
                             s.apos = (s.prompt_len - 1) as i32;
                             let first_pos = s.prompt_len;
                             let mut first_tok = s.sample_from_logits_constrained(&logits, first_pos, eos, &tokenizer);
-                            if s.should_force_close_thinking() && first_tok != TOK_THINK_END {
+                            let forced_think = s.should_force_close_thinking() && first_tok != TOK_THINK_END;
+                            if forced_think {
                                 first_tok = TOK_THINK_END;
                                 thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if !s.has_images
+                                && s.params.temperature <= 0.01
+                                && s.params.json_mode.is_none()
+                                && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
+                                && !forced_think
+                                && s.params.lora_scale_q8 == 0
+                            {
+                                exact_first_tok = Some(first_tok);
                             }
                             let first_lp = if s.params.logprobs {
                                 Some(ActiveSlot::compute_token_logprob(&logits, first_tok, s.params.top_logprobs))
@@ -1894,6 +1975,9 @@ impl SchedulerLoop {
                                                     ngram3: std::collections::HashMap::new(),
                                                     ngram_indexed_len: 0,
                                                     accept_ema: 2.8f32,
+                                                    reject_hint_pos: 0,
+                                                    reject_hint_toks: [-1; 4],
+                                                    reject_hint_len: 0,
                                                     json_grammar: wreq.params.json_mode.map(naizi_guard::JsonGrammarState::new),
                                                     tx: wreq.tx,
                                                 });
@@ -1930,7 +2014,7 @@ impl SchedulerLoop {
                                 self.slot_cache[sid] = finished.all_tokens[..finished.prompt_len].to_vec();
                                 self.slot_cache_salt[sid] = finished.cache_salt;
                                 self.slot_image_sigs[sid] = finished.image_sigs;
-                                self.slot_cached_first_tok[sid] = None;
+                                self.slot_cached_first_tok[sid] = exact_first_tok;
                                 self.slot_dspark_valid[sid] = finished.dspark_seeded;
                                 self.free_slots.push_back(finished.slot_id);
                             }
@@ -1982,7 +2066,14 @@ impl SchedulerLoop {
                 self.interleave_decode_budget -= 1;
                 false
             } else {
-                self.interleave_decode_budget = if self.engine.parallel_mode == ParallelMode::Tp4 { 1 } else { 3 };
+                let (sum_acc, n_dec) = self.active.iter().filter(|x| !x.is_prefilling()).fold((0.0f32, 0usize), |(a, n), x| (a + 1.0 + x.accept_ema, n + 1));
+                let avg_acc = if n_dec > 0 { sum_acc / (n_dec as f32) } else { 2.0 };
+                let n_prefilling = self.active.iter().filter(|x| x.is_prefilling()).count();
+                self.interleave_decode_budget = self.slice_ctrl.decode_steps_per_slice(
+                    avg_acc,
+                    n_prefilling,
+                    self.engine.parallel_mode == ParallelMode::Tp4,
+                );
                 true
             };
             if run_prefill_now {
@@ -2494,6 +2585,62 @@ impl SchedulerLoop {
                         }
                     }
 
+                    // 4a1b. NaiZi v1.3.0 Hybrid Speculation:
+                    //   (1) Rejection-Posterior Feedback (`NAIZI_REJECT_FEEDBACK`): zero-cost Bayesian boost from last miss.
+                    //   (2) Post-Draft Suffix Tail Extension (`NAIZI_SUFFIX_TAIL_EXT`): zero-cost +4 SAM continuation after D-Spark!
+                    static REJECT_FB_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let reject_fb_on = *REJECT_FB_ON.get_or_init(|| {
+                        std::env::var("NAIZI_REJECT_FEEDBACK").map(|v| v != "0").unwrap_or(true)
+                    });
+                    static TAIL_EXT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let tail_ext_on = *TAIL_EXT_ON.get_or_init(|| {
+                        std::env::var("NAIZI_SUFFIX_TAIL_EXT").map(|v| v != "0").unwrap_or(true)
+                    });
+                    if reject_fb_on {
+                        for bi in 0..b {
+                            if !is_lookup_slot[bi] && !slot_drafts[bi].is_empty() {
+                                let s = &self.active[dec_indices[bi]];
+                                let next_pos = s.apos + 2;
+                                if bi == 0 && tree_has_b {
+                                    s.apply_rejection_posterior(
+                                        next_pos,
+                                        &slot_drafts[0],
+                                        &mut slot_confs[0],
+                                        tree_b_toks[0],
+                                        &mut tree_b_confs[0],
+                                    );
+                                } else {
+                                    let mut dummy_b = 0.0f32;
+                                    s.apply_rejection_posterior(
+                                        next_pos,
+                                        &slot_drafts[bi],
+                                        &mut slot_confs[bi],
+                                        -1,
+                                        &mut dummy_b,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if tail_ext_on && lookup_on && b <= 2 && all_greedy {
+                        for bi in 0..b {
+                            let allow_ext = !is_lookup_slot[bi]
+                                && slot_drafts[bi].len() >= 3
+                                && slot_drafts[bi].len() <= 8
+                                && (bi > 0 || (!tree_has_b && !tree_has_c && !tree_has_d));
+                            if allow_ext {
+                                let (ext, mlen) = self.active[dec_indices[bi]].lookup_post_draft_tail(&slot_drafts[bi], 4, eos);
+                                if mlen >= 4 && !ext.is_empty() {
+                                    let p_ext = if mlen >= 8 { 0.92f32 } else { 0.86f32 };
+                                    for &t in &ext {
+                                        slot_drafts[bi].push(t);
+                                        slot_confs[bi].push(p_ext);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // 4a2. Online Confidence Calibration + Marginal-Gain Waterfill AdaptiveDraftHorizon (+ 2-Level Tree A/B/C/D for B==1!)
                     let max_k_per_slot: Vec<usize> = (0..b)
                         .map(|bi| {
@@ -2991,6 +3138,7 @@ impl SchedulerLoop {
                         self.tree_steps_cnt += 1;
                     }
                     let vms = ver_ms as f32;
+                    self.slice_ctrl.observe_decode(vms);
                     if b == 1 {
                         if total_m_ver < self.ver_ms_ema_b1.len() {
                             let max_ok = (self.ver_ms_ema_b1[total_m_ver] * 1.85f32).min(95.0f32);
@@ -3140,6 +3288,17 @@ impl SchedulerLoop {
                             let ratio = ((k_match as f32) + 0.35f32) / (pred_gain_vec[bi] + 0.35f32);
                             s.conf_calib = (0.82f32 * s.conf_calib + 0.18f32 * (s.conf_calib * ratio.clamp(0.7, 1.45))).clamp(0.65f32, 1.42f32);
                             s.accept_ema = 0.78f32 * s.accept_ema + 0.22f32 * (k_match as f32);
+                        }
+                        if all_top64_opt.is_none() && won_branch == 0 && k_match < k_use_i {
+                            let hint_start_idx = v_off + k_match + 1;
+                            let hint_end_idx = v_off + m_ver_i;
+                            if hint_start_idx < hint_end_idx {
+                                s.record_rejection_hints(base_pos + (k_match as i32) + 2, &target_toks[hint_start_idx..hint_end_idx]);
+                            } else {
+                                s.clear_rejection_hints();
+                            }
+                        } else {
+                            s.clear_rejection_hints();
                         }
                         let n_commit = 1 + k_match;
                         let new_len = base_pos + n_commit as i32;
@@ -3612,6 +3771,8 @@ pub(crate) fn spawn_scheduler_thread(
         slot_image_sigs: vec![Vec::new(); max_slots],
         slot_cached_first_tok: vec![None; max_slots],
         slot_dspark_valid: vec![false; max_slots],
+        slot_lineage: vec![0u64; max_slots],
+        next_lineage_id: 1,
         waiting: VecDeque::new(),
         active: Vec::with_capacity(max_slots),
         ver_ms_ema: std::array::from_fn(|q| {
@@ -3681,6 +3842,7 @@ pub(crate) fn spawn_scheduler_thread(
         dinkelbach_bypass_on: std::env::var("NAIZI_DINKELBACH_BYPASS").map(|v| v == "1").unwrap_or(false),
         bypass_step_cnt: 0,
         interleave_decode_budget: 0,
+        slice_ctrl: crate::pacer::NaiziSliceController::from_env(),
     };
     if let Err(e) = std::thread::Builder::new()
         .name("naizi-scheduler".to_string())
@@ -3748,5 +3910,18 @@ mod tests {
         // Text-only vs multimodal -> strictly rejected
         assert!(!mm_prefix_compatible(&[img_a], &[], 350));
         assert!(!mm_prefix_compatible(&[], &[img_a], 350));
+    }
+
+    #[test]
+    fn balanced_continuation_chunk_avoids_tiny_tail() {
+        // 16384 + 256 remaining -> splits into two aligned >=1024 fast chunks
+        let en = balance_continuation_chunk_end(0, 16640, 16384);
+        assert!(en >= 1024 && en <= 16384);
+        assert_eq!(en & 127, 0);
+        assert!(16640 - en >= 1024);
+
+        // Exact fit or big tail stays at chunk_cap
+        assert_eq!(balance_continuation_chunk_end(0, 16384, 16384), 16384);
+        assert_eq!(balance_continuation_chunk_end(0, 20000, 16384), 16384);
     }
 }

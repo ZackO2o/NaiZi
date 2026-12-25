@@ -1,4 +1,4 @@
-# NaiZi v1.1.0 — System & Kernel Architecture
+# NaiZi v1.3.0 — System & Kernel Architecture
 
 **NaiZi** is a **100% Native Zero-Loss Pure Rust + Blackwell `sm_121a`** distributed inference engine engineered for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters interconnected by **ConnectX-7 RoCEv2** (`4× GB10` switchless `16× 200GbE` Ring-4 TP4 + SP4 flagship, plus unified TP1/TP2/PP2 support).
 
@@ -22,25 +22,25 @@
 ### 2.1 10-Crate Pure-Rust Modular Workspace (`crates/`)
 - **`naizi-core`**: Model configuration, BF16 math helpers, `ParallelMode` (`Tp1`, `Tp2`, `Tp4`, `Pp2`), N-rank topology descriptors, and 12-path `FatalWatchdog`.
 - **`naizi-guard`**: Strict OpenAI/Anthropic/Responses request validators, RFC 8259 incremental JSON grammar FSM (`<think>` bypass), thinking-budget & repetition-spiral guards, and GB10 UMA/ACPI thermal admission control.
-- **`naizi-vision`**: Pure-Rust `SOF0/1/2` Progressive JPEG, PNG, WebP, GIF, BMP decoding + SSRF IP-pinning guard.
+- **`naizi-vision`**: Pure-Rust `SOF0/1/2` Progressive JPEG, PNG, WebP, GIF, BMP decoding, 128-bit content-hashed `VisionEmbedCache` with multimodal L1 KV prefix reuse, and SSRF IP-pinning guard.
 - **`naizi-ffi`**: Checked `extern "C"` bindings for the unified `naizi_*` CUDA/RDMA ABI (`cuda/`), plus `NAIZI_STUB_FFI=1` GPU-less CI stub mode.
-- **`naizi-fabric`**: Auto-GID ConnectX-7 discovery, Dual-Rail & Ring-4 `libibverbs` transport orchestration, and ARM NEON Ring-N host collectives.
+- **`naizi-fabric`**: Auto-GID ConnectX-7 discovery, magic-validated timeout-guarded TCP rendezvous (`NAIZI_RENDEZVOUS_TIMEOUT_SECS`), Dual-Rail & Ring-4 `libibverbs` transport orchestration, and ARM NEON Ring-N host collectives.
 - **`naizi-engram`**: Zero-page-cache `O_DIRECT` + 4-ring `io_uring` 189 GiB FP8 Engram streamer with `O(1)` CLOCK hot cache and bit-exact 3-bit packed in-RAM scales.
-- **`naizi-kv`**: 3-tier hash-sharded KV pool (`L0` GPU paged FP4 CoW, `L2` one-sided CX-7 RDMA RAM slabs, `L3` `O_DIRECT` NVMe `naizi_kv_l3.bin`).
-- **`naizi-engine`**: Native `safetensors` memory-mapped loader (`loader.rs`, `loader_native.rs`), single-slab `GpuArena`, `ForwardCtx`, `DsparkState`, N-rank coordinator/worker RPC, and batched execution engine.
-- **`naizi-serve`**: Axum HTTP/SSE server, interleaved prefill-decode `SchedulerLoop`, prompt-scoped lossless `SpecMem`, streaming & non-streaming DSML `tool_calls` parser, and Prometheus `/metrics`.
+- **`naizi-kv`**: 3-tier hash-sharded KV pool (`L0` GPU paged FP4 CoW with transitive lineage fault isolation, `L2` one-sided CX-7 RDMA RAM slabs, `L3` `O_DIRECT` NVMe `naizi_kv_l3.bin`).
+- **`naizi-engine`**: Native `safetensors` memory-mapped loader (`loader.rs`, `loader_native.rs`), single-slab `GpuArena`, `ForwardCtx`, `StreamOrderGuard` (partial-order + 3-slot ring anti-overwrite guard), `DsparkState`, N-rank coordinator/worker RPC, and batched execution engine.
+- **`naizi-serve`**: Axum HTTP/SSE server, `SchedulerLoop` with `NaiziSliceController` & `NaiziStreamPacer` (`NAIZI_ADAPTIVE_SLICE`, `NAIZI_INTERLEAVE_ITL_MS`), marginal-gain waterfill speculation, incremental Blumer Suffix Automaton (`NaiziSuffixIndex`), rejection-feedback hybrid speculation (`NAIZI_REJECT_FEEDBACK` + `NAIZI_SUFFIX_TAIL_EXT`), prompt-scoped lossless `SpecMem`, streaming & non-streaming DSML `tool_calls` parser, and Prometheus `/metrics`.
 - **`naizi-cli`**: Single zero-env binary (`probe | serve | worker | rank1 | bench`).
 
 ### 2.2 Native Block-32 MXFP8 / MXFP4 Blackwell `sm_121a` Compute (`cuda/naizi_mxfp4_sm121.cu`, `cuda/naizi_mxfp8_cublaslt.cu`)
 - **Zero-Loss Precision Contract**:
   - Dense projections (`wq_a`, `wq_b`, `wk`, `wv`, `wo_a`, `wo_b`, `shared_mlp`) execute native Block-32 MXFP8 via `cuBLASLt` / custom `sm_121a` Split-K kernels.
   - Routed 384-expert MoE runs native Block-32 MXFP4 weights against high-precision BF16/FP8 activations (`0%` FP4 activation quantization) with **100% Full Top-6 routing** (`cuda/naizi_norm_mhc_rope.cu`).
-  - `lm_head` and norms stay in native BF16/FP32 with zero weight mutation.
-- **Zero-Spill SASS Gate (`490 / 490`, `0 LOCAL / 0 STACK`, `0 odd desc[URn]`)**: Every compiled kernel is enforced by `scripts/audit_sass.sh` (`spills=0`), utilizing 3-stage `cp.async`, `L2::evict_first` weight streaming, Blackwell Programmatic Dependent Launch (PDL), and post-consume `discard.global.L2`.
+  - `lm_head` and norms stay in native BF16/FP32 with zero weight mutation (`M <= 192` 2-stage BF16-rescored certified head + opt-in Cauchy-Schwarz `NAIZI_INTERVAL_CERT_HEAD=1` interval verifier; opt-in 100% bit-exact lossless 2-bit Top-3 exponent packing `NAIZI_LOSSLESS_E4M3_PACK=1` with GPU bit-parity self-check).
+- **Zero-Spill SASS Gate (`509 / 509`, `0 LOCAL / 0 STACK`, `0 odd desc[URn]`)**: Every compiled kernel is enforced by `scripts/audit_sass.sh` (`spills=0`), utilizing multi-stage `cp.async`, `L2::evict_first` weight streaming, Blackwell Programmatic Dependent Launch (PDL), and post-consume `discard.global.L2`.
 
 ### 2.3 Fused CSA2 Attention & 500-TFLOPS MXFP4 Paged Indexer (`cuda/naizi_csa2_attn.cu`)
 - **Physically Packed FP4 Paged Global KV Pool**: Stores `comp_kv` in `288 B/vec` (`256 B` E2M1 + `32 B` Block-16 E4M3) and `index_k` in `68 B/vec` (`64 B` E2M1 + `4 B` Block-32 UE8M0), fitting **`1,048,576` tokens across 32 concurrent slots** comfortably in GB10 UMA.
-- **Native MXFP4 Lightning Indexer**: Runs `sm_121a` `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64` directly over paged `index_k`, paired with 3-pass 1024-bin order-preserving float radix Top-512 selection and 1-µs iota skip for short contexts.
+- **Native MXFP4 Lightning Indexer + Exact 0-ULP Ball-Bound Page Pruning (`NAIZI_CSA2_BALL_PRUNE`)**: Runs `sm_121a` `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64` directly over paged `index_k` with cross-layer cached 2-half Cauchy-Schwarz ball certificates (FP64 centroids + strictly rounded-up `nextafterf` L2 radii) to provably skip dominated pages with **0-ULP exact Top-512 parity**, paired with 3-pass 1024-bin order-preserving float radix Top-512 selection and 1-µs iota skip for short contexts.
 - **Co-Resident SP4 CSA2 Attention**: Runs full 64-head MQA over local sequence-parallel shards with `ldmatrix` XOR-swizzled QK/PV tiles, Q-RoPE, and SWA-128 cross-rank boundary exchange.
 
 ### 2.4 Ring-4 800GbE ConnectX-7 RDMA & System-Scope UMA Coherence (`cuda/naizi_ibv_bridge.c`, `cuda/naizi_rdma_sync.cu`, `cuda/naizi_rdma_ring4.cu`)
@@ -60,6 +60,7 @@
 - **100% Lossless BF16 32L ViT + 3×3 Aligner (`925.58 MiB`)**: Pure Rust image decoding, 2D split-half RoPE, cross-rank `gate.bias_vl` MoE routing, Engram visual-span masking, and `mma.sync.aligned.m16n8k16` BF16→FP32 bidirectional FlashAttention-2.
 
 ### 2.8 Unbiased Speculation, Exact Logprobs & Production Serving (`crates/naizi-serve/`, `cuda/naizi_dspark.cu`)
-- **Batched Speculative Decoding (`B = 1..32`)**: 3-layer D-Spark draft engine with 4-Branch Wide-Root Tree (`a0..a4`, `b0..b2`, `c1..c2`, `d0`), Exact Maximal Coupling (EMC) for `T > 0` (`KL = 0`), stateless `(seed, abs_pos, token_id)` Gumbel-Max verification, prompt-scoped lossless `SpecMem`, and bucketed CUDA Graph caching.
+- **Batched Speculative Decoding (`B = 1..32`)**: 3-layer D-Spark draft engine (with draft-only MXFP4 dense projections `NAIZI_DSPARK_DRAFT_FP4`) + 4-Branch Wide-Root Tree (`a0..a4`, `b0..b2`, `c1..c2`, `d0`), Exact Maximal Coupling (EMC) for `T > 0` (`KL = 0`), stateless `(seed, abs_pos, token_id)` Gumbel-Max verification, incremental Blumer Suffix Automaton (`NaiziSuffixIndex`) with zero-cost tail extension (`NAIZI_SUFFIX_TAIL_EXT`), rejection-feedback posterior update (`NAIZI_REJECT_FEEDBACK`), marginal-gain waterfill multi-slot K allocation, prompt-scoped lossless `SpecMem`, and bucketed CUDA Graph caching.
+- **Slack-Guided Adaptive Prefill Slicing (`NaiziSliceController` & `NaiziStreamPacer`)**: Dynamically scales interleaved SP4 prefill slices (`2048`-tok for single long-prompt intrusion → **`p99 ITL 274 ms`**, `8192`-tok for multi-prefill backlogs → fast staggered C4) with zero overhead on idle decode or pure cold prefill.
 - **Exact `logprobs` Parity**: Computes exact log-softmax over full `V=129,280` logits with identical results across streaming and non-streaming responses (`max diff = 0.000000`).
 - **Automated Zero-Spill & Static Quality Gate**: `.github/workflows/ci.yml` + `scripts/audit_sass.sh` enforce zero Python files, zero secrets, zero prod `unwrap/expect/panic!`, `RUSTFLAGS="-D warnings"`, and `0-spill` SASS on every change.

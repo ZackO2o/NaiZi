@@ -36,6 +36,10 @@ pub(crate) struct ActiveSlot {
     pub(crate) ngram3: std::collections::HashMap<u64, usize>,
     pub(crate) ngram_indexed_len: usize,
     pub(crate) accept_ema: f32,
+    // Rejection-Posterior Feedback (`NAIZI_REJECT_FEEDBACK`): target tokens emitted past the last miss
+    pub(crate) reject_hint_pos: i32,
+    pub(crate) reject_hint_toks: [i32; 4],
+    pub(crate) reject_hint_len: usize,
     pub(crate) json_grammar: Option<naizi_guard::JsonGrammarState>,
     pub(crate) tx: mpsc::UnboundedSender<TokenEvent>,
 }
@@ -58,6 +62,60 @@ impl ActiveSlot {
         let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h = (h ^ (b as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         h ^ (c as u64)
+    }
+
+    /// Record up to 4 target tokens produced past a rejected draft position (`0` GPU cost).
+    #[inline]
+    pub(crate) fn record_rejection_hints(&mut self, start_pos: i32, post_miss_target_toks: &[i32]) {
+        let n = post_miss_target_toks.len().min(4);
+        self.reject_hint_pos = start_pos;
+        self.reject_hint_len = n;
+        for i in 0..n {
+            self.reject_hint_toks[i] = post_miss_target_toks[i];
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_rejection_hints(&mut self) {
+        self.reject_hint_len = 0;
+    }
+
+    /// Calibrated Bayesian confidence boost when next-step drafts agree with post-miss target outputs.
+    /// Never alters target verification distribution (`KL = 0`).
+    pub(crate) fn apply_rejection_posterior(
+        &self,
+        next_pos: i32,
+        drafts: &[i32],
+        confs: &mut [f32],
+        tree_b0: i32,
+        tree_b0_conf: &mut f32,
+    ) {
+        if self.reject_hint_len == 0 {
+            return;
+        }
+        const OWN_BOOST: [f32; 4] = [0.070, 0.058, 0.046, 0.035];
+        const ALT_BOOST: [f32; 4] = [0.120, 0.098, 0.078, 0.060];
+        let n_d = drafts.len().min(confs.len()).min(4);
+        for j in 0..n_d {
+            let pos = next_pos + (j as i32);
+            if pos >= self.reject_hint_pos {
+                let off = (pos - self.reject_hint_pos) as usize;
+                if off < self.reject_hint_len {
+                    let hint = self.reject_hint_toks[off];
+                    if drafts[j] == hint {
+                        confs[j] = (confs[j] + OWN_BOOST[j]).min(0.94f32);
+                    } else if j == 0 && tree_b0 >= 0 && tree_b0 == hint {
+                        *tree_b0_conf = (*tree_b0_conf + ALT_BOOST[0]).min(0.48f32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Post-Draft Suffix Automaton tail continuation (`NAIZI_SUFFIX_TAIL_EXT`).
+    pub(crate) fn lookup_post_draft_tail(&mut self, drafts: &[i32], max_ext: usize, eos: i32) -> (Vec<i32>, usize) {
+        self.suffix_idx
+            .query_tail_continuation(&self.all_tokens, drafts, max_ext, eos, TOK_EOT)
     }
 
     /// Incremental Suffix Automaton + O(1) 4-gram/3-gram prompt+output continuation lookup.
@@ -1065,6 +1123,9 @@ mod tests {
             ngram3: std::collections::HashMap::new(),
             ngram_indexed_len: 0,
             accept_ema: 2.0,
+            reject_hint_pos: 0,
+            reject_hint_toks: [-1; 4],
+            reject_hint_len: 0,
             json_grammar: None,
             tx,
         }
@@ -1279,5 +1340,21 @@ mod tests {
         assert_eq!(lp.top_logprobs[1].0, 2);
         assert_eq!(lp.top_logprobs[2].0, 0);
         assert!((lp.top_logprobs[0].1 - expected_1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejection_posterior_boosts_matching_primary_and_branch_b() {
+        let mut s = make_test_slot(0.0, 1.0);
+        s.record_rejection_hints(20, &[101, 202, 303]);
+        let mut confs = [0.60f32, 0.55, 0.50];
+        let mut b0_conf = 0.15f32;
+        s.apply_rejection_posterior(20, &[101, 999, 303], &mut confs, 202, &mut b0_conf);
+        assert!(confs[0] > 0.65f32);
+        assert!((confs[1] - 0.55f32).abs() < 1e-6);
+        assert!(confs[2] > 0.54f32);
+        let mut confs2 = [0.60f32];
+        let mut b0_conf2 = 0.15f32;
+        s.apply_rejection_posterior(20, &[888], &mut confs2, 101, &mut b0_conf2);
+        assert!(b0_conf2 > 0.25f32);
     }
 }

@@ -203,7 +203,7 @@ void vision_flash_attn_bidir_d64_kernel(
 
     //SMEM: K packed as [32][32] uint32_t (4 KiB), V padded [32][68] bf16 (4.35 KiB, bank-conflict free!)
     __shared__ uint32_t s_k[32][32];
-    __shared__ __nv_bfloat16 s_v[32][68];
+    __shared__ __align__(16) __nv_bfloat16 s_v[32][68];
 
     const uint32_t* kh_u32 = reinterpret_cast<const uint32_t*>(kh);
 
@@ -322,20 +322,26 @@ void vision_flash_attn_bidir_d64_kernel(
         __syncthreads();
     }
 
-    const float inv_l0 = 1.0f / fmaxf(l0, 1e-12f);
-    const float inv_l1 = 1.0f / fmaxf(l1, 1e-12f);
+    const bool ok0 = isfinite(l0) && l0 > 0.0f;
+    const bool ok1 = isfinite(l1) && l1 > 0.0f;
+    const float inv_l0 = ok0 ? (1.0f / fmaxf(l0, 1e-12f)) : 0.0f;
+    const float inv_l1 = ok1 ? (1.0f / fmaxf(l1, 1e-12f)) : 0.0f;
     if (q_row0 < N) {
         uint32_t* dst0 = reinterpret_cast<uint32_t*>(out + static_cast<size_t>(q_row0) * (H * 64) + h * 64);
         #pragma unroll
         for (int nd = 0; nd < 8; ++nd) {
-            dst0[nd * 4 + tid4] = pack_f32x2_to_bf162(o[nd][0] * inv_l0, o[nd][1] * inv_l0);
+            float v0 = ok0 ? (o[nd][0] * inv_l0) : 0.0f;
+            float v1 = ok0 ? (o[nd][1] * inv_l0) : 0.0f;
+            dst0[nd * 4 + tid4] = pack_f32x2_to_bf162(isfinite(v0) ? v0 : 0.0f, isfinite(v1) ? v1 : 0.0f);
         }
     }
     if (q_row1 < N) {
         uint32_t* dst1 = reinterpret_cast<uint32_t*>(out + static_cast<size_t>(q_row1) * (H * 64) + h * 64);
         #pragma unroll
         for (int nd = 0; nd < 8; ++nd) {
-            dst1[nd * 4 + tid4] = pack_f32x2_to_bf162(o[nd][2] * inv_l1, o[nd][3] * inv_l1);
+            float v0 = ok1 ? (o[nd][2] * inv_l1) : 0.0f;
+            float v1 = ok1 ? (o[nd][3] * inv_l1) : 0.0f;
+            dst1[nd * 4 + tid4] = pack_f32x2_to_bf162(isfinite(v0) ? v0 : 0.0f, isfinite(v1) ? v1 : 0.0f);
         }
     }
 }

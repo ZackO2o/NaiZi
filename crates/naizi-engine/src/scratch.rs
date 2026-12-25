@@ -447,6 +447,86 @@ impl GpuScratch {
 // SAFETY: Handle owns exclusive CUDA/RDMA/UMA resources moved between threads under engine synchronization.
 unsafe impl Send for GpuScratch {}
 
+/// Lightweight host-side CUDA Stream partial-order & Ring-Slot anti-overwrite guard.
+/// Tracks monotonic stream clocks, cross-stream event waits, and 3-slot RDMA ring safety
+/// during CUDA Graph capture or diagnostic verification (`0` GPU runtime cost once captured).
+#[derive(Clone, Debug, Default)]
+pub struct StreamOrderGuard {
+    stream_seq: Vec<u64>,
+    stream_knows: Vec<Vec<u64>>,
+    ring_sent: std::collections::VecDeque<(u64, usize, u64)>,
+    ring_last: u64,
+}
+
+impl StreamOrderGuard {
+    pub fn new(num_streams: usize) -> Self {
+        Self {
+            stream_seq: vec![0; num_streams],
+            stream_knows: vec![vec![0; num_streams]; num_streams],
+            ring_sent: std::collections::VecDeque::with_capacity(4),
+            ring_last: 0,
+        }
+    }
+
+    pub fn advance(&mut self, stream: usize) -> u64 {
+        self.stream_seq[stream] += 1;
+        let v = self.stream_seq[stream];
+        self.stream_knows[stream][stream] = v;
+        v
+    }
+
+    pub fn record_event(&self, stream: usize) -> Vec<u64> {
+        self.stream_knows[stream].clone()
+    }
+
+    pub fn wait_event(&mut self, stream: usize, moment: &[u64]) {
+        for (dst, &src) in self.stream_knows[stream].iter_mut().zip(moment.iter()) {
+            if src > *dst {
+                *dst = src;
+            }
+        }
+    }
+
+    pub fn has_observed(&self, stream: usize, other: usize, seq: u64) -> bool {
+        self.stream_knows[stream][other] >= seq
+    }
+
+    pub fn verify_graph_rejoined(&self, main_stream: usize, joined_streams: &[usize]) -> Result<()> {
+        for &s in joined_streams {
+            if s != main_stream && !self.has_observed(main_stream, s, self.stream_seq[s]) {
+                bail!(
+                    "StreamOrderGuard: main stream {} ended CUDA Graph capture without waiting on side stream {} (seq={})",
+                    main_stream,
+                    s,
+                    self.stream_seq[s]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ring_send(&mut self, stream: usize, ring_slots: usize) -> Result<u64> {
+        let seq = self.advance(stream);
+        self.ring_last += 1;
+        let op_id = self.ring_last;
+        if self.ring_sent.len() == ring_slots {
+            if let Some((old_op, old_s, old_seq)) = self.ring_sent.pop_front() {
+                if !self.has_observed(stream, old_s, old_seq) {
+                    bail!(
+                        "StreamOrderGuard: ring op {} on stream {} overwrites slot of op {} without waiting on stream {}",
+                        op_id,
+                        stream,
+                        old_op,
+                        old_s
+                    );
+                }
+            }
+        }
+        self.ring_sent.push_back((op_id, stream, seq));
+        Ok(op_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +564,30 @@ mod tests {
         assert!(!will_row_shard_prefill(true, 0, 16384, 5120, 576, 0));
         assert!(!will_row_shard_prefill(false, 0, 16384, 5120, 1152, 0));
         assert!(!will_row_shard_prefill(true, 0, 128, 5120, 1152, 0));
+    }
+
+    #[test]
+    fn stream_order_guard_detects_missing_join_and_ring_overwrite() {
+        let mut g = StreamOrderGuard::new(2);
+        let _ = g.advance(0);
+        let ev0 = g.record_event(0);
+        g.wait_event(1, &ev0);
+        let _ = g.advance(1);
+        // Main stream 0 has NOT waited on side stream 1 -> must error
+        assert!(g.verify_graph_rejoined(0, &[0, 1]).is_err());
+        let ev1 = g.record_event(1);
+        g.wait_event(0, &ev1);
+        assert!(g.verify_graph_rejoined(0, &[0, 1]).is_ok());
+
+        // Ring-3 overwrite check across streams
+        let mut rg = StreamOrderGuard::new(2);
+        rg.ring_send(1, 3).unwrap();
+        rg.ring_send(0, 3).unwrap();
+        rg.ring_send(0, 3).unwrap();
+        // Op 4 on stream 0 overwrites op 1 (stream 1) without waiting -> error
+        assert!(rg.ring_send(0, 3).is_err());
+        let ev_r1 = rg.record_event(1);
+        rg.wait_event(0, &ev_r1);
+        assert!(rg.ring_send(0, 3).is_ok());
     }
 }

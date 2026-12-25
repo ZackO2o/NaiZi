@@ -2,6 +2,7 @@
 
 pub mod handlers;
 pub mod metrics;
+pub mod pacer;
 pub mod sampling;
 pub mod scheduler;
 pub mod spec_mem;

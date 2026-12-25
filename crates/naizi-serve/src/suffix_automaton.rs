@@ -299,6 +299,69 @@ impl NaiziSuffixIndex {
         }
         (out, mlen)
     }
+
+    /// Post-Draft Suffix Tail Extension (`NAIZI_SUFFIX_TAIL_EXT`):
+    /// Walks the existing Suffix Automaton over the hypothetical sequence `[history + drafts]`
+    /// WITHOUT mutating the automaton, returning up to `max_ext` zero-cost continuation tokens
+    /// whenever the end of D-Spark's draft lands back inside a previously seen `>= 4`-token span!
+    pub(crate) fn query_tail_continuation(
+        &mut self,
+        history: &[i32],
+        drafts: &[i32],
+        max_ext: usize,
+        eos: i32,
+        eot: i32,
+    ) -> (Vec<i32>, usize) {
+        let n = history.len();
+        if n < 6 || drafts.is_empty() || max_ext == 0 {
+            return (Vec::new(), 0);
+        }
+        self.sync_until(history, n);
+
+        let total_virtual = n + drafts.len();
+        let q_start = total_virtual.saturating_sub(MAX_QUERY_LEN);
+        let mut st: i32 = 0;
+        let mut cur_len: usize = 0;
+        for pos in q_start..total_virtual {
+            let tok = if pos < n { history[pos] } else { drafts[pos - n] };
+            while st != -1 && self.nodes[st as usize].edges.get(tok).is_none() {
+                st = self.nodes[st as usize].link;
+                cur_len = if st >= 0 { self.nodes[st as usize].len as usize } else { 0 };
+            }
+            if st == -1 {
+                st = 0;
+                cur_len = 0;
+            } else if let Some(nxt) = self.nodes[st as usize].edges.get(tok) {
+                st = nxt as i32;
+                cur_len += 1;
+            }
+        }
+        if cur_len < 4 || st <= 0 {
+            return (Vec::new(), 0);
+        }
+        let node = &self.nodes[st as usize];
+        let p = node.last_end as usize;
+        let mlen = cur_len.min(node.len as usize);
+        if mlen < 4 || p + 1 >= n || p + 1 < mlen {
+            return (Vec::new(), 0);
+        }
+        for k in 0..mlen {
+            let vpos = total_virtual - mlen + k;
+            let expected = if vpos < n { history[vpos] } else { drafts[vpos - n] };
+            if history[p + 1 - mlen + k] != expected {
+                return (Vec::new(), 0);
+            }
+        }
+        let mut ext = Vec::with_capacity(max_ext);
+        let end = (p + 1 + max_ext).min(n);
+        for &tok in &history[p + 1..end] {
+            if tok == eos || tok == eot {
+                break;
+            }
+            ext.push(tok);
+        }
+        if ext.is_empty() { (Vec::new(), 0) } else { (ext, mlen) }
+    }
 }
 
 #[cfg(test)]
@@ -378,5 +441,15 @@ mod tests {
         let (cont, mlen) = sam.query_continuation(&toks, 12, 2, 3);
         assert!(cont.is_empty());
         assert_eq!(mlen, 0);
+    }
+
+    #[test]
+    fn post_draft_tail_extension_appends_zero_cost_suffix() {
+        let mut sam = NaiziSuffixIndex::new();
+        let history = vec![10, 20, 30, 40, 50, 60, 70, 80, 99, 100, 10, 20];
+        let drafts = vec![30, 40];
+        let (ext, mlen) = sam.query_tail_continuation(&history, &drafts, 4, 2, 3);
+        assert_eq!(mlen, 4);
+        assert_eq!(ext, vec![50, 60, 70, 80]);
     }
 }
