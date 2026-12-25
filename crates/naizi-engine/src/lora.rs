@@ -87,9 +87,19 @@ struct StTensorMeta {
 
 #[inline]
 fn f32_to_bf16_rn(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let rounding = 0x7FFFu32 + ((bits >> 16) & 1);
-    ((bits.wrapping_add(rounding)) >> 16) as u16
+    naizi_core::f32_to_bf16_bits(v)
+}
+
+struct LoraAllocGuard(Vec<*mut c_void>);
+impl Drop for LoraAllocGuard {
+    fn drop(&mut self) {
+        for p in self.0.drain(..) {
+            if !p.is_null() {
+                // SAFETY: Every pointer in `self.0` was allocated via `cudaMalloc` during this load.
+                unsafe { let _ = cudaFree(p); }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -118,7 +128,10 @@ fn f16_to_f32(h: u16) -> f32 {
 }
 
 fn read_tensor_f32(f: &mut File, data_base: u64, meta: &StTensorMeta) -> Result<Vec<f32>> {
-    let len = meta.data_offsets[1].saturating_sub(meta.data_offsets[0]);
+    if meta.data_offsets[1] < meta.data_offsets[0] {
+        bail!("Invalid safetensors data_offsets {:?}", meta.data_offsets);
+    }
+    let len = meta.data_offsets[1] - meta.data_offsets[0];
     f.seek(SeekFrom::Start(data_base + meta.data_offsets[0] as u64))?;
     let mut raw = vec![0u8; len];
     f.read_exact(&mut raw)?;
@@ -216,7 +229,7 @@ pub fn load_peft_adapter(
     let sh_w2_k_full = tc.moe_intermediate_size;
     let local_layers = layer_end.saturating_sub(layer_start);
     let mut layers: Vec<LayerLoraGpu> = (0..local_layers).map(|_| LayerLoraGpu::default()).collect();
-    let mut allocs: Vec<*mut c_void> = Vec::new();
+    let mut alloc_guard = LoraAllocGuard(Vec::new());
     let mut total_gpu_bytes: usize = 0;
     let mut num_tensors: usize = 0;
 
@@ -265,6 +278,15 @@ pub fn load_peft_adapter(
         let scale = peft_cfg.lora_alpha / (r as f32);
         let a_f32 = read_tensor_f32(f, data_base, ma)?;
         let b_f32 = read_tensor_f32(f, data_base, mb)?;
+        if a_f32.len() != r * k_full || b_f32.len() != n_out * r {
+            bail!(
+                "LoRA tensor byte length mismatch for {}: A={} (expected {}), B={} (expected {})",
+                ka, a_f32.len(), r * k_full, b_f32.len(), n_out * r
+            );
+        }
+        if world_size == 0 || k_full % world_size != 0 {
+            bail!("LoRA k_full={} is not divisible by world_size={}", k_full, world_size);
+        }
 
         // Pre-scale A by alpha/r and convert to BF16 [r, k_full]
         let a_full_bf16: Vec<u16> = a_f32.iter().map(|&v| f32_to_bf16_rn(v * scale)).collect();
@@ -308,14 +330,14 @@ pub fn load_peft_adapter(
         if let Some((ka, kb)) = find_pair(&metas, lid, "attn.wo_b")
             .or_else(|| find_pair(&metas, lid, "self_attn.wo_b"))
         {
-            let tgt = build_target(&mut f, &ka, &kb, wo_b_k_full, h, &mut allocs, &mut total_gpu_bytes)?;
+            let tgt = build_target(&mut f, &ka, &kb, wo_b_k_full, h, &mut alloc_guard.0, &mut total_gpu_bytes)?;
             layers[local_idx].wo_b = Some(tgt);
             num_tensors += 2;
         }
         if let Some((ka, kb)) = find_pair(&metas, lid, "mlp.shared_experts.w2")
             .or_else(|| find_pair(&metas, lid, "ffn.shared_experts.w2"))
         {
-            let tgt = build_target(&mut f, &ka, &kb, sh_w2_k_full, h, &mut allocs, &mut total_gpu_bytes)?;
+            let tgt = build_target(&mut f, &ka, &kb, sh_w2_k_full, h, &mut alloc_guard.0, &mut total_gpu_bytes)?;
             layers[local_idx].shared_w2 = Some(tgt);
             num_tensors += 2;
         }
@@ -334,7 +356,7 @@ pub fn load_peft_adapter(
         num_tensors,
         total_gpu_bytes,
         layers,
-        allocs,
+        allocs: std::mem::take(&mut alloc_guard.0),
     })
 }
 

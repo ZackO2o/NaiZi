@@ -26,8 +26,8 @@ static COUPLED_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Generate a unique high-entropy non-zero 64-bit Coupled Gumbel-Max seed for requests without explicit `seed`.
 fn resolve_slot_params(mut params: GenParams, slot_id: i32) -> (GenParams, u64) {
-    let seed = if params.explicit_seed && params.seed != 0 {
-        params.seed
+    let seed = if params.explicit_seed {
+        if params.seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { params.seed }
     } else {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -900,7 +900,9 @@ impl SchedulerLoop {
                                     continue;
                                 }
                                 if !slot_cache[idle_sid as usize].is_empty() {
-                                    engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
+                                    if slot_cache_salt[idle_sid as usize].is_none() {
+                                        engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
+                                    }
                                     slot_cache[idle_sid as usize].clear();
                                     slot_cache_salt[idle_sid as usize] = None;
                                     slot_cached_first_tok[idle_sid as usize] = None;
@@ -937,11 +939,13 @@ impl SchedulerLoop {
                             if let Some(d_idx) = dst_idx {
                                 let Some(dst_sid) = free_slots.remove(d_idx) else { continue; };
                                 if !slot_cache[dst_sid as usize].is_empty() {
-                                    engine.kv_store_save_slot(
-                                        dst_sid,
-                                        &slot_cache[dst_sid as usize],
-                                        slot_dspark_valid[dst_sid as usize],
-                                    );
+                                    if slot_cache_salt[dst_sid as usize].is_none() {
+                                        engine.kv_store_save_slot(
+                                            dst_sid,
+                                            &slot_cache[dst_sid as usize],
+                                            slot_dspark_valid[dst_sid as usize],
+                                        );
+                                    }
                                     slot_cache[dst_sid as usize].clear();
                                     slot_cache_salt[dst_sid as usize] = None;
                                     slot_cached_first_tok[dst_sid as usize] = None;
@@ -957,6 +961,7 @@ impl SchedulerLoop {
                                             || (req.prompt_tokens.len() - best_hit_len) >= swa);
                                     Some((dst_sid, best_hit_len, ds_ok))
                                 } else {
+                                    engine.reset_slot(dst_sid);
                                     free_slots.push_back(dst_sid);
                                     None
                                 }
@@ -985,7 +990,9 @@ impl SchedulerLoop {
                             .unwrap_or(0);
                         let Some(sid) = free_slots.remove(evict_idx) else { continue; };
                         if !slot_cache[sid as usize].is_empty() {
-                            engine.kv_store_save_slot(sid, &slot_cache[sid as usize], slot_dspark_valid[sid as usize]);
+                            if slot_cache_salt[sid as usize].is_none() {
+                                engine.kv_store_save_slot(sid, &slot_cache[sid as usize], slot_dspark_valid[sid as usize]);
+                            }
                             slot_cache[sid as usize].clear();
                             slot_cache_salt[sid as usize] = None;
                             slot_cached_first_tok[sid as usize] = None;
@@ -1018,8 +1025,12 @@ impl SchedulerLoop {
                                 break;
                             }
                             if !slot_cache[idle_sid as usize].is_empty() {
-                                engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
+                                if slot_cache_salt[idle_sid as usize].is_none() {
+                                    engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
+                                }
                                 slot_cache[idle_sid as usize].clear();
+                                slot_cache_salt[idle_sid as usize] = None;
+                                slot_cached_first_tok[idle_sid as usize] = None;
                                 slot_dspark_valid[idle_sid as usize] = false;
                                 engine.reset_slot(idle_sid);
                             }
@@ -1099,6 +1110,10 @@ impl SchedulerLoop {
                     if let Some(ftok) = exact_replay_tok {
                         let done_first = new_slot.emit_token_with_logprob(ftok, eos, max_ctx, &tokenizer, &loop_breaks, None);
                         if done_first {
+                            slot_cache[slot_id as usize].clear();
+                            slot_cache_salt[slot_id as usize] = None;
+                            slot_cached_first_tok[slot_id as usize] = None;
+                            slot_dspark_valid[slot_id as usize] = false;
                             engine.reset_slot(slot_id);
                             free_slots.push_back(slot_id);
                             continue;
@@ -1107,9 +1122,8 @@ impl SchedulerLoop {
                     }
                     active.push(new_slot);
 
-                    //L2-Restore-Once + Instant L0 CoW Fan-Out!
-                    //Instead of unpacking the same 46K L2 snapshot 16 times (16x physical FP4 pages + 16x L2 unpack),
-                    //unpack ONCE into `slot_id` and CoW-fork all waiting siblings in 0.03 ms (1x physical FP4 pages!)
+                    // L2-Restore-Once + Instant L0 CoW Fan-Out:
+                    // Unpack once into `slot_id` and CoW-fork unsalted waiting siblings in O(pages).
                     if let Some(ref pfx) = l2_fanout_prefix {
                         let plen = pfx.len();
                         let mut keep_w: VecDeque<PendingRequest> = VecDeque::with_capacity(waiting.len());
@@ -1118,7 +1132,9 @@ impl SchedulerLoop {
                                 continue;
                             }
                             if !free_slots.is_empty()
+                                && wreq.cache_salt.is_none()
                                 && wreq.images.is_empty()
+                                && !wreq.params.prompt_echo_logprobs
                                 && wreq.prompt_tokens.len() > plen
                                 && wreq.prompt_tokens[..plen] == pfx[..]
                             {
@@ -1128,11 +1144,13 @@ impl SchedulerLoop {
                                     .unwrap_or(0);
                                 let Some(dst_sid) = free_slots.remove(evict_idx) else { break; };
                                 if !slot_cache[dst_sid as usize].is_empty() {
-                                    engine.kv_store_save_slot(
-                                        dst_sid,
-                                        &slot_cache[dst_sid as usize],
-                                        slot_dspark_valid[dst_sid as usize],
-                                    );
+                                    if slot_cache_salt[dst_sid as usize].is_none() {
+                                        engine.kv_store_save_slot(
+                                            dst_sid,
+                                            &slot_cache[dst_sid as usize],
+                                            slot_dspark_valid[dst_sid as usize],
+                                        );
+                                    }
                                     slot_cache[dst_sid as usize].clear();
                                     slot_cache_salt[dst_sid as usize] = None;
                                     slot_cached_first_tok[dst_sid as usize] = None;
@@ -1339,7 +1357,7 @@ impl SchedulerLoop {
                                 } else {
                                     done_indices.push(idx);
                                 }
-                                if sl.prompt_len >= 256 && !self.engine.kv_store_has_l2(&sl.all_tokens[..sl.prompt_len]) {
+                                if sl.cache_salt.is_none() && sl.prompt_len >= 256 && !self.engine.kv_store_has_l2(&sl.all_tokens[..sl.prompt_len]) {
                                     self.engine.kv_store_save_slot(sl.slot_id, &sl.all_tokens[..sl.prompt_len], sl.dspark_seeded);
                                 }
                             }
@@ -1349,6 +1367,7 @@ impl SchedulerLoop {
                             done_indices.sort_unstable_by(|a, b| b.cmp(a));
                             for idx in done_indices {
                                 let finished = self.active.remove(idx);
+                                self.generation_tokens_total.fetch_add(finished.generated_ids.len() as u64, Ordering::Relaxed);
                                 let sid = finished.slot_id as usize;
                                 self.slot_cache[sid] = finished.all_tokens[..finished.prompt_len].to_vec();
                                 self.slot_cache_salt[sid] = finished.cache_salt;
@@ -1582,7 +1601,7 @@ impl SchedulerLoop {
                             };
                             s.apos = (s.prompt_len - 1) as i32;
                             let first_pos = s.prompt_len;
-                            let mut first_tok = s.sample_from_logits(&logits, first_pos);
+                            let mut first_tok = s.sample_from_logits_constrained(&logits, first_pos, eos, &tokenizer);
                             if s.should_force_close_thinking() && first_tok != TOK_THINK_END {
                                 first_tok = TOK_THINK_END;
                                 thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
@@ -1611,9 +1630,11 @@ impl SchedulerLoop {
                         let mut forked_slots: Vec<ActiveSlot> = Vec::new();
                         if hit_shared_cp {
                             let leader_sid = s.slot_id;
-                            self.engine.kv_store_save_slot(leader_sid, &s.all_tokens[..end], false);
+                            if s.cache_salt.is_none() {
+                                self.engine.kv_store_save_slot(leader_sid, &s.all_tokens[..end], false);
+                            }
                             s.yoco_swa_floor = end;
-                            //Drain any newly arrived siblings and fork ALL self.waiting siblings sharing [..end] in 0.03 ms (0 B RDMA, 1x FP4 memory)!
+                            // Drain any newly arrived siblings and fork compatible waiting requests sharing [..end].
                             while let Ok(nreq) = self.req_rx.try_recv() {
                                 if !nreq.tx.is_closed() {
                                     self.waiting.push_back(nreq);
@@ -1626,7 +1647,12 @@ impl SchedulerLoop {
                                     if wreq.tx.is_closed() {
                                         continue;
                                     }
-                                    if wreq.prompt_tokens.len() > end && wreq.prompt_tokens[..end] == s.all_tokens[..end] {
+                                    if wreq.cache_salt == s.cache_salt
+                                        && wreq.images.is_empty()
+                                        && !wreq.params.prompt_echo_logprobs
+                                        && wreq.prompt_tokens.len() > end
+                                        && wreq.prompt_tokens[..end] == s.all_tokens[..end]
+                                    {
                                         let lcp_full = common_prefix_len(&wreq.prompt_tokens, &s.all_tokens);
                                         let longer_cp = lcp_full & !127;
                                         if longer_cp >= end + 256 && longer_cp < wreq.prompt_tokens.len() && longer_cp < s.prompt_len {
@@ -1644,11 +1670,13 @@ impl SchedulerLoop {
                                                 .unwrap_or(0);
                                             let Some(dst_sid) = self.free_slots.remove(evict_idx) else { break; };
                                             if !self.slot_cache[dst_sid as usize].is_empty() {
-                                                self.engine.kv_store_save_slot(
-                                                    dst_sid,
-                                                    &self.slot_cache[dst_sid as usize],
-                                                    self.slot_dspark_valid[dst_sid as usize],
-                                                );
+                                                if self.slot_cache_salt[dst_sid as usize].is_none() {
+                                                    self.engine.kv_store_save_slot(
+                                                        dst_sid,
+                                                        &self.slot_cache[dst_sid as usize],
+                                                        self.slot_dspark_valid[dst_sid as usize],
+                                                    );
+                                                }
                                                 self.slot_cache[dst_sid as usize].clear();
                                                 self.slot_cache_salt[dst_sid as usize] = None;
                                                 self.slot_cached_first_tok[dst_sid as usize] = None;
@@ -2721,7 +2749,7 @@ impl SchedulerLoop {
         let b = dec_indices.len();
         let eos = self.eos;
         let max_ctx = self.max_ctx;
-        let trace_dec = self.trace_dec || std::path::Path::new("/tmp/naizi_trace").exists();
+        let trace_dec = self.trace_dec;
         let adaptive_on = self.adaptive_on;
         let tokenizer = Arc::clone(&self.tokenizer);
         let loop_breaks = Arc::clone(&self.loop_breaks);
@@ -3159,7 +3187,7 @@ impl SchedulerLoop {
                     for (bi, &idx) in dec_indices.iter().enumerate() {
                         let target_pos = (positions[bi] + 1) as usize;
                         let row_logits = &all_logits[bi * vs..(bi + 1) * vs];
-                        let tok = self.active[idx].sample_from_logits(row_logits, target_pos);
+                        let tok = self.active[idx].sample_from_logits_constrained(row_logits, target_pos, eos, &tokenizer);
                         let lp = if self.active[idx].params.logprobs {
                             Some(ActiveSlot::compute_token_logprob(row_logits, tok, self.active[idx].params.top_logprobs))
                         } else {
@@ -3236,9 +3264,7 @@ impl SchedulerLoop {
                         self.slot_cache_salt[sid] = None;
                         self.slot_cached_first_tok[sid] = None;
                         self.slot_dspark_valid[sid] = false;
-                        if finished.has_images {
-                            self.engine.reset_slot(finished.slot_id);
-                        }
+                        self.engine.reset_slot(finished.slot_id);
                     }
                     self.free_slots.push_back(finished.slot_id);
                 }
@@ -3281,7 +3307,7 @@ impl SchedulerLoop {
                 // Compares REAL measured direct M=B throughput `b / ver_ms_ema[b]` against REAL measured
                 // speculative throughput `spec_tps_ema[b]` = `(b + sum(k_match)) / (d_ms + ver_ms + 0.55)`.
                 // Automatically bypasses DSpark + snapshot/rollback on low-acceptance Prose (+50..70% C=8/16!)
-                // while periodically probing (every 28 steps) to re-enable DSpark immediately on Code/Copy!
+                // while periodically probing (every 48 steps) to re-enable DSpark immediately on Code/Copy.
                 let b = dec_indices.len();
                 let mut bypass_spec = false;
                 if self.dinkelbach_bypass_on && b >= 2 && b <= max_dspark_b {
@@ -3399,7 +3425,7 @@ pub(crate) fn spawn_scheduler_thread(
         waiting: VecDeque::new(),
         active: Vec::with_capacity(max_slots),
         ver_ms_ema: std::array::from_fn(|q| {
-            // Calibrated to real Wave-18 4x GB10 silicon (128B-Coalesced SMEM W2 + 4w W13 + Fused BF16-in MXFP8)
+            // Calibrated to 4x DGX Spark GB10 (sm_121a) fused MXFP8 + coalesced NVFP4 MoE silicon timings
             if q <= 1 {
                 19.5f32
             } else if q <= 8 {
@@ -3428,7 +3454,7 @@ pub(crate) fn spawn_scheduler_thread(
             }
         }),
         ver_ms_ema_b1: std::array::from_fn(|q| {
-            // Calibrated to real Wave-18 4x GB10 silicon
+            // Calibrated to 4x DGX Spark GB10 (sm_121a) single-stream silicon timings
             if q <= 2 {
                 21.5f32
             } else if q <= 4 {

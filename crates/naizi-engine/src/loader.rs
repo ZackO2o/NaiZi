@@ -138,8 +138,17 @@ impl ShardView {
     pub fn open(path: &Path) -> Result<Self> {
         let mmap = RawMmap::open(path)?;
         let bytes = mmap.as_slice();
+        if bytes.len() < 8 {
+            bail!("Safetensors shard {} too short (< 8 bytes)", path.display());
+        }
         let hdr_len = u64::from_le_bytes(bytes[0..8].try_into()?) as usize;
-        let raw_hdr: serde_json::Value = serde_json::from_slice(&bytes[8..8 + hdr_len])?;
+        let data_base = 8usize
+            .checked_add(hdr_len)
+            .ok_or_else(|| anyhow::anyhow!("Safetensors header length overflow in {}", path.display()))?;
+        let hdr_slice = bytes
+            .get(8..data_base)
+            .ok_or_else(|| anyhow::anyhow!("Safetensors header truncated in {}", path.display()))?;
+        let raw_hdr: serde_json::Value = serde_json::from_slice(hdr_slice)?;
         let mut metas = HashMap::new();
         if let Some(obj) = raw_hdr.as_object() {
             for (k, v) in obj {
@@ -153,7 +162,7 @@ impl ShardView {
         }
         Ok(Self {
             mmap,
-            data_base: 8 + hdr_len,
+            data_base,
             metas,
         })
     }
@@ -163,9 +172,20 @@ impl ShardView {
             .metas
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("Tensor not found in shard: {}", name))?;
-        let s = self.data_base + meta.data_offsets[0];
-        let e = self.data_base + meta.data_offsets[1];
-        Ok((&self.mmap.as_slice()[s..e], meta))
+        let s = self
+            .data_base
+            .checked_add(meta.data_offsets[0])
+            .ok_or_else(|| anyhow::anyhow!("Tensor start offset overflow for {}", name))?;
+        let e = self
+            .data_base
+            .checked_add(meta.data_offsets[1])
+            .ok_or_else(|| anyhow::anyhow!("Tensor end offset overflow for {}", name))?;
+        let slice = self
+            .mmap
+            .as_slice()
+            .get(s..e)
+            .ok_or_else(|| anyhow::anyhow!("Tensor slice {}..{} out of bounds for {}", s, e, name))?;
+        Ok((slice, meta))
     }
 }
 
@@ -277,11 +297,14 @@ impl GpuArena {
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         cuda_check(unsafe { cudaMalloc(&mut dev_ptr, size) }, "GpuArena cudaMalloc")?;
         if !slab.is_empty() {
-            cuda_check(
+            if let Err(e) = cuda_check(
                 // SAFETY: `dev_ptr` has capacity `size >= slab.len()`.
                 unsafe { cudaMemcpy(dev_ptr, slab.as_ptr() as *const c_void, slab.len(), CUDA_MEMCPY_HOST_TO_DEVICE) },
                 "GpuArena bulk H2D",
-            )?;
+            ) {
+                unsafe { let _ = cudaFree(dev_ptr); }
+                return Err(e);
+            }
         }
         Ok(Self {
             dev_base: dev_ptr as *mut u8,
@@ -502,9 +525,11 @@ fn f16_to_f32(h: u16) -> f32 {
 fn stage_as_bf16(store: &mut SafetensorsIndex, name: &str, arena: &mut ArenaBuilder) -> Result<(usize, TensorMeta)> {
     let (raw, meta) = store.get_bytes(name)?;
     if meta.dtype == "F16" {
-        // SAFETY: `raw` is a valid byte slice of F16 elements.
-        let u16s = unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2) };
-        let bf16s: Vec<u16> = u16s.iter().map(|&h| f32_to_bf16_bits(f16_to_f32(h))).collect();
+        let bf16s: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| f32_to_bf16_bits(f16_to_f32(u16::from_le_bytes([c[0], c[1]]))))
+            .collect();
+        // SAFETY: `bf16s` is a valid contiguous `Vec<u16>` reinterpreted as bytes for staging.
         let b = unsafe { std::slice::from_raw_parts(bf16s.as_ptr() as *const u8, bf16s.len() * 2) };
         Ok((arena.push_bytes(b), meta))
     } else if meta.dtype == "BF16" {

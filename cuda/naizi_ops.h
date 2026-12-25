@@ -54,7 +54,7 @@ int naizi_prepack_hc_fn_bf16(const float* hc_fn_f32, int H, cudaStream_t stream)
 int naizi_mhc_sinkhorn20_bf16(
     cublasHandle_t cublas,
     const void* h4_bf16, const float* hc_fn_f32, const float* hc_scale_f32, const float* hc_base_f32,
-    float* scratch_mix_25,     //[M * 25] FP32 scratch (24 dots + 1 sum_sq)
+    float* scratch_mix_25,     //[4 * M * 25] FP32 scratch (up to 4 K-splits x (24 dots + 1 sum_sq))
     float* out_pre, float* out_post, float* out_comb,
     int M, int H, float rms_eps, float hc_eps, int iters, cudaStream_t stream
 );

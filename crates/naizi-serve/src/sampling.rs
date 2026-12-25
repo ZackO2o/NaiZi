@@ -154,8 +154,8 @@ impl ActiveSlot {
 
     #[inline]
     pub(crate) fn naizi_gumbel_noise(seed: u64, abs_pos: usize, tok_id: i32) -> f64 {
-        //NaiZi Stateless Gumbel-Max Stateless Counter-Based Gumbel-Max PRNG
-        //Keyed purely by (seed, abs_pos, tok_id) -> 100% bit-identical across variable k_use & prefix cache!
+        // Stateless counter-based Gumbel-Max PRNG keyed purely by (seed, abs_pos, tok_id),
+        // ensuring bit-identical draws across variable speculation widths and prefix caches.
         let mut z = seed
             .wrapping_add((abs_pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
             .wrapping_add((tok_id as u32 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
@@ -187,12 +187,15 @@ impl ActiveSlot {
         let rep_pen = self.params.repetition_penalty;
         let apply_rep = (rep_pen - 1.0).abs() > 1e-3 && !self.generated_ids.is_empty();
 
-        //Optional light repetition penalty over last 256 generated tokens
+        // Optional repetition penalty over the last 256 generated tokens (applied at most once per unique token)
         let penalized: Vec<f32>;
         let logits_ref: &[f32] = if apply_rep {
             let mut p = logits.to_vec();
             let start = self.generated_ids.len().saturating_sub(256);
-            for &tid in &self.generated_ids[start..] {
+            let mut seen: Vec<i32> = self.generated_ids[start..].to_vec();
+            seen.sort_unstable();
+            seen.dedup();
+            for tid in seen {
                 if let Some(v) = p.get_mut(tid as usize) {
                     if *v > 0.0 { *v /= rep_pen; } else { *v *= rep_pen; }
                 }
@@ -299,7 +302,7 @@ impl ActiveSlot {
                     if id < 0 {
                         continue;
                     }
-                    if let Ok(piece) = tokenizer.decode(&[id as u32], false) {
+                    if let Ok(piece) = tokenizer.decode(&[id as u32], true) {
                         if !piece.is_empty() && g.try_advance_str(&piece).is_some() {
                             allowed.push((id, logit));
                         }
@@ -313,7 +316,41 @@ impl ActiveSlot {
         self.sample_from_top64(pairs, abs_pos)
     }
 
-    ///+ Gumbel-Max: Exact Top-64 Nucleus Sampler (100% bit-identical to sample_from_logits!)
+    /// Sample from full vocabulary logits with optional RFC 8259 JSON Grammar Constraint (`response_format`).
+    pub(crate) fn sample_from_logits_constrained(
+        &mut self,
+        logits: &[f32],
+        abs_pos: usize,
+        eos: i32,
+        tokenizer: &tokenizers::Tokenizer,
+    ) -> i32 {
+        if !self.in_thinking && self.json_grammar.is_some() {
+            let mut top64: Vec<(i32, f32)> = Vec::with_capacity(64);
+            for (i, &v) in logits.iter().enumerate() {
+                if !v.is_finite() {
+                    continue;
+                }
+                if top64.len() < 64 {
+                    top64.push((i as i32, v));
+                    if top64.len() == 64 {
+                        top64.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    }
+                } else if v > top64[63].1 {
+                    top64[63] = (i as i32, v);
+                    let mut j = 63;
+                    while j > 0 && top64[j].1 > top64[j - 1].1 {
+                        top64.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+            }
+            top64.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            return self.sample_from_top64_constrained(&top64, abs_pos, eos, tokenizer);
+        }
+        self.sample_from_logits(logits, abs_pos)
+    }
+
+    /// Top-64 nucleus sampler with stateless Gumbel-Max tie-breaking (bit-identical to `sample_from_logits` when `repetition_penalty == 1.0`).
     pub(crate) fn sample_from_top64(&mut self, pairs: &[(i32, f32)], abs_pos: usize) -> i32 {
         let temp = self.params.temperature;
         if pairs.is_empty() {
@@ -543,8 +580,8 @@ impl ActiveSlot {
         (false, p[0].0)
     }
 
-    ///Returns true if the slot should force-inject `TOK_THINK_END` on the next un-committed token
-    ///(ironclad anti-"雷霆大思考" guard: covers budgeted, spontaneous `<think>`, and fuzzy loops!).
+    /// Returns true if the slot should force-inject `TOK_THINK_END` on the next uncommitted token
+    /// (covers budgeted reasoning caps, spontaneous `<think>` overflow, and fuzzy repetition spirals).
     #[inline]
     pub(crate) fn should_force_close_thinking(&self) -> bool {
         if !self.in_thinking {
@@ -710,10 +747,19 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             self.all_tokens.push(tok);
             self.decode_tok_anchor = self.generated_ids.len();
             self.decoded_len = 0;
-            return self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx;
+            if self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx {
+                let _ = self.tx.send(TokenEvent::Done {
+                    finish_reason: "length".to_string(),
+                    prompt_tokens: self.prompt_len,
+                    completion_tokens: self.generated_ids.len(),
+                    cached_tokens: self.cached_tokens,
+                });
+                return true;
+            }
+            return false;
         }
         if tok == TOK_THINK_END {
-            //Flush any clean pending reasoning text before closing think mode
+            // Flush any clean pending reasoning text before closing think mode
             let (prev_text, prefix_bytes) = self.decode_incremental_tail(tokenizer);
             let start = prefix_bytes + self.decoded_len;
             if prev_text.len() > start && prev_text.is_char_boundary(start) {
@@ -734,7 +780,16 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             self.decode_tok_anchor = self.generated_ids.len();
             self.decoded_len = 0;
             self.stop_tail.clear();
-            return self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx;
+            if self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx {
+                let _ = self.tx.send(TokenEvent::Done {
+                    finish_reason: "length".to_string(),
+                    prompt_tokens: self.prompt_len,
+                    completion_tokens: self.generated_ids.len(),
+                    cached_tokens: self.cached_tokens,
+                });
+                return true;
+            }
+            return false;
         }
 
         if self.in_thinking {
@@ -754,37 +809,46 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             self.decoded_len = start.saturating_sub(prefix_bytes);
         }
 
-        //Check user stop strings BEFORE advancing past stop text; flush any clean prefix before the stop string!
+        // Check user stop strings BEFORE advancing past stop text (earliest match, including mid-token matches).
         if !self.params.stop.is_empty() {
             let pending = &tail_text[start..];
             let mut check_buf = String::with_capacity(self.stop_tail.len() + pending.len());
             check_buf.push_str(&self.stop_tail);
             check_buf.push_str(pending);
+            let mut earliest_pos: Option<usize> = None;
             for st in &self.params.stop {
-                if !st.is_empty() && check_buf.ends_with(st.as_str()) {
-                    let emitted_len = self.stop_tail.len();
-                    let prefix_end = check_buf.len() - st.len();
-                    if prefix_end > emitted_len && check_buf.is_char_boundary(prefix_end) {
-                        let pre = check_buf[emitted_len..prefix_end].replace('\u{fffd}', "");
-                        if !pre.is_empty() {
-                            let _ = self.tx.send(TokenEvent::Token {
-                                _token_id: tok,
-                                text_delta: pre,
-                                is_reasoning: self.in_thinking,
-                                logprob: logprob.take(),
-                            });
-                        }
-                    }
-                    self.decode_tok_anchor = self.generated_ids.len();
-                    self.decoded_len = 0;
-                    let _ = self.tx.send(TokenEvent::Done {
-                        finish_reason: "stop".to_string(),
-                        prompt_tokens: self.prompt_len,
-                        completion_tokens: self.generated_ids.len(),
-                        cached_tokens: self.cached_tokens,
-                    });
-                    return true;
+                if st.is_empty() {
+                    continue;
                 }
+                if let Some(pos) = check_buf.find(st.as_str()) {
+                    earliest_pos = Some(match earliest_pos {
+                        Some(cur) => cur.min(pos),
+                        None => pos,
+                    });
+                }
+            }
+            if let Some(prefix_end) = earliest_pos {
+                let emitted_len = self.stop_tail.len();
+                if prefix_end > emitted_len && check_buf.is_char_boundary(prefix_end) {
+                    let pre = check_buf[emitted_len..prefix_end].replace('\u{fffd}', "");
+                    if !pre.is_empty() {
+                        let _ = self.tx.send(TokenEvent::Token {
+                            _token_id: tok,
+                            text_delta: pre,
+                            is_reasoning: self.in_thinking,
+                            logprob: logprob.take(),
+                        });
+                    }
+                }
+                self.decode_tok_anchor = self.generated_ids.len();
+                self.decoded_len = 0;
+                let _ = self.tx.send(TokenEvent::Done {
+                    finish_reason: "stop".to_string(),
+                    prompt_tokens: self.prompt_len,
+                    completion_tokens: self.generated_ids.len(),
+                    cached_tokens: self.cached_tokens,
+                });
+                return true;
             }
         }
 
@@ -1126,7 +1190,7 @@ mod tests {
 
     #[test]
     fn exact_maximal_coupling_is_unbiased_and_hits_theoretical_supremum() {
-        // High-entropy SparkDash Prose-like T=1.0, top_k=20 distribution with realistic 3L DSpark divergence
+        // High-entropy prose-like T=1.0, top_k=20 distribution with realistic 3L DSpark divergence
         let target: Vec<(i32, f32)> = (0..10)
             .map(|i| (100 + i as i32, 3.0f32 - 0.25f32 * (i as f32)))
             .collect();

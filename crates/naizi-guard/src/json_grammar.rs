@@ -62,13 +62,18 @@ impl JsonGrammarState {
     /// Returns `true` if a complete, valid JSON document has been formed and EOS is legal.
     #[inline]
     pub fn can_finish(&self) -> bool {
-        if !self.root_complete || !self.stack.is_empty() {
+        if !self.stack.is_empty() {
             return false;
         }
-        matches!(
-            self.lex,
-            LexMode::Normal | LexMode::InNumberZero | LexMode::InNumberInt | LexMode::InNumberFrac | LexMode::InNumberExp
-        )
+        (self.root_complete && matches!(self.lex, LexMode::Normal))
+            || (self.root_started
+                && matches!(
+                    self.lex,
+                    LexMode::InNumberZero
+                        | LexMode::InNumberInt
+                        | LexMode::InNumberFrac
+                        | LexMode::InNumberExp
+                ))
     }
 
     /// Test whether appending `s` keeps the prefix on a valid path toward a legal RFC 8259 JSON value.

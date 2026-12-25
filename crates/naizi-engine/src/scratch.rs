@@ -33,13 +33,9 @@ impl HeadMode {
     }
 }
 
-//============================================================================
-//Zero-Copy Raw Binary RPC over 200GbE ConnectX-7 TCP (~10-25 us vs 3-15 ms JSON!)
-//============================================================================
-
-///Official DeepSeek YOCO Layer-20 Prefill Compaction keep window (`NAIZI_YOCO_KEEP`).
-///Default = 128 tokens (exact SWA-128 & DSpark-128 boundary, exact 2x64 MoE tiles on L20..L39!).
-///Set `0` to disable YOCO, or `2560` for strict unclipped 20-layer SWA cone (`0.000000` logit delta).
+/// DeepSeek YOCO Layer-20 Prefill Compaction keep window (`NAIZI_YOCO_KEEP`).
+/// Default = 128 tokens (exact SWA-128 & DSpark-128 boundary).
+/// Set `0` to disable YOCO, or `2560` for strict unclipped 20-layer SWA cone.
 pub fn yoco_keep_tokens() -> usize {
     static KEEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
@@ -131,12 +127,8 @@ pub(crate) fn will_sp4_prefill(
     }
 }
 
-//// Ultra-lightweight TCP trigger after 400GbE One-Sided CX-7 RDMA_WRITE of embed+engram!
-///When `rs_half_staged == true`, Rank 0 sends ONLY Rank 1's `[m/2..m)` half (272 MiB at 16K <= 304 MiB staging!).
-
+/// CPU core affinity for the dedicated RDMA polling thread (`NAIZI_RDMA_CORE`, default big core 5 on GB10).
 pub(crate) fn rdma_poller_core() -> usize {
-    //Default to Cortex-X925 big core 5 (3.9 GHz) for minimum Ring-4 2-hop RDMA polling latency
-    //(-0.8..1.0 ms/step across 120 exchanges vs Cortex-A725 core 2 @ 2.8 GHz on GB10!).
     std::env::var("NAIZI_RDMA_CORE")
         .ok()
         .and_then(|s| s.parse().ok())

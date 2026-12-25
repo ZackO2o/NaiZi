@@ -80,7 +80,7 @@ fn main() -> Result<()> {
         eprintln!("Usage:");
         eprintln!("  naizi probe                                                          # Auto-discover ConnectX-7 HCAs & RoCEv2 IPv4 GIDs");
         eprintln!("  naizi worker --rank 1 --world-size 2 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--gids auto]");
-        eprintln!("  naizi rank1 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--max-chunk 16384] [--max-slots 16] [--max-comp-len 1048576]");
+        eprintln!("  naizi rank1 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--max-chunk 512] [--max-slots 8] [--max-comp-len 16384]");
         eprintln!("  naizi bench --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--dspark] [--verify-dspark]");
         eprintln!("  naizi serve --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--gids auto] [--port 8100]");
         std::process::exit(1);
@@ -107,6 +107,12 @@ fn main() -> Result<()> {
         Some(s) => ParallelMode::parse(s)?,
         None => ParallelMode::Tp2,
     };
+    if max_chunk == 0 || max_slots == 0 || max_comp_len == 0 {
+        bail!("--max-chunk ({}), --max-slots ({}), and --max-comp-len ({}) must all be > 0", max_chunk, max_slots, max_comp_len);
+    }
+    if rails.len() != gids.len() {
+        bail!("--rails count ({}) must match --gids count ({})", rails.len(), gids.len());
+    }
 
     if sub != "probe" {
         if let Some((old_kb, new_kb)) = naizi_guard::clamp_gb10_min_free_kbytes(524_288) {
@@ -136,6 +142,9 @@ fn main() -> Result<()> {
                         2
                     }
                 });
+            if world_size == 0 || rank >= world_size {
+                bail!("Invalid worker topology: --rank {} must be < --world-size {}", rank, world_size);
+            }
             let master =
                 arg_val(&args[2..], "--master").unwrap_or_else(|| "10.10.1.1".to_string());
             let ctrl_addr = format!("{}:{}", master, ctrl_port);
@@ -148,7 +157,7 @@ fn main() -> Result<()> {
                     .map(PathBuf::from)
                     .or_else(|| model_dir.clone())
             };
-            let default_engram_mib = if parallel_mode == ParallelMode::Tp4 { 8192 } else { 512 };
+            let default_engram_mib = if world_size == 4 { 8192 } else { 512 };
             let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(default_engram_mib);
@@ -359,10 +368,9 @@ fn main() -> Result<()> {
             let lora_dir = if has_flag(&args[2..], "--no-lora") {
                 None
             } else {
-                arg_val(&args[2..], "--lora-dir").map(PathBuf::from).or_else(|| {
-                    let def = PathBuf::from("/root/models-official/loras/dgx0104-uncensored");
-                    if def.join("adapter_model.safetensors").exists() { Some(def) } else { None }
-                })
+                arg_val(&args[2..], "--lora-dir")
+                    .or_else(|| std::env::var("NAIZI_LORA_DIR").ok().filter(|s| !s.trim().is_empty()))
+                    .map(PathBuf::from)
             };
             let default_engram_mib = if parallel_mode == ParallelMode::Tp4 { 8192 } else { 512 };
             let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")

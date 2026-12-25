@@ -786,7 +786,7 @@ void r4_stage_mxfp8_kernel(
     __threadfence_system();
 }
 
-// /7AW: 1-CTA PDL MXFP8 Stage (+ Optional Wait) for M=1..16 (100% bit-identical MXFP8 wire across ALL M=1..192!)
+// 1-CTA PDL MXFP8 Stage (+ Optional Wait) for M=1..16 (bit-identical MXFP8 wire across M=1..192)
 template <bool INPUT_F32, bool DO_WAIT = true>
 __global__ __launch_bounds__(512)
 void r4_stage_mxfp8_wait_pdl_kernel(
@@ -3153,7 +3153,7 @@ int naizi_ring4_allreduce_mhc_post_and_pre_norm_small(
         r4_mxfp8_min_m = (env_r4 && env_r4[0]) ? atoi(env_r4) : 16;
     }
     if (r4_mxfp8_min_m > 0 && M >= r4_mxfp8_min_m && M <= 192 && (H & 31) == 0) {
-        const uint32_t wire_bf16_elems = (ne + (ne >> 5)) >> 1;
+        const uint32_t wire_bf16_elems = (ne + (ne >> 5) + 1u) >> 1;
         uint32_t blks = ((ne >> 4) + 255u) / 256u;
         if (blks < 1u) blks = 1u;
         if (blks > 48u) blks = 48u;

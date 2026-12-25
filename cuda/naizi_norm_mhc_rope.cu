@@ -2698,9 +2698,10 @@ void top64_rows_f32_kernel(
     __syncthreads();
     const float row_max = s_max_v;
 
-    //Pass 2: 256-bin histogram over [row_max, row_max - 25.5] (0.1 logit resolution)
+    // Pass 2: 256-bin histogram over [row_max, row_max - 25.5] (0.1 logit resolution)
     for (int i = tid; i < V_local; i += 256) {
         float v = __ldg(row + i);
+        if (isnan(v)) continue;
         float d = (row_max - v) * 10.0f;
         int b = (d <= 0.0f) ? 0 : ((d >= 255.0f) ? 255 : static_cast<int>(d));
         atomicAdd(&s_hist[b], 1u);
@@ -2720,10 +2721,11 @@ void top64_rows_f32_kernel(
     __syncthreads();
     const int cutoff_bin = s_cutoff_bin;
 
-    //Pass 3: collect all strict (< cutoff_bin) into s_out and boundary (== cutoff_bin) into s_tie
+    // Pass 3: collect all strict (< cutoff_bin) into s_out and boundary (== cutoff_bin) into s_tie
     const bool can_discard_logits = ((V_local & 31) == 0);
     for (int i = tid; i < V_local; i += 256) {
         float v = __ldg(row + i);
+        if (isnan(v)) continue;
         float d = (row_max - v) * 10.0f;
         int b = (d <= 0.0f) ? 0 : ((d >= 255.0f) ? 255 : static_cast<int>(d));
         if (b < cutoff_bin) {

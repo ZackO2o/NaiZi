@@ -808,12 +808,18 @@ int naizi_fp8_linear_bf16(
         if (!smem96_configured) {
             smem96_configured = true;
             cudaError_t e = cudaSuccess;
+            e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<1, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
+            e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<4, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<5, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<6, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<8, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
+            e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<1, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
+            e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<4, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<5, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<6, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<8, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
+            e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<1, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
+            e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<4, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<5, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<6, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;
             e = (e == cudaSuccess) ? cudaFuncSetAttribute(fp8_block32_sm121_smemx_kernel<8, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) : e;

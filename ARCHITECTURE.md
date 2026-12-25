@@ -36,7 +36,7 @@
   - Dense projections (`wq_a`, `wq_b`, `wk`, `wv`, `wo_a`, `wo_b`, `shared_mlp`) execute native Block-32 MXFP8 via `cuBLASLt` / custom `sm_121a` Split-K kernels.
   - Routed 384-expert MoE runs native Block-32 MXFP4 weights against high-precision BF16/FP8 activations (`0%` FP4 activation quantization) with **100% Full Top-6 routing** (`cuda/naizi_norm_mhc_rope.cu`).
   - `lm_head` and norms stay in native BF16/FP32 with zero weight mutation.
-- **Zero-Spill SASS Gate (`420 / 420`, `0 LOCAL / 0 STACK`)**: Every compiled kernel is enforced by `scripts/audit_sass.sh` (`spills=0`), utilizing 3-stage `cp.async`, `L2::evict_first` weight streaming, Blackwell Programmatic Dependent Launch (PDL), and post-consume `discard.global.L2`.
+- **Zero-Spill SASS Gate (`490 / 490`, `0 LOCAL / 0 STACK`, `0 odd desc[URn]`)**: Every compiled kernel is enforced by `scripts/audit_sass.sh` (`spills=0`), utilizing 3-stage `cp.async`, `L2::evict_first` weight streaming, Blackwell Programmatic Dependent Launch (PDL), and post-consume `discard.global.L2`.
 
 ### 2.3 Fused CSA2 Attention & 500-TFLOPS MXFP4 Paged Indexer (`cuda/naizi_csa2_attn.cu`)
 - **Physically Packed FP4 Paged Global KV Pool**: Stores `comp_kv` in `288 B/vec` (`256 B` E2M1 + `32 B` Block-16 E4M3) and `index_k` in `68 B/vec` (`64 B` E2M1 + `4 B` Block-32 UE8M0), fitting **`1,048,576` tokens across 32 concurrent slots** comfortably in GB10 UMA.
@@ -44,7 +44,7 @@
 - **Co-Resident SP4 CSA2 Attention**: Runs full 64-head MQA over local sequence-parallel shards with `ldmatrix` XOR-swizzled QK/PV tiles, Q-RoPE, and SWA-128 cross-rank boundary exchange.
 
 ### 2.4 Ring-4 800GbE ConnectX-7 RDMA & System-Scope UMA Coherence (`cuda/naizi_ibv_bridge.c`, `cuda/naizi_rdma_sync.cu`, `cuda/naizi_rdma_ring4.cu`)
-- **Lock-Free Verbs Thread Domain (`ibv_alloc_td` + `ibv_create_qp_ex` / `ibv_wr_rdma_write_imm`)**: Supports both 2-node dual-rail and 4-node switchless Ring-4 (`NAIZI_RDMA_MAX_PEERS`) with 3-slice unequal ping-pong overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, and **exact BF16 Ring-4 decode AllReduce**.
+- **Lock-Free Verbs Thread Domain (`ibv_alloc_td` + `ibv_create_qp_ex` / `ibv_wr_rdma_write_imm`)**: Supports both 2-node dual-rail and 4-node switchless Ring-4 (`NAIZI_RDMA_MAX_PEERS`) with 3-slice unequal ping-pong overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, exact BF16 Ring-4 decode AllReduce for small `M < 16`, and block-32 MXFP8 wire compression for `M >= 16` (`NAIZI_R4_MXFP8_MIN_M`).
 - **System-Scope Grace-Blackwell DMA Coherence**: Uses `ld.acquire.sys.global.u32` / `st.release.sys.global.u32` fences and `ld.relaxed.sys.global.*` loads on ConnectX-7 UMA `rx_buf`, guaranteeing bit-exact cross-node repeatability.
 
 ### 2.5 Native Block-32 FP8 189 GiB Conditional Engram (`crates/naizi-engram/`, `cuda/naizi_fp8_sm80.cu`)

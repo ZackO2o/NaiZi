@@ -14,7 +14,6 @@ anyhow.workspace = true
 naizi-core = { path = "../naizi-core" }
 naizi-engine = { path = "../naizi-engine" }
 naizi-fabric = { path = "../naizi-fabric" }
-naizi-ffi = { path = "../naizi-ffi" }
 naizi-guard = { path = "../naizi-guard" }
 naizi-serve = { path = "../naizi-serve" }
 tokio.workspace = true

@@ -3451,7 +3451,7 @@ static void launch_mxfp8_mma_prequant(
 }
 
 
-// Wave-16: Zero-Quant Fused BF16-In MXFP8 MMA (M<=16, K%128==0, N%64==0):
+// Zero-Quant Fused BF16-In MXFP8 MMA (M<=16, K%128==0, N%64==0):
 // Eliminates separate quant_bf16_to_mxfp8 launch + SM drain barrier; preloads B_sf; 100% warp-uniform shfl.
 template <int BN, int STAGES, int MIN_BLKS>
 __global__ __launch_bounds__((BN == 32 ? 128 : 256), MIN_BLKS)
@@ -4719,7 +4719,7 @@ void mxfp4_moe_w13_swiglu_decode_h2_kernel(
     }
 }
 
-// Wave-18: 128B-Coalesced SMEM-Staged W2 Decode Kernel for TP4 inter=576 (k_blks=18, 288 B/row)!
+// 128B-Coalesced SMEM-Staged W2 Decode Kernel for TP4 inter=576 (k_blks=18, 288 B/row)
 // Loads 32 rows x 18 uint4 = 576 uint4 (9216 B = 72 x 128B) in 100%-coalesced streaming waves into SMEM,
 // eliminating all 288B unaligned strided warp gaps and 6/8-idle tail lanes (-2.5ms @ M=6, -5.5ms @ M=16, -15ms @ M=40!).
 __global__ __launch_bounds__(256, 3)
@@ -7678,7 +7678,7 @@ void mxfp4_moe_w2_dec16_kw2_e4m3_kernel(
 }
 
 // Unified 128-Thread BM=32 BN=32 KW=2 MoE W13+SwiGLU+FP4Quant (18 N-tiles/expert = 2x CTAs/SM, 25.6KB SMEM = 3 CTAs/SM!)
-// /7Q: Zero-Idle-Warp BM=16 BN=32 KW=4 128-Thread MoE W13+SwiGLU+FP4Quant (256B coalesced loads, 26KB SMEM = 3 CTAs/SM, 0-ULP!)
+// Zero-Idle-Warp BM=16 BN=32 KW=4 128-Thread MoE W13+SwiGLU+FP4Quant (256B coalesced loads, 26KB SMEM, 0-ULP)
 template <bool FROM_TILES = false>
 __global__ __launch_bounds__(128, 3)
 void mxfp4_moe_w13_dec16_bn32_kw4_kernel(
@@ -7896,7 +7896,7 @@ void mxfp4_moe_w13_dec16_bn32_kw4_kernel(
     }
 }
 
-// /7Q: Zero-Idle-Warp BM=16 BN=64 128-Thread (4 Warps x 16 N-cols, 11.6KB SMEM -> 6 CTAs/SM!) W2 m16n8k64!
+// Zero-Idle-Warp BM=16 BN=64 128-Thread (4 Warps x 16 N-cols, 11.6KB SMEM) W2 m16n8k64
 template <bool FROM_TILES = false>
 __global__ __launch_bounds__(128, 6)
 void mxfp4_moe_w2_dec16_bn64_128t_kernel(
@@ -10791,7 +10791,7 @@ extern "C" int naizi_mxfp4_prepack_s2_u64(
     for (int e = 0; e < exp_count; ++e) {
         host_ptrs[static_cast<size_t>(e)] = slab + static_cast<size_t>(e) * static_cast<size_t>(hidden);
     }
-    err = cudaMemcpyAsync(ptrs_dev, host_ptrs.data(), static_cast<size_t>(exp_count) * sizeof(const uint64_t*), cudaMemcpyHostToDevice, stream);
+    err = cudaMemcpy(ptrs_dev, host_ptrs.data(), static_cast<size_t>(exp_count) * sizeof(const uint64_t*), cudaMemcpyHostToDevice);
     if (err != cudaSuccess) { cudaFree(ptrs_dev); cudaFree(slab); return static_cast<int>(err); }
     dim3 grid((hidden + 255) / 256, exp_count);
     mxfp4_pack_s2_u64_kernel<<<grid, 256, 0, stream>>>(s2_ptrs, slab, exp_count, hidden);
@@ -10825,7 +10825,7 @@ extern "C" int naizi_mxfp4_prepack_s13_u32(
     for (int e = 0; e < exp_count; ++e) {
         host_ptrs[static_cast<size_t>(e)] = slab + static_cast<size_t>(e) * static_cast<size_t>(inter) * 32ull;
     }
-    err = cudaMemcpyAsync(ptrs_dev, host_ptrs.data(), static_cast<size_t>(exp_count) * sizeof(const uint32_t*), cudaMemcpyHostToDevice, stream);
+    err = cudaMemcpy(ptrs_dev, host_ptrs.data(), static_cast<size_t>(exp_count) * sizeof(const uint32_t*), cudaMemcpyHostToDevice);
     if (err != cudaSuccess) { cudaFree(ptrs_dev); cudaFree(slab); return static_cast<int>(err); }
     dim3 grid((inter + 7) / 8, exp_count);
     mxfp4_pack_s13_u32_kernel<<<grid, 256, 0, stream>>>(s1_ptrs, s3_ptrs, slab, exp_count, inter);
@@ -10877,7 +10877,7 @@ static inline int get_mxfp8_m2_max_m() {
             else if (parsed <= 0) cached = 0;
             else                  cached = (parsed > 16) ? 16 : parsed;
         } else {
-            cached = 0; // Wave-16: Fused BF16-in / Blackwell TC MMA wins across M=1..48 (+12.9 tok/s Prose!)
+            cached = 0; // Fused BF16-in / Blackwell TC MMA default across M=1..48
         }
     }
     return cached;
@@ -11985,8 +11985,8 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
         return static_cast<int>(cudaGetLastError());
     }
 
-    // Tier 3: Zero-Loss Native 8-bit MXFP8 (e4m3) x 4-bit MXFP4 (e2m1) BM=64 Fused Prefill MoE (M >= 193)
-    if (M >= 193 && (hidden & 127) == 0 && (inter & 63) == 0) {
+    // Tier 3: Zero-Loss Native 8-bit MXFP8 (e4m3) x 4-bit MXFP4 (e2m1) BM=128 Fused Prefill MoE (M >= 193)
+    if (M >= 193 && (hidden & 511) == 0 && (inter & 63) == 0 && (inter >> 5) <= 72) {
         cudaError_t err = g_mx.ensure(g_mx.aq, g_mx.aq_cap, static_cast<size_t>(M) * hidden);
         if (err != cudaSuccess) return err;
         err = g_mx.ensure(g_mx.asf, g_mx.asf_cap, static_cast<size_t>(M) * (hidden >> 5));
@@ -12080,6 +12080,7 @@ extern "C" int naizi_bf16_mma_binv_linear(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
+    init_1pass_smem_attrs();
     auto x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
     auto w = reinterpret_cast<const __nv_bfloat16*>(w_bf16);
     auto disp_bf16 = [&](auto bm_tag, auto bn_tag) {
@@ -12107,12 +12108,13 @@ extern "C" int naizi_bf16_mma_binv_linear(
         return static_cast<int>(cudaGetLastError());
     }
     if (N <= 1024 && (K & 127) == 0) {
-        // 256-Thread KW=4 Split-K BF16 Router (beats 1pass<192,8> 1.84ms vs 2.56ms on cold DRAM!)
+        // 256-Thread KW=4 Split-K BF16 Linear (deterministic fixed-K order)
         auto disp_sk = [&](auto bm_tag) {
             constexpr int BM = decltype(bm_tag)::value;
+            constexpr size_t SMEM = 2 * (BM + 16) * 256;
             dim3 grid((M + BM - 1) / BM, (N + 15) >> 4);
-            if (out_bf16) bf16_mma_binv_splitk_kernel<BM, true><<<grid, 256, 0, stream>>>(x, w, y_out, M, N, K);
-            else          bf16_mma_binv_splitk_kernel<BM, false><<<grid, 256, 0, stream>>>(x, w, y_out, M, N, K);
+            if (out_bf16) bf16_mma_binv_splitk_kernel<BM, true><<<grid, 256, SMEM, stream>>>(x, w, y_out, M, N, K);
+            else          bf16_mma_binv_splitk_kernel<BM, false><<<grid, 256, SMEM, stream>>>(x, w, y_out, M, N, K);
         };
         if (M <= 16)       disp_sk(std::integral_constant<int, 16>{});
         else if (M <= 32)  disp_sk(std::integral_constant<int, 32>{});

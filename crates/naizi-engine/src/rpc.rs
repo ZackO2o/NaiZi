@@ -496,9 +496,8 @@ pub(crate) fn send_rpc_step(
     )
 }
 
-///Shared exact predicate for TP2 Row-Sharded Prefill (both ranks + RDMA half-staging!).
-#[inline]
-
+/// Ultra-lightweight TCP trigger after one-sided CX-7 RDMA_WRITE of embed + Engram payloads.
+/// When `rs_half_staged == true`, Rank 0 stages only Rank 1's `[m/2..m)` half.
 pub(crate) fn send_rpc_step_rdma(
     stream: &mut TcpStream,
     tx: &mut Vec<u8>,

@@ -132,7 +132,7 @@ pub fn has_repetition_loop(ids: &[i32], in_thinking: bool) -> bool {
 }
 
 /// Detect fuzzy semantic/token-level reasoning spirals where a trailing window has collapsed
-/// below a minimum count of unique 3-grams (default: `<30%` unique over 192 tokens).
+/// below a minimum count of unique 3-grams (default: `<48` unique 3-grams over 256 tokens, `<19%`).
 pub fn has_fuzzy_thinking_spiral(ids: &[i32], window: usize, min_unique_trigrams: usize) -> bool {
     if ids.len() < window || window < 16 {
         return false;

@@ -18,6 +18,7 @@ CMD="${1:-help}"
 MODEL_ARG="${2:-}"
 
 BIN="${NAIZI_BIN:-$ROOT_DIR/target/release/naizi}"
+REMOTE_BIN="${NAIZI_REMOTE_BIN:-/usr/local/bin/naizi}"
 SSH_USER="${SSH_USER:-root}"
 SSH_OPTS="${SSH_OPTS:--o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new}"
 
@@ -82,7 +83,8 @@ case "$CMD" in
   probe)
     for ((r=0; r<WORLD_SIZE; r++)); do
       echo "=== Rank $r (${NODES[$r]}) ==="
-      ssh_run "${NODES[$r]}" "$BIN probe"
+      local_bin=$([[ "$r" -eq 0 ]] && echo "$BIN" || echo "$REMOTE_BIN")
+      ssh_run "${NODES[$r]}" "$local_bin probe"
     done
     ;;
 
@@ -92,7 +94,7 @@ case "$CMD" in
     for ((r=1; r<WORLD_SIZE; r++)); do
       echo "  -> Starting Rank $r Worker on ${NODES[$r]}..."
       ssh_run "${NODES[$r]}" "mkdir -p '$LOG_DIR'; pkill -x naizi 2>/dev/null || true; sleep 0.3; \
-        nohup '$BIN' worker --rank $r --world-size $WORLD_SIZE --master '$BIND_IP' \
+        nohup '$REMOTE_BIN' worker --parallel '$PARALLEL' --rank $r --world-size $WORLD_SIZE --master '$BIND_IP' \
           --ctrl-port '$CTRL_PORT' --rdma-port '$RDMA_PORT' --gids auto \
           --model-dir '$MODEL_DIR' \
           --max-slots '$MAX_SLOTS' --max-chunk '$MAX_CHUNK' --max-comp-len '$MAX_CTX' \

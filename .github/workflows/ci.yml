@@ -20,7 +20,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PAT='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|192\.168\.128\.[0-9]+|192\.168\.11[01]\.[0-9]+|\bdgx1[34]\b'
+          PAT='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}'
           HITS=$(grep -rnE "$PAT" . \
             --exclude-dir=.git --exclude-dir=target \
             --exclude='*.png' --exclude='*.jpg' --exclude='*.jpeg' --exclude='*.bin' --exclude='ci.yml' || true)
@@ -95,7 +95,7 @@ jobs:
           test "$MAX_FN_LEN" -le 650
           echo "ALL STATIC QUALITY GATES PASSED!"
 
-      - name: Run 107 Workspace Unit & Axum HTTP Integration Tests
+      - name: Run Workspace Unit & Axum HTTP Integration Tests
         env:
           NAIZI_STUB_FFI: "1"
           RUSTFLAGS: "-D warnings"

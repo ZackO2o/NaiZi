@@ -136,7 +136,8 @@ pub(crate) fn encode_text_chunked_fast(
                 cut = Some(pos);
             }
         }
-        // Fallback for giant single-line payloads: cut after last ASCII whitespace, else UTF-8 char boundary.
+        // Fallback for giant single-line payloads: cut BEFORE last ASCII whitespace so BPE word-leading
+        // spaces stay attached to the next token (matching single-shot tokenization), else UTF-8 char boundary.
         let end = match cut {
             Some(c) => c,
             None => {
@@ -144,7 +145,7 @@ pub(crate) fn encode_text_chunked_fast(
                     .iter()
                     .rposition(|&b| b == b' ' || b == b'\t')
                 {
-                    let pos = start + rel_ws + 1;
+                    let pos = start + rel_ws;
                     if pos > start { pos } else { target }
                 } else {
                     let mut p = target;
@@ -397,8 +398,13 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                     ));
                     mi += 1;
                 }
-                //Clean synthesis cue prevents Turn-2 re-calling tools or echoing <tool_response> while keeping 100% KV prefix hits!
-                combined.push_str("\nThe tool calls above have already completed. Answer the user's original question directly and concisely in plain text using these results.");
+                let force_tool_required = matches!(
+                    tool_choice.and_then(|v| v.as_str()),
+                    Some("required")
+                );
+                if !force_tool_required {
+                    combined.push_str("\nThe tool calls above have already completed. Answer the user's original question directly and concisely in plain text using these results.");
+                }
                 push_tokenized_with_images(tokenizer, &combined, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
             }
             "assistant" => {

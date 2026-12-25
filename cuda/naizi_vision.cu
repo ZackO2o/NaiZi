@@ -75,7 +75,7 @@ void vision_rmsnorm_bf16_kernel(
     }
 }
 
-//Exact 2D RoPE + QKV split into head-major [H, N, 64] (matches vision.py:8-21 & 56-59)
+// 2D rotary position embedding + QKV split into head-major [H, N, 64] layout.
 __global__ __launch_bounds__(256)
 void vision_qkv_rope_split_bf16_kernel(
     const __nv_bfloat16* __restrict__ qkv,  //[N, 3*D]
@@ -358,11 +358,8 @@ void vision_swiglu_split_bf16_kernel(
     out[idx] = __float2bfloat16_rn(silu_g * u);
 }
 
-//Exact match to vision.py:115-118:
-//  x = x.view(n_h, n_w, D).permute(2, 0, 1)  -> [D, n_h, n_w]
-//  x = F.pad(x, (0, -n_w % r, 0, -n_h % r))
-//  x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
-//Output [n_llm_h * n_llm_w, D * r * r] with col = c * (r*r) + dr * r + dc!
+// Spatial patch unfold: reshape [n_h, n_w, D] -> pad to multiples of r -> unfold r x r cells
+// into [n_llm_h * n_llm_w, D * r * r] with col = c * (r*r) + dr * r + dc.
 __global__ __launch_bounds__(256)
 void vision_aligner_unfold_bf16_kernel(
     const __nv_bfloat16* __restrict__ x, //[n_h * n_w, D]
@@ -404,7 +401,7 @@ void vision_gelu_bias_bf16_kernel(
     if (idx >= tot) return;
     int col = static_cast<int>(idx % N);
     float v = __bfloat162float(x[idx]) + __bfloat162float(bias[col]);
-    //Exact torch F.gelu (approximate='none'): 0.5 * v * (1 + erf(v / sqrt(2)))
+    // Exact GELU activation: 0.5 * v * (1 + erf(v / sqrt(2)))
     float g = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
     x[idx] = __float2bfloat16_rn(g);
 }

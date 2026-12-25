@@ -6,7 +6,7 @@ use crate::template::{
     map_reasoning_effort_budget,
 };
 use crate::tool_parser::{
-    extract_tool_schema_hints, parse_tool_calls_from_text, parse_tool_calls_from_text_with_hints,
+    extract_tool_schema_hints, parse_tool_calls_from_text_with_hints,
     ParsedToolCall, StreamToolParser,
 };
 use crate::types::{
@@ -90,13 +90,15 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
     } else {
         json!({"enabled": false})
     };
-    Json(json!({
-        "status": "ok",
+    let tripped = st.watchdog.is_tripped();
+    let status_code = if tripped { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    (status_code, Json(json!({
+        "status": if tripped { "degraded" } else { "ok" },
         "engine": "NaiZi v1.1.0 (Pure Rust + CUDA sm_121a)",
         "model": st.cfg.model_name,
         "nodes": st.world_size,
         "gpus": st.world_size,
-        "watchdog_tripped": st.watchdog.is_tripped(),
+        "watchdog_tripped": tripped,
         "watchdog_total_trips": st.watchdog.total_trips(),
         "topology": match st.parallel_mode {
             ParallelMode::Tp1 => "1x NVIDIA DGX Spark GB10 Single-Node TP1",
@@ -126,7 +128,7 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
         "gpu_temp_c": read_thermal_zone_c("TGPU", 5),
         "uncore_temp_c": read_thermal_zone_c("TUNC", 6),
         "kv_store": kv_json,
-    }))
+    })))
 }
 
 pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
@@ -161,12 +163,13 @@ pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl Into
             "supported_thinking_params": supported_thinking,
         })
     };
+    let mut entries = vec![make_entry(&st.cfg.model_name)];
+    if st.cfg.model_name != naizi_guard::MODEL_UNCENSORED_ID {
+        entries.push(make_entry(naizi_guard::MODEL_UNCENSORED_ID));
+    }
     Json(json!({
         "object": "list",
-        "data": [
-            make_entry(&st.cfg.model_name),
-            make_entry(naizi_guard::MODEL_UNCENSORED_ID),
-        ]
+        "data": entries,
     }))
 }
 
@@ -623,13 +626,13 @@ pub(crate) async fn chat_completions_handler(
         }
     }
 
-    let (mut clean_content, mut tool_calls) = if tools_disabled {
+    let (mut clean_content, mut tool_calls) = if tools_disabled || !has_tools {
         (content.clone(), None)
     } else {
         parse_tool_calls_from_text_with_hints(&content, &tool_hints)
     };
-    //Thinking-mode DSML/tool-call fallback: DeepSeek-V4.1 may emit `<｜DSML｜function_calls>` before `</think>`!
-    if !tools_disabled && tool_calls.is_none() && !reasoning.is_empty() {
+    // Thinking-mode DSML/tool-call fallback: DeepSeek-V4.1 may emit tool calls before `</think>`.
+    if !tools_disabled && has_tools && tool_calls.is_none() && !reasoning.is_empty() {
         let (clean_r, r_calls) = parse_tool_calls_from_text_with_hints(&reasoning, &tool_hints);
         if r_calls.is_some() {
             reasoning = clean_r;
@@ -1017,11 +1020,12 @@ pub(crate) async fn anthropic_messages_handler(
 
     let msg_id = format!("msg_nz_{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
     let has_tools = req.tools.as_ref().and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+    let tool_hints = extract_tool_schema_hints(req.tools.as_ref());
 
     if req.stream.unwrap_or(false) {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
-            let mut parser = StreamToolParser::new(has_tools);
+            let mut parser = StreamToolParser::with_hints(has_tools, tool_hints);
             let mut open_block: Option<(usize, &'static str)> = None;
             let mut next_block_idx = 0usize;
             let mut total_tool_calls = 0usize;
@@ -1040,7 +1044,7 @@ pub(crate) async fn anthropic_messages_handler(
                     "content": [],
                     "stop_reason": Value::Null,
                     "stop_sequence": Value::Null,
-                    "usage": {"input_tokens": 0, "output_tokens": 0}
+                    "usage": {"input_tokens": p_tok_cnt, "output_tokens": 0}
                 }
             })) {
                 return;
@@ -1208,9 +1212,13 @@ pub(crate) async fn anthropic_messages_handler(
         }
     }
 
-    let (mut clean_text, mut parsed_tcs) = parse_tool_calls_from_text(&text);
-    if parsed_tcs.is_none() && !thinking.is_empty() {
-        let (clean_th, r_calls) = parse_tool_calls_from_text(&thinking);
+    let (mut clean_text, mut parsed_tcs) = if has_tools {
+        parse_tool_calls_from_text_with_hints(&text, &tool_hints)
+    } else {
+        (text.clone(), None)
+    };
+    if has_tools && parsed_tcs.is_none() && !thinking.is_empty() {
+        let (clean_th, r_calls) = parse_tool_calls_from_text_with_hints(&thinking, &tool_hints);
         if r_calls.is_some() {
             thinking = clean_th;
             parsed_tcs = r_calls;
@@ -1382,19 +1390,22 @@ pub(crate) async fn responses_handler(
     let mut reasoning = String::new();
     let mut p_toks = 0usize;
     let mut c_toks = 0usize;
+    let mut finish_reason = "stop".to_string();
     while let Some(ev) = rx.recv().await {
         match ev {
             TokenEvent::Token { text_delta, is_reasoning, .. } => {
                 if is_reasoning { reasoning.push_str(&text_delta); } else { content.push_str(&text_delta); }
             }
             TokenEvent::PromptLogprobs { .. } => {}
-            TokenEvent::Done { prompt_tokens, completion_tokens, .. } => {
+            TokenEvent::Done { finish_reason: fr, prompt_tokens, completion_tokens, .. } => {
+                finish_reason = fr;
                 p_toks = prompt_tokens;
                 c_toks = completion_tokens;
                 break;
             }
         }
     }
+    let resp_status = if finish_reason == "length" { "incomplete" } else { "completed" };
     let resp_id = format!("resp_nz_{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
     let mut out_items = Vec::new();
     if !reasoning.is_empty() {
@@ -1403,14 +1414,14 @@ pub(crate) async fn responses_handler(
     out_items.push(json!({
         "type": "message",
         "role": "assistant",
-        "status": "completed",
+        "status": resp_status,
         "content": [{"type": "output_text", "text": content}]
     }));
     Json(json!({
         "id": resp_id,
         "object": "response",
         "created_at": now_unix(),
-        "status": "completed",
+        "status": resp_status,
         "model": model,
         "output": out_items,
         "output_text": content,

@@ -643,7 +643,6 @@ dependencies = [
  "naizi-core",
  "naizi-engine",
  "naizi-fabric",
- "naizi-ffi",
  "naizi-guard",
  "naizi-serve",
  "tokio",

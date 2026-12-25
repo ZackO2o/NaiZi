@@ -12,13 +12,18 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-pub(crate) fn render_prometheus_metrics_with_opts(st: &AppState, vllm_compat: bool) -> String {
+pub(crate) fn render_prometheus_metrics(st: &AppState) -> String {
     let mut out = String::with_capacity(4096);
     let active = st.active_count.load(Ordering::Relaxed);
     let waiting = st.waiting_count.load(Ordering::Relaxed);
     let prompt_toks = st.prompt_tokens_total.load(Ordering::Relaxed);
     let gen_toks = st.generation_tokens_total.load(Ordering::Relaxed);
     let kv_used = st.kv_pool_used_pages.load(Ordering::Relaxed);
+    let kv_frac = if st.kv_pool_total_pages > 0 {
+        (kv_used as f64) / (st.kv_pool_total_pages as f64)
+    } else {
+        0.0
+    };
 
     let _ = writeln!(out, "# HELP naizi_requests_active Currently active in-flight inference requests.");
     let _ = writeln!(out, "# TYPE naizi_requests_active gauge");
@@ -30,7 +35,7 @@ pub(crate) fn render_prometheus_metrics_with_opts(st: &AppState, vllm_compat: bo
 
     let _ = writeln!(out, "# HELP naizi_requests_total Total inference requests accepted.");
     let _ = writeln!(out, "# TYPE naizi_requests_total counter");
-    let _ = writeln!(out, "naizi_requests_total {}", st.req_counter.load(Ordering::Relaxed));
+    let _ = writeln!(out, "naizi_requests_total {}", st.req_counter.load(Ordering::Relaxed).saturating_sub(1));
 
     let _ = writeln!(out, "# HELP naizi_prompt_tokens_total Total prompt tokens accepted across all endpoints.");
     let _ = writeln!(out, "# TYPE naizi_prompt_tokens_total counter");
@@ -64,6 +69,10 @@ pub(crate) fn render_prometheus_metrics_with_opts(st: &AppState, vllm_compat: bo
     let _ = writeln!(out, "# TYPE naizi_kv_pool_total_pages gauge");
     let _ = writeln!(out, "naizi_kv_pool_total_pages {}", st.kv_pool_total_pages);
 
+    let _ = writeln!(out, "# HELP naizi_kv_pool_usage_ratio Fraction of physical L0 KV pool pages in use.");
+    let _ = writeln!(out, "# TYPE naizi_kv_pool_usage_ratio gauge");
+    let _ = writeln!(out, "naizi_kv_pool_usage_ratio {:.6}", kv_frac);
+
     let _ = writeln!(out, "# HELP naizi_thinking_forced_closes_total Forced </think> closes by ThinkingGuard.");
     let _ = writeln!(out, "# TYPE naizi_thinking_forced_closes_total counter");
     let _ = writeln!(out, "naizi_thinking_forced_closes_total {}", st.thinking_forced_closes.load(Ordering::Relaxed));
@@ -77,7 +86,7 @@ pub(crate) fn render_prometheus_metrics_with_opts(st: &AppState, vllm_compat: bo
         let _ = writeln!(out, "# TYPE naizi_uma_available_mib gauge");
         let _ = writeln!(out, "naizi_uma_available_mib {}", uma);
     }
-    if let Some(tgpu) = read_thermal_zone_c("TGPU", 1) {
+    if let Some(tgpu) = read_thermal_zone_c("TGPU", 5) {
         let _ = writeln!(out, "# HELP naizi_gpu_temp_celsius Current GPU thermal zone temperature (C).");
         let _ = writeln!(out, "# TYPE naizi_gpu_temp_celsius gauge");
         let _ = writeln!(out, "naizi_gpu_temp_celsius {:.1}", tgpu);
@@ -121,29 +130,7 @@ pub(crate) fn render_prometheus_metrics_with_opts(st: &AppState, vllm_compat: bo
             st.watchdog.fault_count(kind)
         );
     }
-    if vllm_compat {
-        let kv_frac = if st.kv_pool_total_pages > 0 {
-            (kv_used as f64) / (st.kv_pool_total_pages as f64)
-        } else {
-            0.0
-        };
-        let _ = writeln!(out, "# TYPE vllm:num_requests_running gauge");
-        let _ = writeln!(out, "vllm:num_requests_running {}", active);
-        let _ = writeln!(out, "# TYPE vllm:num_requests_waiting gauge");
-        let _ = writeln!(out, "vllm:num_requests_waiting {}", waiting);
-        let _ = writeln!(out, "# TYPE vllm:prompt_tokens_total counter");
-        let _ = writeln!(out, "vllm:prompt_tokens_total {}", prompt_toks);
-        let _ = writeln!(out, "# TYPE vllm:generation_tokens_total counter");
-        let _ = writeln!(out, "vllm:generation_tokens_total {}", gen_toks);
-        let _ = writeln!(out, "# TYPE vllm:kv_cache_usage_perc gauge");
-        let _ = writeln!(out, "vllm:kv_cache_usage_perc {:.6}", kv_frac);
-    }
     out
-}
-
-pub(crate) fn render_prometheus_metrics(st: &AppState) -> String {
-    let vllm_compat = std::env::var("NAIZI_METRICS_VLLM_COMPAT").map(|v| v == "1").unwrap_or(false);
-    render_prometheus_metrics_with_opts(st, vllm_compat)
 }
 
 pub(crate) async fn metrics_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
@@ -214,9 +201,10 @@ mod tests {
         let text = render_prometheus_metrics(&st);
         assert!(text.contains("naizi_requests_active 3"));
         assert!(text.contains("naizi_requests_waiting 1"));
-        assert!(text.contains("naizi_requests_total 42"));
+        assert!(text.contains("naizi_requests_total 41"));
         assert!(text.contains("naizi_prefix_cache_hits_total 17"));
         assert!(text.contains("naizi_kv_pool_total_pages 65536"));
+        assert!(text.contains("naizi_kv_pool_usage_ratio 0.007812"));
         assert!(text.contains("naizi_watchdog_tripped 1"));
         assert!(text.contains("naizi_watchdog_faults_total{kind=\"rdma_exchange_timeout\"} 1"));
         assert!(text.contains("naizi_watchdog_faults_total{kind=\"cuda_xid_or_sticky_error\"} 0"));
@@ -238,18 +226,11 @@ mod tests {
     }
 
     #[test]
-    fn prometheus_metrics_vllm_compat_aliases_and_zero_pool_guard() {
+    fn prometheus_metrics_zero_pool_usage_ratio_guard() {
         let mut st = dummy_state();
-        let plain = render_prometheus_metrics_with_opts(&st, false);
-        assert!(!plain.contains("vllm:prompt_tokens_total"));
-        let compat = render_prometheus_metrics_with_opts(&st, true);
-        assert!(compat.contains("vllm:num_requests_running 3"));
-        assert!(compat.contains("vllm:num_requests_waiting 1"));
-        assert!(compat.contains("vllm:prompt_tokens_total 12345"));
-        assert!(compat.contains("vllm:generation_tokens_total 6789"));
-        assert!(compat.contains("vllm:kv_cache_usage_perc 0.007812"));
         st.kv_pool_total_pages = 0;
-        let zero_pool = render_prometheus_metrics_with_opts(&st, true);
-        assert!(zero_pool.contains("vllm:kv_cache_usage_perc 0.000000"));
+        let zero_pool = render_prometheus_metrics(&st);
+        assert!(zero_pool.contains("naizi_kv_pool_usage_ratio 0.000000"));
+        assert!(!zero_pool.contains("vllm:"));
     }
 }

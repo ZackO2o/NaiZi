@@ -234,10 +234,10 @@ impl Drop for AlignedUmaSlab {
     }
 }
 
-///Dedicated Dual-Rail 400GbE ConnectX-7 One-Sided RDMA Transport for the KV Pool.
-///Layout of registered buffer on BOTH ranks:
-///  [0 .. KV_STAGING_BYTES)              : Staging window (128 MiB) for GPU <-> RDMA/NVMe pack/unpack
-///  [KV_STAGING_BYTES .. total_bytes)    : Fixed 1 MiB Slab Arena (Local L2 on Rank 0, Remote L2 on Rank 1!)
+/// Dedicated Dual-Rail 400GbE ConnectX-7 One-Sided RDMA Transport for the KV Pool.
+/// Layout of registered buffer on BOTH ranks:
+///   [0 .. KV_STAGING_BYTES)              : Staging window (304 MiB) for GPU <-> RDMA/NVMe pack/unpack
+///   [KV_STAGING_BYTES .. total_bytes)    : Fixed 1 MiB Slab Arena (Local L2 on Rank 0, Remote L2 on Rank 1)
 pub struct KvRdmaTransport {
     pub rank: usize,
     pub slab: AlignedUmaSlab,
@@ -262,6 +262,9 @@ impl KvRdmaTransport {
         let slab = AlignedUmaSlab::alloc(total_bytes)?;
 
         let num_rails = rail_devs.len().min(2);
+        if num_rails == 0 {
+            bail!("KvRdmaTransport::init requires at least 1 RDMA rail device");
+        }
         let c_names: Vec<CString> = rail_devs[..num_rails]
             .iter()
             .map(|s| CString::new(s.as_str()).map_err(|e| anyhow::anyhow!("Invalid rail dev '{}': {}", s, e)))
@@ -292,7 +295,14 @@ impl KvRdmaTransport {
             bail!("naizi_rdma_open failed for KV RDMA pool");
         }
 
-        let remote_eps = exchange_endpoints_tcp_pub(rank, master_addr, &local_eps)?;
+        let remote_eps = match exchange_endpoints_tcp_pub(rank, master_addr, &local_eps) {
+            Ok(eps) => eps,
+            Err(e) => {
+                // SAFETY: `rdma_ctx` was created by `naizi_rdma_open` and must be closed before `slab` drops.
+                unsafe { naizi_rdma_close(rdma_ctx) };
+                return Err(e);
+            }
+        };
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
         let rc = unsafe { naizi_rdma_connect(rdma_ctx, remote_eps.as_ptr()) };
         if rc != 0 {
@@ -704,10 +714,10 @@ impl ShardedKvStore {
         (x >> 11) as f64 / ((1u64 << 53) as f64)
     }
 
-    ///Exact Hash-Sharded `LFUDecrAndReturn` (1-minute linear decay)
+    /// Linear 1-minute LFU decay (`elapsed` clamped to 255 to avoid u8 modulo wraparound).
     #[inline]
     fn lfu_effective(entry: &KvEntry, cur_min: u16) -> u8 {
-        let elapsed = cur_min.wrapping_sub(entry.lfu_last_min) as u8;
+        let elapsed = cur_min.wrapping_sub(entry.lfu_last_min).min(255) as u8;
         entry.lfu_counter.saturating_sub(elapsed)
     }
 
@@ -1243,7 +1253,7 @@ impl Pp2LocalL2Pool {
                 if k == exclude_key {
                     continue;
                 }
-                let elapsed = cur_min.wrapping_sub(e.lfu_last_min) as u8;
+                let elapsed = cur_min.wrapping_sub(e.lfu_last_min).min(255) as u8;
                 let score = e.lfu_counter.saturating_sub(elapsed);
                 match best {
                     None => best = Some((score, e.last_touch_tick, k)),
@@ -1288,6 +1298,9 @@ impl Pp2LocalL2Pool {
         head_toks: [i32; 4],
         tail_toks: [i32; 4],
     ) -> bool {
+        if seq_len > self.max_ctx_len || total_bytes > KV_STAGING_BYTES {
+            return false;
+        }
         let num_pages = (total_bytes + KV_SLAB_PAGE_BYTES - 1) / KV_SLAB_PAGE_BYTES;
         if self.entries.contains_key(&key) {
             return true;
@@ -1349,7 +1362,7 @@ impl Pp2LocalL2Pool {
         let tick = self.tick;
         let (seq_len, total_bytes, dspark_valid, pages) = {
             let e = self.entries.get_mut(&key)?;
-            let elapsed = cur_min.wrapping_sub(e.lfu_last_min) as u8;
+            let elapsed = cur_min.wrapping_sub(e.lfu_last_min).min(255) as u8;
             let mut c = e.lfu_counter.saturating_sub(elapsed);
             if c < 255 {
                 let p = 1.0 / (c.saturating_sub(LFU_INIT_VAL) as f64 * LFU_LOG_FACTOR + 1.0);

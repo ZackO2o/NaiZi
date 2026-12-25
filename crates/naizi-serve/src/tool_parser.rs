@@ -274,8 +274,8 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         "<dsml:",
     ];
     let mut dsml_calls = Vec::new();
-    let mut scan = 0usize;
     let first_dsml_pos = find_first_tag(text, DSML_OPEN_WRAPPERS).map(|(p, _)| p);
+    let mut scan = first_dsml_pos.unwrap_or(text.len());
     while let Some(rel) = text[scan..].find("invoke name=\"") {
         let name_start = scan + rel + 13;
         let Some(name_end_rel) = text[name_start..].find('"') else { break };
@@ -394,8 +394,8 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         return (pre, Some(Value::Array(native_calls)));
     }
 
-    //Fallback 2 (): parse fenced ```json [ {"name": ..., "arguments": ...} ] ``` blocks
-    //that DeepSeek-V4.1-Flash occasionally emits when calling parallel tools without `<tool_call>` tags.
+    // Fallback 2: parse fenced ```json [ {"name": ..., "arguments": ...} ] ``` blocks
+    // emitted when calling parallel tools without explicit `<tool_call>` XML tags.
     let mut fenced_calls = Vec::new();
     let mut fcleaned = String::new();
     let mut fcur = 0usize;
@@ -456,8 +456,11 @@ pub(crate) struct ParsedToolCall {
 pub(crate) const STREAM_TOOL_TAGS_ALWAYS: &[&str] = &[
     "<tool_call>",
     "<｜DSML｜",
+    "</｜DSML｜",
     "<|DSML|",
+    "</|DSML|",
     "<dsml:",
+    "</dsml:",
     "<｜tool▁calls▁begin｜>",
     "<｜tool▁call▁begin｜>",
 ];
@@ -525,6 +528,7 @@ pub(crate) struct StreamToolParser {
 }
 
 impl StreamToolParser {
+    #[cfg(test)]
     pub(crate) fn new(watch_fences: bool) -> Self {
         Self::with_hints(watch_fences, Vec::new())
     }
@@ -617,10 +621,24 @@ impl StreamToolParser {
             }
             break;
         }
+        // Reset buffering once all complete tool blocks are drained and no new tool trigger/prefix remains.
+        if self.buffering_tools
+            && find_earliest_tool_trigger(&self.tool_buf, self.watch_fences).is_none()
+            && longest_tool_trigger_suffix(&self.tool_buf, self.watch_fences) == 0
+        {
+            if !self.tool_buf.is_empty() {
+                let cleaned = strip_dsml_wrapper_tags(&self.tool_buf);
+                if !cleaned.is_empty() {
+                    emit_text.push_str(&cleaned);
+                }
+                self.tool_buf.clear();
+            }
+            self.buffering_tools = false;
+        }
     }
 
-    ///Intercepts DSML / `<tool_call>` emitted while still inside thinking mode (before `</think>`),
-    ///streaming clean reasoning text immediately while diverting tool markup into structured `tool_calls`!
+    /// Intercepts DSML / `<tool_call>` emitted while still inside thinking mode (before `</think>`),
+    /// streaming clean reasoning text immediately while diverting tool markup into structured `tool_calls`.
     pub(crate) fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_reasoning = String::new();
         let mut emit_calls = Vec::new();
@@ -644,9 +662,8 @@ impl StreamToolParser {
                 }
             }
         } else {
-            let mut dummy_txt = String::new();
             self.tool_buf.push_str(delta);
-            self.drain_complete_xml_tool_calls(&mut dummy_txt, &mut emit_calls);
+            self.drain_complete_xml_tool_calls(&mut emit_reasoning, &mut emit_calls);
         }
         (emit_reasoning, emit_calls)
     }
@@ -840,7 +857,7 @@ mod tests {
             {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}
         ]);
         let hints = extract_tool_schema_hints(Some(&tools));
-        // Exact go-worker-pool failure shape (missing outer closing `}`)
+        // Malformed payload shape 1: missing outer closing `}`
         let go_txt = r#"<tool_call>{"arguments":{"path":"pool.go","content":"package pool\n"}</tool_call>"#;
         let (clean_go, calls_go) = parse_tool_calls_from_text_with_hints(go_txt, &hints);
         assert!(clean_go.is_empty());
@@ -848,7 +865,7 @@ mod tests {
         assert_eq!(arr_go[0]["function"]["name"], "write_file");
         assert!(arr_go[0]["function"]["arguments"].as_str().unwrap().contains("pool.go"));
 
-        // Exact statement-redact failure shape (mixed `<tool_call>` + DSML parameter tail)
+        // Malformed payload shape 2: mixed `<tool_call>` with DSML parameter tail
         let py_txt = "<tool_call>{\"arguments\":{\"path\":\"redact_statement.py\",\"content\":\"print(1)\\n\"}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"name\" string=\"true\">write_file</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
         let (clean_py, calls_py) = parse_tool_calls_from_text_with_hints(py_txt, &hints);
         assert!(clean_py.is_empty());

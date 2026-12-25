@@ -96,13 +96,12 @@ pub struct DsparkSampleParams {
 impl DsparkSampleParams {
     #[inline]
     pub fn emc_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("NAIZI_EMC").map(|v| v == "1").unwrap_or(false))
+        Self::emc_enabled_for(1) || Self::emc_enabled_for(2)
     }
 
     #[inline]
     pub fn emc_enabled_for(b: usize) -> bool {
-        // Mode: 0=off (certified default: Coupled Gumbel-Max across B=1..32 -> +17 tok/s C=1 Code + optimal B=32!), 1=b==1, 2=b>=2, 3=all
+        // NAIZI_EMC modes: 0 = off (default Coupled Gumbel-Max), 1 = b==1 ("b1"), 2 = b>=2 ("2"/"auto"), 3 = all ("1"/"all").
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| {
             match std::env::var("NAIZI_EMC").ok().as_deref() {
@@ -148,15 +147,16 @@ impl DsparkSampleParams {
 
     #[inline]
     pub fn coupled_for(b: usize, seed: u64, base_pos: i32, temperature: f32, top_p: f32, top_k: usize) -> Self {
-        if temperature <= 0.01 {
+        if !temperature.is_finite() || temperature <= 0.01 {
             Self::greedy()
         } else {
             let emc = Self::emc_enabled_for(b);
+            let safe_top_p = if top_p.is_finite() { top_p.clamp(0.01, 1.0) } else { 1.0 };
             Self {
                 seed: seed.max(1),
                 base_pos,
                 inv_temp: 1.0 / temperature,
-                top_p: top_p.clamp(0.01, 1.0),
+                top_p: safe_top_p,
                 top_k: top_k.clamp(1, 32) as i32,
                 q_scale: if emc { Self::emc_q_scale() } else { 1.0 },
                 emc_mode: if emc { 1 } else { 0 },
@@ -200,7 +200,10 @@ pub fn cuda_check(code: c_int, op: &str) -> Result<()> {
 
 /// Allocate a typed device buffer via `cudaMalloc`.
 pub fn cuda_alloc_typed<T>(count: usize) -> Result<*mut T> {
-    let bytes = count.max(1) * std::mem::size_of::<T>();
+    let bytes = count
+        .max(1)
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| anyhow::anyhow!("cuda_alloc_typed byte size overflow"))?;
     let mut p: *mut c_void = std::ptr::null_mut();
     // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
     cuda_check(unsafe { cudaMalloc(&mut p, bytes) }, "cudaMalloc")?;
@@ -209,11 +212,18 @@ pub fn cuda_alloc_typed<T>(count: usize) -> Result<*mut T> {
 
 /// Allocate and zero-initialize a typed device buffer via `cudaMalloc` + `cudaMemset`.
 pub fn cuda_alloc_zeroed<T>(count: usize) -> Result<*mut T> {
-    let bytes = count.max(1) * std::mem::size_of::<T>();
+    let bytes = count
+        .max(1)
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| anyhow::anyhow!("cuda_alloc_zeroed byte size overflow"))?;
     let mut p: *mut c_void = std::ptr::null_mut();
     // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
     cuda_check(unsafe { cudaMalloc(&mut p, bytes) }, "cudaMalloc zeroed")?;
-    cuda_check(unsafe { cudaMemset(p, 0, bytes) }, "cudaMemset zeroed")?;
+    if let Err(e) = cuda_check(unsafe { cudaMemset(p, 0, bytes) }, "cudaMemset zeroed") {
+        // SAFETY: `p` was freshly returned by `cudaMalloc` and is freed before propagating error.
+        unsafe { let _ = cudaFree(p); }
+        return Err(e);
+    }
     Ok(p as *mut T)
 }
 

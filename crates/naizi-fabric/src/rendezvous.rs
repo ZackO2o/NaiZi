@@ -12,7 +12,10 @@ pub fn add_port_offset(addr: &str, delta: u16) -> Result<String> {
         .rsplit_once(':')
         .ok_or_else(|| anyhow::anyhow!("Invalid host:port {}", addr))?;
     let port: u16 = port_s.parse()?;
-    Ok(format!("{}:{}", host, port.wrapping_add(delta)))
+    let next_port = port
+        .checked_add(delta)
+        .ok_or_else(|| anyhow::anyhow!("Port overflow: {} + {}", port, delta))?;
+    Ok(format!("{}:{}", host, next_port))
 }
 
 fn encode_eps(eps: &[NaiZiRailEndpoint]) -> Vec<u8> {
@@ -172,11 +175,15 @@ pub fn rendezvous_ring_endpoints_tcp(
                 s.write_all(&raw)?;
             }
         }
-        // Final synchronized barrier across all N ranks
+        // Final two-phase synchronized barrier across all N ranks (wait for all ACKs before releasing any rank)
         for r in 1..world_size {
             if let Some(s) = streams[r].as_mut() {
                 let mut ack = [0u8; 1];
                 s.read_exact(&mut ack)?;
+            }
+        }
+        for r in 1..world_size {
+            if let Some(s) = streams[r].as_mut() {
                 s.write_all(&[1u8])?;
             }
         }

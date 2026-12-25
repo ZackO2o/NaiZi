@@ -36,9 +36,11 @@ pub(crate) fn emit_dspark_3layers_and_markov(
 
     let fuse_dspark = rdma.is_some() && m_d <= 192;
     let async_dspark_mhc = fuse_dspark && !aux_stream.is_null() && !aux_start_ev.is_null() && !aux_done_ev.is_null();
+    static PROF_DEC_DSP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let prof_on = w.rank == 0
-        && (std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
-            || std::path::Path::new("/tmp/naizi_prof").exists());
+        && *PROF_DEC_DSP.get_or_init(|| {
+            std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
+        });
     let mut t_dsp = std::time::Instant::now();
 
     // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.

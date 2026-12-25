@@ -731,12 +731,8 @@ impl NaiZiEngine {
                 return None;
             }
         }
-        if let Err(e) = self.runner.exec_import_slot_kv(dst_slot, seq_len, staging_ptr, staging_dev) {
-            eprintln!("[NaiZi KV-Pool] rank0 import error: {}", e);
-            return None;
-        }
-        //Ironclad Staging Barrier: wait for Rank 1's 1-byte ACK after parallel dual-GPU unpack
-        //so the next one-sided CX-7 RDMA_WRITE can NEVER clobber Rank 1's staging buffer mid-unpack!
+        let r0_res = self.runner.exec_import_slot_kv(dst_slot, seq_len, staging_ptr, staging_dev);
+        // Always drain Rank 1's 1-byte ACK before returning (even if Rank 0 failed) to prevent TCP control-stream desync.
         if let Some(s) = self.workers.primary_mut() {
             match read_u8(s) {
                 Ok(0xB5) => {}
@@ -749,6 +745,10 @@ impl NaiZiEngine {
                     return None;
                 }
             }
+        }
+        if let Err(e) = r0_res {
+            eprintln!("[NaiZi KV-Pool] rank0 import error: {}", e);
+            return None;
         }
         Some((seq_len, dspark_valid, tier, xfer_us))
     }
@@ -1401,7 +1401,7 @@ impl NaiZiEngine {
         let sh_inter_local = (self.cfg.text_config.moe_intermediate_size / self.runner.weights.world_size) as i32;
         let use_engram_cfg = self.engram.is_some();
         let rs_half_staged = will_row_shard_prefill(
-            self.runner.rdma.is_some(),
+            self.runner.weights.world_size == 2 && self.runner.rdma.is_some(),
             self.runner.weights.layer_start,
             m_chunk as i32,
             h as i32,
@@ -2708,7 +2708,12 @@ impl NaiZiEngine {
     }
 
     pub fn generate_dspark_greedy(&mut self, prompt_tokens: &[i32], max_new_tokens: usize) -> Result<(Vec<i32>, DsparkStats)> {
-        assert!(self.has_dspark, "DSpark weights not loaded");
+        if !self.has_dspark {
+            anyhow::bail!("DSpark weights not loaded");
+        }
+        if prompt_tokens.is_empty() {
+            anyhow::bail!("prompt_tokens must not be empty");
+        }
         self.reset_slot(0);
         let pad = self.cfg.pad_token_id;
         let eos = self.cfg.eos_token_id;

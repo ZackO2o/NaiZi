@@ -28,7 +28,7 @@
 
 **NaiZi** is a clean-slate, lightweight, **zero-Python**, **100% native zero-loss** distributed LLM & multimodal inference engine authored from scratch in **Pure Rust** (10-crate workspace) and **hand-tuned Blackwell `sm_121a` CUDA 13.5** (`libibverbs` + `io_uring`), engineered natively for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters over **ConnectX-7 RoCEv2**.
 
-NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) directly from disk — with **zero third-party quantization containers**, **zero weight conversion**, **zero FP4 activation approximation**, **zero expert pruning (100% exact Full Top-6 MoE routing)**, and **exact BF16 decode AllReduce**.
+NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) directly from disk — with **zero third-party quantization containers**, **zero weight conversion**, **zero FP4 activation approximation**, **zero expert pruning (100% exact Full Top-6 MoE routing)**, and **exact BF16 small-batch (`M < 16`) / block-32 MXFP8 (`M >= 16`) Ring-4 decode AllReduce**.
 
 ### What's New in `v1.1.0`
 
@@ -213,6 +213,39 @@ curl -s http://127.0.0.1:8100/metrics
 
 ---
 
-## 6. License
+## 6. Contributors
+
+Thanks to all **17** maintainers and collaborators building **NaiZi** (see full roster in [CONTRIBUTORS.md](CONTRIBUTORS.md)):
+
+<table>
+  <tr>
+    <td align="center"><a href="https://github.com/ZackO2o"><img src="https://avatars.githubusercontent.com/u/132591805?v=4&s=80" width="64" alt="ZackO2o"/><br /><sub><b>ZackO2o</b></sub></a></td>
+    <td align="center"><a href="https://github.com/Holdmyhand"><img src="https://avatars.githubusercontent.com/u/16079362?v=4&s=80" width="64" alt="Holdmyhand"/><br /><sub><b>Holdmyhand</b></sub></a></td>
+    <td align="center"><a href="https://github.com/volvo007"><img src="https://avatars.githubusercontent.com/u/30701632?v=4&s=80" width="64" alt="volvo007"/><br /><sub><b>volvo007</b></sub></a></td>
+    <td align="center"><a href="https://github.com/DulyHao"><img src="https://avatars.githubusercontent.com/u/78410098?v=4&s=80" width="64" alt="DulyHao"/><br /><sub><b>DulyHao</b></sub></a></td>
+    <td align="center"><a href="https://github.com/5JXZY"><img src="https://avatars.githubusercontent.com/u/127080243?v=4&s=80" width="64" alt="5JXZY"/><br /><sub><b>5JXZY</b></sub></a></td>
+    <td align="center"><a href="https://github.com/unholySora"><img src="https://avatars.githubusercontent.com/u/136414227?v=4&s=80" width="64" alt="unholySora"/><br /><sub><b>unholySora</b></sub></a></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="https://github.com/lwd11223"><img src="https://avatars.githubusercontent.com/u/138687162?v=4&s=80" width="64" alt="lwd11223"/><br /><sub><b>lwd11223</b></sub></a></td>
+    <td align="center"><a href="https://github.com/rikka3110"><img src="https://avatars.githubusercontent.com/u/149549012?v=4&s=80" width="64" alt="rikka3110"/><br /><sub><b>rikka3110</b></sub></a></td>
+    <td align="center"><a href="https://github.com/qimaosan"><img src="https://avatars.githubusercontent.com/u/184077650?v=4&s=80" width="64" alt="qimaosan"/><br /><sub><b>qimaosan</b></sub></a></td>
+    <td align="center"><a href="https://github.com/wylgl"><img src="https://avatars.githubusercontent.com/u/184334380?v=4&s=80" width="64" alt="wylgl"/><br /><sub><b>wylgl</b></sub></a></td>
+    <td align="center"><a href="https://github.com/yongj6948-lgtm"><img src="https://avatars.githubusercontent.com/u/250461497?v=4&s=80" width="64" alt="yongj6948-lgtm"/><br /><sub><b>yongj6948-lgtm</b></sub></a></td>
+    <td align="center"><a href="https://github.com/hdjnh122-max"><img src="https://avatars.githubusercontent.com/u/254143381?v=4&s=80" width="64" alt="hdjnh122-max"/><br /><sub><b>hdjnh122-max</b></sub></a></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="https://github.com/chenchenw42-cpu"><img src="https://avatars.githubusercontent.com/u/258721715?v=4&s=80" width="64" alt="chenchenw42-cpu"/><br /><sub><b>chenchenw42-cpu</b></sub></a></td>
+    <td align="center"><a href="https://github.com/chaosuwang"><img src="https://avatars.githubusercontent.com/u/371732470?v=4&s=80" width="64" alt="chaosuwang"/><br /><sub><b>chaosuwang</b></sub></a></td>
+    <td align="center"><a href="https://github.com/DCH126-coder"><img src="https://avatars.githubusercontent.com/u/371752278?v=4&s=80" width="64" alt="DCH126-coder"/><br /><sub><b>DCH126-coder</b></sub></a></td>
+    <td align="center"><a href="https://github.com/youluo1230"><img src="https://avatars.githubusercontent.com/u/65381585?v=4&s=80" width="64" alt="youluo1230"/><br /><sub><b>youluo1230</b></sub></a></td>
+    <td align="center"><a href="https://github.com/a181463454-art"><img src="https://avatars.githubusercontent.com/u/371763990?v=4&s=80" width="64" alt="a181463454-art"/><br /><sub><b>a181463454-art</b></sub></a></td>
+    <td></td>
+  </tr>
+</table>
+
+---
+
+## 7. License
 
 Licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, upstream specification: [the-shop/mitnc](https://github.com/the-shop/mitnc)). See [LICENSE](LICENSE) for full terms.

@@ -163,10 +163,10 @@ extern "C" int naizi_lora_add_sm121(
     cudaStream_t stream
 ) {
     if (M <= 0 || K <= 0 || R <= 0 || R > 64 || N <= 0 || (K & 7) != 0 || (N & 1) != 0) {
-        return 0;
+        return static_cast<int>(cudaErrorInvalidValue);
     }
     if (!x_bf16 || !a_t_bf16 || !b_t_bf16 || !lora_rows || !part_f32 || !out_buf) {
-        return 0;
+        return static_cast<int>(cudaErrorInvalidValue);
     }
     const int sk = naizi_lora::pick_split_k(K);
     dim3 g_down(static_cast<unsigned int>(M), static_cast<unsigned int>(sk));

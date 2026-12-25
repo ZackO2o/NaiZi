@@ -330,8 +330,8 @@ impl<'a> ForwardCtx<'a> {
                 }
             }
 
-            //0b. Legacy pre-layer DSpark taps (only when NAIZI_TAP_AFTER=0; default captures post-layer outputs of L37..L39!)
-            if !dspark_tap_after_layer() && has_dspark && (37..=39).contains(&lid) && m <= 4096 {
+            // Legacy pre-layer DSpark taps (only when NAIZI_TAP_AFTER=0; default captures post-layer outputs of L37..L39).
+            if !dspark_tap_after_layer() && !rs_active && !sp4_active && has_dspark && (37..=39).contains(&lid) && m <= 4096 {
                 cuda_check(
                     naizi_capture_mhc_mean_tap_bf16(
                         h4_cur as *const c_void, s.d_batch_taps as *mut c_void,
@@ -632,14 +632,19 @@ impl<'a> ForwardCtx<'a> {
                 cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, s.d_emit_cpos as *const c_void, ku * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream), "yoco pos2")?;
                 cuda_check(cudaMemcpyAsync(s.d_emit_cpos as *mut c_void, s.d_slot_ids.add(off) as *const c_void, ku * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream), "yoco slot1")?;
                 cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, s.d_emit_cpos as *const c_void, ku * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream), "yoco slot2")?;
+                if s.active_lora.load(std::sync::atomic::Ordering::Relaxed) {
+                    cuda_check(cudaMemcpyAsync(s.d_emit_cpos as *mut c_void, s.d_lora_rows.add(off) as *const c_void, ku, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream), "yoco lora1")?;
+                    cuda_check(cudaMemcpyAsync(s.d_lora_rows as *mut c_void, s.d_emit_cpos as *const c_void, ku, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream), "yoco lora2")?;
+                }
+                if s.active_image_mask.load(std::sync::atomic::Ordering::Relaxed) {
+                    cuda_check(cudaMemcpyAsync(s.d_emit_cpos as *mut c_void, s.d_image_mask.add(off) as *const c_void, ku, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream), "yoco img1")?;
+                    cuda_check(cudaMemcpyAsync(s.d_image_mask as *mut c_void, s.d_emit_cpos as *const c_void, ku, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream), "yoco img2")?;
+                }
                 m = yoco_keep;
                 yoco_l20_kv_done = true;
             }
 
-            //0-ULP Exact Multi-Stage Causal Cone Decay (CED) for L25..L39 final chunks!
-            //Exact SWA-128 backward light-cone: W_in(L) = 128 + 127 * (39 - L).
-            //Shrinks 2560 -> 1920@L25 -> 1280@L30 -> 640@L35 -> 384@L37 -> 256@L38 -> 128@L39 (128-aligned for NVFP4!)
-            //with strictly 0.000000 logit error on the final token & 128-token SWA ring!
+            // Exact Multi-Stage Causal Cone Decay (CED) for L25..L39 final chunks (SWA-128 backward light-cone, 128-aligned).
             if yoco_l20_kv_done && !rs_active && !sp4_active && matches!(lid, 25 | 30 | 35 | 37 | 38 | 39) {
                 let exact_cone = 128 + 127 * (39 - lid as i32);
                 let ced_keep = ((exact_cone + 127) & !127).min(m);
@@ -1234,7 +1239,7 @@ impl<'a> ForwardCtx<'a> {
                     if sp4_active {
                         //SP=4: Each rank indexes ONLY its own m_q tokens -> 4x faster Indexer + ZERO d_topk_kv AllGather!
                         run_idx_range(my_start as i32, m_q)?;
-                    } else if w.world_size == 2 {
+                    } else if w.world_size == 2 && is_cand_src == 0 {
                         if let Some(r) = rdma {
                             if m >= 64 {
                                 let m_half = m / 2;
@@ -2775,8 +2780,10 @@ pub(crate) fn emit_40_layers_and_head(
     let prof_env = *PROF_ENV_ENABLED.get_or_init(|| {
         std::env::var("NAIZI_PROFILE").map(|v| v == "1").unwrap_or(false)
     });
-    let prof_dec = std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
-        || (w.rank == 0 && std::path::Path::new("/tmp/naizi_prof").exists());
+    static PROF_DEC_CFG: OnceLock<bool> = OnceLock::new();
+    let prof_dec = *PROF_DEC_CFG.get_or_init(|| {
+        std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
+    });
     let prof_on = (layer_lo == 0 || layer_lo == 1)
         && ((layer_hi >= w.layers.len() && prof_env && m_in >= 1024)
             || (w.rank == 0 && prof_dec));
@@ -2889,8 +2896,8 @@ pub(crate) fn emit_40_layers_and_head(
             ctx.emit_csa2_compressor_and_indexer(lw, lid, ratio, kv_src_idx, is_kv_src, is_idx_src, yoco_l20_kv_done)?;
             let ffn_pre_done = ctx.emit_csa2_attn_o_proj_rdma(lw, local_lid, lid, ratio, kv_src_idx, freqs)?;
             ctx.emit_moe_ffn_and_rdma(lw, local_lid, lid, use_engram, ffn_pre_done)?;
-            // Official DeepSeek-V4.1 DSpark target layer taps: post-layer outputs of layers 37, 38, 39!
-            if dspark_tap_after_layer() && ctx.has_dspark && (37..=39).contains(&lid) && ctx.m <= 4096 {
+            // DeepSeek-V4.1 DSpark target layer taps: post-layer outputs of layers 37, 38, 39.
+            if dspark_tap_after_layer() && !ctx.rs_active && !ctx.sp4_active && ctx.has_dspark && (37..=39).contains(&lid) && ctx.m <= 4096 {
                 cuda_check(
                     naizi_capture_mhc_mean_tap_bf16(
                         ctx.h4_cur as *const c_void, s.d_batch_taps as *mut c_void,

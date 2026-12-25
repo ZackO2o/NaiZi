@@ -155,6 +155,9 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return Ok(0);
         }
+        if n > 15 {
+            bail!("Invalid JPEG magnitude category {}", n);
+        }
         let v = self.read_bits(n)? as i32;
         let threshold = 1 << (n - 1);
         if v < threshold {
@@ -430,6 +433,8 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
     let mut comps: Vec<Component> = Vec::new();
     let mut restart_interval: usize = 0;
     let mut is_progressive = false;
+    let mut max_h = 1usize;
+    let mut max_v = 1usize;
     let mut mcus_x = 0usize;
     let mut mcus_y = 0usize;
     let mut coef_grids: Vec<Vec<[i32; 64]>> = Vec::new();
@@ -565,8 +570,8 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                         dc_pred: 0,
                     });
                 }
-                let max_h = comps.iter().map(|c| c.h_samp).max().unwrap_or(1);
-                let max_v = comps.iter().map(|c| c.v_samp).max().unwrap_or(1);
+                max_h = comps.iter().map(|c| c.h_samp).max().unwrap_or(1);
+                max_v = comps.iter().map(|c| c.v_samp).max().unwrap_or(1);
                 mcus_x = (width + max_h * 8 - 1) / (max_h * 8);
                 mcus_y = (height + max_v * 8 - 1) / (max_v * 8);
                 coef_grids = comps
@@ -618,17 +623,18 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                 if !is_progressive {
                     if ns == 1 {
                         let ci = scan_order[0];
-                        let bx_tot = mcus_x * comps[ci].h_samp;
-                        let by_tot = mcus_y * comps[ci].v_samp;
+                        let stride_x = mcus_x * comps[ci].h_samp;
+                        let comp_bx = ((width * comps[ci].h_samp + max_h - 1) / max_h + 7) / 8;
+                        let comp_by = ((height * comps[ci].v_samp + max_v - 1) / max_v + 7) / 8;
                         let dc_id = comps[ci].dc_id;
                         let ac_id = comps[ci].ac_id;
-                        for by in 0..by_tot {
-                            for bx in 0..bx_tot {
+                        for by in 0..comp_by {
+                            for bx in 0..comp_bx {
                                 if restart_interval > 0 && mcu_idx > 0 && (mcu_idx % restart_interval) == 0 {
                                     br.reset_bits();
                                     comps[ci].dc_pred = 0;
                                 }
-                                let coef = &mut coef_grids[ci][by * bx_tot + bx];
+                                let coef = &mut coef_grids[ci][by * stride_x + bx];
                                 let t = br.decode_huff(&dc_tables[dc_id])?;
                                 comps[ci].dc_pred += br.receive_extend(t)?;
                                 coef[0] = comps[ci].dc_pred;
@@ -685,16 +691,17 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                     // Progressive DC scan (interleaved or single component)
                     if ns == 1 {
                         let ci = scan_order[0];
-                        let bx_tot = mcus_x * comps[ci].h_samp;
-                        let by_tot = mcus_y * comps[ci].v_samp;
+                        let stride_x = mcus_x * comps[ci].h_samp;
+                        let comp_bx = ((width * comps[ci].h_samp + max_h - 1) / max_h + 7) / 8;
+                        let comp_by = ((height * comps[ci].v_samp + max_v - 1) / max_v + 7) / 8;
                         let dc_id = comps[ci].dc_id;
-                        for by in 0..by_tot {
-                            for bx in 0..bx_tot {
+                        for by in 0..comp_by {
+                            for bx in 0..comp_bx {
                                 if restart_interval > 0 && mcu_idx > 0 && (mcu_idx % restart_interval) == 0 {
                                     br.reset_bits();
                                     comps[ci].dc_pred = 0;
                                 }
-                                let coef = &mut coef_grids[ci][by * bx_tot + bx];
+                                let coef = &mut coef_grids[ci][by * stride_x + bx];
                                 if ah == 0 {
                                     let t = br.decode_huff(&dc_tables[dc_id])?;
                                     comps[ci].dc_pred += br.receive_extend(t)?;
@@ -737,16 +744,17 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                 } else {
                     // Progressive AC scan (always single component per ISO/IEC 10918-1)
                     let ci = scan_order[0];
-                    let bx_tot = mcus_x * comps[ci].h_samp;
-                    let by_tot = mcus_y * comps[ci].v_samp;
+                    let stride_x = mcus_x * comps[ci].h_samp;
+                    let comp_bx = ((width * comps[ci].h_samp + max_h - 1) / max_h + 7) / 8;
+                    let comp_by = ((height * comps[ci].v_samp + max_v - 1) / max_v + 7) / 8;
                     let ac_id = comps[ci].ac_id;
-                    for by in 0..by_tot {
-                        for bx in 0..bx_tot {
+                    for by in 0..comp_by {
+                        for bx in 0..comp_bx {
                             if restart_interval > 0 && mcu_idx > 0 && (mcu_idx % restart_interval) == 0 {
                                 br.reset_bits();
                                 eobrun = 0;
                             }
-                            let coef = &mut coef_grids[ci][by * bx_tot + bx];
+                            let coef = &mut coef_grids[ci][by * stride_x + bx];
                             if ah == 0 {
                                 decode_prog_ac_first(&mut br, &ac_tables[ac_id], coef, ss, se, al, &mut eobrun)?;
                             } else {

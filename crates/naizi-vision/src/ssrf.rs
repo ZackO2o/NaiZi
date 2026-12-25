@@ -49,12 +49,38 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
         return is_forbidden_v4(v4);
     }
     let segs = ip.segments();
+    // IPv4-compatible (::/96) and NAT64 well-known prefix (64:ff9b::/96)
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        if !ip.is_unspecified() && !ip.is_loopback() && is_forbidden_v4(v4) {
+            return true;
+        }
+    }
+    if segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        if is_forbidden_v4(v4) {
+            return true;
+        }
+    }
     ip.is_loopback()                                // ::1
         || ip.is_unspecified()                      // ::
         || ip.is_multicast()                        // ff00::/8
         || (segs[0] & 0xFE00) == 0xFC00             // fc00::/7 (ULA private)
         || (segs[0] & 0xFFC0) == 0xFE80             // fe80::/10 (link-local)
         || (segs[0] & 0xFFC0) == 0xFEC0             // fec0::/10 (deprecated site-local)
+        || segs[0] == 0x2002                        // 2002::/16 (6to4)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000) // 2001:0000::/32 (Teredo)
+        || (segs[0] == 0x2001 && segs[1] == 0x0DB8) // 2001:db8::/32 (documentation)
 }
 
 pub fn parse_http_url(url: &str) -> Result<ParsedHttpUrl> {
@@ -66,12 +92,25 @@ pub fn parse_http_url(url: &str) -> Result<ParsedHttpUrl> {
         bail!("Unsupported image URL scheme (only http:// and https:// allowed)");
     };
 
-    if rest.is_empty() || rest.contains('\r') || rest.contains('\n') || rest.contains('\0') {
+    if rest.is_empty()
+        || rest.chars().any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
         bail!("Invalid characters in image URL");
     }
 
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+    let (authority, path_and_query) = match rest.find(|c| c == '/' || c == '?' || c == '#') {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let no_frag = tail.split('#').next().unwrap_or("");
+            let pq = if no_frag.is_empty() {
+                "/".to_string()
+            } else if no_frag.starts_with('/') {
+                no_frag.to_string()
+            } else {
+                format!("/{}", no_frag)
+            };
+            (&rest[..idx], pq)
+        }
         None => (rest, "/".to_string()),
     };
     if authority.contains('@') {
@@ -144,19 +183,24 @@ pub fn fetch_safe_http_image(url: &str) -> Result<Vec<u8>> {
     let pinned = resolve_safe_socket_addr(&parsed)?;
 
     if !parsed.is_https {
-        // Pure-Rust HTTP/1.1 fetch directly to the pinned validated IP (zero external binary!).
+        // Pure-Rust HTTP/1.0 fetch directly to the pinned validated IP (avoids chunked transfer framing).
         let mut stream = TcpStream::connect_timeout(&pinned, Duration::from_secs(10))
             .with_context(|| format!("HTTP connect failed to {}", pinned))?;
         stream.set_read_timeout(Some(Duration::from_secs(20)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 
-        let host_hdr = if parsed.port == 80 {
-            parsed.host.clone()
+        let host_fmt = if parsed.host.contains(':') {
+            format!("[{}]", parsed.host)
         } else {
-            format!("{}:{}", parsed.host, parsed.port)
+            parsed.host.clone()
+        };
+        let host_hdr = if parsed.port == 80 {
+            host_fmt
+        } else {
+            format!("{}:{}", host_fmt, parsed.port)
         };
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NaiZi/1.0\r\nAccept: image/*\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: NaiZi/1.1\r\nAccept: image/*\r\nConnection: close\r\n\r\n",
             parsed.path_and_query, host_hdr
         );
         stream.write_all(req.as_bytes())?;
@@ -170,7 +214,7 @@ pub fn fetch_safe_http_image(url: &str) -> Result<Vec<u8>> {
         };
         let hdr_str = std::str::from_utf8(&raw[..hdr_end]).unwrap_or("");
         let status_line = hdr_str.lines().next().unwrap_or("");
-        if !status_line.contains(" 200 ") {
+        if status_line.split_whitespace().nth(1) != Some("200") {
             bail!("HTTP image download rejected: {}", status_line);
         }
         let body = &raw[hdr_end + 4..];
@@ -181,10 +225,14 @@ pub fn fetch_safe_http_image(url: &str) -> Result<Vec<u8>> {
     }
 
     // HTTPS with pinned IP (`--resolve`) and `--max-redirs 0` to eliminate DNS-rebinding & redirect SSRF.
-    let resolve_arg = format!("{}:{}:{}", parsed.host, parsed.port, pinned.ip());
+    let ip_str = match pinned.ip() {
+        IpAddr::V6(v6) => format!("[{}]", v6),
+        IpAddr::V4(v4) => v4.to_string(),
+    };
+    let resolve_arg = format!("{}:{}:{}", parsed.host, parsed.port, ip_str);
     let out = Command::new("curl")
         .args([
-            "-fsS",
+            "-fsSg",
             "--proto",
             "=https",
             "--max-redirs",
@@ -195,6 +243,7 @@ pub fn fetch_safe_http_image(url: &str) -> Result<Vec<u8>> {
             "26214400",
             "--resolve",
             &resolve_arg,
+            "--",
             url,
         ])
         .output()

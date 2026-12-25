@@ -1703,7 +1703,7 @@ void csa2_indexer_1pass_8q_topk512_mxf4_kernel(
                             }
                         }
                         const uint32_t tau = s_tau_u[q];
-                        const float tau_f = (tau == 0u) ? -1e38f : __uint_as_float(tau ^ 0x80000000u);
+                        const float tau_f = (tau == 0u) ? -1e38f : csa_sortable_u32_to_float(tau);
                         #pragma unroll
                         for (int nt = 0; nt < 4; ++nt) {
                             #pragma unroll
@@ -5595,7 +5595,7 @@ int naizi_csa2_flash_attn_sp4_mxfp8_woa(
         M, layer_id, num_layers, ratio, max_comp_len
     );
     const uint8_t *c_f8 = nullptr, *c_sf = nullptr;
-    if (M >= 512 && ratio > 0 && pool_ckv_q != nullptr && kv_src_idx >= 0) {
+    if (M >= 512 && ratio > 0 && pool_ckv_q != nullptr && kv_src_idx >= 0 && max_comp_len <= kMaxPreQuantComp) {
         const bool need_comp_quant = (layer_id == 2 || layer_id == 8 || layer_id == 14 || layer_id == 20
             || kv_src_idx != g_kv_f8.last_kv_src
             || layer_id != g_kv_f8.last_layer + 1

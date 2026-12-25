@@ -16,7 +16,7 @@ fn align_up(v: usize, align: usize) -> usize {
 
 #[cfg(target_os = "linux")]
 fn pin_current_thread_to_core(core_id: usize) {
-    // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
+    // SAFETY: `cpu_set_t` is zero-initialized POD and `pid=0` targets the calling thread.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
@@ -210,7 +210,7 @@ impl DualRailRdmaAllReduce {
                 let mut idle_spins: u32 = 0;
                 while !stop_clone.load(Ordering::Relaxed) {
                     let req = ctrl.gpu_req_seq.load(Ordering::Acquire);
-                    if req >= next_seq {
+                    if req != u32::MAX && (req.wrapping_sub(next_seq) as i32) >= 0 {
                         idle_spins = 0;
                         let elems = ctrl.gpu_req_elems.load(Ordering::Relaxed);
                         let custom_off = ctrl.gpu_req_tx_off.swap(u64::MAX, Ordering::Relaxed);
@@ -463,7 +463,7 @@ impl DualRailRdmaAllReduce {
                 let mut idle_spins: u32 = 0;
                 while !stop_clone.load(Ordering::Relaxed) {
                     let req = ctrl.gpu_req_seq.load(Ordering::Acquire);
-                    if req >= next_seq {
+                    if req != u32::MAX && (req.wrapping_sub(next_seq) as i32) >= 0 {
                         idle_spins = 0;
                         let req_raw = ctrl.gpu_req_elems.load(Ordering::Relaxed);
                         let is_large = (req_raw & NAIZI_RING4_OP_LARGE_AR) != 0;
@@ -473,7 +473,7 @@ impl DualRailRdmaAllReduce {
                         let slot = next_seq & 1;
                         let tx_off = if slot != 0 { tx1_off } else { tx0_off };
                         let rx_p_off = if slot != 0 { rx_prev1_off } else { rx_prev0_off };
-                        let seq_tag = (next_seq & 0x0FFF_FFFF) * 8;
+                        let seq_tag = ((next_seq & 0x0FFF_FFFF).max(1)) * 8;
                         // SAFETY: `ring4_ctx` is live and UMA offsets are bounds-checked by max_payload_bytes.
                         let ret = unsafe {
                             if is_rs2hop {

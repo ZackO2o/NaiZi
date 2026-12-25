@@ -76,6 +76,7 @@ pub struct RingNFabric {
     aligned_chunk: usize,
     uma_host: *mut c_void,
     mesh: *mut NaiZiRdmaMeshCtx,
+    io_lock: std::sync::Mutex<()>,
     seq: AtomicU32,
     faulted: Arc<AtomicBool>,
     watchdog: Option<Arc<FatalWatchdog>>,
@@ -145,8 +146,16 @@ impl RingNFabric {
             bail!("naizi_rdma_mesh_open failed for rank={} world={}", rank, world_size);
         }
 
-        let remote_eps =
-            rendezvous_ring_endpoints_tcp(rank, world_size, num_rails, master_addr, &local_eps)?;
+        let remote_eps = match rendezvous_ring_endpoints_tcp(rank, world_size, num_rails, master_addr, &local_eps) {
+            Ok(eps) => eps,
+            Err(e) => {
+                unsafe {
+                    naizi_rdma_mesh_close(mesh);
+                    naizi_uma_free_mapped(uma_host);
+                }
+                return Err(e);
+            }
+        };
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
         let rc = unsafe { naizi_rdma_mesh_connect(mesh, remote_eps.as_ptr()) };
         if rc != 0 {
@@ -156,8 +165,23 @@ impl RingNFabric {
             }
             bail!("naizi_rdma_mesh_connect failed with code {}", rc);
         }
-        let sync_addr = add_port_offset(master_addr, 1)?;
-        let _ = rendezvous_ring_endpoints_tcp(rank, world_size, num_rails, &sync_addr, &local_eps)?;
+        let sync_addr = match add_port_offset(master_addr, 1) {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe {
+                    naizi_rdma_mesh_close(mesh);
+                    naizi_uma_free_mapped(uma_host);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = rendezvous_ring_endpoints_tcp(rank, world_size, num_rails, &sync_addr, &local_eps) {
+            unsafe {
+                naizi_rdma_mesh_close(mesh);
+                naizi_uma_free_mapped(uma_host);
+            }
+            return Err(e);
+        }
 
         Ok(Self {
             rank,
@@ -165,6 +189,7 @@ impl RingNFabric {
             aligned_chunk: aligned,
             uma_host,
             mesh,
+            io_lock: std::sync::Mutex::new(()),
             seq: AtomicU32::new(1),
             faulted: Arc::new(AtomicBool::new(false)),
             watchdog,
@@ -172,6 +197,14 @@ impl RingNFabric {
     }
 
     pub fn allgather_bytes(&self, chunk_bytes: u32) -> Result<()> {
+        if (chunk_bytes as usize) > self.aligned_chunk {
+            bail!(
+                "RingNFabric allgather {} B exceeds per-rank chunk capacity {} B",
+                chunk_bytes,
+                self.aligned_chunk
+            );
+        }
+        let _guard = self.io_lock.lock().map_err(|_| anyhow::anyhow!("RingNFabric lock poisoned"))?;
         let base_seq = self.seq.fetch_add(self.world_size as u32, Ordering::Relaxed);
         // SAFETY: `self.mesh` is valid and `rx0_offset`/`rx1_offset` match the registered 4x slab layout.
         let rc = unsafe {
@@ -245,6 +278,7 @@ impl CollectiveFabric for RingNFabric {
                 self.aligned_chunk * 2
             );
         }
+        let _guard = self.io_lock.lock().map_err(|_| anyhow::anyhow!("RingNFabric lock poisoned"))?;
         // SAFETY: Device buffers and pinned UMA host slab are valid for `bytes` on active CUDA stream.
         unsafe {
             cuda_check(

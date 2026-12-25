@@ -88,7 +88,7 @@ __device__ __forceinline__ uint2 ld_cv_u2(const uint2* addr) {
 
 __device__ __forceinline__ uint8_t ld_cv_u8(const uint8_t* addr) {
     uint32_t val;
-    asm volatile("ld.global.cv.u8 %0, [%1];" : "=r"(val) : "l"(addr));
+    asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=r"(val) : "l"(addr));
     return static_cast<uint8_t>(val);
 }
 
@@ -5363,9 +5363,7 @@ __global__ void naizi_flush_l2_readonly_kernel(const float4* __restrict__ src, s
         float4 v = __ldg(src + i);
         acc += v.x + v.y + v.z + v.w;
     }
-    if (acc == -1234567.0f) {
-        *reinterpret_cast<volatile float*>(const_cast<float4*>(src)) = acc;
-    }
+    asm volatile("" :: "f"(acc));
 }
 
 int naizi_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cudaStream_t stream) {

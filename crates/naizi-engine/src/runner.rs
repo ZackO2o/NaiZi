@@ -179,7 +179,7 @@ impl LocalGpuRunner {
         cuda_check(unsafe { cudaStreamSynchronize(stream) }, "prepack hc_fn sync")?;
         // Optional GB10 18 MiB Persisting L2 Cache window (pins hot residual/activation slab when NAIZI_L2_PERSIST_MB > 0)
         {
-            let h4_bytes = cfg.text_config.hc_mult * cfg.text_config.hidden_size * 2 * 192;
+            let h4_bytes = cfg.text_config.hc_mult * cfg.text_config.hidden_size * 2 * max_m.min(192);
             let _ = unsafe { naizi_set_l2_persist_window(stream, scratch.d_h4_a as *mut c_void, h4_bytes, 1.0f32) };
         }
         let mut kv_src_ratios = [2usize; 4];
@@ -277,18 +277,21 @@ impl LocalGpuRunner {
     }
 
     pub(crate) fn ensure_batch_pages(&mut self, slot_ids: &[i32], positions: &[i32]) -> Result<i32> {
-        let mut slot_max = [-1i32; 64];
+        let max_slots = self.scratch.max_slots;
+        let mut slot_max = vec![-1i32; max_slots];
         let mut g_max = 0i32;
         for (&sl, &pos) in slot_ids.iter().zip(positions.iter()) {
             if pos > g_max {
                 g_max = pos;
             }
-            let slu = sl as usize;
-            if slu < 64 && pos > slot_max[slu] {
-                slot_max[slu] = pos;
+            if sl >= 0 {
+                let slu = sl as usize;
+                if slu < max_slots && pos > slot_max[slu] {
+                    slot_max[slu] = pos;
+                }
             }
         }
-        for slu in 0..self.scratch.max_slots.min(64) {
+        for slu in 0..max_slots {
             if slot_max[slu] >= 0 {
                 self.ensure_slot_pages(slu, slot_max[slu] as usize)?;
             }
@@ -487,6 +490,21 @@ impl LocalGpuRunner {
     pub(crate) fn exec_swap_lora(&mut self, dir: Option<&std::path::Path>) -> Result<Option<(String, usize, f32, usize, usize)>> {
         // Synchronize stream and clear CUDA Graphs referencing old LoRA device pointers before freeing!
         // SAFETY: Stream and graphs are exclusively owned by `LocalGpuRunner`.
+        // Load & validate the new adapter BEFORE clearing the existing adapter so a failed load never leaves
+        // this rank without an adapter while peer ranks still hold the previous one.
+        let new_adapter = if let Some(p) = dir {
+            Some(crate::lora::load_peft_adapter(
+                p,
+                &self.cfg,
+                self.weights.rank,
+                self.weights.world_size,
+                self.weights.layer_start,
+                self.weights.layer_end,
+            )?)
+        } else {
+            None
+        };
+
         unsafe {
             cuda_check(cudaStreamSynchronize(self.stream), "swap_lora sync")?;
             for (_, ge) in self.graphs.drain() {
@@ -496,17 +514,9 @@ impl LocalGpuRunner {
         self.graph_lru.clear();
         self.transient_graph_hits.clear();
         self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.weights.lora = None;
+        self.weights.lora = new_adapter;
 
-        if let Some(p) = dir {
-            let adapter = crate::lora::load_peft_adapter(
-                p,
-                &self.cfg,
-                self.weights.rank,
-                self.weights.world_size,
-                self.weights.layer_start,
-                self.weights.layer_end,
-            )?;
+        if let Some(ref adapter) = self.weights.lora {
             let summary = (
                 adapter.name.clone(),
                 adapter.rank_r,
@@ -522,10 +532,9 @@ impl LocalGpuRunner {
                     summary.2,
                     summary.3,
                     summary.4 as f64 / 1024.0,
-                    p.display()
+                    adapter.path
                 );
             }
-            self.weights.lora = Some(adapter);
             Ok(Some(summary))
         } else {
             if self.weights.rank == 0 {
@@ -664,9 +673,10 @@ impl LocalGpuRunner {
             }
 
             let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
-            let prof_bypass_graph = self.weights.rank == 0
-                && (std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
-                    || std::path::Path::new("/tmp/naizi_prof").exists());
+            static PROF_BYPASS_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let prof_bypass_graph = *PROF_BYPASS_GRAPH.get_or_init(|| {
+                std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
+            });
             if use_cuda_graph && !prof_bypass_graph && m <= 192 && head_mode != HeadMode::LastLogits && head_mode != HeadMode::PrefillOnly && yoco_keep < 0 && yoco_swa_min_pos == 0 {
                 //6-tier context-bucketed CUDA Graph key:
                 //  b0 (<512):   skip all 24 Indexers (iota, -62MB DRAM & -120 launches/step!)
@@ -1074,6 +1084,10 @@ impl LocalGpuRunner {
             return Ok(());
         }
         let cu = count as usize;
+        let max_taps = self.scratch._max_m.min(4096);
+        if start_row.saturating_add(cu) > max_taps {
+            return Ok(());
+        }
         let s = &self.scratch;
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         unsafe {
@@ -1302,9 +1316,10 @@ impl LocalGpuRunner {
                 cuda_check(cudaMemcpyAsync(s.d_dspark_sample_params as *mut c_void, sp_ref.as_ptr() as *const c_void, sp_cnt * std::mem::size_of::<DsparkSampleParams>(), CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp sp")?;
             }
 
-            let prof_bypass_dsp = self.weights.rank == 0
-                && (std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
-                    || std::path::Path::new("/tmp/naizi_prof").exists());
+            static PROF_BYPASS_DSP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let prof_bypass_dsp = *PROF_BYPASS_DSP.get_or_init(|| {
+                std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
+            });
             if use_cuda_graph && !prof_bypass_dsp && m_d <= 192 {
                 let key = (b_pad, blk, k, chain_mode);
                 let exec = if let Some(&ge) = self.dspark_graphs.get(&key) {
@@ -1750,7 +1765,7 @@ impl LocalGpuRunner {
         Ok(layout)
     }
 
-    //// / Import 100% bit-exact local CSA2 + SWA-128 + DSpark KV state from `src_ptr` into GPU `slot`.
+    /// Import bit-exact local CSA2 + SWA-128 + DSpark KV state from `src_ptr` into GPU `slot`.
     pub(crate) fn exec_import_slot_kv(&mut self, slot: i32, seq_len: usize, src_ptr: *const u8, src_dev_ptr: *const u8) -> Result<()> {
         let local_layers = self.weights.layer_end - self.weights.layer_start;
         let layout = KvSnapshotLayout::compute_for_layers(&self.cfg, seq_len, local_layers);

@@ -11,9 +11,13 @@ use naizi_ffi::{naizi_uring_close, naizi_uring_open, naizi_uring_pread_batch, na
 use anyhow::{bail, Result};
 use libc::c_void;
 use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
-///Ultra-fast non-cryptographic FxHash for u64 Engram row keys (5x faster than SipHash on 393K lookups!)
+/// Ultra-fast non-cryptographic FxHash for u64 Engram row keys.
 #[derive(Default)]
 struct FxU64Hasher(u64);
 impl Hasher for FxU64Hasher {
@@ -31,13 +35,8 @@ impl Hasher for FxU64Hasher {
     }
 }
 type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<FxU64Hasher>>;
-use std::ffi::CString;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
-///Frozen exact DeepSeek-V4.1-Flash-1214 Engram hash constants
-///(SHA-256 verified against golden_teacher_1214.py: 0c5426a30305e39b18b2032489a73354da3c403f03e4cb59a7e366ae424ff36a)
+/// Frozen DeepSeek-V4.1-Flash-1214 Engram hash constants (SHA-256 verified against official model spec).
 pub const ENGRAM_MULTIPLIERS: [[u64; 4]; 2] = [
     [76632096046245, 4839876093313, 35959672319349, 73987337458391],
     [67716810739261, 51510806800915, 30921347202721, 82619226485591],
@@ -527,7 +526,8 @@ impl PackedScaleTable {
             let _ = libc::madvise(data.as_mut_ptr() as *mut c_void, data.len(), libc::MADV_HUGEPAGE);
         }
         if s_min <= s_max && s_max.saturating_sub(s_min) <= 7 {
-            let spec_base = s_min.saturating_sub(2);
+            let slack = 7u8.saturating_sub(s_max - s_min);
+            let spec_base = s_min.saturating_sub(slack / 2);
             if scan_once(&mut min_v, &mut max_v, Some(spec_base), Some(&mut data))? {
                 return Ok(Some(Self { base: spec_base, num_rows, data }));
             }
@@ -1009,17 +1009,34 @@ impl UringEngramReader {
                     .map_err(|_| anyhow::anyhow!("parallel uring worker {} closed", wi))?;
                 active_w += 1;
             }
+            // Always drain all active workers before returning any error so worker threads
+            // cannot outlive borrowed `ps0`/`ps1` pointers or desynchronize future responses.
+            let mut first_err: Option<anyhow::Error> = None;
             for wi in 0..active_w {
-                let part = self.par_pool.resp_rxs[wi]
-                    .recv()
-                    .map_err(|_| anyhow::anyhow!("parallel uring worker {} recv closed", wi))??;
-                for (u_idx, decoded) in part {
-                    decoded_unique[u_idx] = decoded;
-                    if !bulk_cold || miss_counts[u_idx] >= 2 {
-                        let (l_idx, r) = unique_misses[u_idx];
-                        self.hot_cache.insert(((l_idx as u64) << 40) | (r as u64), decoded);
+                match self.par_pool.resp_rxs[wi].recv() {
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(anyhow::anyhow!("parallel uring worker {} recv closed", wi));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Ok(Ok(part)) => {
+                        for (u_idx, decoded) in part {
+                            decoded_unique[u_idx] = decoded;
+                            if !bulk_cold || miss_counts[u_idx] >= 2 {
+                                let (l_idx, r) = unique_misses[u_idx];
+                                self.hot_cache.insert(((l_idx as u64) << 40) | (r as u64), decoded);
+                            }
+                        }
                     }
                 }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
             }
         } else {
             let mut fds = Vec::with_capacity(1024);
@@ -1223,17 +1240,32 @@ impl UringEngramReader {
                 .map_err(|_| anyhow::anyhow!("parallel uring worker {} closed", wi))?;
             active_w += 1;
         }
+        let mut first_err: Option<anyhow::Error> = None;
         for wi in 0..active_w {
-            let part = self.par_pool.resp_rxs[wi]
-                .recv()
-                .map_err(|_| anyhow::anyhow!("parallel uring worker {} recv closed", wi))??;
-            for (u_idx, decoded) in part {
-                decoded_unique[u_idx] = decoded;
-                if !bulk_cold || miss_counts[u_idx] >= 2 {
-                    let r = unique_misses[u_idx];
-                    self.hot_cache.insert(tag | (r as u64), decoded);
+            match self.par_pool.resp_rxs[wi].recv() {
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("parallel uring worker {} recv closed", wi));
+                    }
+                }
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Ok(Ok(part)) => {
+                    for (u_idx, decoded) in part {
+                        decoded_unique[u_idx] = decoded;
+                        if !bulk_cold || miss_counts[u_idx] >= 2 {
+                            let r = unique_misses[u_idx];
+                            self.hot_cache.insert(tag | (r as u64), decoded);
+                        }
+                    }
                 }
             }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         if copy_targets.len() >= 32768 {
             let out_addr = out.as_mut_ptr() as usize;
@@ -1348,7 +1380,9 @@ impl UringEngramEngine {
                 expected_compressed_vocab
             );
         }
-        let pad_compressed = token_map[pad_token_id];
+        let pad_compressed = *token_map
+            .get(pad_token_id)
+            .ok_or_else(|| anyhow::anyhow!("pad_token_id {} out of range (vocab={})", pad_token_id, token_map.len()))?;
 
         let mut offsets = [[0u64; 24]; 2];
         for l in 0..2 {

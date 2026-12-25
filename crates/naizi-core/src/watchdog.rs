@@ -74,16 +74,13 @@ impl FatalFaultKind {
         if lower.contains("broken pipe")
             || lower.contains("connection reset")
             || lower.contains("unexpected eof")
-            || lower.contains("rank 1")
             || lower.contains("worker rpc")
+            || (lower.contains("rank ") && (lower.contains("disconnect") || lower.contains("closed") || lower.contains("failed")))
         {
             return Some(Self::WorkerRpcDisconnect);
         }
         if lower.contains("kv pool exhausted") || lower.contains("no free kv pages") {
             return Some(Self::KvPoolExhausted);
-        }
-        if lower.contains("uma critical") {
-            return Some(Self::UmaCriticalLow);
         }
         if lower.contains("thermal") && lower.contains("shutdown") {
             return Some(Self::ThermalShutdown);
@@ -93,6 +90,9 @@ impl FatalFaultKind {
         }
         if lower.contains("uring") || lower.contains("engram") {
             return Some(Self::EngramIoFailure);
+        }
+        if lower.contains("scheduler invariant") || lower.contains("invariant violation") {
+            return Some(Self::SchedulerInvariantViolation);
         }
         None
     }
@@ -217,6 +217,10 @@ mod tests {
         assert_eq!(
             FatalFaultKind::classify("parallel uring worker 2 failed: -5"),
             Some(FatalFaultKind::EngramIoFailure)
+        );
+        assert_eq!(
+            FatalFaultKind::classify("scheduler invariant violation: slot table corrupted"),
+            Some(FatalFaultKind::SchedulerInvariantViolation)
         );
         assert_eq!(FatalFaultKind::classify("benign validation error"), None);
     }

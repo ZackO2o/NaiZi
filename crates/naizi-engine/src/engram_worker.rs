@@ -51,10 +51,13 @@ impl AsyncEngramWorker {
                             let t0 = Instant::now();
                             let need = ctx4_batch.len() * 6144;
                             let [mut e0, mut e1] = recycle_rx.try_recv().unwrap_or_else(|_| [Vec::new(), Vec::new()]);
-                            // SAFETY: Pointer and FFI invariants are upheld by the owning struct's lifecycle and bounds checks.
-                            if e0.capacity() < need { e0 = vec![0u16; need]; } else { unsafe { e0.set_len(need); } }
-                            if e1.capacity() < need { e1 = vec![0u16; need]; } else { unsafe { e1.set_len(need); } }
-                            let _ = engram.gather_both_layers_bf16(&ctx4_batch, &mut e0, &mut e1);
+                            e0.resize(need, 0u16);
+                            e1.resize(need, 0u16);
+                            if let Err(err) = engram.gather_both_layers_bf16(&ctx4_batch, &mut e0, &mut e1) {
+                                eprintln!("[NaiZi Engram] gather_both_layers_bf16 error: {}", err);
+                                e0.fill(0);
+                                e1.fill(0);
+                            }
                             let ms = t0.elapsed().as_secs_f64() * 1000.0;
                             if resp_tx.send(([e0, e1], ms)).is_err() {
                                 break;
@@ -63,14 +66,19 @@ impl AsyncEngramWorker {
                         EngramWorkerReq::SplitL1L14(ctx4_batch) => {
                             let need = ctx4_batch.len() * 6144;
                             let [mut e0, mut e1] = recycle_rx.try_recv().unwrap_or_else(|_| [Vec::new(), Vec::new()]);
-                            // SAFETY: Pointer and FFI invariants are upheld by the owning struct's lifecycle and bounds checks.
-                            if e0.capacity() < need { e0 = vec![0u16; need]; } else { unsafe { e0.set_len(need); } }
-                            if e1.capacity() < need { e1 = vec![0u16; need]; } else { unsafe { e1.set_len(need); } }
-                            let _ = engram.gather_batch_bf16(0, &ctx4_batch, &mut e0);
+                            e0.resize(need, 0u16);
+                            e1.resize(need, 0u16);
+                            if let Err(err) = engram.gather_batch_bf16(0, &ctx4_batch, &mut e0) {
+                                eprintln!("[NaiZi Engram] gather_batch_bf16(L1) error: {}", err);
+                                e0.fill(0);
+                            }
                             if split_tx.send(e0).is_err() {
                                 break;
                             }
-                            let _ = engram.gather_batch_bf16(1, &ctx4_batch, &mut e1);
+                            if let Err(err) = engram.gather_batch_bf16(1, &ctx4_batch, &mut e1) {
+                                eprintln!("[NaiZi Engram] gather_batch_bf16(L14) error: {}", err);
+                                e1.fill(0);
+                            }
                             if split_tx.send(e1).is_err() {
                                 break;
                             }

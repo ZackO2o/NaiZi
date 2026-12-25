@@ -55,6 +55,7 @@ done
 
 # 5. Hybrid Grace ARM CPU Governor: performance on RDMA/scheduler cores, powersave on idle cores
 for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+  [[ -e "$cpu" ]] || continue
   cid=$(basename "$(dirname "$(dirname "$cpu")")" | sed 's/cpu//')
   if (( cid <= 6 || (cid >= 10 && cid <= 14) )); then
     echo performance > "$cpu" 2>/dev/null || true

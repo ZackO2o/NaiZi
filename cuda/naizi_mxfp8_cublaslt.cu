@@ -604,8 +604,8 @@ void mxfp8_wqb_rope_3stage_kernel(
                 }
             }
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     if ((bn & 511) == 384 && wn >= 2 && positions != nullptr && inv_freqs != nullptr) {
         float fq[4];
@@ -783,8 +783,8 @@ void mxfp8_wo_a_to_mxfp8_swz_3stage_kernel(
                 }
             }
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     uint8_t (*sm_q)[128] = reinterpret_cast<uint8_t (*)[128]>(dyn);
     uint8_t (*sm_s)[4]   = reinterpret_cast<uint8_t (*)[4]>(dyn + 16384);

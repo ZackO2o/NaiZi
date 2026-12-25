@@ -724,9 +724,8 @@ pub fn run_worker_with_options(
             RPC_TAG_KV_IMPORT_STAGING => {
                 let slot_id = read_i32(&mut rpc)?;
                 let seq_len = read_u32(&mut rpc)? as usize;
-                if let Some(ref kvr) = kv_rdma {
-                    runner.exec_import_slot_kv(slot_id, seq_len, kvr.staging_ptr(), kvr.staging_dev_ptr())?;
-                }
+                let kvr = kv_rdma.as_ref().ok_or_else(|| anyhow::anyhow!("KV RDMA pool not initialized on worker"))?;
+                runner.exec_import_slot_kv(slot_id, seq_len, kvr.staging_ptr(), kvr.staging_dev_ptr())?;
                 rpc.write_all(&[0xB5u8])?;
             }
             RPC_TAG_KV_IMPORT_LOCAL_PAGES => {
@@ -738,10 +737,9 @@ pub fn run_worker_with_options(
                 for _ in 0..num_pages {
                     pages.push(read_u32(&mut rpc)?);
                 }
-                if let Some(ref kvr) = kv_rdma {
-                    kvr.copy_local_pages_to_staging(&pages, total_bytes);
-                    runner.exec_import_slot_kv(slot_id, seq_len, kvr.staging_ptr(), kvr.staging_dev_ptr())?;
-                }
+                let kvr = kv_rdma.as_ref().ok_or_else(|| anyhow::anyhow!("KV RDMA pool not initialized on worker"))?;
+                kvr.copy_local_pages_to_staging(&pages, total_bytes);
+                runner.exec_import_slot_kv(slot_id, seq_len, kvr.staging_ptr(), kvr.staging_dev_ptr())?;
                 rpc.write_all(&[0xB5u8])?;
             }
             RPC_TAG_STEP_TOKENS => {
@@ -930,10 +928,16 @@ fn handle_worker_step_tokens(
             write_f32_slice(rpc, &logits_buf[..v_local])?;
         }
         HeadMode::AllRowsLogits => {
+            if m * v_local > logits_buf.len() {
+                bail!("AllRowsLogits m={} exceeds worker logits buffer capacity", m);
+            }
             runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos, sp4_staged, Some(&mut logits_buf[..m * v_local]), None)?;
             write_f32_slice(rpc, &logits_buf[..m * v_local])?;
         }
         HeadMode::AllRowsTop64 => {
+            if sp4_staged || m * h > embed_bf16.len() {
+                bail!("AllRowsTop64 invalid staging (sp4_staged={}, m={}, embed_len={})", sp4_staged, m, embed_bf16.len());
+            }
             let mut t64 = vec![ValIdPair::default(); m * 64];
             runner.exec_step_top64(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, &mut t64)?;
             // SAFETY: `ValIdPair` is `#[repr(C)]` POD.

@@ -1,6 +1,6 @@
 //! NaiZi Pure-Rust Multimodal Image Preprocessor (Exact DeepSeek-V4.1-Flash-1214 Vision Spec)
 //!
-//! - 100% Pure-Rust in-process decoding for PNG, WebP, GIF, BMP, and Baseline JPEG (0 Python/PIL!)
+//! - Pure-Rust in-process decoding for PNG, WebP, GIF, BMP, and Baseline/Extended/Progressive JPEG
 //! - SSRF-hardened remote image fetcher (blocks private/loopback/metadata IPs & redirects)
 //! - Overflow-checked dimension & BMP bounds validation (<= 64 MP ceiling)
 //! - Exact `ImageOps.pad` centered on neutral gray `(127, 127, 127)` & BF16 patch packing
@@ -82,7 +82,7 @@ pub fn plan_image_grid(orig_w: usize, orig_h: usize, vc: &VisionConfig) -> (usiz
     let mut h = orig_h.max(1);
     if let Some(max_r) = vc.max_wh_ratio {
         if (w as f64) > (h as f64) * max_r {
-            w = ((h as f64) * max_r) as usize;
+            w = (((h as f64) * max_r) as usize).max(1);
         }
     }
     let px = w.saturating_mul(h);
@@ -150,7 +150,7 @@ fn check_dimensions(w: usize, h: usize) -> Result<()> {
     Ok(())
 }
 
-/// 100% Pure-Rust image decoder supporting PNG, WebP, GIF, uncompressed 24/32-bit BMP, and Baseline JPEG.
+/// Pure-Rust image decoder supporting PNG, WebP, GIF, uncompressed 24/32-bit BMP, and JPEG (SOF0/SOF1/SOF2).
 pub fn decode_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
     if bytes.len() < 8 {
         bail!("Image payload too small ({} bytes)", bytes.len());
@@ -292,12 +292,12 @@ pub fn decode_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
         bail!("Unsupported BMP encoding (w={}, h={}, bpp={}, comp={})", w, h_raw, bpp, comp);
     }
 
-    // 5. Baseline JPEG (100% Pure Rust — zero python3 PIL!)
+    // 5. JPEG (Baseline SOF0, Extended SOF1, Progressive SOF2)
     if bytes.starts_with(&[0xFF, 0xD8]) {
         return jpeg::decode_jpeg_rgb8(bytes);
     }
 
-    bail!("Unsupported image format (supported: PNG, WebP, GIF, 24/32-bit BMP, Baseline JPEG)")
+    bail!("Unsupported image format (supported: PNG, WebP, GIF, 24/32-bit BMP, JPEG)")
 }
 
 fn resize_rgb8(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
@@ -312,9 +312,9 @@ fn resize_rgb8(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8
     for y in 0..dh {
         for x in 0..dw {
             if box_x || box_y {
-                let x0 = ((x as f32) * scale_x).floor() as usize;
+                let x0 = (((x as f32) * scale_x).floor() as usize).min(sw - 1);
                 let x1 = ((((x + 1) as f32) * scale_x).ceil() as usize).min(sw).max(x0 + 1);
-                let y0 = ((y as f32) * scale_y).floor() as usize;
+                let y0 = (((y as f32) * scale_y).floor() as usize).min(sh - 1);
                 let y1 = ((((y + 1) as f32) * scale_y).ceil() as usize).min(sh).max(y0 + 1);
                 let mut acc = [0u32; 3];
                 let mut cnt = 0u32;
