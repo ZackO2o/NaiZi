@@ -237,31 +237,92 @@ impl Drop for TokenizingGuard {
     }
 }
 
-pub(crate) async fn chat_completions_handler(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<ChatCompletionReq>,
-) -> Response {
+fn api_err(status: StatusCode, err_type: &str, msg: impl Into<String>, anthropic: bool) -> Response {
+    let message = msg.into();
+    if anthropic {
+        (status, Json(json!({"type": "error", "error": {"type": err_type, "message": message}}))).into_response()
+    } else {
+        (status, Json(json!({"error": {"message": message, "type": err_type}}))).into_response()
+    }
+}
+
+/// Shared admission check (queue cap + UMA OOM floor + model validation) across all inference endpoints.
+fn admit_and_resolve_model(
+    st: &Arc<AppState>,
+    requested_model: Option<&str>,
+    anthropic: bool,
+) -> std::result::Result<(TokenizingGuard, String), Response> {
     if st.waiting_count.load(Ordering::Relaxed) >= MAX_WAITING_QUEUE {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "Server queue full, please retry", "type": "rate_limit_error"}}))).into_response();
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            if anthropic { "overloaded_error" } else { "rate_limit_error" },
+            "Server queue full, please retry",
+            anthropic,
+        ));
     }
     if let Some(avail_mib) = read_uma_mem_available_mib() {
         if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
             let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            return (sc, Json(json!({"error": {"message": msg, "type": "overloaded_error"}}))).into_response();
+            return Err(api_err(sc, "overloaded_error", msg, anthropic));
         }
     }
-    let _tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
-
-    let Some(model) = resolve_valid_model(req.model.as_deref(), &st.cfg.model_name) else {
-        let bad = req.model.as_deref().unwrap_or("");
-        return (StatusCode::NOT_FOUND, Json(json!({
+    let tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
+    let Some(model) = resolve_valid_model(requested_model, &st.cfg.model_name) else {
+        let bad = requested_model.unwrap_or("");
+        if anthropic {
+            return Err(api_err(StatusCode::NOT_FOUND, "not_found_error", format!("model: {}", bad), true));
+        }
+        return Err((StatusCode::NOT_FOUND, Json(json!({
             "error": {
                 "message": format!("The model `{}` does not exist", bad),
                 "type": "invalid_request_error",
                 "param": "model",
                 "code": "model_not_found"
             }
-        }))).into_response();
+        }))).into_response());
+    };
+    Ok((tok_guard, model))
+}
+
+async fn prepare_request_images(
+    st: &Arc<AppState>,
+    raw_imgs: Vec<naizi_vision::ImageSource>,
+    anthropic: bool,
+) -> std::result::Result<Vec<naizi_vision::PreparedImage>, Response> {
+    if raw_imgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(vc) = st.vision_config.clone() else {
+        return Err(api_err(StatusCode::BAD_REQUEST, "invalid_request_error", "Vision tower is not configured on this model", anthropic));
+    };
+    if !st.has_vision {
+        return Err(api_err(StatusCode::BAD_REQUEST, "invalid_request_error", "Vision tower weights are not loaded", anthropic));
+    }
+    match tokio::task::spawn_blocking(move || -> Result<Vec<naizi_vision::PreparedImage>> {
+        let mut out = Vec::with_capacity(raw_imgs.len());
+        for src in &raw_imgs {
+            out.push(naizi_vision::prepare_image(src, &vc)?);
+        }
+        Ok(out)
+    }).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(api_err(StatusCode::BAD_REQUEST, "invalid_request_error", format!("Image preprocessing failed: {}", e), anthropic)),
+        Err(e) => Err(api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            if anthropic { "api_error" } else { "server_error" },
+            format!("Image worker failed: {}", e),
+            anthropic,
+        )),
+    }
+}
+
+pub(crate) async fn chat_completions_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ChatCompletionReq>,
+) -> Response {
+    let (_tok_guard, model) = match admit_and_resolve_model(&st, req.model.as_deref(), false) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     let thinking_obj_flag = req.thinking.as_ref().and_then(|v| match v {
@@ -314,31 +375,9 @@ pub(crate) async fn chat_completions_handler(
         .map(|s| s.eq_ignore_ascii_case("none"))
         .unwrap_or(false);
 
-    let raw_imgs = collect_message_images(&req.messages);
-    let prepared_images = if raw_imgs.is_empty() {
-        Vec::new()
-    } else {
-        let Some(vc) = st.vision_config.clone() else {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "Vision tower is not configured on this model", "type": "invalid_request_error"}}))).into_response();
-        };
-        if !st.has_vision {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "Vision tower weights are not loaded", "type": "invalid_request_error"}}))).into_response();
-        }
-        match tokio::task::spawn_blocking(move || -> Result<Vec<naizi_vision::PreparedImage>> {
-            let mut out = Vec::with_capacity(raw_imgs.len());
-            for src in &raw_imgs {
-                out.push(naizi_vision::prepare_image(src, &vc)?);
-            }
-            Ok(out)
-        }).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": format!("Image preprocessing failed: {}", e), "type": "invalid_request_error"}}))).into_response();
-            }
-            Err(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": format!("Image worker failed: {}", e), "type": "server_error"}}))).into_response();
-            }
-        }
+    let prepared_images = match prepare_request_images(&st, collect_message_images(&req.messages), false).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     let (prompt_tokens, shared_prefix_len, images) = match format_deepseek_chat_tokens_with_effort(
@@ -440,7 +479,7 @@ pub(crate) async fn chat_completions_handler(
             let mut total_tool_calls = 0usize;
             let mut r_toks = 0usize;
             let mut last_was_reasoning = false;
-            let allow_stream_tools = !tools_disabled;
+            let allow_stream_tools = has_tools && !tools_disabled;
             let make_chunk = |delta: Value, finish_reason: Value, usage: Option<Value>, lp_val: Option<Value>| -> Event {
                 let mut choice = json!({
                     "index": 0,
@@ -473,7 +512,15 @@ pub(crate) async fn chat_completions_handler(
                 Some(json!({"content": [{"token": tok_text, "logprob": lp.logprob, "bytes": bs, "top_logprobs": top_arr}]}))
             };
 
-            while let Some(ev) = rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => return,
+                    opt = rx.recv() => match opt {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                };
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, logprob, .. } => {
                         let lp_json = if want_logprobs { fmt_lp(&text_delta, logprob) } else { None };
@@ -712,26 +759,9 @@ pub(crate) async fn completions_handler(
     State(st): State<Arc<AppState>>,
     Json(req): Json<RawCompletionReq>,
 ) -> Response {
-    if st.waiting_count.load(Ordering::Relaxed) >= MAX_WAITING_QUEUE {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "Server queue full, please retry", "type": "rate_limit_error"}}))).into_response();
-    }
-    if let Some(avail_mib) = read_uma_mem_available_mib() {
-        if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
-            let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            return (sc, Json(json!({"error": {"message": msg, "type": "overloaded_error"}}))).into_response();
-        }
-    }
-    let _tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
-    let Some(model) = resolve_valid_model(req.model.as_deref(), &st.cfg.model_name) else {
-        let bad = req.model.as_deref().unwrap_or("");
-        return (StatusCode::NOT_FOUND, Json(json!({
-            "error": {
-                "message": format!("The model `{}` does not exist", bad),
-                "type": "invalid_request_error",
-                "param": "model",
-                "code": "model_not_found"
-            }
-        }))).into_response();
+    let (_tok_guard, model) = match admit_and_resolve_model(&st, req.model.as_deref(), false) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let echo_prompt_str: Option<String> = match &req.prompt {
         Value::String(s) => Some(s.clone()),
@@ -814,12 +844,16 @@ pub(crate) async fn completions_handler(
             }))).into_response();
         }
     };
+    let samp = match naizi_guard::validate_sampling_bounds(req.temperature, req.top_p, req.top_k, None) {
+        Ok(s) => s,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), false),
+    };
     let params = GenParams {
         max_tokens,
         max_thinking_tokens: 0,
-        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
-        top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
-        top_k: req.top_k.unwrap_or(64).clamp(1, 64),
+        temperature: samp.temperature,
+        top_p: samp.top_p,
+        top_k: samp.top_k,
         repetition_penalty: 1.0,
         stop: parse_stop(req.stop.as_ref()),
         seed: req.seed.unwrap_or(0),
@@ -942,25 +976,9 @@ pub(crate) async fn anthropic_messages_handler(
     State(st): State<Arc<AppState>>,
     Json(req): Json<AnthropicReq>,
 ) -> Response {
-    if st.waiting_count.load(Ordering::Relaxed) >= MAX_WAITING_QUEUE {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"type": "overloaded_error", "message": "Server queue full, please retry"}}))).into_response();
-    }
-    if let Some(avail_mib) = read_uma_mem_available_mib() {
-        if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
-            let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            return (sc, Json(json!({"type": "error", "error": {"type": "overloaded_error", "message": msg}}))).into_response();
-        }
-    }
-    let _tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
-    let Some(model) = resolve_valid_model(req.model.as_deref(), &st.cfg.model_name) else {
-        let bad = req.model.as_deref().unwrap_or("");
-        return (StatusCode::NOT_FOUND, Json(json!({
-            "type": "error",
-            "error": {
-                "type": "not_found_error",
-                "message": format!("model: {}", bad)
-            }
-        }))).into_response();
+    let (_tok_guard, model) = match admit_and_resolve_model(&st, req.model.as_deref(), true) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let mut all_msgs = Vec::with_capacity(req.messages.len() + 1);
     if let Some(sys) = req.system {
@@ -986,27 +1004,9 @@ pub(crate) async fn anthropic_messages_handler(
         .and_then(|v| v.get("budget_tokens").and_then(|b| b.as_u64()))
         .map(|b| b as usize);
 
-    let raw_imgs = collect_message_images(&all_msgs);
-    let prepared_images = if raw_imgs.is_empty() {
-        Vec::new()
-    } else {
-        let Some(vc) = st.vision_config.clone() else {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"type": "invalid_request_error", "message": "Vision tower is not configured on this model"}}))).into_response();
-        };
-        if !st.has_vision {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"type": "invalid_request_error", "message": "Vision tower weights are not loaded"}}))).into_response();
-        }
-        match tokio::task::spawn_blocking(move || -> Result<Vec<naizi_vision::PreparedImage>> {
-            let mut out = Vec::with_capacity(raw_imgs.len());
-            for src in &raw_imgs {
-                out.push(naizi_vision::prepare_image(src, &vc)?);
-            }
-            Ok(out)
-        }).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"type": "invalid_request_error", "message": format!("Image preprocessing failed: {}", e)}}))).into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"type": "api_error", "message": format!("Image worker failed: {}", e)}}))).into_response(),
-        }
+    let prepared_images = match prepare_request_images(&st, collect_message_images(&all_msgs), true).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     let (prompt_tokens, shared_prefix_len, images) = match format_deepseek_chat_tokens(
@@ -1022,29 +1022,25 @@ pub(crate) async fn anthropic_messages_handler(
         enable_thinking,
     ) {
         Ok(v) => v,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"type": "invalid_request_error", "message": e.to_string()}}))).into_response(),
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), true),
     };
     if prompt_tokens.len() >= st.max_ctx.saturating_sub(8) {
-        return (StatusCode::BAD_REQUEST, Json(json!({
-            "error": {
-                "type": "invalid_request_error",
-                "message": format!("Prompt length {} exceeds max context window {}", prompt_tokens.len(), st.max_ctx)
-            }
-        }))).into_response();
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("Prompt length {} exceeds max context window {}", prompt_tokens.len(), st.max_ctx),
+            true,
+        );
     }
 
     let avail = st.max_ctx.saturating_sub(prompt_tokens.len()).max(1);
     let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_tokens, 1024, avail) {
         Ok(v) => v,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({
-                "type": "error",
-                "error": {
-                    "type": "invalid_request_error",
-                    "message": e.to_string()
-                }
-            }))).into_response();
-        }
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), true),
+    };
+    let samp = match naizi_guard::validate_sampling_bounds(req.temperature, req.top_p, req.top_k, None) {
+        Ok(s) => s,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), true),
     };
     let max_thinking_tokens = resolve_thinking_budget(enable_thinking, max_tokens, explicit_budget, None);
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
@@ -1052,9 +1048,9 @@ pub(crate) async fn anthropic_messages_handler(
     let params = GenParams {
         max_tokens,
         max_thinking_tokens,
-        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
-        top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
-        top_k: req.top_k.unwrap_or(64).clamp(1, 64),
+        temperature: samp.temperature,
+        top_p: samp.top_p,
+        top_k: samp.top_k,
         repetition_penalty: 1.0,
         stop: req.stop_sequences.unwrap_or_default(),
         seed: 0,
@@ -1071,7 +1067,7 @@ pub(crate) async fn anthropic_messages_handler(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let p_tok_cnt = prompt_tokens.len() as u64;
     if st.req_tx.send(PendingRequest { prompt_tokens, shared_prefix_len, cache_salt: eff_cache_salt, images, params, tx }).is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"type": "overloaded_error", "message": "Engine unavailable"}}))).into_response();
+        return api_err(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "Engine unavailable", true);
     }
     drop(_tok_guard);
     st.prompt_tokens_total.fetch_add(p_tok_cnt, Ordering::Relaxed);
@@ -1172,7 +1168,15 @@ pub(crate) async fn anthropic_messages_handler(
             };
 
             let mut last_was_reasoning = false;
-            while let Some(ev) = rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => return,
+                    opt = rx.recv() => match opt {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                };
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, .. } => {
                         if is_reasoning {
@@ -1339,30 +1343,13 @@ pub(crate) async fn responses_handler(
     State(st): State<Arc<AppState>>,
     Json(req): Json<ResponsesReq>,
 ) -> Response {
-    if st.waiting_count.load(Ordering::Relaxed) >= MAX_WAITING_QUEUE {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "Server queue full, please retry", "type": "rate_limit_error"}}))).into_response();
-    }
-    if let Some(avail_mib) = read_uma_mem_available_mib() {
-        if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
-            let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            return (sc, Json(json!({"error": {"message": msg, "type": "overloaded_error"}}))).into_response();
-        }
-    }
-    let _tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
-    let Some(model) = resolve_valid_model(req.model.as_deref(), &st.cfg.model_name) else {
-        let bad = req.model.as_deref().unwrap_or("");
-        return (StatusCode::NOT_FOUND, Json(json!({
-            "error": {
-                "message": format!("The model `{}` does not exist", bad),
-                "type": "invalid_request_error",
-                "param": "model",
-                "code": "model_not_found"
-            }
-        }))).into_response();
+    let (_tok_guard, model) = match admit_and_resolve_model(&st, req.model.as_deref(), false) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let samp = match naizi_guard::validate_sampling_bounds(req.temperature, req.top_p, None, None) {
         Ok(s) => s,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e.to_string(), "type": "invalid_request_error"}}))).into_response(),
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), false),
     };
 
     let mut msgs: Vec<ChatMessage> = Vec::new();
@@ -1401,18 +1388,21 @@ pub(crate) async fn responses_handler(
         }),
     }
 
-    let effort = req
-        .reasoning
-        .as_ref()
-        .and_then(|r| r.get("effort").and_then(|v| v.as_str()));
+    let effort_val = req.reasoning.as_ref().and_then(|r| r.get("effort"));
+    let effort = effort_val.and_then(|v| v.as_str());
     let enable_thinking = effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")).unwrap_or(false);
+    let effort_budget = map_reasoning_effort_budget(effort_val);
+    let prepared_images = match prepare_request_images(&st, collect_message_images(&msgs), false).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
-    let (prompt_tokens, shared_prefix_len, images) = match format_deepseek_chat_tokens(
+    let (prompt_tokens, shared_prefix_len, images) = match format_deepseek_chat_tokens_with_effort(
         &st.tokenizer, st.bos_id, st.eos_id, st.image_token_id,
-        &msgs, &[], None, None, None, enable_thinking,
+        &msgs, &prepared_images, None, None, None, enable_thinking, effort_budget,
     ) {
         Ok(v) => v,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e.to_string(), "type": "invalid_request_error"}}))).into_response(),
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), false),
     };
     let avail = match naizi_guard::validate_prompt_budget(prompt_tokens.len(), st.max_ctx) {
         Ok(a) => a,
@@ -1460,6 +1450,7 @@ pub(crate) async fn responses_handler(
     }
     drop(_tok_guard);
     st.prompt_tokens_total.fetch_add(p_tok_cnt, Ordering::Relaxed);
+    let resp_id = format!("resp_nz_{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
 
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -1481,7 +1472,6 @@ pub(crate) async fn responses_handler(
         }
     }
     let resp_status = if finish_reason == "length" { "incomplete" } else { "completed" };
-    let resp_id = format!("resp_nz_{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
     let mut out_items = Vec::new();
     if !reasoning.is_empty() {
         out_items.push(json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": reasoning}]}));
@@ -1532,13 +1522,17 @@ pub(crate) async fn anthropic_count_tokens_handler(
         });
     }
     messages.extend(req.messages);
+    let prepared_images = match prepare_request_images(&st, collect_message_images(&messages), true).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let (prompt_tokens, _, _) = match format_deepseek_chat_tokens(
         &st.tokenizer,
         st.bos_id,
         st.eos_id,
         st.image_token_id,
         &messages,
-        &[],
+        &prepared_images,
         req.tools.as_ref(),
         None,
         None,

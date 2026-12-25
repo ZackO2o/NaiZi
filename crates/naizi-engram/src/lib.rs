@@ -850,7 +850,9 @@ impl NaiziS3FifoCache {
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+use std::time::Instant;
 
 /// Background NVMe APST keepalive preventing Samsung Gen4 NVMe Stage-1 power-save wakeup stalls
 /// (+500-950 us) during low-concurrency / single-stream decode idle gaps.
@@ -1060,7 +1062,6 @@ impl UringEngramReader {
     ) -> Result<()> {
         let hd = table.head_dim; //256
         let sc = table.scale_cols; //8
-        let blk = hd / sc; //32
         assert_eq!(hd, 256);
         assert_eq!(out_bf16.len(), row_ids.len() * hd);
 
@@ -1153,15 +1154,7 @@ impl UringEngramReader {
                     let s_slice = &self.pool.slot_slice(k * 2 + 1)[s_rel_offs[k]..s_rel_offs[k] + sc];
                     [s_slice[0], s_slice[1], s_slice[2], s_slice[3], s_slice[4], s_slice[5], s_slice[6], s_slice[7]]
                 };
-                let mut decoded = [0u16; 256];
-                for b in 0..sc {
-                    let scale = self.ue8m0_lut[s_arr[b] as usize];
-                    let off = b * blk;
-                    for j in 0..blk {
-                        let v = self.fp8_lut[w_slice[off + j] as usize] * scale;
-                        decoded[off + j] = f32_to_bf16_bits(v);
-                    }
-                }
+                let decoded = decode_fp8_row_to_bf16(w_slice, &s_arr, &self.fp8_lut, &self.ue8m0_lut);
                 out_bf16[out_idx * hd..(out_idx + 1) * hd].copy_from_slice(&decoded);
                 self.hot_cache.insert((table_tag << 40) | (r as u64), decoded);
             }
@@ -1180,7 +1173,6 @@ impl UringEngramReader {
     ) -> Result<()> {
         const HD: usize = 256;
         const SC: usize = 8;
-        const BLK: usize = 32;
         assert_eq!(out_0.len(), row_ids_0.len() * HD);
         assert_eq!(out_1.len(), row_ids_1.len() * HD);
 
@@ -1364,15 +1356,7 @@ impl UringEngramReader {
                         let s_slice = &self.pool.slot_slice(k * 2 + 1)[s_rel_offs[k]..s_rel_offs[k] + SC];
                         [s_slice[0], s_slice[1], s_slice[2], s_slice[3], s_slice[4], s_slice[5], s_slice[6], s_slice[7]]
                     };
-                    let mut decoded = [0u16; 256];
-                    for b in 0..SC {
-                        let scale = self.ue8m0_lut[s_arr[b] as usize];
-                        let off = b * BLK;
-                        for j in 0..BLK {
-                            let v = self.fp8_lut[w_slice[off + j] as usize] * scale;
-                            decoded[off + j] = f32_to_bf16_bits(v);
-                        }
-                    }
+                    let decoded = decode_fp8_row_to_bf16(w_slice, &s_arr, &self.fp8_lut, &self.ue8m0_lut);
                     decoded_unique[u_idx] = decoded;
                     self.hot_cache.insert(((l_idx as u64) << 40) | (r as u64), decoded);
                 }
@@ -1461,6 +1445,9 @@ impl UringEngramReader {
 
         if unique_misses.is_empty() {
             return Ok(());
+        }
+        if let Some(ref ka) = self.apst_keepalive {
+            ka.touch_io();
         }
 
         let mut sorted_order: Vec<usize> = (0..unique_misses.len()).collect();
@@ -1734,6 +1721,9 @@ impl UringEngramEngine {
         out_l14: &mut [u16],
     ) -> Result<()> {
         self.reader.ensure_apst_keepalive(&self.tables[0]);
+        if let Some(ref ka) = self.reader.apst_keepalive {
+            ka.touch_io();
+        }
         let m = ctx4_batch.len();
         let mut rids_0 = Vec::with_capacity(m * 24);
         let mut rids_1 = Vec::with_capacity(m * 24);

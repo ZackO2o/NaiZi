@@ -2,20 +2,20 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.6.0</h1>
+<h1 align="center">NaiZi v1.7.0</h1>
 
 <p align="center">
   <strong>100% Native Zero-Loss Pure Rust + Blackwell <code>sm_121a</code> Distributed Inference Engine for NVIDIA DGX Spark (GB10) Clusters over ConnectX-7 RoCEv2</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.0-22d3ee?style=flat-square" alt="Version 1.6.0" />
+  <img src="https://img.shields.io/badge/version-1.7.0-22d3ee?style=flat-square" alt="Version 1.7.0" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/Concurrency_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16" />
   <img src="https://img.shields.io/badge/Prefill_Peak-17%2C045_tok%2Fs-06b6d4?style=flat-square" alt="17,045 tok/s Cold Prefill" />
-  <img src="https://img.shields.io/badge/165K_LoRA_Cold-16%2C686_tok%2Fs_(1.00x)-10b981?style=flat-square" alt="16,686 tok/s 165K LoRA Cold Prefill" />
-  <img src="https://img.shields.io/badge/SASS_Audit-520%2F520_0--Spill-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
+  <img src="https://img.shields.io/badge/362K_HoL_TTFT-340.7_ms_(64.8x)-10b981?style=flat-square" alt="340.7 ms Short TTFT During 362K Prefill" />
+  <img src="https://img.shields.io/badge/SASS_Audit-458%2F458_0--Spill-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
   <img src="https://img.shields.io/badge/Zero_Python-Pure_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576_Tokens-a855f7?style=flat-square" alt="1M Context" />
 </p>
@@ -31,6 +31,17 @@
 **NaiZi** is a clean-slate, lightweight, **zero-Python**, **100% native zero-loss** distributed LLM & multimodal inference engine authored from scratch in **Pure Rust** (10-crate workspace) and **hand-tuned Blackwell `sm_121a` CUDA 13.5** (`libibverbs` + `io_uring`), engineered natively for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters over **ConnectX-7 RoCEv2**.
 
 NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) directly from disk — with **zero third-party quantization containers**, **zero weight conversion**, **zero FP4 activation approximation**, **zero expert pruning (100% exact Full Top-6 MoE routing)**, and **exact BF16 small-batch (`M < 16`) / block-32 MXFP8 (`M >= 16`) Ring-4 decode AllReduce**.
+
+### What's New in `v1.7.0`
+
+- **Short-Request Preemption Over Giant Prefills (`64.8×` Lower HoL TTFT)**: Upgrades `SchedulerLoop::run_prefill_phase()` so short prompts (`<= 1,024` remaining tokens) always preempt in-flight giant prefills at chunk boundaries — cutting concurrent short-stream TTFT P50 during a live **`361,879`-token** cold prefill from **`22,069 ms` → `340.7 ms` (`-98.5%`)**, completing **`4×` more concurrent requests (`16/16`)**, while lifting `362K` warm decode **`49.0 → 54.1 tok/s` (`+10.4%`)** and dual `151K` `BigSlotGuard` solo throughput (`15,956 tok/s`, `exact=true`).
+- **SSD-Principles FTL Integrity, Memory Safety & API Hardening**:
+  - **Unified Slot Metadata & Safe LoRA Drain (`naizi-serve`)**: Consolidates all 6 slot FTL arrays behind `clear_slot_meta` / `link_cow_lineage` (fixing stale `slot_cache` on `encode_image_span` errors and wiring `slot_lineage` across all 4 CoW fork sites), gates `cache_exact_prompt_checkpoint` on unconstrained `exact_first_tok`, defers LoRA hot-swaps until `active.is_empty()` with live `lora_epoch` salt refresh, adds `sse_tx.closed()` disconnect detection inside OpenAI & Anthropic SSE tasks, enforces `NaiziBigSlotGuard` + KV headroom inside CoW fan-out, and aligns `/v1/completions`, `/v1/messages`, `/v1/responses`, and `/v1/messages/count_tokens` validation & multimodal handling.
+  - **GPU/KV/CUDA Resource Safety (`naizi-engine`, `naizi-kv`, `cuda/`)**: Implements RAII `Drop` for `GpuScratch` (~55 non-aliased `cudaMalloc` allocations), makes `ensure_slot_pages` & `exec_fork_slot_kv` 100% atomic, guards `-1` page-table entries in KV export/import, cleans up failed CUDA Graph captures, trips `FatalWatchdog` (`EngramIoFailure`) on Engram I/O failure, adds `desc_mu` around shared `g_ctx.desc_fp8` in `naizi_mxfp8_cublaslt.cu`, and unifies `g_ball_cert` with full `(kv_src, full_pages, M, pt, ik_q, slot_ids, stream)` cache keys.
+- **SSD TRIM (`-6,530` Dead Lines), Write-Amplification Reduction & Monolith Modularization**:
+  - Trims **6,519 lines of unreachable CUDA/C kernels & launchers** + **116 lines of unused FFI declarations** + dead `NaiziStreamPacer`/`SpecialSpanPrompt`/unreachable CED L25..39, shrinking compiled sm_121a kernels from `520 → 458` (**`458/458` `0-Spill` SASS**, `MAX_REG = 148`, `LDL/STL = 0`, `ODD_DESC = 0`, `L2::evict_first = 187`) with **0-ULP bit-exact** logprobs (`-15.860469818115234` identical to 17 digits).
+  - Eliminates hot-path write amplification: removes ephemeral `NvmeL3KvStore` hot-thread `fdatasync`, wires `ka.touch_io()` + `decode_fp8_row_to_bf16` + `eng.recycle()` in Engram, switches `VisionEmbedCache` to zero-copy `Arc<[u16]>`, caches `idct_8x8` cosines + `OnceLock` env flags, removes base64 double-cloning in `template.rs`, replaces per-token `HashSet` in `has_fuzzy_thinking_spiral` with a zero-alloc stack table, and frees `5.31 MiB` unused `g_mx.moe_up_dec` pre-allocation.
+  - Decomposes the 4 largest monoliths into cohesive submodules: `scheduler.rs` (4,127L → `scheduler/{mod,admission,prefill,spec_planner,decode}.rs`), `forward.rs` (2,955L → `forward/{mod,attn,moe_sp4,moe_std}.rs`), `naizi_mxfp4_sm121.cu` (13,837L → `cuda/sm121/*.cuh`), and `naizi_csa2_attn.cu` (6,344L → `cuda/csa2/*.cuh`).
 
 ### What's New in `v1.6.0`
 

@@ -2,6 +2,13 @@
 
 use crate::types::now_unix;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn next_tool_call_id(ts: u64) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("call_nz_{}_{}", ts, seq)
+}
 
 /// Declared tool schema hint used solely to recover a missing `"name"` field when a
 /// `<tool_call>{"arguments": {...}}</tool_call>` payload uniquely matches exactly one declared tool.
@@ -170,7 +177,6 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
     let mut formatted = Vec::new();
     let mut cleaned = String::new();
     let mut cursor = 0usize;
-    let mut call_idx = 0usize;
     let ts = now_unix();
 
     while let Some(rel_start) = text[cursor..].find("<tool_call>") {
@@ -216,11 +222,10 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
                         None => "{}".to_string(),
                     };
                     formatted.push(json!({
-                        "id": format!("call_nz_{}_{}", ts, call_idx),
+                        "id": next_tool_call_id(ts),
                         "type": "function",
                         "function": { "name": name, "arguments": args }
                     }));
-                    call_idx += 1;
                 }
             }
             cursor = next_cursor;
@@ -322,7 +327,7 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         }
         if !fn_name.is_empty() {
             dsml_calls.push(json!({
-                "id": format!("call_nz_{}_{}", ts, dsml_calls.len()),
+                "id": next_tool_call_id(ts),
                 "type": "function",
                 "function": {
                     "name": fn_name,
@@ -381,7 +386,7 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
                 .unwrap_or_else(|_| "{}".to_string());
             if !fn_name.is_empty() {
                 native_calls.push(json!({
-                    "id": format!("call_nz_{}_{}", ts, native_calls.len()),
+                    "id": next_tool_call_id(ts),
                     "type": "function",
                     "function": { "name": fn_name, "arguments": args }
                 }));
@@ -421,7 +426,7 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
                             None => "{}".to_string(),
                         };
                         fenced_calls.push(json!({
-                            "id": format!("call_nz_{}_{}", ts, fenced_calls.len()),
+                            "id": next_tool_call_id(ts),
                             "type": "function",
                             "function": { "name": name, "arguments": args }
                         }));
@@ -562,7 +567,7 @@ impl StreamToolParser {
             self.next_call_idx += 1;
             out.push(ParsedToolCall {
                 index: idx,
-                id: format!("call_nz_{}_{}", self.ts, idx),
+                id: next_tool_call_id(self.ts),
                 name,
                 arguments,
             });

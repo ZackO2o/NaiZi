@@ -278,26 +278,6 @@ int naizi_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
 );
 
 //SP=2 Local Fused (part_a + part_b) + mHC Post-Combine + NEXT Sub-Layer Sinkhorn-20 + Pre-RMSNorm (ZERO RDMA!)
-int naizi_local_mhc_post_and_next_pre(
-    const void* part_a_bf16,
-    const void* part_b_bf16,
-    const void* residual_h4_bf16,
-    const float* post_mix,
-    const float* comb_mix,
-    void* out_h4_bf16,
-    const float* next_hc_fn,
-    const float* next_hc_scale,
-    const float* next_hc_base,
-    float* out_pre_next,
-    float* out_post_next,
-    float* out_comb_next,
-    const float* in_pre_cur,
-    const void* next_norm_w_bf16,
-    void* out_x_norm_bf16,
-    int M_half, int H,
-    float rms_eps, float hc_eps, int iters,
-    cudaStream_t stream
-);
 
 int naizi_rdma_argmax_2rank(
     const void* local_pairs,
@@ -402,8 +382,6 @@ int naizi_argmax_extract_ids_1rank(
 );
 
 //Helper kernel to fill BF16 test tensor on GPU for microbenchmark verification
-int naizi_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cudaStream_t stream);
-int naizi_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream);
 int naizi_l2_prefetch_3ptrs(
     const void* p0, size_t b0,
     const void* p1, size_t b1,
@@ -589,25 +567,6 @@ int naizi_ring4_local_mhc_post_and_next_pre_mxfp4_tx(
     cudaStream_t stream
 );
 
-int naizi_ring4_local_mhc_post_and_next_pre(
-    const void* local_in_bf16,
-    const void* residual_h4_bf16,
-    const float* post_mix,
-    const float* comb_mix,
-    void* out_h4_bf16,
-    const float* next_hc_fn,
-    const float* next_hc_scale,
-    const float* next_hc_base,
-    float* out_pre_next,
-    float* out_post_next,
-    float* out_comb_next,
-    const float* in_pre_cur,
-    const void* next_norm_w_bf16,
-    void* out_x_norm_bf16,
-    int M, int H,
-    float rms_eps, float hc_eps, int iters,
-    cudaStream_t stream
-);
 
 // SP4 2-Half Overlapped Zero-Stage MXFP8 Reduce-Scatter Primitives!
 int naizi_ring4_rs_mxfp8_signal_only(
@@ -730,23 +689,8 @@ int naizi_ring4_dspark_markov_tree_4rank(
     cudaStream_t stream
 );
 
-int naizi_ring4_paired_rs_step1_f32(
-    const float* local_a, const float* peer_a,
-    const float* local_b, const float* peer_b,
-    float* out_a, float* out_b,
-    uint32_t quarter_elems, cudaStream_t stream
-);
 
-int naizi_ring4_paired_rs_step2_bf16(
-    const float* s01, const float* s23,
-    void* dst_bf16, uint32_t quarter_elems, cudaStream_t stream
-);
 
-int naizi_ring4_sparse_swa_pack_bf16(
-    const void* src_bf16, void* dst_bf16,
-    uint32_t row_offset, uint32_t boundary_rows, uint32_t row_elems,
-    cudaStream_t stream
-);
 
 #ifdef __cplusplus
 }

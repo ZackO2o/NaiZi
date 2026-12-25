@@ -178,12 +178,6 @@ int naizi_ring4_allreduce_large_bf16(
 );
 
 // Bidirectional 4-Node AllGather (each rank starts with its chunk at `base_offset + rank * chunk_bytes`).
-int naizi_ring4_allgather_2hop(
-    naizi_ring4_ctx_t* ctx,
-    size_t base_offset,
-    uint32_t chunk_bytes,
-    uint32_t base_seq
-);
 
 // 800GbE Direct-Target 2-Hop Reduce-Scatter (sends slice[prev]->prev, slice[next]->next, slice[opp]->opp via 50/50 split relay).
 int naizi_ring4_reduce_scatter_2hop(

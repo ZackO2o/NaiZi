@@ -442,7 +442,7 @@ impl NaiZiEngine {
     ///Encode one preprocessed image into its exact LLM BF16 embedding span:
     ///  [IMAGE_START] + ([ALIGNER_ROW] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]
     ///Uses bounded 128-bit content-hashed LRU `VisionEmbedCache` (<0.5ms hit on repeated images).
-    pub fn encode_image_span(&mut self, img: &naizi_vision::PreparedImage) -> Result<Vec<u16>> {
+    pub fn encode_image_span(&mut self, img: &naizi_vision::PreparedImage) -> Result<Arc<[u16]>> {
         let digest = naizi_vision::prepared_image_digest128(img);
         if let Some(cached) = self.vision_cache.get(digest) {
             return Ok(cached);
@@ -492,7 +492,7 @@ impl NaiZiEngine {
             },
             "naizi_vision_encode_image_bf16",
         )?;
-        let span = naizi_vision::assemble_image_span_bf16(
+        let span: Arc<[u16]> = Arc::from(naizi_vision::assemble_image_span_bf16(
             &aligner_out,
             img.n_llm_h,
             img.n_llm_w,
@@ -500,8 +500,8 @@ impl NaiZiEngine {
             &vw.image_start_bf16,
             &vw.image_newline_bf16,
             &vw.image_end_bf16,
-        );
-        self.vision_cache.insert(digest, span.clone());
+        ));
+        self.vision_cache.insert(digest, Arc::clone(&span));
         Ok(span)
     }
 
@@ -514,7 +514,7 @@ impl NaiZiEngine {
         positions: &[i32],
         ctx4_batch: &[[i32; 4]],
         chunk_start: usize,
-        image_spans: &[(usize, Vec<u16>)],
+        image_spans: &[(usize, Arc<[u16]>)],
         need_logits: bool,
     ) -> Result<(Option<Vec<f32>>, f64, f64)> {
         self.last_yoco_tail_offset = 0;
@@ -768,9 +768,17 @@ impl NaiZiEngine {
 
     pub fn reset_slot(&mut self, slot: i32) {
         for s in self.workers.iter_mut() {
-            let _ = send_rpc_reset_slot(s, &mut self.rpc_tx_buf, slot);
+            if let Err(e) = send_rpc_reset_slot(s, &mut self.rpc_tx_buf, slot) {
+                let msg = format!("reset_slot worker rpc error (slot={}): {}", slot, e);
+                eprintln!("[NaiZi Engine] {}", msg);
+                self.watchdog.inspect_and_trip_if_fatal(&msg);
+            }
         }
-        let _ = self.runner.exec_reset_slot(slot);
+        if let Err(e) = self.runner.exec_reset_slot(slot) {
+            let msg = format!("reset_slot rank0 error (slot={}): {}", slot, e);
+            eprintln!("[NaiZi Engine] {}", msg);
+            self.watchdog.inspect_and_trip_if_fatal(&msg);
+        }
     }
 
     /// Update per-row LoRA scale mask (`0` = 0-ULP skip, `100` = 1.00x) across all ranks.
@@ -837,16 +845,39 @@ impl NaiZiEngine {
 
     pub fn snapshot_kv(&mut self, slot_id: i32, base_pos: i32, snap_cnt: i32) {
         for s in self.workers.iter_mut() {
-            let _ = send_rpc_snapshot_kv(s, &mut self.rpc_tx_buf, slot_id, base_pos, snap_cnt);
+            if let Err(e) = send_rpc_snapshot_kv(s, &mut self.rpc_tx_buf, slot_id, base_pos, snap_cnt) {
+                let msg = format!("snapshot_kv worker rpc error: {}", e);
+                eprintln!("[NaiZi Engine] {}", msg);
+                self.watchdog.inspect_and_trip_if_fatal(&msg);
+            }
         }
-        let _ = self.runner.exec_snapshot_kv(slot_id, base_pos, snap_cnt);
+        if let Err(e) = self.runner.exec_snapshot_kv(slot_id, base_pos, snap_cnt) {
+            let msg = format!("snapshot_kv rank0 error: {}", e);
+            eprintln!("[NaiZi Engine] {}", msg);
+            self.watchdog.inspect_and_trip_if_fatal(&msg);
+        }
     }
 
     pub fn rollback_kv(&mut self, slot_id: i32, base_pos: i32, new_len: i32, restore_cnt: i32) {
         for s in self.workers.iter_mut() {
-            let _ = send_rpc_rollback_kv(s, &mut self.rpc_tx_buf, slot_id, base_pos, new_len, restore_cnt);
+            if let Err(e) = send_rpc_rollback_kv(s, &mut self.rpc_tx_buf, slot_id, base_pos, new_len, restore_cnt) {
+                let msg = format!("rollback_kv worker rpc error: {}", e);
+                eprintln!("[NaiZi Engine] {}", msg);
+                self.watchdog.inspect_and_trip_if_fatal(&msg);
+            }
         }
-        let _ = self.runner.exec_rollback_kv(slot_id, base_pos, new_len, restore_cnt);
+        if let Err(e) = self.runner.exec_rollback_kv(slot_id, base_pos, new_len, restore_cnt) {
+            let msg = format!("rollback_kv rank0 error: {}", e);
+            eprintln!("[NaiZi Engine] {}", msg);
+            self.watchdog.inspect_and_trip_if_fatal(&msg);
+        }
+    }
+
+    #[inline]
+    fn recycle_engram(&self, bufs: [Vec<u16>; 2]) {
+        if let Some(eng) = self.engram.as_ref() {
+            eng.recycle(bufs);
+        }
     }
 
     fn prepare_inputs(
@@ -865,6 +896,12 @@ impl NaiZiEngine {
         let mut engram_full = [Vec::new(), Vec::new()];
         let use_engram = if let Some(eng) = self.engram.as_mut() {
             let (full, _wait_ms) = eng.take_or_fetch(ctx4_batch);
+            if eng.take_io_error() {
+                self.watchdog.trip(
+                    naizi_core::FatalFaultKind::EngramIoFailure,
+                    "Engram O_DIRECT io_uring gather failed",
+                );
+            }
             engram_full = full;
             true
         } else {
@@ -2047,6 +2084,7 @@ impl NaiZiEngine {
                 slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
                 &mut r0_pairs,
             ).context("Rank 0 TP4 exec_step_top64 failed")?;
+            self.recycle_engram(engram_full);
             let n_workers = self.workers.len();
             let mut merged: Vec<Vec<(i32, f32)>> = (0..m)
                 .map(|r| {
@@ -2160,6 +2198,7 @@ impl NaiZiEngine {
                 slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
                 HeadMode::AllRowsArgmax, -1, 0, None, Some(&mut global_ids),
             ).context("Rank 0 TP4 argmax exec_step failed")?;
+            self.recycle_engram(engram_full);
             return Ok((global_ids, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
         }
         let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);

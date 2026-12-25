@@ -97,6 +97,7 @@ struct AlgoCacheEntry {
 
 struct MxFp8LtCtx {
     std::mutex mu;
+    std::mutex desc_mu;
     bool initialized = false;
     cublasLtHandle_t lt = nullptr;
     cublasLtMatmulDesc_t desc_fp8 = nullptr;
@@ -298,6 +299,7 @@ static cudaError_t run_cublaslt_mxfp8_strided(
     int M_eff, int N, int K, int ldD,
     cudaStream_t stream
 ) {
+    std::lock_guard<std::mutex> desc_lk(g_ctx.desc_mu);
     cublasLtMatmulDesc_t desc = g_ctx.desc_fp8;
     cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dW_sf, sizeof(dW_sf));
     cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dA_sf, sizeof(dA_sf));
@@ -904,10 +906,6 @@ static bool g_decode_lt_prewarmed = false;
 } // namespace naizi_lt
 
 using namespace naizi_lt;
-
-extern "C" int naizi_fp8_block32_mxfp8_prewarmed(void) {
-    return g_decode_lt_prewarmed ? 1 : 0;
-}
 
 extern "C" int naizi_fp8_block32_mxfp8_prewarm_decode(int max_m, int max_n, int max_k) {
     cudaError_t err = g_ctx.ensure_init();

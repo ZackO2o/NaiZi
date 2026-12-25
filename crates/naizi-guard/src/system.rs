@@ -49,10 +49,13 @@ pub fn read_thermal_zone_c(target_type: &str, fallback_zone: usize) -> Option<f6
 }
 
 pub fn uma_guard_min_mib() -> usize {
-    std::env::var("NAIZI_MIN_FREE_UMA_MIB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(3072)
+    static MIN_MIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_MIB.get_or_init(|| {
+        std::env::var("NAIZI_MIN_FREE_UMA_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3072)
+    })
 }
 
 /// Returns true when `vm.min_free_kbytes` has drifted above 1 GiB (e.g. GB10 5% = 6.3 GiB

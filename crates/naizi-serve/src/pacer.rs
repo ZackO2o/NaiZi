@@ -1,105 +1,8 @@
-//! NaiZi v1.3.0: Adaptive Slack-Guided Prefill Slice Controller & Stream Token Pacer.
+//! NaiZi Adaptive Slack-Guided Prefill Slice Controller.
 //!
 //! Eliminates multi-second decode ITL freezes when long prompts (16K-1M) arrive concurrently
-//! with active streaming decoders (`NAIZI_ADAPTIVE_SLICE`, `NAIZI_INTERLEAVE_ITL_MS`, `NAIZI_STREAM_PACER`).
+//! with active streaming decoders (`NAIZI_ADAPTIVE_SLICE`, `NAIZI_INTERLEAVE_ITL_MS`).
 //! Zero latency penalty when no long prefill is active; zero throughput penalty on pure cold prefill.
-
-use std::collections::VecDeque;
-use std::time::Instant;
-
-/// Pure-Rust streaming token-bucket pacer for smoothing speculative bursts while a long prefill runs.
-///
-/// Guarantees:
-/// - **Zero TTFT overhead**: the first token of every stream flushes immediately.
-/// - **Zero idle overhead**: when `long_prefill_active == false`, all tokens flush immediately.
-/// - **Strict order & completeness**: tokens are delivered in exact FIFO order; `finish()` flushes everything.
-#[derive(Debug)]
-pub struct NaiziStreamPacer {
-    gap_us: u64,
-    max_reserve: usize,
-    emitted_any: bool,
-    last_emit_us: u64,
-    held: VecDeque<String>,
-}
-
-impl NaiziStreamPacer {
-    pub fn new(gap_us: u64, max_reserve: usize) -> Self {
-        Self {
-            gap_us: gap_us.clamp(10_000, 500_000),
-            max_reserve: max_reserve.clamp(1, 32),
-            emitted_any: false,
-            last_emit_us: 0,
-            held: VecDeque::new(),
-        }
-    }
-
-    /// Push a newly generated token delta and return all deltas due to be flushed at `now_us`.
-    pub fn push_and_drain(&mut self, delta: String, now_us: u64, long_prefill_active: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        if !long_prefill_active {
-            while let Some(d) = self.held.pop_front() {
-                out.push(d);
-            }
-            out.push(delta);
-            self.emitted_any = true;
-            self.last_emit_us = now_us;
-            return out;
-        }
-        if !self.emitted_any && self.held.is_empty() {
-            // Never delay TTFT!
-            self.emitted_any = true;
-            self.last_emit_us = now_us;
-            out.push(delta);
-            return out;
-        }
-        self.held.push_back(delta);
-        self.drain_due(now_us, true, &mut out);
-        // Never exceed `max_reserve` held tokens (keeps client latency tightly bounded)
-        while self.held.len() > self.max_reserve {
-            if let Some(d) = self.held.pop_front() {
-                out.push(d);
-                self.last_emit_us = now_us;
-            }
-        }
-        out
-    }
-
-    /// Drain any held tokens whose pacing timestamp has elapsed (or all tokens if long prefill ended).
-    pub fn drain_due(&mut self, now_us: u64, long_prefill_active: bool, out: &mut Vec<String>) {
-        if !long_prefill_active {
-            while let Some(d) = self.held.pop_front() {
-                out.push(d);
-                self.last_emit_us = now_us;
-            }
-            return;
-        }
-        while !self.held.is_empty() && now_us.saturating_sub(self.last_emit_us) >= self.gap_us {
-            if let Some(d) = self.held.pop_front() {
-                out.push(d);
-                self.last_emit_us = self.last_emit_us.saturating_add(self.gap_us).min(now_us);
-            }
-        }
-    }
-
-    /// Flush all remaining held tokens on stream completion or cancellation.
-    pub fn flush_all(&mut self) -> Vec<String> {
-        self.held.drain(..).collect()
-    }
-
-    /// Remaining microseconds of smooth token delivery buffered before this stream runs dry.
-    pub fn slack_us(&self, now_us: u64) -> u64 {
-        if self.held.is_empty() {
-            return self.gap_us.saturating_sub(now_us.saturating_sub(self.last_emit_us));
-        }
-        let next_due = self.last_emit_us.saturating_add(self.gap_us);
-        let rem_first = next_due.saturating_sub(now_us);
-        rem_first.saturating_add((self.held.len() as u64).saturating_mul(self.gap_us))
-    }
-
-    pub fn held_len(&self) -> usize {
-        self.held.len()
-    }
-}
 
 /// Live EMA-driven Adaptive SP4 Prefill Slice Controller.
 ///
@@ -112,7 +15,6 @@ pub struct NaiziSliceController {
     target_itl_ms: f32,
     prefill_ms_per_1k_ema: f32,
     decode_step_ms_ema: f32,
-    last_decode_at: Option<Instant>,
 }
 
 impl NaiziSliceController {
@@ -128,7 +30,6 @@ impl NaiziSliceController {
             target_itl_ms,
             prefill_ms_per_1k_ema: 68.0, // ~14.7K tok/s initial prior on 4x GB10 SP4
             decode_step_ms_ema: 26.0,
-            last_decode_at: None,
         }
     }
 
@@ -148,7 +49,6 @@ impl NaiziSliceController {
         if elapsed_ms > 0.5 && elapsed_ms < 500.0 && elapsed_ms.is_finite() {
             self.decode_step_ms_ema = 0.80 * self.decode_step_ms_ema + 0.20 * elapsed_ms;
         }
-        self.last_decode_at = Some(Instant::now());
     }
 
     /// Select the largest `128`-aligned SP4 prefill slice that fits within the active decode ITL budget.
@@ -206,36 +106,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pacer_preserves_zero_ttft_order_and_flushes_on_idle() {
-        let mut p = NaiziStreamPacer::new(50_000, 6);
-        // First token flushes immediately even during long prefill
-        assert_eq!(p.push_and_drain("A".into(), 100_000, true), vec!["A"]);
-        // Speculative burst tokens are held cleanly
-        assert!(p.push_and_drain("B".into(), 105_000, true).is_empty());
-        assert!(p.push_and_drain("C".into(), 105_000, true).is_empty());
-        assert_eq!(p.held_len(), 2);
-        assert!(p.slack_us(105_000) >= 140_000);
-
-        // After 50ms, one token drips out in exact FIFO order
-        let mut drained = Vec::new();
-        p.drain_due(155_000, true, &mut drained);
-        assert_eq!(drained, vec!["B"]);
-        assert_eq!(p.held_len(), 1);
-
-        // Once long prefill finishes, all remaining tokens flush immediately
-        let out = p.push_and_drain("D".into(), 160_000, false);
-        assert_eq!(out, vec!["C", "D"]);
-        assert_eq!(p.held_len(), 0);
-    }
-
-    #[test]
     fn slice_controller_bounds_interleave_chunk_within_itl_budget() {
         let mut ctrl = NaiziSliceController {
             enabled: true,
             target_itl_ms: 165.0,
             prefill_ms_per_1k_ema: 68.0,
             decode_step_ms_ema: 26.0,
-            last_decode_at: None,
         };
         // Low-accept prose (1.5 tok/step) with 1 intruder -> compact 2048-tok (~135ms) SP4 slice!
         let c_prose = ctrl.select_interleave_chunk(24576, 1.5, 1, true);

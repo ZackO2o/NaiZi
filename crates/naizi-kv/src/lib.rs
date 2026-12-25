@@ -477,7 +477,11 @@ impl NvmeL3KvStore {
         unsafe {
             //Fast sparse/preallocated extent (0 actual disk writes until blocks are demoted!)
             let total_bytes = (total_pages as i64) * (KV_SLAB_PAGE_BYTES as i64);
-            let _ = libc::ftruncate(fd, total_bytes);
+            if libc::ftruncate(fd, total_bytes) != 0 {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                bail!("Failed preallocating L3 NVMe KV pool {}: {}", path.display(), err);
+            }
         }
         let free_pages: Vec<u32> = (0..total_pages as u32).rev().collect();
         eprintln!(
@@ -517,8 +521,17 @@ impl NvmeL3KvStore {
         self.free_pages.extend_from_slice(pages);
     }
 
-    ///Write aligned staging[0..total_bytes] -> NVMe L3 pages via O_DIRECT pwrite (coalesced runs!)
+    ///Write aligned staging[0..total_bytes] -> NVMe L3 pages via O_DIRECT pwrite (coalesced runs!).
+    ///Ephemeral L3 cache (no on-disk index across restarts): skips synchronous `fdatasync` on the
+    ///Rank-0 hot reactor thread to eliminate unnecessary SSD write amplification and tail-latency stalls.
     pub fn write_from_staging(&self, staging_ptr: *const u8, pages: &[u32], total_bytes: usize) -> Result<()> {
+        if pages.len().saturating_mul(KV_SLAB_PAGE_BYTES) < total_bytes {
+            bail!(
+                "L3 NVMe pwrite page count {} insufficient for {} bytes",
+                pages.len(),
+                total_bytes
+            );
+        }
         let mut src_off = 0usize;
         let mut i = 0usize;
         while i < pages.len() && src_off < total_bytes {
@@ -548,15 +561,21 @@ impl NvmeL3KvStore {
                         -1
                     }
                 };
-                if n <= 0 {
+                if n < 0 {
+                    #[cfg(unix)]
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
                     bail!("L3 NVMe O_DIRECT pwrite failed at off={} (ret={})", file_off, n);
+                }
+                if n == 0 {
+                    bail!("L3 NVMe O_DIRECT pwrite returned 0 bytes at off={}", file_off);
                 }
                 written += n as usize;
             }
             src_off += chunk;
             i += run;
         }
-        self.sync_data()?;
         Ok(())
     }
 
@@ -592,6 +611,13 @@ impl NvmeL3KvStore {
 
     ///Read NVMe L3 pages -> aligned staging[0..total_bytes] via O_DIRECT pread (coalesced runs!)
     pub fn read_to_staging(&self, staging_ptr: *mut u8, pages: &[u32], total_bytes: usize) -> Result<()> {
+        if pages.len().saturating_mul(KV_SLAB_PAGE_BYTES) < total_bytes {
+            bail!(
+                "L3 NVMe pread page count {} insufficient for {} bytes",
+                pages.len(),
+                total_bytes
+            );
+        }
         let mut dst_off = 0usize;
         let mut i = 0usize;
         while i < pages.len() && dst_off < total_bytes {
@@ -621,8 +647,15 @@ impl NvmeL3KvStore {
                         -1
                     }
                 };
-                if n <= 0 {
+                if n < 0 {
+                    #[cfg(unix)]
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
                     bail!("L3 NVMe O_DIRECT pread failed at off={} (ret={})", file_off, n);
+                }
+                if n == 0 {
+                    bail!("L3 NVMe O_DIRECT pread hit unexpected EOF at off={}", file_off);
                 }
                 got += n as usize;
             }
@@ -1011,19 +1044,7 @@ impl ShardedKvStore {
         let h = PrefixHash128::from_tokens(tokens);
         let key = h.as_u128();
 
-        //If already stored in L3 or L2, remove old copy first
-        if let Some(old) = self.remove_entry_metadata(key) {
-            match old.tier {
-                KvTier::L2Local => self.free_l2_local.extend_from_slice(&old.pages),
-                KvTier::L2Rdma => self.free_l2_remote.extend_from_slice(&old.pages),
-                KvTier::L3Nvme => {
-                    if let Some(nv) = self.nvme_l3.as_mut() {
-                        nv.free_pages_back(&old.pages);
-                    }
-                }
-            }
-        }
-
+        // Allocate new pages BEFORE dropping any existing entry so allocation failure never loses cached KV.
         let pages = match tier {
             KvTier::L2Local => Self::alloc_l2_pages(&mut self.free_l2_local, layout.num_pages),
             KvTier::L2Rdma => Self::alloc_l2_pages(&mut self.free_l2_remote, layout.num_pages),
@@ -1050,6 +1071,19 @@ impl ShardedKvStore {
                 KvTier::L3Nvme => {}
             }
             return Err(e);
+        }
+
+        // Only replace & reclaim the prior entry after the new copy has landed cleanly.
+        if let Some(old) = self.remove_entry_metadata(key) {
+            match old.tier {
+                KvTier::L2Local => self.free_l2_local.extend_from_slice(&old.pages),
+                KvTier::L2Rdma => self.free_l2_remote.extend_from_slice(&old.pages),
+                KvTier::L3Nvme => {
+                    if let Some(nv) = self.nvme_l3.as_mut() {
+                        nv.free_pages_back(&old.pages);
+                    }
+                }
+            }
         }
 
         let n = tokens.len();

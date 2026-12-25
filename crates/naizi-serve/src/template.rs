@@ -19,7 +19,10 @@ pub(crate) fn parse_image_url_str(url: &str) -> Option<naizi_vision::ImageSource
     }
 }
 
-pub(crate) fn extract_content_text_and_images(v: &Value, images_out: &mut Vec<naizi_vision::ImageSource>) -> String {
+pub(crate) fn extract_content_text_and_images(
+    v: &Value,
+    mut images_out: Option<&mut Vec<naizi_vision::ImageSource>>,
+) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(arr) => {
@@ -33,8 +36,12 @@ pub(crate) fn extract_content_text_and_images(v: &Value, images_out: &mut Vec<na
                             .and_then(|iu| iu.as_str().or_else(|| iu.get("url").and_then(|u| u.as_str())))
                             .or_else(|| item.get("url").and_then(|u| u.as_str()));
                         if let Some(u) = url_opt {
-                            if let Some(src) = parse_image_url_str(u) {
-                                images_out.push(src);
+                            if !u.trim().is_empty() {
+                                if let Some(ref mut imgs) = images_out {
+                                    if let Some(src) = parse_image_url_str(u) {
+                                        imgs.push(src);
+                                    }
+                                }
                                 out.push_str(IMG_SENTINEL);
                             }
                         }
@@ -44,18 +51,28 @@ pub(crate) fn extract_content_text_and_images(v: &Value, images_out: &mut Vec<na
                             let stype = src_obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
                             if stype == "base64" {
                                 if let Some(data) = src_obj.get("data").and_then(|x| x.as_str()) {
-                                    images_out.push(naizi_vision::ImageSource::Base64(data.to_string()));
+                                    if let Some(ref mut imgs) = images_out {
+                                        imgs.push(naizi_vision::ImageSource::Base64(data.to_string()));
+                                    }
                                     out.push_str(IMG_SENTINEL);
                                 }
                             } else if let Some(u) = src_obj.get("url").and_then(|x| x.as_str()) {
-                                if let Some(src) = parse_image_url_str(u) {
-                                    images_out.push(src);
+                                if !u.trim().is_empty() {
+                                    if let Some(ref mut imgs) = images_out {
+                                        if let Some(src) = parse_image_url_str(u) {
+                                            imgs.push(src);
+                                        }
+                                    }
                                     out.push_str(IMG_SENTINEL);
                                 }
                             }
                         } else if let Some(u) = item.get("url").and_then(|x| x.as_str()) {
-                            if let Some(src) = parse_image_url_str(u) {
-                                images_out.push(src);
+                            if !u.trim().is_empty() {
+                                if let Some(ref mut imgs) = images_out {
+                                    if let Some(src) = parse_image_url_str(u) {
+                                        imgs.push(src);
+                                    }
+                                }
                                 out.push_str(IMG_SENTINEL);
                             }
                         }
@@ -70,7 +87,7 @@ pub(crate) fn extract_content_text_and_images(v: &Value, images_out: &mut Vec<na
                         let cid = item.get("tool_use_id").and_then(|x| x.as_str()).unwrap_or("tool");
                         let c = item
                             .get("content")
-                            .map(|cv| extract_content_text_and_images(cv, images_out))
+                            .map(|cv| extract_content_text_and_images(cv, images_out.as_deref_mut()))
                             .unwrap_or_default();
                         out.push_str(&format!("\n<tool_response id=\"{}\">\n{}\n</tool_response>", cid, c));
                     }
@@ -90,8 +107,17 @@ pub(crate) fn extract_content_text_and_images(v: &Value, images_out: &mut Vec<na
 
 pub(crate) fn collect_message_images(messages: &[ChatMessage]) -> Vec<naizi_vision::ImageSource> {
     let mut imgs = Vec::new();
+    // Match exact traversal order of `format_deepseek_chat_tokens_with_effort`:
+    // hoisted system/developer messages first, then remaining conversation messages.
     for m in messages {
-        let _ = extract_content_text_and_images(&m.content, &mut imgs);
+        if m.role == "system" || m.role == "developer" {
+            let _ = extract_content_text_and_images(&m.content, Some(&mut imgs));
+        }
+    }
+    for m in messages {
+        if m.role != "system" && m.role != "developer" {
+            let _ = extract_content_text_and_images(&m.content, Some(&mut imgs));
+        }
     }
     imgs
 }
@@ -293,13 +319,12 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
     let mut ids = Vec::with_capacity(256 + prepared_images.len() * 512);
     let mut spans_out: Vec<(usize, naizi_vision::PreparedImage)> = Vec::with_capacity(prepared_images.len());
     let mut img_cursor = 0usize;
-    let mut dummy_imgs = Vec::new();
     ids.push(bos_id);
 
     let mut sys_parts: Vec<String> = Vec::new();
     for m in messages {
         if m.role == "system" || m.role == "developer" {
-            let t = extract_content_text_and_images(&m.content, &mut dummy_imgs);
+            let t = extract_content_text_and_images(&m.content, None);
             if !t.is_empty() {
                 sys_parts.push(t);
             }
@@ -374,12 +399,9 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             }
             "user" => {
                 ids.push(TOK_USER);
-                let mut txt = naizi_guard::neutralize_injected_control_tokens(
-                    &extract_content_text_and_images(&m.content, &mut dummy_imgs),
+                let txt = naizi_guard::neutralize_injected_control_tokens(
+                    &extract_content_text_and_images(&m.content, None),
                 );
-                if txt.contains("</tool_response>") {
-                    txt.push_str("\nThe tool calls above have already completed. Answer the user's original question directly and concisely in plain text using these results.");
-                }
                 push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
                 mi += 1;
             }
@@ -394,7 +416,7 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                         combined.push('\n');
                     }
                     let safe_tool_body = naizi_guard::neutralize_injected_control_tokens(
-                        &extract_content_text_and_images(&tm.content, &mut dummy_imgs),
+                        &extract_content_text_and_images(&tm.content, None),
                     );
                     combined.push_str(&format!(
                         "<tool_response name=\"{}\">\n{}\n</tool_response>",
@@ -415,7 +437,7 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             "assistant" => {
                 ids.push(TOK_ASSISTANT);
                 ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
-                let mut txt = extract_content_text_and_images(&m.content, &mut dummy_imgs);
+                let mut txt = extract_content_text_and_images(&m.content, None);
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
                         for item in arr {
@@ -475,7 +497,7 @@ mod tests {
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB="}}
         ]);
         let mut imgs = Vec::new();
-        let text = extract_content_text_and_images(&v, &mut imgs);
+        let text = extract_content_text_and_images(&v, Some(&mut imgs));
         assert_eq!(imgs.len(), 2);
         assert_eq!(text.matches(IMG_SENTINEL).count(), 2);
     }

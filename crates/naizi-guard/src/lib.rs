@@ -9,7 +9,7 @@ pub use input::{
     check_oom_floor_admission, is_uncensored_model, max_output_tokens_limit,
     neutralize_injected_control_tokens, oom_floor_mib, resolve_valid_model,
     validate_max_tokens_bounds, validate_prompt_budget, validate_sampling_bounds,
-    SpecialSpanPrompt, ValidatedSampling, MODEL_OFFICIAL_ID, MODEL_UNCENSORED_ID,
+    ValidatedSampling, MODEL_OFFICIAL_ID, MODEL_UNCENSORED_ID,
 };
 pub use json_grammar::{response_format_json_mode, JsonGrammarState};
 pub use system::{

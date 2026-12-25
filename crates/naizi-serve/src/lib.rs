@@ -470,6 +470,26 @@ mod http_integration_tests {
         })
         .to_string();
         assert_eq!(http_req(&addr, "POST", "/v1/chat/completions", Some(&p2)).await.0, 400);
+
+        // Verify /v1/completions and /v1/messages enforce identical sampling bounds (no silent clamp)
+        let p3 = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "prompt": "hi",
+            "temperature": -1.0
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/completions", Some(&p3)).await.0, 400);
+
+        let p4 = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_k": 0
+        })
+        .to_string();
+        let (st4, body4) = http_req(&addr, "POST", "/v1/messages", Some(&p4)).await;
+        assert_eq!(st4, 400);
+        let j4: Value = serde_json::from_str(&body4).unwrap();
+        assert_eq!(j4["type"], "error");
     }
 
     #[tokio::test]

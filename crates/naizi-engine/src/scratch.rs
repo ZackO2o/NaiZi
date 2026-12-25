@@ -83,7 +83,10 @@ pub(crate) fn will_row_shard_prefill(
     sh_inter_local: i32,
     yoco_keep: i32,
 ) -> bool {
-    let rs_env = std::env::var("NAIZI_ROW_SHARD_PREFILL").map(|v| v != "0").unwrap_or(true);
+    static RS_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let rs_env = *RS_ENV.get_or_init(|| {
+        std::env::var("NAIZI_ROW_SHARD_PREFILL").map(|v| v != "0").unwrap_or(true)
+    });
     rs_env
         && has_rdma
         && layer_start == 0
@@ -108,7 +111,10 @@ pub(crate) fn will_sp4_prefill(
     single_slot: bool,
     prefill_only: bool,
 ) -> bool {
-    let sp4_env = std::env::var("NAIZI_SP4_PREFILL").map(|v| v != "0").unwrap_or(true);
+    static SP4_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sp4_env = *SP4_ENV.get_or_init(|| {
+        std::env::var("NAIZI_SP4_PREFILL").map(|v| v != "0").unwrap_or(true)
+    });
     let base = sp4_env
         && world_size == 4
         && has_sp4_weights
@@ -129,10 +135,56 @@ pub(crate) fn will_sp4_prefill(
 
 /// CPU core affinity for the dedicated RDMA polling thread (`NAIZI_RDMA_CORE`, default big core 5 on GB10).
 pub(crate) fn rdma_poller_core() -> usize {
-    std::env::var("NAIZI_RDMA_CORE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5)
+    static CORE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORE.get_or_init(|| {
+        std::env::var("NAIZI_RDMA_CORE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5)
+    })
+}
+
+/// RAII tracker for every non-aliased `cudaMalloc` pointer owned by `GpuScratch`.
+/// Guarantees zero VRAM/UMA leak both on normal `Drop` and on partial-allocation OOM errors.
+struct OwnedCudaAllocs(Vec<*mut c_void>);
+
+impl OwnedCudaAllocs {
+    fn new() -> Self {
+        Self(Vec::with_capacity(64))
+    }
+
+    fn alloc_typed<T>(&mut self, count: usize) -> Result<*mut T> {
+        let p = cuda_alloc_typed::<T>(count)?;
+        if !p.is_null() {
+            self.0.push(p as *mut c_void);
+        }
+        Ok(p)
+    }
+
+    fn alloc_zeroed<T>(&mut self, count: usize) -> Result<*mut T> {
+        let p = cuda_alloc_zeroed::<T>(count)?;
+        if !p.is_null() {
+            self.0.push(p as *mut c_void);
+        }
+        Ok(p)
+    }
+
+    fn into_vec(mut self) -> Vec<*mut c_void> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for OwnedCudaAllocs {
+    fn drop(&mut self) {
+        for ptr in self.0.drain(..) {
+            if !ptr.is_null() {
+                // SAFETY: Each tracked pointer was allocated via `cudaMalloc` and is non-aliased.
+                unsafe {
+                    let _ = cudaFree(ptr);
+                }
+            }
+        }
+    }
 }
 
 
@@ -243,6 +295,20 @@ pub(crate) struct GpuScratch {
     pub(crate) d_lora_rows: *mut u8,
     pub(crate) d_lora_part: *mut f32,
     pub(crate) active_lora: std::sync::atomic::AtomicBool,
+    owned_ptrs: Vec<*mut c_void>,
+}
+
+impl Drop for GpuScratch {
+    fn drop(&mut self) {
+        for ptr in self.owned_ptrs.drain(..) {
+            if !ptr.is_null() {
+                // SAFETY: Every pointer in `owned_ptrs` is a unique, non-aliased `cudaMalloc` allocation.
+                unsafe {
+                    let _ = cudaFree(ptr);
+                }
+            }
+        }
+    }
 }
 
 impl GpuScratch {
@@ -275,19 +341,20 @@ impl GpuScratch {
         let max_possible_entries = max_slots * max_comp_len * 4;
         let pool_entries = req_entries.min(max_possible_entries.max(512 * 16));
         let num_kv_pages = ((pool_entries + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE).max(64);
-        let d_kv_page_table = cuda_alloc_typed::<i32>(max_slots * 4 * max_pages)?;
+        let mut owned = OwnedCudaAllocs::new();
+        let d_kv_page_table = owned.alloc_typed::<i32>(max_slots * 4 * max_pages)?;
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         cuda_check(unsafe { cudaMemset(d_kv_page_table as *mut c_void, 0xFF, max_slots * 4 * max_pages * 4) }, "memset kv_page_table")?;
 
         let q_elems = max_m * h_local * tc.head_dim;
-        let d_q_ptr = cuda_alloc_typed::<u16>(q_elems)?;
-        let d_attn_out_ptr = cuda_alloc_typed::<u16>(q_elems)?;
+        let d_q_ptr = owned.alloc_typed::<u16>(q_elems)?;
+        let d_attn_out_ptr = owned.alloc_typed::<u16>(q_elems)?;
         let sub_out_bytes = max_m * h * 2;
         let (d_sub_out_ptr, d_sub_out_zc_off) = match rdma {
             Some(r) if r.zc_sub_out_bytes() >= sub_out_bytes => {
                 (r.zc_sub_out_dev(), Some(r.zc_sub_out_off()))
             }
-            _ => (cuda_alloc_typed::<u16>(max_m * h)?, None),
+            _ => (owned.alloc_typed::<u16>(max_m * h)?, None),
         };
         //Row-Sharded / SP4 Prefill guarantees m > 8192 is sharded to <= 8192 rows per rank on TP2 & TP4!
         let m_shard = if world_size == 2 || world_size == 4 { max_m.min(8192) } else { max_m };
@@ -300,37 +367,40 @@ impl GpuScratch {
         let d_moe_gate_ptr = if moe_gate_elems <= q_elems {
             d_q_ptr
         } else {
-            cuda_alloc_typed::<u16>(moe_gate_elems)?
+            owned.alloc_typed::<u16>(moe_gate_elems)?
         };
         let wo_mid_elems = max_m * g_local * tc.o_lora_rank;
         let d_wo_mid_ptr = if wo_mid_elems <= q_elems {
             d_q_ptr
         } else {
-            cuda_alloc_typed::<u16>(wo_mid_elems)?
+            owned.alloc_typed::<u16>(wo_mid_elems)?
         };
         let iq_elems = max_m * tc.index_n_heads * tc.index_head_dim;
         let d_iq_ptr = if iq_elems <= q_elems {
             d_attn_out_ptr
         } else {
-            cuda_alloc_typed::<u16>(iq_elems)?
+            owned.alloc_typed::<u16>(iq_elems)?
         };
         let sh_elems = max_m * sh_inter_local;
         let (d_sh_gate_ptr, d_sh_up_ptr) = if 2 * sh_elems <= q_elems {
             // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
             (d_attn_out_ptr, unsafe { d_attn_out_ptr.add(sh_elems) })
         } else {
-            (cuda_alloc_typed::<u16>(sh_elems)?, cuda_alloc_typed::<u16>(sh_elems)?)
+            (owned.alloc_typed::<u16>(sh_elems)?, owned.alloc_typed::<u16>(sh_elems)?)
         };
         let d_engram_kv_ptr = if has_engram_layers {
             let need = m_shard * 25600;
             if need <= q_elems {
                 d_attn_out_ptr
             } else {
-                cuda_alloc_typed::<u16>(need)?
+                owned.alloc_typed::<u16>(need)?
             }
         } else {
-            cuda_alloc_typed::<u16>(256)?
+            owned.alloc_typed::<u16>(256)?
         };
+
+        let sp4_enabled = world_size == 4
+            && std::env::var("NAIZI_SP4_PREFILL").map(|v| v != "0").unwrap_or(true);
 
         Ok(Self {
             _max_m: max_m,
@@ -338,108 +408,109 @@ impl GpuScratch {
             max_comp_len,
             max_pages,
             num_kv_pages,
-            d_slot_ids: cuda_alloc_typed::<i32>(max_m)?,
-            d_positions: cuda_alloc_typed::<i32>(max_m)?,
-            d_h4_a: cuda_alloc_typed::<u16>(m_shard * tc.hc_mult * h)?,
-            d_h4_b: cuda_alloc_typed::<u16>(m_shard * tc.hc_mult * h)?,
-            d_pre_mix: cuda_alloc_typed::<f32>(m_shard * tc.hc_mult)?,
-            d_attn_pre: cuda_alloc_typed::<f32>(m_shard * tc.hc_mult)?,
-            d_post_mix: cuda_alloc_typed::<f32>(m_shard * tc.hc_mult)?,
-            d_comb_mix: cuda_alloc_typed::<f32>(m_shard * tc.hc_mult * tc.hc_mult)?,
-            d_mhc_mix_25: cuda_alloc_typed::<f32>(m_shard * 8 * 25)?,
-            d_router_logits: cuda_alloc_typed::<f32>(m_shard * tc.n_routed_experts)?,
+            d_slot_ids: owned.alloc_typed::<i32>(max_m)?,
+            d_positions: owned.alloc_typed::<i32>(max_m)?,
+            d_h4_a: owned.alloc_typed::<u16>(m_shard * tc.hc_mult * h)?,
+            d_h4_b: owned.alloc_typed::<u16>(m_shard * tc.hc_mult * h)?,
+            d_pre_mix: owned.alloc_typed::<f32>(m_shard * tc.hc_mult)?,
+            d_attn_pre: owned.alloc_typed::<f32>(m_shard * tc.hc_mult)?,
+            d_post_mix: owned.alloc_typed::<f32>(m_shard * tc.hc_mult)?,
+            d_comb_mix: owned.alloc_typed::<f32>(m_shard * tc.hc_mult * tc.hc_mult)?,
+            d_mhc_mix_25: owned.alloc_typed::<f32>(m_shard * 8 * 25)?,
+            d_router_logits: owned.alloc_typed::<f32>(m_shard * tc.n_routed_experts)?,
             //Fixed 64 MiB d_idx_scores (16M floats) with dynamic score_stride -> supports 1M context in 64 MiB!
-            d_idx_scores: cuda_alloc_typed::<f32>((max_m.min(512) * max_comp_len).min(IDX_SCORES_MAX_FLOATS).max(max_comp_len))?,
-            d_x_norm: cuda_alloc_typed::<u16>(max_m * h)?,
+            d_idx_scores: owned.alloc_typed::<f32>((max_m.min(512) * max_comp_len).min(IDX_SCORES_MAX_FLOATS).max(max_comp_len))?,
+            d_x_norm: owned.alloc_typed::<u16>(max_m * h)?,
             d_sub_out: d_sub_out_ptr,
             d_sub_out_zc_off,
 
-            d_splitk: cuda_alloc_typed::<f32>((max_m.min(256) * 16384).max(4 * 1024 * 1024).max(vocab_local * 4))?,
-            d_moe_group_scratch: cuda_alloc_zeroed::<u8>((512 * 1024).max(262_144 + max_m * tc.num_experts_per_tok * 12))? as *mut c_void,
+            d_splitk: owned.alloc_typed::<f32>((max_m.min(256) * 16384).max(4 * 1024 * 1024).max(vocab_local * 4))?,
+            d_moe_group_scratch: owned.alloc_zeroed::<u8>((512 * 1024).max(262_144 + max_m * tc.num_experts_per_tok * 12))? as *mut c_void,
 
-            d_qr: cuda_alloc_typed::<u16>(max_m * tc.q_lora_rank)?,
+            d_qr: owned.alloc_typed::<u16>(max_m * tc.q_lora_rank)?,
             d_q: d_q_ptr,
-            d_kv_win: cuda_alloc_typed::<u16>(max_m * tc.head_dim)?,
+            d_kv_win: owned.alloc_typed::<u16>(max_m * tc.head_dim)?,
             d_attn_out: d_attn_out_ptr,
             d_wo_mid: d_wo_mid_ptr,
             d_attn_partial: d_sub_out_ptr,
 
-            d_ckv: cuda_alloc_typed::<u16>(max_m * tc.head_dim)?,
-            d_cgate: cuda_alloc_typed::<u16>(max_m * tc.head_dim)?,
-            d_latent: cuda_alloc_typed::<u16>(max_m * tc.head_dim)?,
-            d_emit_cpos: cuda_alloc_typed::<i32>(max_m)?,
-            d_ik: cuda_alloc_typed::<u16>(max_m * tc.index_head_dim)?,
+            d_ckv: owned.alloc_typed::<u16>(max_m * tc.head_dim)?,
+            d_cgate: owned.alloc_typed::<u16>(max_m * tc.head_dim)?,
+            d_latent: owned.alloc_typed::<u16>(max_m * tc.head_dim)?,
+            d_emit_cpos: owned.alloc_typed::<i32>(max_m)?,
+            d_ik: owned.alloc_typed::<u16>(max_m * tc.index_head_dim)?,
             d_iq: d_iq_ptr,
-            d_iw: cuda_alloc_typed::<u16>(max_m * tc.index_n_heads)?,
-            d_topk_kv: cuda_alloc_typed::<i32>(max_m * tc.index_topk)?,
+            d_iw: owned.alloc_typed::<u16>(max_m * tc.index_n_heads)?,
+            d_topk_kv: owned.alloc_typed::<i32>(max_m * tc.index_topk)?,
             //Cap d_cand_mask at 256 rows (32 MiB even at 1M ctx; L20..39 only runs M<=128 YOCO or M<=96 decode!)
-            d_cand_mask: cuda_alloc_zeroed::<u8>(max_m.min(CAND_MASK_MAX_ROWS) * max_cand_blocks.max(1))?,
+            d_cand_mask: owned.alloc_zeroed::<u8>(max_m.min(CAND_MASK_MAX_ROWS) * max_cand_blocks.max(1))?,
 
             d_engram_in: if has_engram_layers {
                 // Full-K 6144 Engram input (m_shard = 8192 rows per rank at 16K!)
                 [
-                    cuda_alloc_typed::<u16>(m_shard * 6144)?,
-                    cuda_alloc_typed::<u16>(m_shard * 6144)?,
+                    owned.alloc_typed::<u16>(m_shard * 6144)?,
+                    owned.alloc_typed::<u16>(m_shard * 6144)?,
                 ]
             } else {
-                [cuda_alloc_typed::<u16>(256)?, cuda_alloc_typed::<u16>(256)?]
+                [owned.alloc_typed::<u16>(256)?, owned.alloc_typed::<u16>(256)?]
             },
             d_engram_kv: d_engram_kv_ptr,
 
-            d_topk_ids: cuda_alloc_typed::<i32>(max_m * tc.num_experts_per_tok)?,
-            d_topk_wts: cuda_alloc_typed::<f32>(max_m * tc.num_experts_per_tok)?,
+            d_topk_ids: owned.alloc_typed::<i32>(max_m * tc.num_experts_per_tok)?,
+            d_topk_wts: owned.alloc_typed::<f32>(max_m * tc.num_experts_per_tok)?,
             d_sh_gate: d_sh_gate_ptr,
             d_sh_up: d_sh_up_ptr,
             d_moe_gate: d_moe_gate_ptr,
-            d_moe_accum_f32: cuda_alloc_typed::<f32>(max_m.min(8192) * h)?,
-            d_sp4_x_q4: if world_size == 4 { cuda_alloc_typed::<u8>(max_m * h)? } else { std::ptr::null_mut() },
-            d_sp4_x_sf: if world_size == 4 { cuda_alloc_typed::<u8>(max_m * (h / 32))? } else { std::ptr::null_mut() },
-            d_sp4_x_fp8: if world_size == 4 { cuda_alloc_typed::<u8>(m_shard * h)? } else { std::ptr::null_mut() },
-            d_sp4_x_fp8_sf: if world_size == 4 { cuda_alloc_typed::<u8>(((m_shard + 127) & !127) * (((h >> 5) + 3) & !3))? } else { std::ptr::null_mut() },
-            d_sp4_shared_out: if world_size == 4 { cuda_alloc_typed::<u16>(m_shard * h)? } else { std::ptr::null_mut() },
-            d_sp4_swa_tails: if world_size == 4 { cuda_alloc_typed::<u16>(4 * tc.sliding_window * tc.head_dim)? } else { std::ptr::null_mut() },
+            d_moe_accum_f32: owned.alloc_typed::<f32>(max_m.min(8192) * h)?,
+            d_sp4_x_q4: if sp4_enabled { owned.alloc_typed::<u8>(max_m * h)? } else { std::ptr::null_mut() },
+            d_sp4_x_sf: if sp4_enabled { owned.alloc_typed::<u8>(max_m * (h / 32))? } else { std::ptr::null_mut() },
+            d_sp4_x_fp8: if sp4_enabled { owned.alloc_typed::<u8>(m_shard * h)? } else { std::ptr::null_mut() },
+            d_sp4_x_fp8_sf: if sp4_enabled { owned.alloc_typed::<u8>(((m_shard + 127) & !127) * (((h >> 5) + 3) & !3))? } else { std::ptr::null_mut() },
+            d_sp4_shared_out: if sp4_enabled { owned.alloc_typed::<u16>(m_shard * h)? } else { std::ptr::null_mut() },
+            d_sp4_swa_tails: if sp4_enabled { owned.alloc_typed::<u16>(4 * tc.sliding_window * tc.head_dim)? } else { std::ptr::null_mut() },
 
-            d_logits_local: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * vocab_local)?,
-            d_argmax_part: cuda_alloc_typed::<ValIdPair>((MAX_HEAD_ROWS * 64).max(32 * 64 * 8))?,
-            d_argmax_local: cuda_alloc_typed::<ValIdPair>(MAX_HEAD_ROWS)?,
-            d_global_argmax_ids: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_logits_local: owned.alloc_typed::<f32>(MAX_HEAD_ROWS * vocab_local)?,
+            d_argmax_part: owned.alloc_typed::<ValIdPair>((MAX_HEAD_ROWS * 64).max(32 * 64 * 8))?,
+            d_argmax_local: owned.alloc_typed::<ValIdPair>(MAX_HEAD_ROWS)?,
+            d_global_argmax_ids: owned.alloc_typed::<i32>(MAX_HEAD_ROWS)?,
 
-            win_ring: cuda_alloc_zeroed::<u16>(max_slots * local_num_layers * tc.sliding_window * tc.head_dim)?,
+            win_ring: owned.alloc_zeroed::<u16>(max_slots * local_num_layers * tc.sliding_window * tc.head_dim)?,
             d_kv_page_table,
-            pool_ckv_q: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 256)?,
-            pool_ckv_sf: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 32)?,
-            pool_ik_q: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 64)?,
-            pool_ik_sf: cuda_alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 4)?,
-            carry_ckv: cuda_alloc_zeroed::<u16>(4 * max_slots * tc.head_dim)?,
-            carry_cgate: cuda_alloc_zeroed::<u16>(4 * max_slots * tc.head_dim)?,
-            even_ring_ckv: cuda_alloc_zeroed::<u16>(4 * max_slots * 16 * tc.head_dim)?,
-            even_ring_cgate: cuda_alloc_zeroed::<u16>(4 * max_slots * 16 * tc.head_dim)?,
-            snap_win_ring: cuda_alloc_zeroed::<u16>(max_slots * local_num_layers * MAX_SNAP_SLOTS * tc.head_dim)?,
+            pool_ckv_q: owned.alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 256)?,
+            pool_ckv_sf: owned.alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 32)?,
+            pool_ik_q: owned.alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 64)?,
+            pool_ik_sf: owned.alloc_zeroed::<u8>(num_kv_pages * KV_PAGE_SIZE * 4)?,
+            carry_ckv: owned.alloc_zeroed::<u16>(4 * max_slots * tc.head_dim)?,
+            carry_cgate: owned.alloc_zeroed::<u16>(4 * max_slots * tc.head_dim)?,
+            even_ring_ckv: owned.alloc_zeroed::<u16>(4 * max_slots * 16 * tc.head_dim)?,
+            even_ring_cgate: owned.alloc_zeroed::<u16>(4 * max_slots * 16 * tc.head_dim)?,
+            snap_win_ring: owned.alloc_zeroed::<u16>(max_slots * local_num_layers * MAX_SNAP_SLOTS * tc.head_dim)?,
 
-            d_batch_taps: cuda_alloc_typed::<u16>(max_m.min(4096) * 3 * h)?,
+            d_batch_taps: owned.alloc_typed::<u16>(max_m.min(4096) * 3 * h)?,
             dspark_win_kv: [
-                cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
-                cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
-                cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
+                owned.alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
+                owned.alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
+                owned.alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
             ],
             dspark_chain1_kv: [
-                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
-                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
-                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
+                owned.alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
+                owned.alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
+                owned.alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
             ],
-            d_dspark_slot_ids: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
-            d_dspark_win_start: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
-            d_dspark_win_count: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
-            d_dspark_prev_toks: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
-            d_dspark_draft_out: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS * 10)?,
-            d_dspark_conf_out: cuda_alloc_typed::<f32>(MAX_HEAD_ROWS * 10)?,
-            d_dspark_sample_params: cuda_alloc_zeroed::<DsparkSampleParams>(MAX_HEAD_ROWS)?,
-            d_dspark_draft_top32: cuda_alloc_zeroed::<ValIdPair>(32 * 8 * 32)?,
-            d_image_mask: cuda_alloc_zeroed::<u8>(max_m)?,
+            d_dspark_slot_ids: owned.alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_dspark_win_start: owned.alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_dspark_win_count: owned.alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_dspark_prev_toks: owned.alloc_typed::<i32>(MAX_HEAD_ROWS)?,
+            d_dspark_draft_out: owned.alloc_typed::<i32>(MAX_HEAD_ROWS * 10)?,
+            d_dspark_conf_out: owned.alloc_typed::<f32>(MAX_HEAD_ROWS * 10)?,
+            d_dspark_sample_params: owned.alloc_zeroed::<DsparkSampleParams>(MAX_HEAD_ROWS)?,
+            d_dspark_draft_top32: owned.alloc_zeroed::<ValIdPair>(32 * 8 * 32)?,
+            d_image_mask: owned.alloc_zeroed::<u8>(max_m)?,
             active_image_mask: std::sync::atomic::AtomicBool::new(false),
-            d_lora_rows: cuda_alloc_zeroed::<u8>(max_m)?,
-            d_lora_part: cuda_alloc_typed::<f32>(max_m * 8 * 64)?,
+            d_lora_rows: owned.alloc_zeroed::<u8>(max_m)?,
+            d_lora_part: owned.alloc_typed::<f32>(max_m * 8 * 64)?,
             active_lora: std::sync::atomic::AtomicBool::new(false),
+            owned_ptrs: owned.into_vec(),
         })
     }
 }

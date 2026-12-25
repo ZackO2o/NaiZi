@@ -162,14 +162,49 @@ pub fn has_repetition_loop(ids: &[i32], in_thinking: bool) -> bool {
 
 /// Detect fuzzy semantic/token-level reasoning spirals where a trailing window has collapsed
 /// below a minimum count of unique 3-grams (default: `<48` unique 3-grams over 256 tokens, `<19%`).
+/// Uses a zero-allocation stack open-addressed table for standard windows (`<= 512`), eliminating
+/// per-token `HashSet` heap allocations on the decode hot path.
 pub fn has_fuzzy_thinking_spiral(ids: &[i32], window: usize, min_unique_trigrams: usize) -> bool {
     if ids.len() < window || window < 16 {
         return false;
     }
     let tail = &ids[ids.len() - window..];
+    if window <= 512 {
+        const CAP: usize = 1024;
+        const MASK: usize = CAP - 1;
+        let mut keys = [(0i32, 0i32, 0i32); CAP];
+        let mut used = [false; CAP];
+        let mut unique = 0usize;
+        for w in tail.windows(3) {
+            let k = (w[0], w[1], w[2]);
+            let h = (k.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (k.1 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ (k.2 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let mut slot = ((h ^ (h >> 32)) as usize) & MASK;
+            loop {
+                if !used[slot] {
+                    used[slot] = true;
+                    keys[slot] = k;
+                    unique += 1;
+                    if unique >= min_unique_trigrams {
+                        return false;
+                    }
+                    break;
+                }
+                if keys[slot] == k {
+                    break;
+                }
+                slot = (slot + 1) & MASK;
+            }
+        }
+        return unique < min_unique_trigrams;
+    }
     let mut seen: HashSet<(i32, i32, i32)> = HashSet::with_capacity(window);
     for w in tail.windows(3) {
         seen.insert((w[0], w[1], w[2]));
+        if seen.len() >= min_unique_trigrams {
+            return false;
+        }
     }
     seen.len() < min_unique_trigrams
 }

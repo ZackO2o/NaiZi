@@ -1,6 +1,8 @@
 //! Asynchronous background Engram `io_uring` + `O_DIRECT` prefetch worker thread.
 
 use naizi_engram::UringEngramEngine;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct DsparkStats {
@@ -24,6 +26,7 @@ pub(crate) struct AsyncEngramWorker {
     resp_rx: std::sync::mpsc::Receiver<([Vec<u16>; 2], f64)>,
     split_rx: std::sync::mpsc::Receiver<Vec<u16>>,
     recycle_tx: std::sync::mpsc::Sender<[Vec<u16>; 2]>,
+    io_error: Arc<AtomicBool>,
     in_flight: Option<Vec<[i32; 4]>>,
 }
 
@@ -33,6 +36,8 @@ impl AsyncEngramWorker {
         let (resp_tx, resp_rx) = std::sync::mpsc::channel::<([Vec<u16>; 2], f64)>();
         let (split_tx, split_rx) = std::sync::mpsc::channel::<Vec<u16>>();
         let (recycle_tx, recycle_rx) = std::sync::mpsc::channel::<[Vec<u16>; 2]>();
+        let io_error = Arc::new(AtomicBool::new(false));
+        let io_err_bg = Arc::clone(&io_error);
         std::thread::Builder::new()
             .name("naizi-engram".to_string())
             .spawn(move || {
@@ -56,7 +61,8 @@ impl AsyncEngramWorker {
                             e0.resize(need, 0u16);
                             e1.resize(need, 0u16);
                             if let Err(err) = engram.gather_both_layers_bf16(&ctx4_batch, &mut e0, &mut e1) {
-                                eprintln!("[NaiZi Engram] gather_both_layers_bf16 error: {}", err);
+                                eprintln!("[NaiZi Engram] FATAL gather_both_layers_bf16 error: {}", err);
+                                io_err_bg.store(true, Ordering::Release);
                                 e0.fill(0);
                                 e1.fill(0);
                             }
@@ -72,7 +78,8 @@ impl AsyncEngramWorker {
                             e0.resize(need, 0u16);
                             e1.resize(need, 0u16);
                             if let Err(err) = engram.gather_batch_bf16(0, &ctx4_batch, &mut e0) {
-                                eprintln!("[NaiZi Engram] gather_batch_bf16(L1) error: {}", err);
+                                eprintln!("[NaiZi Engram] FATAL gather_batch_bf16(L1) error: {}", err);
+                                io_err_bg.store(true, Ordering::Release);
                                 e0.fill(0);
                             }
                             if split_tx.send(e0).is_err() {
@@ -80,7 +87,8 @@ impl AsyncEngramWorker {
                                 break;
                             }
                             if let Err(err) = engram.gather_batch_bf16(1, &ctx4_batch, &mut e1) {
-                                eprintln!("[NaiZi Engram] gather_batch_bf16(L14) error: {}", err);
+                                eprintln!("[NaiZi Engram] FATAL gather_batch_bf16(L14) error: {}", err);
+                                io_err_bg.store(true, Ordering::Release);
                                 e1.fill(0);
                             }
                             engram.set_active_decode(false);
@@ -92,7 +100,11 @@ impl AsyncEngramWorker {
                 }
             })
             .map_err(|e| anyhow::anyhow!("Failed spawning naizi-engram prefetch thread: {}", e))?;
-        Ok(Self { req_tx, resp_rx, split_rx, recycle_tx, in_flight: None })
+        Ok(Self { req_tx, resp_rx, split_rx, recycle_tx, io_error, in_flight: None })
+    }
+
+    pub(crate) fn take_io_error(&self) -> bool {
+        self.io_error.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn is_prefetched(&self, ctx4: &[[i32; 4]]) -> bool {

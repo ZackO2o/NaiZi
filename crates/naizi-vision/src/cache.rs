@@ -6,6 +6,7 @@
 
 use crate::PreparedImage;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 /// Compute a deterministic 128-bit content digest over image geometry and every BF16 patch value.
 pub fn prepared_image_digest128(img: &PreparedImage) -> u128 {
@@ -49,10 +50,11 @@ pub fn prepared_image_digest128(img: &PreparedImage) -> u128 {
 }
 
 /// Bounded-byte LRU cache for assembled BF16 multimodal image embedding spans.
+/// Stores `Arc<[u16]>` so cache hits return a zero-copy reference instead of cloning multi-MiB spans.
 pub struct VisionEmbedCache {
     max_bytes: usize,
     used_bytes: usize,
-    entries: HashMap<u128, Vec<u16>>,
+    entries: HashMap<u128, Arc<[u16]>>,
     lru: VecDeque<u128>,
     hits: u64,
     misses: u64,
@@ -78,7 +80,7 @@ impl VisionEmbedCache {
         }
     }
 
-    pub fn get(&mut self, key: u128) -> Option<Vec<u16>> {
+    pub fn get(&mut self, key: u128) -> Option<Arc<[u16]>> {
         if self.max_bytes == 0 {
             return None;
         }
@@ -88,13 +90,13 @@ impl VisionEmbedCache {
                 self.lru.remove(pos);
             }
             self.lru.push_back(key);
-            return Some(span.clone());
+            return Some(Arc::clone(span));
         }
         self.misses = self.misses.saturating_add(1);
         None
     }
 
-    pub fn insert(&mut self, key: u128, span_bf16: Vec<u16>) {
+    pub fn insert(&mut self, key: u128, span_bf16: Arc<[u16]>) {
         if self.max_bytes == 0 {
             return;
         }
@@ -154,15 +156,15 @@ mod tests {
     fn vision_cache_lru_eviction_and_hit_accounting() {
         // Capacity = 16 bytes -> holds 2 entries of 4 u16s (8 bytes each)
         let mut cache = VisionEmbedCache::new(16);
-        cache.insert(1, vec![10, 11, 12, 13]);
-        cache.insert(2, vec![20, 21, 22, 23]);
+        cache.insert(1, Arc::from([10u16, 11, 12, 13]));
+        cache.insert(2, Arc::from([20u16, 21, 22, 23]));
         // Touch key 1 so key 2 becomes LRU
-        assert_eq!(cache.get(1), Some(vec![10, 11, 12, 13]));
+        assert_eq!(cache.get(1).as_deref(), Some(&[10u16, 11, 12, 13][..]));
         // Insert key 3 -> evicts key 2, keeps key 1
-        cache.insert(3, vec![30, 31, 32, 33]);
+        cache.insert(3, Arc::from([30u16, 31, 32, 33]));
         assert_eq!(cache.get(2), None);
-        assert_eq!(cache.get(1), Some(vec![10, 11, 12, 13]));
-        assert_eq!(cache.get(3), Some(vec![30, 31, 32, 33]));
+        assert_eq!(cache.get(1).as_deref(), Some(&[10u16, 11, 12, 13][..]));
+        assert_eq!(cache.get(3).as_deref(), Some(&[30u16, 31, 32, 33][..]));
         let (hits, misses, count, used) = cache.stats();
         assert_eq!((hits, misses, count, used), (3, 1, 2, 16));
     }

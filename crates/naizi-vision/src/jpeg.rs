@@ -329,7 +329,7 @@ fn reconstruct_rgb8(
                 let zz = &grid[by * blocks_x + bx];
                 let mut deq = [0i32; 64];
                 for k in 0..64 {
-                    deq[ZIGZAG_UNZIG[k]] = zz[k] * (qt[k] as i32);
+                    deq[ZIGZAG_UNZIG[k]] = zz[k].saturating_mul(qt[k] as i32);
                 }
                 let pixels = idct_8x8(&deq);
                 for py in 0..8 {
@@ -385,13 +385,18 @@ fn reconstruct_rgb8(
 }
 
 /// Exact 2D 8x8 Inverse Discrete Cosine Transform (separable 1D rows + cols).
+/// Uses a process-cached cosine lookup table (`OnceLock`) instead of recomputing 64 `cos()` per block.
 fn idct_8x8(block: &[i32; 64]) -> [u8; 64] {
-    let mut cos_tbl = [[0.0f32; 8]; 8];
-    for x in 0..8 {
-        for u in 0..8 {
-            cos_tbl[x][u] = (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+    static COS_TBL: std::sync::OnceLock<[[f32; 8]; 8]> = std::sync::OnceLock::new();
+    let cos_tbl = COS_TBL.get_or_init(|| {
+        let mut t = [[0.0f32; 8]; 8];
+        for x in 0..8 {
+            for u in 0..8 {
+                t[x][u] = (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+            }
         }
-    }
+        t
+    });
     let mut tmp = [0.0f32; 64];
     for r in 0..8 {
         for x in 0..8 {
@@ -574,6 +579,20 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                 max_v = comps.iter().map(|c| c.v_samp).max().unwrap_or(1);
                 mcus_x = (width + max_h * 8 - 1) / (max_h * 8);
                 mcus_y = (height + max_v * 8 - 1) / (max_v * 8);
+                let total_blocks: usize = comps
+                    .iter()
+                    .try_fold(0usize, |acc, c| {
+                        mcus_x
+                            .checked_mul(c.h_samp)
+                            .and_then(|x| x.checked_mul(mcus_y))
+                            .and_then(|x| x.checked_mul(c.v_samp))
+                            .and_then(|x| acc.checked_add(x))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("JPEG MCU block count overflow"))?;
+                // Cap coefficient grid at 1,048,576 blocks (~256 MiB) to prevent crafted progressive JPEG OOM.
+                if total_blocks > 1_048_576 {
+                    bail!("JPEG coefficient grid too large ({} blocks)", total_blocks);
+                }
                 coef_grids = comps
                     .iter()
                     .map(|c| vec![[0i32; 64]; mcus_x * c.h_samp * mcus_y * c.v_samp])

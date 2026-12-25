@@ -1708,10 +1708,6 @@ void naizi_rdma_mhc_post_and_next_pre_mxfp8_kernel(
     }
 }
 
-__global__ void naizi_f32_to_bf16_vec_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, uint32_t n) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2bfloat16(src[i]);
-}
 
 //============================================================================
 //Path 4: 2-Rank Dual-Rail RDMA Argmax over ValIdPair[M] (8 bytes/row)
@@ -2824,286 +2820,10 @@ struct RdmaTop2Pair {
 };
 
 //Tree-DSpark Step 0: Single-Pass FP4 Markov Top-2 Extractor (0.00 ms extra mk_head DRAM!)
-__global__ __launch_bounds__(256)
-void naizi_markov_stage1_fp4_top2_kernel(
-    const float* __restrict__ base_logits_local,
-    const int32_t* __restrict__ prev_toks,
-    const __nv_bfloat16* __restrict__ m_embed,
-    const uint8_t* __restrict__ m_head_q,
-    const uint8_t* __restrict__ m_head_sf,
-    RdmaTop2Pair* __restrict__ part_out,
-    int vocab_local, int vocab_start
-) {
-    const int tid = threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int blk = lane >> 2;
 
-    __shared__ __align__(16) __nv_bfloat16 s_emb[256];
-    const int prev_tok = prev_toks[0];
-    s_emb[tid] = __ldg(m_embed + static_cast<size_t>(prev_tok) * 256u + tid);
-    __syncthreads();
-
-    const float4 e4 = *reinterpret_cast<const float4*>(s_emb + lane * 8);
-    const __nv_bfloat162* e2 = reinterpret_cast<const __nv_bfloat162*>(&e4);
-    const float2 ef0 = __bfloat1622float2(e2[0]);
-    const float2 ef1 = __bfloat1622float2(e2[1]);
-    const float2 ef2 = __bfloat1622float2(e2[2]);
-    const float2 ef3 = __bfloat1622float2(e2[3]);
-
-    const int total_warps = gridDim.x * 8;
-    const int g_warp = blockIdx.x * 8 + wid;
-
-    float v1 = -1e38f, v2 = -1e38f;
-    int id1 = 0x7FFFFFFF, id2 = 0x7FFFFFFF;
-    const uint64_t l2_pol = rdma_l2_evict_first_policy();
-    for (int v = g_warp; v < vocab_local; v += total_warps) {
-        const uint32_t q4 = rdma_ld_evict_first_u32(reinterpret_cast<const uint32_t*>(m_head_q + static_cast<size_t>(v) * 128u) + lane, l2_pol);
-        const float sc = __uint_as_float(static_cast<uint32_t>(rdma_ld_evict_first_u8(m_head_sf + static_cast<size_t>(v) * 8u + blk, l2_pol)) << 23);
-        const float2 w0 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>(q4 & 0xFFu), sc);
-        const float2 w1 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 8) & 0xFFu), sc);
-        const float2 w2 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 16) & 0xFFu), sc);
-        const float2 w3 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 24) & 0xFFu), sc);
-        float dot = fmaf(ef0.x, w0.x, fmaf(ef0.y, w0.y,
-                    fmaf(ef1.x, w1.x, fmaf(ef1.y, w1.y,
-                    fmaf(ef2.x, w2.x, fmaf(ef2.y, w2.y,
-                    fmaf(ef3.x, w3.x, ef3.y * w3.y)))))));
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
-        }
-        if (lane == 0) {
-            const float tot = __ldg(base_logits_local + v) + dot;
-            const int gid = vocab_start + v;
-            if (tot > v1 || (tot == v1 && gid < id1)) {
-                v2 = v1; id2 = id1;
-                v1 = tot; id1 = gid;
-            } else if (tot > v2 || (tot == v2 && gid < id2)) {
-                v2 = tot; id2 = gid;
-            }
-        }
-    }
-
-    __shared__ float s_v1[8], s_v2[8];
-    __shared__ int s_i1[8], s_i2[8];
-    if (lane == 0) {
-        s_v1[wid] = v1; s_i1[wid] = id1;
-        s_v2[wid] = v2; s_i2[wid] = id2;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float bv1 = -1e38f, bv2 = -1e38f;
-        int bi1 = 0x7FFFFFFF, bi2 = 0x7FFFFFFF;
-        auto push_cand = [&](float cv, int ci) {
-            if (cv > bv1 || (cv == bv1 && ci < bi1)) {
-                bv2 = bv1; bi2 = bi1;
-                bv1 = cv; bi1 = ci;
-            } else if (cv > bv2 || (cv == bv2 && ci < bi2)) {
-                bv2 = cv; bi2 = ci;
-            }
-        };
-        for (int w = 0; w < 8; ++w) {
-            push_cand(s_v1[w], s_i1[w]);
-            push_cand(s_v2[w], s_i2[w]);
-        }
-        part_out[blockIdx.x] = RdmaTop2Pair{bv1, bi1, bv2, bi2};
-    }
-}
-
-__global__ void naizi_markov_stage2_top2_rdma_kernel(
-    const RdmaTop2Pair* __restrict__ part_in,
-    void* __restrict__ tx0,
-    void* __restrict__ tx1,
-    const void* __restrict__ rx0,
-    const void* __restrict__ rx1,
-    naizi_rdma_ctrl_t* __restrict__ ctrl,
-    int32_t* __restrict__ draft_out_ids,
-    float* __restrict__ out_conf
-) {
-    if (threadIdx.x != 0) return;
-    float lv1 = -1e38f, lv2 = -1e38f;
-    int li1 = 0x7FFFFFFF, li2 = 0x7FFFFFFF;
-    auto push_l = [&](float cv, int ci) {
-        if (cv > lv1 || (cv == lv1 && ci < li1)) {
-            lv2 = lv1; li2 = li1;
-            lv1 = cv; li1 = ci;
-        } else if (cv > lv2 || (cv == lv2 && ci < li2)) {
-            lv2 = cv; li2 = ci;
-        }
-    };
-    for (int p = 0; p < kDgxMarkovParts; ++p) {
-        push_l(part_in[p].v1, part_in[p].id1);
-        push_l(part_in[p].v2, part_in[p].id2);
-    }
-    const uint32_t seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u;
-    st_release_sys_u32(&ctrl->gpu_seq_counter, seq);
-    const uint32_t slot = seq & 1u;
-    RdmaValIdPair* tx_p = reinterpret_cast<RdmaValIdPair*>(slot ? tx1 : tx0);
-    const RdmaValIdPair* rx_p = reinterpret_cast<const RdmaValIdPair*>(slot ? rx1 : rx0);
-    tx_p[0] = RdmaValIdPair{lv1, li1};
-    tx_p[1] = RdmaValIdPair{lv2, li2};
-    __threadfence_system();
-    ctrl->gpu_req_elems = 8u; //2 x RdmaValIdPair = 16 B = 8 BF16 elems!
-    st_release_sys_u32(&ctrl->gpu_req_seq, seq);
-    while (ld_acquire_sys_u32(&ctrl->rdma_done_seq) < seq) {}
-
-    uint2 raw0 = ld_cv_u2(reinterpret_cast<const uint2*>(&rx_p[0]));
-    uint2 raw1 = ld_cv_u2(reinterpret_cast<const uint2*>(&rx_p[1]));
-    push_l(__uint_as_float(raw0.x), static_cast<int32_t>(raw0.y));
-    push_l(__uint_as_float(raw1.x), static_cast<int32_t>(raw1.y));
-
-    draft_out_ids[0] = li1;
-    draft_out_ids[5] = li2;
-    if (out_conf != nullptr) {
-        out_conf[5] = fmaxf(0.0f, lv1 - lv2);
-    }
-}
 
 //Tree-DSpark Steps 1 & 2: Single-Pass Dual-Branch (Branch A + Branch B) FP4 Markov (0.00 ms extra mk_head DRAM!)
-__global__ __launch_bounds__(256)
-void naizi_markov_stage1_fp4_tree2_kernel(
-    const float* __restrict__ base_logits_local,
-    const int32_t* __restrict__ draft_out_ids,
-    const __nv_bfloat16* __restrict__ m_embed,
-    const uint8_t* __restrict__ m_head_q,
-    const uint8_t* __restrict__ m_head_sf,
-    RdmaValIdPair* __restrict__ part_out,
-    int step_j, int vocab_local, int vocab_start
-) {
-    const int tid = threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int blk = lane >> 2;
 
-    __shared__ __align__(16) __nv_bfloat16 s_emb[2][256];
-    const int prev_a = draft_out_ids[step_j - 1];
-    const int prev_b = draft_out_ids[5 + step_j - 1];
-    s_emb[0][tid] = __ldg(m_embed + static_cast<size_t>(prev_a) * 256u + tid);
-    s_emb[1][tid] = __ldg(m_embed + static_cast<size_t>(prev_b) * 256u + tid);
-    __syncthreads();
-
-    const float4 ea4 = *reinterpret_cast<const float4*>(&s_emb[0][lane * 8]);
-    const __nv_bfloat162* ea2 = reinterpret_cast<const __nv_bfloat162*>(&ea4);
-    const float2 eaf0 = __bfloat1622float2(ea2[0]);
-    const float2 eaf1 = __bfloat1622float2(ea2[1]);
-    const float2 eaf2 = __bfloat1622float2(ea2[2]);
-    const float2 eaf3 = __bfloat1622float2(ea2[3]);
-
-    const float4 eb4 = *reinterpret_cast<const float4*>(&s_emb[1][lane * 8]);
-    const __nv_bfloat162* eb2 = reinterpret_cast<const __nv_bfloat162*>(&eb4);
-    const float2 ebf0 = __bfloat1622float2(eb2[0]);
-    const float2 ebf1 = __bfloat1622float2(eb2[1]);
-    const float2 ebf2 = __bfloat1622float2(eb2[2]);
-    const float2 ebf3 = __bfloat1622float2(eb2[3]);
-
-    const float* lrow = base_logits_local + static_cast<size_t>(step_j) * vocab_local;
-    const int total_warps = gridDim.x * 8;
-    const int g_warp = blockIdx.x * 8 + wid;
-
-    float bv_a = -1e38f, bv_b = -1e38f;
-    int bi_a = 0x7FFFFFFF, bi_b = 0x7FFFFFFF;
-    const uint64_t l2_pol = rdma_l2_evict_first_policy();
-    for (int v = g_warp; v < vocab_local; v += total_warps) {
-        const uint32_t q4 = rdma_ld_evict_first_u32(reinterpret_cast<const uint32_t*>(m_head_q + static_cast<size_t>(v) * 128u) + lane, l2_pol);
-        const float sc = __uint_as_float(static_cast<uint32_t>(rdma_ld_evict_first_u8(m_head_sf + static_cast<size_t>(v) * 8u + blk, l2_pol)) << 23);
-        const float2 w0 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>(q4 & 0xFFu), sc);
-        const float2 w1 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 8) & 0xFFu), sc);
-        const float2 w2 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 16) & 0xFFu), sc);
-        const float2 w3 = rdma_e2m1x2_to_f32x2(static_cast<uint8_t>((q4 >> 24) & 0xFFu), sc);
-
-        float dot_a = fmaf(eaf0.x, w0.x, fmaf(eaf0.y, w0.y,
-                      fmaf(eaf1.x, w1.x, fmaf(eaf1.y, w1.y,
-                      fmaf(eaf2.x, w2.x, fmaf(eaf2.y, w2.y,
-                      fmaf(eaf3.x, w3.x, eaf3.y * w3.y)))))));
-        float dot_b = fmaf(ebf0.x, w0.x, fmaf(ebf0.y, w0.y,
-                      fmaf(ebf1.x, w1.x, fmaf(ebf1.y, w1.y,
-                      fmaf(ebf2.x, w2.x, fmaf(ebf2.y, w2.y,
-                      fmaf(ebf3.x, w3.x, ebf3.y * w3.y)))))));
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            dot_a += __shfl_xor_sync(0xFFFFFFFFu, dot_a, off);
-            dot_b += __shfl_xor_sync(0xFFFFFFFFu, dot_b, off);
-        }
-        if (lane == 0) {
-            const float bl = __ldg(lrow + v);
-            const int gid = vocab_start + v;
-            const float ta = bl + dot_a;
-            const float tb = bl + dot_b;
-            if (ta > bv_a || (ta == bv_a && gid < bi_a)) { bv_a = ta; bi_a = gid; }
-            if (tb > bv_b || (tb == bv_b && gid < bi_b)) { bv_b = tb; bi_b = gid; }
-        }
-    }
-
-    __shared__ float s_va[8], s_vb[8];
-    __shared__ int s_ia[8], s_ib[8];
-    if (lane == 0) {
-        s_va[wid] = bv_a; s_ia[wid] = bi_a;
-        s_vb[wid] = bv_b; s_ib[wid] = bi_b;
-    }
-    __syncthreads();
-    if (tid < 2) {
-        const float* sv = (tid == 0) ? s_va : s_vb;
-        const int*   si = (tid == 0) ? s_ia : s_ib;
-        float fv = -1e38f;
-        int fi = 0x7FFFFFFF;
-        for (int w = 0; w < 8; ++w) {
-            if (sv[w] > fv || (sv[w] == fv && si[w] < fi)) { fv = sv[w]; fi = si[w]; }
-        }
-        part_out[tid * kDgxMarkovParts + blockIdx.x] = RdmaValIdPair{fv, fi};
-    }
-}
-
-__global__ void naizi_markov_stage2_tree2_rdma_kernel(
-    const RdmaValIdPair* __restrict__ part_in,
-    void* __restrict__ tx0,
-    void* __restrict__ tx1,
-    const void* __restrict__ rx0,
-    const void* __restrict__ rx1,
-    naizi_rdma_ctrl_t* __restrict__ ctrl,
-    int32_t* __restrict__ draft_out_ids,
-    int step_j
-) {
-    const int tid = threadIdx.x;
-    __shared__ uint32_t s_seq;
-    __shared__ RdmaValIdPair s_local[2];
-    if (tid == 0) {
-        uint32_t seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u;
-        st_release_sys_u32(&ctrl->gpu_seq_counter, seq);
-        s_seq = seq;
-    }
-    if (tid < 2) {
-        float fv = -1e38f;
-        int fi = 0x7FFFFFFF;
-        const RdmaValIdPair* pr = part_in + tid * kDgxMarkovParts;
-        for (int p = 0; p < kDgxMarkovParts; ++p) {
-            if (pr[p].val > fv || (pr[p].val == fv && pr[p].id < fi)) { fv = pr[p].val; fi = pr[p].id; }
-        }
-        s_local[tid] = RdmaValIdPair{fv, fi};
-    }
-    __syncthreads();
-
-    const uint32_t seq = s_seq;
-    const uint32_t slot = seq & 1u;
-    RdmaValIdPair* tx_p = reinterpret_cast<RdmaValIdPair*>(slot ? tx1 : tx0);
-    const RdmaValIdPair* rx_p = reinterpret_cast<const RdmaValIdPair*>(slot ? rx1 : rx0);
-    if (tid < 2) tx_p[tid] = s_local[tid];
-    __syncthreads();
-    if (tid == 0) {
-        __threadfence_system();
-        ctrl->gpu_req_elems = 8u;
-        st_release_sys_u32(&ctrl->gpu_req_seq, seq);
-        while (ld_acquire_sys_u32(&ctrl->rdma_done_seq) < seq) {}
-    }
-    __syncthreads();
-    if (tid < 2) {
-        RdmaValIdPair a = s_local[tid];
-        uint2 raw_b = ld_cv_u2(reinterpret_cast<const uint2*>(&rx_p[tid]));
-        RdmaValIdPair b{__uint_as_float(raw_b.x), static_cast<int32_t>(raw_b.y)};
-        bool b_wins = (b.val > a.val) || (b.val == a.val && b.id < a.id);
-        int out_idx = (tid == 0) ? step_j : (5 + step_j);
-        draft_out_ids[out_idx] = b_wins ? b.id : a.id;
-    }
-}
 
 __global__ void naizi_markov_stage1_kernel(
     const float* __restrict__ base_logits_local, //[B * blk_stride, V_local]
@@ -3268,17 +2988,6 @@ __global__ void naizi_argmax_extract_ids_kernel(
     }
 }
 
-__global__ void naizi_fill_bf16_pattern_kernel(
-    __nv_bfloat16* __restrict__ dst,
-    uint32_t num_elems,
-    float base_val
-) {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < num_elems) {
-        float v = base_val + static_cast<float>(idx & 15u) * 0.0625f;
-        dst[idx] = __float2bfloat16(v);
-    }
-}
 
 extern "C" {
 
@@ -4892,44 +4601,6 @@ int naizi_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
     return static_cast<int>(cudaGetLastError());
 }
 
-int naizi_local_mhc_post_and_next_pre(
-    const void* part_a_bf16,
-    const void* part_b_bf16,
-    const void* residual_h4_bf16,
-    const float* post_mix,
-    const float* comb_mix,
-    void* out_h4_bf16,
-    const float* next_hc_fn,
-    const float* next_hc_scale,
-    const float* next_hc_base,
-    float* out_pre_next,
-    float* out_post_next,
-    float* out_comb_next,
-    const float* in_pre_cur,
-    const void* next_norm_w_bf16,
-    void* out_x_norm_bf16,
-    int M_half, int H,
-    float rms_eps, float hc_eps, int iters,
-    cudaStream_t stream
-) {
-    if (M_half <= 0) return 0;
-    const uint2* hc_packed = ((H & 31) == 0 && M_half >= 128) ? get_packed_hc_fn_bf16(next_hc_fn, H, stream) : nullptr;
-    const __nv_bfloat16* pa = reinterpret_cast<const __nv_bfloat16*>(part_a_bf16);
-    const __nv_bfloat16* pb = reinterpret_cast<const __nv_bfloat16*>(part_b_bf16);
-    uint32_t g = static_cast<uint32_t>((M_half + 15) / 16);
-    naizi_rdma_mhc_post_and_next_pre_kernel<true><<<g, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
-        pa, pa, pb, pb,
-        nullptr, post_mix, comb_mix,
-        reinterpret_cast<__nv_bfloat16*>(out_h4_bf16),
-        next_hc_fn, hc_packed, next_hc_scale, next_hc_base,
-        out_pre_next, out_post_next, out_comb_next, in_pre_cur,
-        reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
-        reinterpret_cast<__nv_bfloat16*>(out_x_norm_bf16),
-        M_half, H, rms_eps, hc_eps, iters, 0u
-    );
-    return static_cast<int>(cudaGetLastError());
-}
 
 int naizi_rdma_argmax_2rank(
     const void* local_pairs,
@@ -5355,32 +5026,8 @@ int naizi_argmax_extract_ids_1rank(
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void naizi_flush_l2_readonly_kernel(const float4* __restrict__ src, size_t n4) {
-    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    float acc = 0.0f;
-    for (size_t i = idx; i < n4; i += stride) {
-        float4 v = __ldg(src + i);
-        acc += v.x + v.y + v.z + v.w;
-    }
-    asm volatile("" :: "f"(acc));
-}
 
-int naizi_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cudaStream_t stream) {
-    uint32_t threads = 256;
-    uint32_t blocks = (num_elems + threads - 1) / threads;
-    naizi_fill_bf16_pattern_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(dst_bf16), num_elems, base_val
-    );
-    return static_cast<int>(cudaGetLastError());
-}
 
-int naizi_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream) {
-    naizi_flush_l2_readonly_kernel<<<192, 256, 0, stream>>>(
-        reinterpret_cast<const float4*>(buf), bytes >> 4
-    );
-    return static_cast<int>(cudaGetLastError());
-}
 
 //Non-blocking hardware L2 cache line prefetch (runs on aux_stream during CX-7 RDMA flight!)
 __global__ __launch_bounds__(256)

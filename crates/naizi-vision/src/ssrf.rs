@@ -230,7 +230,7 @@ pub fn fetch_safe_http_image(url: &str) -> Result<Vec<u8>> {
         IpAddr::V4(v4) => v4.to_string(),
     };
     let resolve_arg = format!("{}:{}:{}", parsed.host, parsed.port, ip_str);
-    let out = Command::new("curl")
+    let mut child = Command::new("curl")
         .args([
             "-fsSg",
             "--proto",
@@ -246,15 +246,30 @@ pub fn fetch_safe_http_image(url: &str) -> Result<Vec<u8>> {
             "--",
             url,
         ])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .context("Failed invoking curl for HTTPS image URL")?;
-    if !out.status.success() {
-        bail!("Failed downloading HTTPS image URL: status {}", out.status);
+    let mut body = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take((MAX_IMAGE_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .context("Failed reading HTTPS image stream from curl")?;
     }
-    if out.stdout.is_empty() || out.stdout.len() > MAX_IMAGE_BYTES {
-        bail!("HTTPS image payload invalid size ({} bytes)", out.stdout.len());
+    if body.len() > MAX_IMAGE_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("HTTPS image payload exceeded maximum allowed size ({} bytes)", MAX_IMAGE_BYTES);
     }
-    Ok(out.stdout)
+    let status = child.wait().context("Failed waiting for curl process")?;
+    if !status.success() {
+        bail!("Failed downloading HTTPS image URL: status {}", status);
+    }
+    if body.is_empty() {
+        bail!("HTTPS image payload invalid size (0 bytes)");
+    }
+    Ok(body)
 }
 
 #[cfg(test)]

@@ -44,7 +44,6 @@ int naizi_bf16_mma_binv_linear(
     cudaStream_t stream
 );
 
-int naizi_act_quant_dequant_fp4_bf16(void* x_bf16, int M, int K, int block_size, int use_e4m3_scale, cudaStream_t stream);
 
 //---- Norm, mHC Sinkhorn-20, Engram, RoPE, Router, SwiGLU ----
 int naizi_rmsnorm_bf16(const void* x_bf16, const void* w_bf16, void* y_bf16, int M, int D, float eps, cudaStream_t stream);
@@ -100,18 +99,7 @@ int naizi_apply_rope_yarn_bf16(
     int M, int num_heads, int head_dim, int rope_dim, int inverse, cudaStream_t stream
 );
 
-int naizi_apply_rope_cpos_bf16(
-    void* x_bf16, const int32_t* emit_cpos, const float* inv_freqs,
-    int M, int head_dim, int rope_dim, int ratio, cudaStream_t stream
-);
 
-int naizi_moe_router_sqrtsoftplus_topk6(
-    cublasHandle_t cublas,
-    const void* x_bf16, const void* gate_w_bf16, const float* gate_bias,
-    float* scratch_logits_f32, //[M * num_experts] FP32 scratch
-    int32_t* out_ids, float* out_weights,
-    int M, int H, int num_experts, int topk, float route_scale, cudaStream_t stream
-);
 
 int naizi_moe_router_sqrtsoftplus_topk6_vl(
     cublasHandle_t cublas,
@@ -123,15 +111,7 @@ int naizi_moe_router_sqrtsoftplus_topk6_vl(
 );
 
 //Layer-Protected Energy-Proportional Top-P Router (allow_prune=0 keeps L0/L1/L14/L38/L39 at 100% Top-6!)
-int naizi_moe_router_sqrtsoftplus_topk6_ex(
-    cublasHandle_t cublas,
-    const void* x_bf16, const void* gate_w_bf16, const float* gate_bias,
-    float* scratch_logits_f32,
-    int32_t* out_ids, float* out_weights,
-    int M, int H, int num_experts, int topk, float route_scale, int allow_prune, cudaStream_t stream
-);
 
-int naizi_clamped_swiglu_bf16(const void* gate_bf16, const void* up_bf16, void* out_bf16, int num_elems, float limit, cudaStream_t stream);
 
 int naizi_expand_embed_mhc4_bf16(const void* emb_bf16, void* out_h4_bf16, float* out_pre_mix, int M, int H, cudaStream_t stream);
 
@@ -168,15 +148,7 @@ int naizi_csa2_compress_pool_bf16(
     int M, int kv_src_idx, int ratio, float eps, cudaStream_t stream
 );
 
-int naizi_csa2_commit_compressed_kv_bf16(
-    const void* latent_bf16, const int32_t* slot_ids, const int32_t* emit_cpos,
-    void* comp_kv_cache, int M, int kv_src_idx, int max_comp_len, cudaStream_t stream
-);
 
-int naizi_csa2_commit_index_k_bf16(
-    const void* index_k_bf16, const int32_t* slot_ids, const int32_t* emit_cpos,
-    void* index_k_cache, int M, int kv_src_idx, int max_comp_len, cudaStream_t stream
-);
 
 //L0 Bit-Exact Physically Packed FP4 Shared Paged 1M-Context KV Pool (288B comp_kv + 68B index_k!)
 int naizi_csa2_ik_norm_rope_fp4_commit_bf16(
@@ -244,15 +216,6 @@ int naizi_csa2_indexer_topk_bf16(
     int cand_topk_blocks, int cand_block_size, cudaStream_t stream
 );
 
-int naizi_csa2_flash_attn_bf16(
-    const void* q_bf16, const void* kv_win_cur, const void* win_ring_bf16,
-    const int32_t* kv_page_table, const uint8_t* pool_ckv_q, const uint8_t* pool_ckv_sf,
-    const int32_t* topk_idxs, const float* attn_sink,
-    const int32_t* slot_ids, const int32_t* positions, const float* inv_freqs,
-    void* out_bf16, int M, int H_local, int layer_id, int num_layers,
-    int kv_src_idx, int max_comp_len, int max_pages, int ratio, int index_topk, int swa_window,
-    int swa_min_pos, cudaStream_t stream
-);
 
 int naizi_csa2_flash_attn_qrope_bf16(
     const void* q_bf16, const void* kv_win_cur, const void* win_ring_bf16,
@@ -280,21 +243,7 @@ int naizi_capture_mhc_mean_tap_bf16(
     int M, int tap_idx, int H, cudaStream_t stream
 );
 
-int naizi_qkv_half_unpack_norm_rope_bf16(
-    const void* qkv_lo_bf16, const void* qkv_hi_bf16,
-    const void* q_norm_bf16, const void* kv_norm_bf16,
-    const int32_t* positions, const float* freqs32,
-    void* qr_out_bf16, void* kv_out_bf16,
-    int M, int n_qa, float eps, cudaStream_t stream
-);
 
-int naizi_qkv_split4_unpack_norm_rope_bf16(
-    const void* qkv_4rank_bf16,
-    const void* q_norm_bf16, const void* kv_norm_bf16,
-    const int32_t* positions, const float* freqs32,
-    void* qr_out_bf16, void* kv_out_bf16,
-    int M, int n_qa, float eps, cudaStream_t stream
-);
 
 int naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
     void* kv_bf16, const void* kv_norm_bf16,

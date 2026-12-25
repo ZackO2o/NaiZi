@@ -268,20 +268,38 @@ impl LocalGpuRunner {
         if max_comp == 0 || max_pages == 0 {
             return Ok(());
         }
+        // Atomic pre-check across all 4 compressed KV tables so exhaustion never leaks partial allocations.
+        let mut total_missing = 0usize;
+        let mut need_per_src = [0usize; 4];
         for kv_s in 0..4 {
             let cpos = (max_pos / self.kv_src_ratios[kv_s]).min(max_comp - 1);
             let need_pages = ((cpos / KV_PAGE_SIZE) + 1).min(max_pages);
+            need_per_src[kv_s] = need_pages;
+            let base = (slot * 4 + kv_s) * max_pages;
+            for p in 0..need_pages {
+                if self.host_page_table[base + p] < 0 {
+                    total_missing += 1;
+                }
+            }
+        }
+        if self.free_pages.len() < total_missing {
+            bail!(
+                "Paged FP4 KV pool exhausted (need {} pages, free {}, total {} = ~{} logical tokens)",
+                total_missing,
+                self.free_pages.len(),
+                self.scratch.num_kv_pages,
+                (self.scratch.num_kv_pages * KV_PAGE_SIZE * 2) / 5
+            );
+        }
+        for kv_s in 0..4 {
+            let need_pages = need_per_src[kv_s];
             let base = (slot * 4 + kv_s) * max_pages;
             let mut first_new: Option<usize> = None;
             let mut last_new = 0usize;
             for p in 0..need_pages {
                 if self.host_page_table[base + p] < 0 {
                     let phys = self.free_pages.pop().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Paged FP4 KV pool exhausted ({} pages = ~{} logical tokens across all active slots)",
-                            self.scratch.num_kv_pages,
-                            (self.scratch.num_kv_pages * KV_PAGE_SIZE * 2) / 5
-                        )
+                        anyhow::anyhow!("Paged FP4 KV pool exhausted unexpectedly")
                     })?;
                     self.page_refcnt[phys as usize] = 1;
                     self.host_page_table[base + p] = phys;
@@ -423,6 +441,33 @@ impl LocalGpuRunner {
                 )?;
             }
 
+            // Atomic pre-validation across all 4 tables before mutating refcounts or popping tail pages.
+            let mut tail_pages_needed = 0usize;
+            for kv_s in 0..4 {
+                let cl = seq_len / self.kv_src_ratios[kv_s];
+                let full_pages = (cl / KV_PAGE_SIZE).min(max_pages);
+                let rem = if full_pages < max_pages { cl % KV_PAGE_SIZE } else { 0 };
+                let src_base = (src * 4 + kv_s) * max_pages;
+                for p in 0..full_pages {
+                    if self.host_page_table[src_base + p] < 0 {
+                        bail!("CoW fork missing src page slot={} kv_s={} p={}", src, kv_s, p);
+                    }
+                }
+                if rem > 0 {
+                    if self.host_page_table[src_base + full_pages] < 0 {
+                        bail!("CoW fork missing src tail page slot={} kv_s={} p={}", src, kv_s, full_pages);
+                    }
+                    tail_pages_needed += 1;
+                }
+            }
+            if self.free_pages.len() < tail_pages_needed {
+                bail!(
+                    "Paged FP4 KV pool exhausted during CoW tail copy (need {}, free {})",
+                    tail_pages_needed,
+                    self.free_pages.len()
+                );
+            }
+
             for kv_s in 0..4 {
                 let cl = seq_len / self.kv_src_ratios[kv_s];
                 let full_pages = (cl / KV_PAGE_SIZE).min(max_pages);
@@ -431,9 +476,6 @@ impl LocalGpuRunner {
                 let dst_base = (dst * 4 + kv_s) * max_pages;
                 for p in 0..full_pages {
                     let phys = self.host_page_table[src_base + p];
-                    if phys < 0 {
-                        bail!("CoW fork missing src page slot={} kv_s={} p={}", src, kv_s, p);
-                    }
                     self.host_page_table[dst_base + p] = phys;
                     self.page_refcnt[phys as usize] = self.page_refcnt[phys as usize].saturating_add(1);
                     shared_pages += 1;
@@ -441,9 +483,6 @@ impl LocalGpuRunner {
                 let mut total_p = full_pages;
                 if rem > 0 {
                     let src_phys = self.host_page_table[src_base + full_pages];
-                    if src_phys < 0 {
-                        bail!("CoW fork missing src tail page slot={} kv_s={} p={}", src, kv_s, full_pages);
-                    }
                     let new_phys = self.free_pages.pop().ok_or_else(|| {
                         anyhow::anyhow!("Paged FP4 KV pool exhausted during CoW tail copy")
                     })?;
@@ -763,12 +802,20 @@ impl LocalGpuRunner {
                         }
                     }
                     cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCap")?;
-                    emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, -1, 0, false, single_slot, graph_pos_sentinel, 0, self.weights.layers.len())?;
+                    let emit_res = emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, -1, 0, false, single_slot, graph_pos_sentinel, 0, self.weights.layers.len());
                     let mut g: CudaGraph = std::ptr::null_mut();
-                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "endCap")?;
+                    let end_rc = cudaStreamEndCapture(self.stream, &mut g);
+                    if let Err(e) = emit_res {
+                        if !g.is_null() {
+                            let _ = cudaGraphDestroy(g);
+                        }
+                        return Err(e);
+                    }
+                    cuda_check(end_rc, "endCap")?;
                     let mut ge: CudaGraphExec = std::ptr::null_mut();
-                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "instCap")?;
-                    cuda_check(cudaGraphDestroy(g), "destCap")?;
+                    let inst_rc = cudaGraphInstantiateWithFlags(&mut ge, g, 0);
+                    let _ = cudaGraphDestroy(g);
+                    cuda_check(inst_rc, "instCap")?;
                     self.graphs.insert(key, ge);
                     self.graph_lru.push_back(key);
                     if self.weights.rank == 0 {
@@ -1764,7 +1811,11 @@ impl LocalGpuRunner {
                     let mut p = 0usize;
                     while done < cl {
                         let cnt = (cl - done).min(KV_PAGE_SIZE);
-                        let phys = self.host_page_table[base + p] as usize;
+                        let raw_phys = self.host_page_table[base + p];
+                        if raw_phys < 0 {
+                            bail!("kv_export ckv_q unmapped page slot={} kv_s={} p={}", sl, kv_s, p);
+                        }
+                        let phys = raw_phys as usize;
                         cuda_check(cudaMemcpyAsync(dst_ptr.add(off) as *mut c_void, self.scratch.pool_ckv_q.add(phys * KV_PAGE_SIZE * 256) as *const c_void, cnt * 256, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "kv_export ckv_q")?;
                         off += cnt * 256;
                         done += cnt;
@@ -1774,7 +1825,11 @@ impl LocalGpuRunner {
                     let mut p = 0usize;
                     while done < cl {
                         let cnt = (cl - done).min(KV_PAGE_SIZE);
-                        let phys = self.host_page_table[base + p] as usize;
+                        let raw_phys = self.host_page_table[base + p];
+                        if raw_phys < 0 {
+                            bail!("kv_export ckv_sf unmapped page slot={} kv_s={} p={}", sl, kv_s, p);
+                        }
+                        let phys = raw_phys as usize;
                         cuda_check(cudaMemcpyAsync(dst_ptr.add(off) as *mut c_void, self.scratch.pool_ckv_sf.add(phys * KV_PAGE_SIZE * 32) as *const c_void, cnt * 32, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "kv_export ckv_sf")?;
                         off += cnt * 32;
                         done += cnt;
@@ -1788,7 +1843,11 @@ impl LocalGpuRunner {
                     let mut p = 0usize;
                     while done < cl {
                         let cnt = (cl - done).min(KV_PAGE_SIZE);
-                        let phys = self.host_page_table[base + p] as usize;
+                        let raw_phys = self.host_page_table[base + p];
+                        if raw_phys < 0 {
+                            bail!("kv_export ik_q unmapped page slot={} kv_s={} p={}", sl, kv_s, p);
+                        }
+                        let phys = raw_phys as usize;
                         cuda_check(cudaMemcpyAsync(dst_ptr.add(off) as *mut c_void, self.scratch.pool_ik_q.add(phys * KV_PAGE_SIZE * 64) as *const c_void, cnt * 64, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "kv_export ik_q")?;
                         off += cnt * 64;
                         done += cnt;
@@ -1798,7 +1857,11 @@ impl LocalGpuRunner {
                     let mut p = 0usize;
                     while done < cl {
                         let cnt = (cl - done).min(KV_PAGE_SIZE);
-                        let phys = self.host_page_table[base + p] as usize;
+                        let raw_phys = self.host_page_table[base + p];
+                        if raw_phys < 0 {
+                            bail!("kv_export ik_sf unmapped page slot={} kv_s={} p={}", sl, kv_s, p);
+                        }
+                        let phys = raw_phys as usize;
                         cuda_check(cudaMemcpyAsync(dst_ptr.add(off) as *mut c_void, self.scratch.pool_ik_sf.add(phys * KV_PAGE_SIZE * 4) as *const c_void, cnt * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "kv_export ik_sf")?;
                         off += cnt * 4;
                         done += cnt;
@@ -1937,7 +2000,11 @@ impl LocalGpuRunner {
                     let mut p = 0usize;
                     while done < cl {
                         let cnt = (cl - done).min(KV_PAGE_SIZE);
-                        let phys = self.host_page_table[base + p] as usize;
+                        let raw_phys = self.host_page_table[base + p];
+                        if raw_phys < 0 {
+                            bail!("kv_import ckv_q unmapped page slot={} kv_s={} p={}", sl, kv_s, p);
+                        }
+                        let phys = raw_phys as usize;
                         cuda_check(cudaMemcpyAsync(self.scratch.pool_ckv_q.add(phys * KV_PAGE_SIZE * 256) as *mut c_void, src_ptr.add(off) as *const c_void, cnt * 256, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "kv_import ckv_q")?;
                         off += cnt * 256;
                         done += cnt;
@@ -1947,7 +2014,11 @@ impl LocalGpuRunner {
                     let mut p = 0usize;
                     while done < cl {
                         let cnt = (cl - done).min(KV_PAGE_SIZE);
-                        let phys = self.host_page_table[base + p] as usize;
+                        let raw_phys = self.host_page_table[base + p];
+                        if raw_phys < 0 {
+                            bail!("kv_import ckv_sf unmapped page slot={} kv_s={} p={}", sl, kv_s, p);
+                        }
+                        let phys = raw_phys as usize;
                         cuda_check(cudaMemcpyAsync(self.scratch.pool_ckv_sf.add(phys * KV_PAGE_SIZE * 32) as *mut c_void, src_ptr.add(off) as *const c_void, cnt * 32, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "kv_import ckv_sf")?;
                         off += cnt * 32;
                         done += cnt;
@@ -1961,7 +2032,11 @@ impl LocalGpuRunner {
                     let mut p = 0usize;
                     while done < cl {
                         let cnt = (cl - done).min(KV_PAGE_SIZE);
-                        let phys = self.host_page_table[base + p] as usize;
+                        let raw_phys = self.host_page_table[base + p];
+                        if raw_phys < 0 {
+                            bail!("kv_import ik_q unmapped page slot={} kv_s={} p={}", sl, kv_s, p);
+                        }
+                        let phys = raw_phys as usize;
                         cuda_check(cudaMemcpyAsync(self.scratch.pool_ik_q.add(phys * KV_PAGE_SIZE * 64) as *mut c_void, src_ptr.add(off) as *const c_void, cnt * 64, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "kv_import ik_q")?;
                         off += cnt * 64;
                         done += cnt;
@@ -1971,7 +2046,11 @@ impl LocalGpuRunner {
                     let mut p = 0usize;
                     while done < cl {
                         let cnt = (cl - done).min(KV_PAGE_SIZE);
-                        let phys = self.host_page_table[base + p] as usize;
+                        let raw_phys = self.host_page_table[base + p];
+                        if raw_phys < 0 {
+                            bail!("kv_import ik_sf unmapped page slot={} kv_s={} p={}", sl, kv_s, p);
+                        }
+                        let phys = raw_phys as usize;
                         cuda_check(cudaMemcpyAsync(self.scratch.pool_ik_sf.add(phys * KV_PAGE_SIZE * 4) as *mut c_void, src_ptr.add(off) as *const c_void, cnt * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "kv_import ik_sf")?;
                         off += cnt * 4;
                         done += cnt;

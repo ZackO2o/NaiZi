@@ -91,7 +91,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) cache_salt: Option<String>,
     pub(crate) prompt_sig: u64,
     pub(crate) shared_prefix_len: Option<usize>,
-    pub(crate) image_spans: Vec<(usize, Vec<u16>)>,
+    pub(crate) image_spans: Vec<(usize, std::sync::Arc<[u16]>)>,
     pub(crate) image_sigs: Vec<(usize, usize, u128)>,
     pub(crate) has_images: bool,
     pub(crate) prefill_pos: usize,
@@ -471,11 +471,27 @@ impl ActiveSlot {
         tokenizer: &tokenizers::Tokenizer,
     ) -> i32 {
         if !self.in_thinking && self.json_grammar.is_some() {
+            let rp = self.params.repetition_penalty;
+            let apply_rp = (rp - 1.0).abs() > 1e-3 && !self.all_tokens.is_empty();
+            let mut seen_sorted: Vec<i32> = if apply_rp {
+                let start = self.all_tokens.len().saturating_sub(256);
+                let mut v = self.all_tokens[start..].to_vec();
+                v.sort_unstable();
+                v.dedup();
+                v
+            } else {
+                Vec::new()
+            };
             let mut top64: Vec<(i32, f32)> = Vec::with_capacity(64);
-            for (i, &v) in logits.iter().enumerate() {
-                if !v.is_finite() {
+            for (i, &raw_v) in logits.iter().enumerate() {
+                if !raw_v.is_finite() {
                     continue;
                 }
+                let v = if apply_rp && seen_sorted.binary_search(&(i as i32)).is_ok() {
+                    if raw_v > 0.0 { raw_v / rp } else { raw_v * rp }
+                } else {
+                    raw_v
+                };
                 if top64.len() < 64 {
                     top64.push((i as i32, v));
                     if top64.len() == 64 {
@@ -490,6 +506,7 @@ impl ActiveSlot {
                     }
                 }
             }
+            seen_sorted.clear();
             top64.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             return self.sample_from_top64_constrained(&top64, abs_pos, eos, tokenizer);
         }
@@ -1037,15 +1054,22 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             self.decoded_len = 0;
         }
 
-        if !delta.is_empty() {
-            self.append_stop_tail(&delta);
-            if !self.in_thinking {
-                if let Some(ref mut g) = self.json_grammar {
-                    if let Some(nxt) = g.try_advance_str(&delta) {
-                        *g = nxt;
+        // Advance JSON grammar state directly on the emitted token piece before stop-string/UTF-8 holdback
+        // so grammar tracking stays 1:1 synchronized with `sample_from_top64_constrained` even during holdback.
+        if !self.in_thinking && tok >= 0 && tok != eos && tok != TOK_EOT {
+            if let Some(ref mut g) = self.json_grammar {
+                if let Ok(piece) = tokenizer.decode(&[tok as u32], true) {
+                    if !piece.is_empty() {
+                        if let Some(nxt) = g.try_advance_str(&piece) {
+                            *g = nxt;
+                        }
                     }
                 }
             }
+        }
+
+        if !delta.is_empty() {
+            self.append_stop_tail(&delta);
             let _ = self.tx.send(TokenEvent::Token {
                 _token_id: tok,
                 text_delta: delta,

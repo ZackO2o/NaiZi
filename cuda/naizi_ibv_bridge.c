@@ -1709,26 +1709,6 @@ int naizi_ring4_allreduce_large_bf16(
     return 0;
 }
 
-int naizi_ring4_allgather_2hop(
-    naizi_ring4_ctx_t* ctx,
-    size_t base_offset,
-    uint32_t chunk_bytes,
-    uint32_t base_seq
-) {
-    // 2-Hop AllGather directly into [base_offset + r * chunk_bytes] for r=0..3!
-    const int r = ctx->rank;
-    const int prev_r = (r + 3) & 3;
-    const int next_r = (r + 1) & 3;
-    const int opp_r  = (r + 2) & 3;
-    const size_t my_off = base_offset + (size_t)r * chunk_bytes;
-    const size_t prev_off = base_offset + (size_t)prev_r * chunk_bytes;
-    const size_t next_off = base_offset + (size_t)next_r * chunk_bytes;
-    const size_t opp_off  = base_offset + (size_t)opp_r * chunk_bytes;
-    // Reuse 2-hop exchange through the registered ring buffers and copy directly (or write direct)
-    // Note: caller ensures slot 0 rx_prev/rx_next/rx_opp have >= chunk_bytes capacity.
-    (void)prev_off; (void)next_off; (void)opp_off; (void)my_off; (void)base_seq;
-    return 0;
-}
 
 int naizi_ring4_reduce_scatter_2hop(
     naizi_ring4_ctx_t* ctx,

@@ -63,7 +63,7 @@ pub(crate) fn render_prometheus_metrics(st: &AppState) -> String {
 
     let _ = writeln!(out, "# HELP naizi_kv_pool_used_pages Active physical FP4 KV pages in L0 pool.");
     let _ = writeln!(out, "# TYPE naizi_kv_pool_used_pages gauge");
-    let _ = writeln!(out, "naizi_kv_pool_used_pages {}", st.kv_pool_used_pages.load(Ordering::Relaxed));
+    let _ = writeln!(out, "naizi_kv_pool_used_pages {}", kv_used);
 
     let _ = writeln!(out, "# HELP naizi_kv_pool_total_pages Total physical FP4 KV pages in L0 pool.");
     let _ = writeln!(out, "# TYPE naizi_kv_pool_total_pages gauge");
@@ -92,12 +92,16 @@ pub(crate) fn render_prometheus_metrics(st: &AppState) -> String {
         let _ = writeln!(out, "naizi_gpu_temp_celsius {:.1}", tgpu);
     }
     if let Some(ref kt) = st.kv_telemetry {
+        let _ = writeln!(out, "# HELP naizi_kv_l2_local_hits_total Local L2 KV cache hits.");
         let _ = writeln!(out, "# TYPE naizi_kv_l2_local_hits_total counter");
         let _ = writeln!(out, "naizi_kv_l2_local_hits_total {}", kt.l2_local_hits.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# HELP naizi_kv_l2_rdma_hits_total Remote L2 RDMA KV cache hits.");
         let _ = writeln!(out, "# TYPE naizi_kv_l2_rdma_hits_total counter");
         let _ = writeln!(out, "naizi_kv_l2_rdma_hits_total {}", kt.l2_rdma_hits.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# HELP naizi_kv_l3_nvme_hits_total L3 NVMe O_DIRECT KV cache hits.");
         let _ = writeln!(out, "# TYPE naizi_kv_l3_nvme_hits_total counter");
         let _ = writeln!(out, "naizi_kv_l3_nvme_hits_total {}", kt.l3_nvme_hits.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# HELP naizi_kv_l2_saves_total L2 KV cache snapshots written.");
         let _ = writeln!(out, "# TYPE naizi_kv_l2_saves_total counter");
         let _ = writeln!(out, "naizi_kv_l2_saves_total {}", kt.l2_saves.load(Ordering::Relaxed));
     }
