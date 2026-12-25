@@ -994,7 +994,7 @@ __device__ __forceinline__ void idx_cp_async16_ef(void* smem_ptr, const void* gl
 }
 
 // ============================================================================
-// NaiZi v1.3.0: 0-ULP Exact Cauchy-Schwarz 2-Half Ball-Bound Page Pruning
+// NaiZi: 0-ULP Exact Cauchy-Schwarz 2-Half Ball-Bound Page Pruning
 // (`NAIZI_CSA2_BALL_PRUNE`, default ON for >= 8 full 512-key pages = >= 4K comp)
 // Builds per-64-key-subpage FP4 centroids + strictly rounded-up (lo, hi) L2 radii
 // in FP64 -> mathematically guarantees 0% false pruning (bit-exact Top-512!).

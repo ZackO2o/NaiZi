@@ -486,7 +486,7 @@ impl SchedulerLoop {
                         }
                     }
 
-                    // 4a1b. NaiZi v1.3.0 Hybrid Speculation:
+                    // 4a1b. NaiZi Hybrid Speculation:
                     //   (1) Rejection-Posterior Feedback (`NAIZI_REJECT_FEEDBACK`): zero-cost Bayesian boost from last miss.
                     //   (2) Post-Draft Suffix Tail Extension (`NAIZI_SUFFIX_TAIL_EXT`): zero-cost +4 SAM continuation after D-Spark!
                     static REJECT_FB_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

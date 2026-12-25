@@ -352,7 +352,7 @@ void bf16_mma_binv_1pass_kernel(
 }
 
 // Lossless Drafter-Only In-Memory MXFP4 LM-Head (e4m3 act x e2m1 weight, 88 MB -> 0.38 ms!)
-// + v1.3.0 Cauchy-Schwarz Interval-Certified LM-Head error norms (`err_norm[N]`) & overflow rescore scratch
+// + Cauchy-Schwarz Interval-Certified LM-Head error norms (`err_norm[N]`) & overflow rescore scratch
 struct DsparkHeadFp4Cache {
     const void* src_bf16 = nullptr;
     uint8_t* q4 = nullptr;

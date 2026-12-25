@@ -1,7 +1,7 @@
 #pragma once
 // NaiZi sm_121a 100% Bit-Exact Lossless 2-Bit E4M3 Weight Packing
 // ============================================================================
-// NaiZi v1.3.0: 100% Bit-Exact Lossless 2-Bit Top-3 Exponent FP8 E4M3 Packing
+// NaiZi: 100% Bit-Exact Lossless 2-Bit Top-3 Exponent FP8 E4M3 Packing
 // (`NAIZI_LOSSLESS_E4M3_PACK`, default ON for M <= 16 decode dense FP8 weights)
 // Zero-SMEM-for-B Blackwell m16n8k32.e4m3 MMA with dynamic escape stream
 // (100% of matrices qualify — zero fixed escape cap, ~20% less DRAM traffic!).
