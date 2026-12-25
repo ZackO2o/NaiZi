@@ -877,8 +877,11 @@ impl NaiZiEngine {
     }
 
     #[inline]
-    fn chunk_payload_sig(token_ids: &[i32], ctx4_batch: &[[i32; 4]]) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325u64 ^ (token_ids.len() as u64);
+    fn chunk_payload_sig(token_ids: &[i32], ctx4_batch: &[[i32; 4]], rs_half_staged: bool, use_engram: bool) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325u64
+            ^ (token_ids.len() as u64)
+            ^ ((rs_half_staged as u64) << 62)
+            ^ ((use_engram as u64) << 63);
         for &t in token_ids {
             h = (h ^ (t as u32 as u64)).wrapping_mul(0x100000001b3u64);
         }
@@ -1434,7 +1437,7 @@ impl NaiZiEngine {
         if use_rdma_direct {
             // Zero-Bubble Overlapped Half-Staged Next-Chunk Staging + 400GbE CX-7 RDMA_WRITE!
             //At M=16384, Rank 0 sends ONLY Rank 1's 8192 rows (272 MiB <= 304 MiB!) and H2Ds its own [0..8192) directly!
-            let cur_sig = Self::chunk_payload_sig(token_ids, ctx4_batch);
+            let cur_sig = Self::chunk_payload_sig(token_ids, ctx4_batch, rs_half_staged, use_engram_cfg);
             let rdma_prefetched_hit = self.prefetched_rdma_chunk_sig.take() == Some(cur_sig);
             let t_prep = Instant::now();
             let base = self.kv_store.as_ref().context("kv_store missing for RDMA prefill")?.transport.staging_ptr();
@@ -1598,7 +1601,7 @@ impl NaiZiEngine {
                                 Self::stage_embed_and_engram_parallel_off(base, embed_host, h, vmax, ntoks, None, 0);
                             }
                             kv_store.transport.write_to_remote(0, 0, next_total_bytes)?;
-                            *prefetched_sig = Some(Self::chunk_payload_sig(ntoks, &nctx));
+                            *prefetched_sig = Some(Self::chunk_payload_sig(ntoks, &nctx, next_rs, engram_opt.is_some()));
                             Ok(())
                         }),
                     ).context("Rank 0 split_l0_finish failed")?;
@@ -1780,7 +1783,7 @@ impl NaiZiEngine {
                             Self::stage_embed_and_engram_parallel_off(base, embed_host, h, vmax, ntoks, None, 0);
                         }
                         kv_store.transport.write_to_remote(0, 0, next_total_bytes)?;
-                        *prefetched_sig = Some(Self::chunk_payload_sig(ntoks, &nctx));
+                        *prefetched_sig = Some(Self::chunk_payload_sig(ntoks, &nctx, next_rs, engram_opt.is_some()));
                         Ok(())
                     }),
                 ).context("Rank 0 pipelined exec_step_ptrs failed")?;

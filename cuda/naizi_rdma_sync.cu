@@ -1883,7 +1883,7 @@ void naizi_markov_stage1_fp4_kernel(
     const uint8_t* __restrict__ m_head_q,
     const uint8_t* __restrict__ m_head_sf,
     RdmaValIdPair* __restrict__ part_out,
-    int B, int K, int step_j, int vocab_local, int vocab_start
+    int B, int blk_stride, int K, int step_j, int vocab_local, int vocab_start
 ) {
     const int b = blockIdx.y;
     if (b >= B) return;
@@ -1905,7 +1905,7 @@ void naizi_markov_stage1_fp4_kernel(
     float2 ef2 = __bfloat1622float2(e2[2]);
     float2 ef3 = __bfloat1622float2(e2[3]);
 
-    const float* lrow = base_logits_local + static_cast<size_t>(b * K + step_j) * vocab_local;
+    const float* lrow = base_logits_local + static_cast<size_t>(b * blk_stride + step_j) * vocab_local;
     const int total_warps = gridDim.x * 8;
     const int g_warp = blockIdx.x * 8 + wid;
 
@@ -5022,7 +5022,7 @@ int naizi_rdma_dspark_markov_step_2rank(
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
                 fp4_mh->q, fp4_mh->sf,
                 reinterpret_cast<RdmaValIdPair*>(part_buf),
-                B, K, step_j, vocab_local, vocab_start
+                B, blk_stride, K, step_j, vocab_local, vocab_start
             );
         }
     } else {
@@ -5071,7 +5071,7 @@ int naizi_dspark_markov_step_1rank(
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
                 fp4_mh->q, fp4_mh->sf,
                 reinterpret_cast<RdmaValIdPair*>(part_buf),
-                B, K, step_j, vocab_local, vocab_start
+                B, blk_stride, K, step_j, vocab_local, vocab_start
             );
         }
     } else {

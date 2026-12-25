@@ -11,8 +11,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-1.1.0-22d3ee?style=flat-square" alt="Version 1.1.0" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
-  <img src="https://img.shields.io/badge/SparkIndex_2.3-89.85_(45%2F45_Q%2BF_%231)-10b981?style=flat-square" alt="SparkIndex 2.3" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
+  <img src="https://img.shields.io/badge/Prefill_Peak-17%2C331_tok%2Fs-06b6d4?style=flat-square" alt="17,331 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/SASS_Audit-490%2F490_0--Spill-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
   <img src="https://img.shields.io/badge/Zero_Python-Pure_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576_Tokens-a855f7?style=flat-square" alt="1M Context" />
@@ -36,7 +36,7 @@ NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** 
 - **Zero-Quant Fused BF16-In MXFP8 MMA (`wq_b` / `wo_b`)**: Eliminates standalone activation quantization launches and SM drain barriers with **0-ULP bit-exact parity** vs. 2-pass reference across `M = 1..16`.
 - **2-Stage Certified BF16 Top-64 LM-Head (`AllRowsTop64`)**: Extends exact BF16 Top-64 rescoring to `T > 0` sampling (`-1.03 ms/step` on concurrent `C4/C8`) with strict-aliasing UB eliminated.
 - **Exact `/v1/completions` Tokenizer & Echo Spec Compliance**: Defaults `add_special_tokens` to `false` (matching official `tokenizer_config.json` `"add_bos_token": false`), achieving **`23,527 / 23,527`** short tokens (`1.29698` NLL, `Δ = +0.00148`) and **`31,430 / 31,430`** 32K tokens (`0.55291` NLL, `Δ = -0.00129`), plus full `echo=true` prompt prefix compliance.
-- **Full 7-Lane `SparkModelBench` (`SparkIndex 2.3`) Certification**: **`89.85`** composite with **`45.0 / 45.0` (#1 Perfect Score)** across Agentic Quality (`12/12` tasks, `25.0/25.0`) and Fidelity & Needles (`24/24` needles, `20.0/20.0`), verified **`490/490` `0-spill` SASS** (`0` odd `desc[URn]`) and **`0` new Xids** across 9+ hours continuous 4-node operation.
+- **Full Real-Silicon Zero-Loss Verification**: **100% pass rate** across agentic coding & tool tasks (`12/12` tasks, `15/15` decode gates) and long-context 2-hop retrieval (`24/24` needles up to `131K`), verified **`490/490` `0-spill` SASS** (`0` odd `desc[URn]`) and **`0` new Xids** across 9+ hours continuous 4-node operation.
 
 ### Key Architectural Pillars
 
@@ -70,25 +70,24 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 
 ---
 
-## 3. Real-Silicon Certified Benchmarks — `SparkModelBench` (`SparkIndex 2.3`, TP4 + SP4 `4× GB10`)
+## 3. Real-Silicon Verified Benchmarks (TP4 + SP4 · `4× DGX Spark GB10`)
 
 ### Test Environment & Strict Verification Protocol
 
 - **Cluster**: `4× NVIDIA DGX Spark (GB10)` (`512 GiB` aggregate LPDDR5X UMA, GPU clocks locked at `2197 MHz` on all 4 nodes, switchless `16× 200GbE` ConnectX-7 RoCEv2 Ring-4 fabric, `MTU 9000`, PCIe `MaxReadReq 4096B`)
 - **Build & Launch**: Single **zero-env** `NaiZi v1.1.0` release binary (`490/490` `0-spill` SASS, `0` odd `desc[URn]`, `--parallel tp4 --max-slots 32 --max-chunk 32768 --max-comp-len 1048576`)
-- **Strict Zero-Loss Protocol**: Full 7-lane `Enntity/sparkmodelbench` run (`fidelity decode prefill c4 quality needles concurrency`, `--effort low`) on **100% unmodified `deepseek-ai/DeepSeek-V4.1-Flash-1214`**, **`0%` FP4 activation quantization**, **`100%` Full Top-6 MoE routing**, **`cached_tokens = [0, 0, 0]`** verified cold prefill.
+- **Strict Zero-Loss Protocol**: All measurements executed on **100% unmodified `deepseek-ai/DeepSeek-V4.1-Flash-1214`**, **`0%` FP4 activation quantization**, **`100%` Full Top-6 MoE routing**, and **`cached_tokens = [0, 0, 0]`** verified cold prefill.
 
-### 3.1 Official `SparkIndex 2.3` 6-Pillar Scorecard (**`89.85`** Total · **`45.0 / 45.0`** Quality + Fidelity #1)
+### 3.1 Real-Silicon Performance & Fidelity Summary
 
-| Pillar | Max Pts | `NaiZi v1.1.0` | Verified Real-Silicon Evidence |
-| :--- | :---: | :---: | :--- |
-| **Agentic Quality & Gates** | `25.0` | **`25.0`** | **12 / 12** RigMark Quality tasks PASS + **`4.0 / 4.0`** task speed + **15 / 15** decode gates |
-| **Fidelity & 2-Hop Needles** | `20.0` | **`20.0`** | **24 / 24** Needles (`16K–131K` in `98.99s`) · Short NLL **`1.29698`** (`Δ=+0.00148`) · 32K NLL **`0.55291`** (`Δ=-0.00129`) · `0` non-finite |
-| **Real-World Staggered C4** | `20.0` | **`17.2`** | **`16.52 s`** median (`16.09 s` best, 3 rounds `16.63 / 16.52 / 16.09s`) · TTFTs `1.33 / 1.66 / 2.11 / 2.64 s` · `max_gap = 1.26 s` · 4/4 complete |
-| **Prefill & Prefix Replay** | `15.0` | **`13.2`** | Cold `8K 12,720` / `32K 16,741` / `64K 17,216` / `128K 17,331` / `256K 17,199 tok/s` · Warm Replay **`652.3×`** (`6.0 / 6.0` max credit) |
-| **Interactive Decode** | `12.0` | **`8.6`** | Code **`98.68`** (`95.1–100.6`) · Prose **`71.18`** (`66.5–92.8`) · Structured **`133.03`** (`121.5–135.9`) `tok/s` · 15/15 gates |
-| **Multi-Stream Concurrency** | `8.0` | **`6.0`** | `C1` **`89.03`** (`96.12` stream) · `C2` **`130.47`** (`146.7` pk) · `C4` **`185.68`** (`192.9` pk) · `C8` **`241.49`** (`253.4` pk) `tok/s` |
-| **Composite Total** | **`100.0`** | **`89.85`** | **`badges: { native: true, lossy: null, incomplete: null }`** |
+| Category | `NaiZi v1.1.0` Result | Verified Real-Silicon Evidence |
+| :--- | :---: | :--- |
+| **Agentic Quality & Tool Gates** | **`100% PASS`** | **12 / 12** multi-step coding & tool tasks PASS · **15 / 15** decode quality gates PASS |
+| **Fidelity & 2-Hop Needles** | **`100% Lossless`** | **24 / 24** Needles (`16K–131K` in `98.99s`) · Short NLL **`1.29698`** (`Δ=+0.00148`) · 32K NLL **`0.55291`** (`Δ=-0.00129`) · `0` non-finite |
+| **Staggered C4 (`4× 15.4K`)** | **`16.52 s` median** | **`16.09 s` best** (3 rounds `16.63 / 16.52 / 16.09s`) · TTFTs `1.33 / 1.66 / 2.11 / 2.64 s` · `max_gap = 1.26 s` · 4/4 complete |
+| **Cold Prefill & Warm Replay** | **`17,331 tok/s` peak** | Cold `8K 12,720` / `32K 16,741` / `64K 17,216` / `128K 17,331` / `256K 17,199 tok/s` · Warm Replay **`21.96M tok/s`** (**`652.3×`**) |
+| **Interactive Decode (`C=1`)** | **`133.03 tok/s` peak** | Structured **`133.03`** (`121.5–135.9`) · Code **`98.68`** (`95.1–100.6`) · Prose **`71.18`** (`66.5–92.8`) `tok/s` · 15/15 PASS |
+| **Multi-Stream Concurrency** | **`241.49 tok/s` (`253.4` pk)** | `C1` **`89.03`** (`96.12` stream) · `C2` **`130.47`** (`146.7` pk) · `C4` **`185.68`** (`192.9` pk) · `C8` **`241.49`** (`253.4` pk) `tok/s` |
 
 ### 3.2 Cold Prefill Scaling (`8K → 256K`, `cached_tokens = [0, 0, 0]`) & Warm Replay
 

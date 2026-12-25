@@ -184,20 +184,15 @@ struct MxFp8LtCtx {
         cublasLtMatrixLayout_t& out_layA,
         cublasLtMatrixLayout_t& out_layB,
         cublasLtMatrixLayout_t& out_layD,
-        cublasLtMatmulAlgo_t& out_algo
+        cublasLtMatmulAlgo_t& out_algo,
+        bool& out_cached
     ) {
-        for (int i = 0; i < cache_len; ++i) {
-            if (cache[i].valid && cache[i].M == M && cache[i].N == N && cache[i].K == K && cache[i].ldD == ldD) {
-                out_layA = cache[i].layA; out_layB = cache[i].layB; out_layD = cache[i].layD;
-                out_algo = cache[i].algo;
-                return true;
-            }
-        }
         std::lock_guard<std::mutex> lk(mu);
         for (int i = 0; i < cache_len; ++i) {
             if (cache[i].valid && cache[i].M == M && cache[i].N == N && cache[i].K == K && cache[i].ldD == ldD) {
                 out_layA = cache[i].layA; out_layB = cache[i].layB; out_layD = cache[i].layD;
                 out_algo = cache[i].algo;
+                out_cached = true;
                 return true;
             }
         }
@@ -282,11 +277,14 @@ struct MxFp8LtCtx {
             cudaEventDestroy(t0); cudaEventDestroy(t1);
         }
 
+        bool cached = false;
         out_layA = layA; out_layB = layB; out_layD = layD;
         if (!reused_algo) out_algo = heur[best_idx].algo;
         if (cache_len < kCacheCap) {
             cache[cache_len++] = {M, N, K, ldD, layA, layB, layD, out_algo, true};
+            cached = true;
         }
+        out_cached = cached;
         return true;
     }
 };
@@ -310,7 +308,8 @@ static cudaError_t run_cublaslt_mxfp8_strided(
     if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
         if (!g_ctx.has_plan(M_eff, N, K, ldD)) return cudaErrorNotSupported;
     }
-    bool ok = g_ctx.find_or_tune_plan(M_eff, N, K, ldD, desc, dW_q, dA_q, dY_bf16, stream, layA, layB, layD, algo);
+    bool cached = true;
+    bool ok = g_ctx.find_or_tune_plan(M_eff, N, K, ldD, desc, dW_q, dA_q, dY_bf16, stream, layA, layB, layD, algo, cached);
     if (!ok) return cudaErrorNotSupported;
 
     float alpha = 1.0f, beta = 0.0f;
@@ -321,6 +320,11 @@ static cudaError_t run_cublaslt_mxfp8_strided(
         dY_bf16, layD, dY_bf16, layD,
         &algo, ws_slice, MxFp8LtCtx::kWsSliceBytes, stream
     );
+    if (!cached) {
+        cublasLtMatrixLayoutDestroy(layA);
+        cublasLtMatrixLayoutDestroy(layB);
+        cublasLtMatrixLayoutDestroy(layD);
+    }
     return (st == CUBLAS_STATUS_SUCCESS) ? cudaSuccess : cudaErrorUnknown;
 }
 

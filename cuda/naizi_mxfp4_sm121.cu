@@ -3646,7 +3646,7 @@ static int run_mxfp8_mma_gemm(
 
 static constexpr int kMxMaxExperts  = 512;
 static constexpr int kMxMaxTiles    = 4096;
-static constexpr int kMxMaxHotTiles = 1024;
+static constexpr int kMxMaxHotTiles = 4096;
 
 struct MxMoeTile {
     int32_t local_e;

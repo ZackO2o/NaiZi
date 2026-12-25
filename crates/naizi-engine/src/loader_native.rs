@@ -683,11 +683,14 @@ pub fn load_native_mxfp_range(
         if meta.dtype != "BF16" {
             bail!("Expected BF16 embed.weight, got {}", meta.dtype);
         }
+        if raw.len() % 2 != 0 {
+            bail!("Invalid odd byte length {} for BF16 embed.weight", raw.len());
+        }
         let n_u16 = raw.len() / 2;
         let mut v = vec![0u16; n_u16];
         // SAFETY: `raw` has length `n_u16 * 2` bytes; `v` has capacity `n_u16` u16s.
         unsafe {
-            std::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr() as *mut u8, raw.len());
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr() as *mut u8, n_u16 * 2);
         }
         v
     };
