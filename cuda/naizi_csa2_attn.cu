@@ -5378,6 +5378,49 @@ __global__ void csa2_tree_b_commit_comp_kernel(
     }
 }
 
+// Pure hardware L2 cache-only prefetch hint for sparse decode KV pages (`0-ULP / 0-bit diff`).
+// Preloads selected `topk_idxs` physical `comp_kv` vectors (`256 B` E2M1 + `32 B` E4M3 scales = 3 cache lines)
+// into GB10 L2 ahead of split-K sparse attention on long-context decode (`M <= 48`, `max_comp_len >= 8192`).
+__device__ __forceinline__ void csa2_prefetch_l2_line(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+}
+
+__global__ __launch_bounds__(256, 2)
+void csa2_kv_l2_prefetch_kernel(
+    const int32_t* __restrict__ kv_page_table,
+    const uint8_t* __restrict__ pool_ckv_q,
+    const uint8_t* __restrict__ pool_ckv_sf,
+    const int32_t* __restrict__ topk_idxs,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ positions,
+    int M, int kv_src_idx, int max_pages, int ratio, int index_topk, int swa_window
+) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int pos = __ldg(positions + row);
+    const int comp_limit = (pos >= swa_window) ? ((pos - swa_window) / ratio) : 0;
+    if (comp_limit < 2048) return; // Only prefetch on long contexts (>= 4K+ tokens) where sparse pages miss L2
+    const int slot = __ldg(slot_ids + row);
+    if (slot < 0) return;
+    const int32_t* pt = kv_page_table + (static_cast<size_t>(slot * 4 + kv_src_idx) * static_cast<size_t>(max_pages));
+    const int32_t* row_topk = topk_idxs + static_cast<size_t>(row) * static_cast<size_t>(index_topk);
+    const int n_sel = (index_topk < comp_limit) ? index_topk : comp_limit;
+    for (int i = threadIdx.x; i < n_sel; i += 256) {
+        const int cidx = __ldg(row_topk + i);
+        if (cidx < 0 || cidx >= comp_limit) continue;
+        const int pg = cidx >> 9;
+        if (pg >= max_pages) continue;
+        const int phys = __ldg(pt + pg);
+        if (phys < 0) continue;
+        const size_t entry = (static_cast<size_t>(phys) << 9) | static_cast<size_t>(cidx & 511);
+        const uint8_t* q_ptr = pool_ckv_q + entry * 256u;
+        const uint8_t* s_ptr = pool_ckv_sf + entry * 32u;
+        csa2_prefetch_l2_line(q_ptr);
+        csa2_prefetch_l2_line(q_ptr + 128);
+        csa2_prefetch_l2_line(s_ptr);
+    }
+}
+
 extern "C" {
 
 int naizi_csa2_tree_init(int num_layers) {
@@ -5649,7 +5692,11 @@ int naizi_csa2_indexer_topk_qrope_bf16(
             if (ball_prune_on && score_stride >= ball_min_pages * 512) {
                 int full_pages = min(score_stride >> 9, max_pages);
                 if (full_pages >= ball_min_pages && g_ball_cert.ensure(full_pages * 8) == cudaSuccess) {
-                    const bool need_build = (g_ball_cert.last_kv_src != kv_src_idx
+                    // Rebuild unconditionally on L2/L8/L14 (`kv_src_idx != 3`) and on L20 (`last_kv_src != 3`)
+                    // so consecutive requests reusing the same slot never read stale ball certificates;
+                    // L24/L28/L32/L36 cleanly reuse L20's freshly built certificates within the same pass.
+                    const bool need_build = (kv_src_idx != 3
+                        || g_ball_cert.last_kv_src != kv_src_idx
                         || g_ball_cert.last_full_pages != full_pages
                         || g_ball_cert.last_M != M
                         || g_ball_cert.last_pt != kv_page_table);
@@ -5769,7 +5816,11 @@ int naizi_csa2_indexer_topk_bf16(
             if (ball_prune_on2 && score_stride >= ball_min_pages2 * 512) {
                 int full_pages = min(score_stride >> 9, max_pages);
                 if (full_pages >= ball_min_pages2 && g_ball_cert.ensure(full_pages * 8) == cudaSuccess) {
-                    const bool need_build = (g_ball_cert.last_kv_src != kv_src_idx
+                    // Rebuild unconditionally on L2/L8/L14 (`kv_src_idx != 3`) and on L20 (`last_kv_src != 3`)
+                    // so consecutive requests reusing the same slot never read stale ball certificates;
+                    // L24/L28/L32/L36 cleanly reuse L20's freshly built certificates within the same pass.
+                    const bool need_build = (kv_src_idx != 3
+                        || g_ball_cert.last_kv_src != kv_src_idx
                         || g_ball_cert.last_full_pages != full_pages
                         || g_ball_cert.last_M != M
                         || g_ball_cert.last_pt != kv_page_table);
@@ -5942,7 +5993,17 @@ int naizi_csa2_flash_attn_qrope_bf16(
             cudaFuncSetAttribute(csa2_flash_attn_splitk_gqa16_kernel<8>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             sk4_carve_cfg = true;
         }
-        const int h_groups = H_local / 16;
+            static const int g_kv_l2_pf_on = []() {
+                const char* v = getenv("NAIZI_KV_L2_PREFETCH");
+                return (v && v[0] == '0') ? 0 : 1;
+            }();
+            if (g_kv_l2_pf_on && ratio > 0 && kv_src_idx >= 0 && max_comp_len >= 8192 && topk_idxs != nullptr && pool_ckv_q != nullptr) {
+                csa2_kv_l2_prefetch_kernel<<<M, 256, 0, stream>>>(
+                    kv_page_table, pool_ckv_q, pool_ckv_sf, topk_idxs, slot_ids, positions,
+                    M, kv_src_idx, max_pages, ratio, index_topk, swa_window
+                );
+            }
+            const int h_groups = H_local / 16;
         if (M <= 8) {
             csa2_flash_attn_splitk_gqa16_kernel<8><<<dim3(M, 8, h_groups), 256, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(q_bf16),

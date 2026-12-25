@@ -9,5 +9,6 @@ pub use bf16::{bf16_bits_to_f32, f32_to_bf16_bits};
 pub use config::{ModelConfig, RopeScaling, TextConfig, VisionConfig};
 pub use topology::{ClusterTopology, ParallelMode};
 pub use watchdog::{
-    FatalFaultKind, FatalWatchdog, NaiziGraceWait, NaiziSlotQuarantine, FAULT_SCORE_F64,
+    FatalFaultKind, FatalWatchdog, NaiziGraceWait, NaiziSlotQuarantine, NaiziThermalBackoff,
+    FAULT_SCORE_F64,
 };

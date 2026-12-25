@@ -645,38 +645,155 @@ impl Drop for DirectEngramTable {
     }
 }
 
-///O(1) Second-Chance CLOCK cache for decoded BF16 Engram rows (512 B/row).
-///Eliminates periodic `.clear()` cache-avalanche latency spikes while keeping hot n-grams resident!
-struct EngramClockCache {
+/// Scan-resistant O(1) 3-Queue S3-FIFO hot cache (`Small` 10% + `Main` 90% + `Ghost` ring)
+/// for decoded BF16 Engram rows (512 B/row).
+///
+/// Cold 1M-token prefill scans pass through `Small` and evict out without displacing frequently
+/// accessed prose/code/JSON decode n-grams in `Main`. Evicted `Small` keys enter a bounded `Ghost`
+/// ring; a second sight promotes directly into `Main` (`freq` 2-bit saturating counter up to 3).
+struct NaiziS3FifoCache {
+    /// Maps active key -> encoded slot index: bit 31 = 0 (`Small`), bit 31 = 1 (`Main`).
     index: FastU64Map<u32>,
-    keys: Vec<u64>,
-    vals: Vec<[u16; 256]>,
-    ref_bits: Vec<u8>,
-    hand: usize,
+    // Small insertion FIFO queue (~10% of capacity)
+    s_keys: Vec<u64>,
+    s_vals: Vec<[u16; 256]>,
+    s_freq: Vec<u8>,
+    s_hand: usize,
+    s_cap: usize,
+    // Main frequency-protected hot ring (~90% of capacity)
+    m_keys: Vec<u64>,
+    m_vals: Vec<[u16; 256]>,
+    m_freq: Vec<u8>,
+    m_hand: usize,
+    m_cap: usize,
+    // Bounded Ghost ring of recently evicted Small keys (enables 2nd-chance promotion to Main)
+    ghost_set: FastU64Map<u32>,
+    ghost_ring: Vec<u64>,
+    ghost_hand: usize,
+    ghost_cap: usize,
     cap: usize,
 }
 
-impl EngramClockCache {
+impl NaiziS3FifoCache {
+    const MAIN_BIT: u32 = 1u32 << 31;
+    const IDX_MASK: u32 = !Self::MAIN_BIT;
+
     fn new(cap: usize) -> Self {
-        let pre = cap.min(262_144);
+        if cap == 0 {
+            return Self {
+                index: FastU64Map::default(),
+                s_keys: Vec::new(),
+                s_vals: Vec::new(),
+                s_freq: Vec::new(),
+                s_hand: 0,
+                s_cap: 0,
+                m_keys: Vec::new(),
+                m_vals: Vec::new(),
+                m_freq: Vec::new(),
+                m_hand: 0,
+                m_cap: 0,
+                ghost_set: FastU64Map::default(),
+                ghost_ring: Vec::new(),
+                ghost_hand: 0,
+                ghost_cap: 0,
+                cap: 0,
+            };
+        }
+        // Small gets 10% (min 1 when cap >= 4, else 0 -> pure Main ring for tiny test caps < 4).
+        let s_cap = if cap >= 4 { (cap / 10).max(1) } else { 0 };
+        let m_cap = cap - s_cap;
+        let ghost_cap = m_cap.min(524_288);
+        let pre_idx = cap.min(262_144);
+        let pre_s = s_cap.min(32_768);
+        let pre_m = m_cap.min(262_144);
         Self {
-            index: FastU64Map::with_capacity_and_hasher(pre, Default::default()),
-            keys: Vec::with_capacity(pre),
-            vals: Vec::with_capacity(pre),
-            ref_bits: Vec::with_capacity(pre),
-            hand: 0,
+            index: FastU64Map::with_capacity_and_hasher(pre_idx, Default::default()),
+            s_keys: Vec::with_capacity(pre_s),
+            s_vals: Vec::with_capacity(pre_s),
+            s_freq: Vec::with_capacity(pre_s),
+            s_hand: 0,
+            s_cap,
+            m_keys: Vec::with_capacity(pre_m),
+            m_vals: Vec::with_capacity(pre_m),
+            m_freq: Vec::with_capacity(pre_m),
+            m_hand: 0,
+            m_cap,
+            ghost_set: FastU64Map::with_capacity_and_hasher(ghost_cap.min(65_536), Default::default()),
+            ghost_ring: Vec::with_capacity(ghost_cap.min(65_536)),
+            ghost_hand: 0,
+            ghost_cap,
             cap,
         }
     }
 
     #[inline(always)]
     fn get(&mut self, key: u64) -> Option<&[u16; 256]> {
-        if let Some(&slot) = self.index.get(&key) {
-            let idx = slot as usize;
-            self.ref_bits[idx] = 1;
-            Some(&self.vals[idx])
+        let enc = *self.index.get(&key)?;
+        let idx = (enc & Self::IDX_MASK) as usize;
+        if (enc & Self::MAIN_BIT) != 0 {
+            self.m_freq[idx] = self.m_freq[idx].saturating_add(1).min(3);
+            Some(&self.m_vals[idx])
         } else {
-            None
+            self.s_freq[idx] = self.s_freq[idx].saturating_add(1).min(3);
+            Some(&self.s_vals[idx])
+        }
+    }
+
+    #[inline]
+    fn record_ghost(&mut self, key: u64) {
+        if self.ghost_cap == 0 || self.ghost_set.contains_key(&key) {
+            return;
+        }
+        if self.ghost_ring.len() < self.ghost_cap {
+            let pos = self.ghost_ring.len() as u32;
+            self.ghost_ring.push(key);
+            self.ghost_set.insert(key, pos);
+        } else {
+            let old = self.ghost_ring[self.ghost_hand];
+            self.ghost_set.remove(&old);
+            self.ghost_ring[self.ghost_hand] = key;
+            self.ghost_set.insert(key, self.ghost_hand as u32);
+            self.ghost_hand += 1;
+            if self.ghost_hand >= self.ghost_cap {
+                self.ghost_hand = 0;
+            }
+        }
+    }
+
+    /// Insert or promote `(key, val)` directly into `Main` using O(1) amortized 2-bit CLOCK sweep.
+    #[inline]
+    fn insert_main(&mut self, key: u64, val: [u16; 256], init_freq: u8) {
+        if self.m_cap == 0 {
+            return;
+        }
+        if self.m_vals.len() < self.m_cap {
+            let idx = self.m_vals.len();
+            self.m_keys.push(key);
+            self.m_vals.push(val);
+            self.m_freq.push(init_freq.min(3));
+            self.index.insert(key, Self::MAIN_BIT | (idx as u32));
+            return;
+        }
+        let mcap = self.m_cap;
+        loop {
+            if self.m_freq[self.m_hand] == 0 {
+                let victim = self.m_keys[self.m_hand];
+                self.index.remove(&victim);
+                self.m_keys[self.m_hand] = key;
+                self.m_vals[self.m_hand] = val;
+                self.m_freq[self.m_hand] = init_freq.min(3);
+                self.index.insert(key, Self::MAIN_BIT | (self.m_hand as u32));
+                self.m_hand += 1;
+                if self.m_hand >= mcap {
+                    self.m_hand = 0;
+                }
+                return;
+            }
+            self.m_freq[self.m_hand] -= 1;
+            self.m_hand += 1;
+            if self.m_hand >= mcap {
+                self.m_hand = 0;
+            }
         }
     }
 
@@ -685,42 +802,49 @@ impl EngramClockCache {
         if self.cap == 0 {
             return;
         }
-        if let Some(&slot) = self.index.get(&key) {
-            let idx = slot as usize;
-            self.vals[idx] = val;
-            self.ref_bits[idx] = 1;
+        if let Some(&enc) = self.index.get(&key) {
+            let idx = (enc & Self::IDX_MASK) as usize;
+            if (enc & Self::MAIN_BIT) != 0 {
+                self.m_vals[idx] = val;
+                self.m_freq[idx] = self.m_freq[idx].saturating_add(1).min(3);
+            } else {
+                self.s_vals[idx] = val;
+                self.s_freq[idx] = self.s_freq[idx].saturating_add(1).min(3);
+            }
             return;
         }
-        if self.vals.len() < self.cap {
-            let idx = self.vals.len();
-            self.keys.push(key);
-            self.vals.push(val);
-            self.ref_bits.push(1);
+        // Ghost hit (2nd sight) or tiny cap without Small queue -> promote directly to Main!
+        if self.s_cap == 0 || self.ghost_set.remove(&key).is_some() {
+            self.insert_main(key, val, 1);
+            return;
+        }
+        if self.s_vals.len() < self.s_cap {
+            let idx = self.s_vals.len();
+            self.s_keys.push(key);
+            self.s_vals.push(val);
+            self.s_freq.push(0);
             self.index.insert(key, idx as u32);
             return;
         }
-        //CLOCK second-chance sweep: hot rows get a second chance; cold rows evicted smoothly in O(1) amortized!
-        let cap = self.cap;
-        loop {
-            if self.ref_bits[self.hand] == 0 {
-                let victim_key = self.keys[self.hand];
-                self.index.remove(&victim_key);
-                self.keys[self.hand] = key;
-                self.vals[self.hand] = val;
-                self.ref_bits[self.hand] = 1;
-                self.index.insert(key, self.hand as u32);
-                self.hand += 1;
-                if self.hand >= cap {
-                    self.hand = 0;
-                }
-                return;
-            }
-            self.ref_bits[self.hand] = 0;
-            self.hand += 1;
-            if self.hand >= cap {
-                self.hand = 0;
-            }
+        // Evict oldest Small entry: if touched in Small (freq > 0), promote to Main; else record in Ghost!
+        let slot = self.s_hand;
+        self.s_hand += 1;
+        if self.s_hand >= self.s_cap {
+            self.s_hand = 0;
         }
+        let old_key = self.s_keys[slot];
+        let old_val = self.s_vals[slot];
+        let old_freq = self.s_freq[slot];
+        self.index.remove(&old_key);
+        if old_freq > 0 {
+            self.insert_main(old_key, old_val, old_freq.saturating_sub(1));
+        } else {
+            self.record_ghost(old_key);
+        }
+        self.s_keys[slot] = key;
+        self.s_vals[slot] = val;
+        self.s_freq[slot] = 0;
+        self.index.insert(key, slot as u32);
     }
 }
 
@@ -841,8 +965,8 @@ pub struct UringEngramReader {
     par_pool: ParallelUringPool,
     fp8_lut: [f32; 256],
     ue8m0_lut: [f32; 256],
-    ///Bounded O(1) CLOCK hot cache: row_id -> decoded [u16; 256] BF16 (512B/row, zero clear-cliff!)
-    hot_cache: EngramClockCache,
+    /// Scan-resistant O(1) S3-FIFO hot cache: row_id -> decoded [u16; 256] BF16 (512 B/row).
+    hot_cache: NaiziS3FifoCache,
     apst_keepalive: Option<EngramApstKeepalive>,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -901,7 +1025,7 @@ impl UringEngramReader {
             par_pool,
             fp8_lut,
             ue8m0_lut,
-            hot_cache: EngramClockCache::new(max_cache_rows),
+            hot_cache: NaiziS3FifoCache::new(max_cache_rows),
             apst_keepalive: None,
             cache_hits: 0,
             cache_misses: 0,
@@ -1451,6 +1575,18 @@ pub struct UringEngramEngine {
 // SAFETY: Handle owns exclusive CUDA/RDMA/UMA resources moved between threads under engine synchronization.
 unsafe impl Send for UringEngramEngine {}
 
+/// Sanitize a raw token ID before Engram compressed-vocab lookup so negative or OOB IDs
+/// (e.g., stale/sentinel slots) can never index `token_map` out of bounds.
+#[inline]
+pub fn sanitize_engram_token_id(raw: i32, token_map: &[u32], pad_compressed: u32) -> u64 {
+    if raw >= 0 {
+        if let Some(&mapped) = token_map.get(raw as usize) {
+            return mapped as u64;
+        }
+    }
+    pad_compressed as u64
+}
+
 impl UringEngramEngine {
     pub fn load(
         engram_dir: &Path,
@@ -1555,12 +1691,7 @@ impl UringEngramEngine {
         let mut rolling = 0u64;
         let mut out = [0usize; 24];
         for shift in 0..4 {
-            let raw = ctx4[shift];
-            let comp = if raw >= 0 && (raw as usize) < self.token_map.len() {
-                self.token_map[raw as usize] as u64
-            } else {
-                self.pad_compressed as u64
-            };
+            let comp = sanitize_engram_token_id(ctx4[shift], &self.token_map, self.pad_compressed);
             rolling ^= comp.wrapping_mul(ENGRAM_MULTIPLIERS[engram_idx][shift]);
             if shift > 0 {
                 let start = 8 * (shift - 1);
@@ -1639,30 +1770,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_cache_evicts_cold_entries_and_retains_hot() {
-        let mut c = EngramClockCache::new(4);
+    fn s3fifo_cache_resists_cold_scan_and_promotes_via_ghost() {
+        let mut c = NaiziS3FifoCache::new(20); // Small=2, Main=18
+        // Insert 4 hot entries and touch them so they promote into Main when swept out of Small.
         for k in 1..=4u64 {
             c.insert(k, [k as u16; 256]);
+            assert_eq!(c.get(k).unwrap()[0], k as u16);
         }
-        // First eviction sweeps all initial ref_bits=1 -> 0 and evicts slot 0 (key 1), advancing hand=1
-        c.insert(5, [5u16; 256]);
-        assert!(c.get(1).is_none());
-        assert_eq!(c.get(5).unwrap()[0], 5);
-        // Touch key 2 (at hand=1) so CLOCK second-chance skips it and evicts cold key 3 instead!
-        assert_eq!(c.get(2).unwrap()[0], 2);
-        c.insert(6, [6u16; 256]);
-        assert_eq!(c.index.len(), 4);
-        assert_eq!(c.get(2).unwrap()[0], 2);
-        assert!(c.get(3).is_none());
-        assert_eq!(c.get(6).unwrap()[0], 6);
+        // Flood 200 one-shot cold keys (simulating a 1M cold prefill scan).
+        for cold in 1000..1200u64 {
+            c.insert(cold, [99u16; 256]);
+        }
+        // Hot decode n-grams promoted into Main MUST survive the 10x cold scan intact!
+        for k in 1..=4u64 {
+            assert_eq!(c.get(k).unwrap()[0], k as u16, "hot key {k} evicted by cold scan");
+        }
+        // Ghost second-chance promotion: key 1190 was evicted from Small into Ghost; re-inserting promotes to Main!
+        c.insert(1190, [77u16; 256]);
+        let enc = *c.index.get(&1190).unwrap();
+        assert_ne!(enc & NaiziS3FifoCache::MAIN_BIT, 0, "ghost hit must promote directly to Main");
     }
 
     #[test]
-    fn clock_cache_zero_cap_is_safe_noop() {
-        let mut c = EngramClockCache::new(0);
+    fn s3fifo_cache_zero_cap_is_safe_noop() {
+        let mut c = NaiziS3FifoCache::new(0);
         c.insert(99, [7u16; 256]);
         assert!(c.get(99).is_none());
         assert_eq!(c.index.len(), 0);
+    }
+
+    #[test]
+    fn engram_token_sanitizer_guards_negative_and_oob_ids() {
+        let tmap = vec![10u32, 20, 30];
+        assert_eq!(sanitize_engram_token_id(0, &tmap, 99), 10);
+        assert_eq!(sanitize_engram_token_id(2, &tmap, 99), 30);
+        assert_eq!(sanitize_engram_token_id(-1, &tmap, 99), 99);
+        assert_eq!(sanitize_engram_token_id(i32::MIN, &tmap, 99), 99);
+        assert_eq!(sanitize_engram_token_id(3, &tmap, 99), 99);
+        assert_eq!(sanitize_engram_token_id(i32::MAX, &tmap, 99), 99);
     }
 
     #[test]

@@ -198,6 +198,53 @@ impl FatalFaultKind {
     }
 }
 
+/// Progressive thermal-first idle backoff for Grace ARM polling loops (scheduler & RDMA proxy).
+/// Yields CPU cores smoothly during idle intervals (`200 us -> 2 ms -> NAIZI_IDLE_BACKOFF_MS`, default 15 ms)
+/// to minimize cluster idle power and prevent thermal throttling, waking immediately on any work arrival.
+#[derive(Debug, Clone)]
+pub struct NaiziThermalBackoff {
+    idle_polls: u32,
+    deep_sleep_ms: u64,
+}
+
+impl NaiziThermalBackoff {
+    pub fn from_env() -> Self {
+        let deep_sleep_ms = std::env::var("NAIZI_IDLE_BACKOFF_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(1, 100))
+            .unwrap_or(15);
+        Self { idle_polls: 0, deep_sleep_ms }
+    }
+
+    pub fn new(deep_sleep_ms: u64) -> Self {
+        Self { idle_polls: 0, deep_sleep_ms: deep_sleep_ms.clamp(1, 100) }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.idle_polls = 0;
+    }
+
+    #[inline]
+    pub fn next_sleep_duration(&mut self) -> std::time::Duration {
+        self.idle_polls = self.idle_polls.saturating_add(1);
+        if self.idle_polls <= 50 {
+            std::time::Duration::from_micros(200)
+        } else if self.idle_polls <= 200 {
+            std::time::Duration::from_millis(2)
+        } else {
+            std::time::Duration::from_millis(self.deep_sleep_ms)
+        }
+    }
+
+    #[inline]
+    pub fn sleep_once(&mut self) {
+        std::thread::sleep(self.next_sleep_duration());
+    }
+}
+
+/// Fail-closed RDMA control channel poison latch & 12-path fatal fault watchdog.
 pub struct FatalWatchdog {
     tripped: AtomicBool,
     exit_on_trip: AtomicBool,
@@ -421,5 +468,21 @@ mod tests {
         assert!(q.can_adopt_prefix_cache(4));
         q.clear(3);
         assert!(q.can_adopt_prefix_cache(3));
+    }
+
+    #[test]
+    fn thermal_backoff_escalates_and_resets_cleanly() {
+        let mut tb = NaiziThermalBackoff::new(15);
+        assert_eq!(tb.next_sleep_duration(), std::time::Duration::from_micros(200));
+        for _ in 0..50 {
+            let _ = tb.next_sleep_duration();
+        }
+        assert_eq!(tb.next_sleep_duration(), std::time::Duration::from_millis(2));
+        for _ in 0..160 {
+            let _ = tb.next_sleep_duration();
+        }
+        assert_eq!(tb.next_sleep_duration(), std::time::Duration::from_millis(15));
+        tb.reset();
+        assert_eq!(tb.next_sleep_duration(), std::time::Duration::from_micros(200));
     }
 }

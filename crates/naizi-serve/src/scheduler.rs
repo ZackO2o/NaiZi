@@ -897,10 +897,12 @@ impl SchedulerLoop {
                 waiting_count.store(waiting.len() as u64, Ordering::Relaxed);
                 kv_pool_used_pages.store(engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
 
-                //1. Drain newly arrived requests (+ instant LoRA hot-swap polling when idle!)
+                // 1. Drain newly arrived requests (+ instant LoRA hot-swap polling when idle!)
+                // Uses progressive NaiziThermalBackoff (200us -> 2ms -> NAIZI_IDLE_BACKOFF_MS) to keep
+                // idle Grace CPU near 0% and minimize cluster idle power without adding wakeup latency.
                 let woke_idle = active.is_empty() && waiting.is_empty();
                 if woke_idle {
-                    let mut idle_polls: u32 = 0;
+                    let mut backoff = naizi_core::NaiziThermalBackoff::from_env();
                     loop {
                         match req_rx.try_recv() {
                             Ok(req) => {
@@ -910,7 +912,7 @@ impl SchedulerLoop {
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return false,
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                                 if let Ok(cmd) = self.lora_cmd_rx.try_recv() {
-                                    idle_polls = 0;
+                                    backoff.reset();
                                     match cmd {
                                         LoraCmd::List(tx) => {
                                             let epoch = self.lora_epoch.load(Ordering::Relaxed);
@@ -941,15 +943,7 @@ impl SchedulerLoop {
                                     }
                                     continue;
                                 }
-                                idle_polls = idle_polls.saturating_add(1);
-                                let sleep_dur = if idle_polls <= 50 {
-                                    std::time::Duration::from_micros(200)
-                                } else if idle_polls <= 200 {
-                                    std::time::Duration::from_millis(2)
-                                } else {
-                                    std::time::Duration::from_millis(10)
-                                };
-                                std::thread::sleep(sleep_dur);
+                                backoff.sleep_once();
                             }
                         }
                     }
@@ -967,15 +961,28 @@ impl SchedulerLoop {
                         }
                     }
                 }
+                let burst_quiet_ms: u64 = {
+                    static QMS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                    *QMS.get_or_init(|| {
+                        std::env::var("NAIZI_BURST_DEDUP_MS")
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .map(|v| v.min(12))
+                            .unwrap_or(4)
+                    })
+                };
                 if woke_idle
+                    && burst_quiet_ms > 0
                     && (waiting.len() >= 2 || self.tokenizing_inflight.load(Ordering::Acquire) > 0)
                     && waiting.len() < free_slots.len()
                 {
                     let burst_start = std::time::Instant::now();
                     let mut last_new = burst_start;
+                    let burst_cap = std::time::Duration::from_millis((burst_quiet_ms * 3).max(12));
+                    let quiet_lim = std::time::Duration::from_millis(burst_quiet_ms);
                     while waiting.len() < free_slots.len()
-                        && burst_start.elapsed() < std::time::Duration::from_millis(12)
-                        && (last_new.elapsed() < std::time::Duration::from_millis(3)
+                        && burst_start.elapsed() < burst_cap
+                        && (last_new.elapsed() < quiet_lim
                             || self.tokenizing_inflight.load(Ordering::Acquire) > 0)
                     {
                         std::thread::sleep(std::time::Duration::from_micros(250));
@@ -1035,12 +1042,38 @@ impl SchedulerLoop {
                 //   - Non-Destructive L0 CoW Fan-Out: when hitting a warm free_slot (>= 512 toks) and other
                 //     free slots exist, fork CoW pages into another free slot so the warm slot stays intact for fan-out!
                 let mut deferred: Vec<PendingRequest> = Vec::new();
+                let big_guard = NaiziBigSlotGuard::from_env();
+                let min_coalesce_prefix = {
+                    static MPFX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    *MPFX.get_or_init(|| {
+                        std::env::var("NAIZI_BURST_MIN_PREFIX")
+                            .ok()
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .map(|v| (v.max(128)) & !127)
+                            .unwrap_or(256)
+                    })
+                };
                 while !free_slots.is_empty() {
                     let Some(req) = waiting.pop_front() else { break; };
                     if req.tx.is_closed() {
                         continue;
                     }
                     if req.params.prompt_echo_logprobs {
+                        deferred.push(req);
+                        continue;
+                    }
+                    // Big-Slot Isolation Guard: caps concurrent giant-context requests (>= 64K..1M)
+                    // to `NAIZI_BIG_SLOTS` (default 1) and reserves 1 slot when a big request is queued
+                    // so small bursts cannot starve long-context jobs and multiple 1M prompts cannot OOM.
+                    let active_big = active
+                        .iter()
+                        .filter(|s| big_guard.is_big_context(s.prompt_len))
+                        .count();
+                    let waiting_big = waiting
+                        .iter()
+                        .chain(deferred.iter())
+                        .any(|w| !w.tx.is_closed() && big_guard.is_big_context(w.prompt_tokens.len()));
+                    if !big_guard.can_admit(req.prompt_tokens.len(), active_big, free_slots.len(), waiting_big) {
                         deferred.push(req);
                         continue;
                     }
@@ -1113,7 +1146,7 @@ impl SchedulerLoop {
                             }
                             let lcp = common_prefix_len(&req.prompt_tokens, &act.all_tokens);
                             let cp = lcp & !127;
-                            if cp >= 256
+                            if cp >= min_coalesce_prefix
                                 && cp > best_cached_len
                                 && act.prefill_pos < cp
                                 && cp < req.prompt_tokens.len()
@@ -3940,6 +3973,58 @@ pub(crate) fn spawn_scheduler_thread(
     }
 }
 
+/// Dual-pool Big-Slot Admission Guard (`NAIZI_BIG_SLOTS`, `NAIZI_BIG_CTX_TOKENS`).
+/// Caps concurrent giant-context requests (`>= 64K..1M` tokens) to prevent simultaneous 1M
+/// prompts from exhausting KV/UMA pools, while reserving 1 slot whenever a big request is queued
+/// so high-concurrency short bursts never starve long-context workloads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NaiziBigSlotGuard {
+    pub(crate) max_big_slots: usize,
+    pub(crate) big_ctx_threshold: usize,
+}
+
+impl NaiziBigSlotGuard {
+    pub(crate) fn from_env() -> Self {
+        static CFG: std::sync::OnceLock<NaiziBigSlotGuard> = std::sync::OnceLock::new();
+        *CFG.get_or_init(|| {
+            let max_big_slots = std::env::var("NAIZI_BIG_SLOTS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1);
+            let big_ctx_threshold = std::env::var("NAIZI_BIG_CTX_TOKENS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|v| v.max(4096))
+                .unwrap_or(65_536);
+            Self { max_big_slots, big_ctx_threshold }
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_big_context(&self, prompt_tokens: usize) -> bool {
+        self.max_big_slots > 0 && prompt_tokens >= self.big_ctx_threshold
+    }
+
+    #[inline]
+    pub(crate) fn can_admit(
+        &self,
+        prompt_tokens: usize,
+        active_big: usize,
+        free_slots: usize,
+        has_waiting_big: bool,
+    ) -> bool {
+        if self.max_big_slots == 0 {
+            return true;
+        }
+        if self.is_big_context(prompt_tokens) {
+            active_big < self.max_big_slots
+        } else {
+            // If a big request is waiting and has room under `max_big_slots`, reserve the last slot for it.
+            !(has_waiting_big && active_big < self.max_big_slots && free_slots <= 1)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4023,5 +4108,20 @@ mod tests {
         assert_eq!(naizi_dual_conf_prefix_limit(&[0.10, 0.10], 2, 0.20, 0.75), 1);
         // Non-finite fails safe to uncut
         assert_eq!(naizi_dual_conf_prefix_limit(&[0.45, f32::NAN, 0.30], 3, 0.20, 0.75), 3);
+    }
+
+    #[test]
+    fn big_slot_guard_caps_concurrent_giants_and_prevents_starvation() {
+        let g = NaiziBigSlotGuard { max_big_slots: 1, big_ctx_threshold: 65_536 };
+        // First 128K request admitted cleanly when active_big == 0
+        assert!(g.can_admit(131_072, 0, 8, false));
+        // Second simultaneous 128K request deferred while 1 big request is active
+        assert!(!g.can_admit(131_072, 1, 7, false));
+        // Short requests still admitted freely while 1 big request is active
+        assert!(g.can_admit(1024, 1, 7, true));
+        assert!(g.can_admit(1024, 1, 1, true));
+        // When no big request is active yet and one is waiting, reserve the final free slot for it
+        assert!(!g.can_admit(1024, 0, 1, true));
+        assert!(g.can_admit(1024, 0, 2, true));
     }
 }

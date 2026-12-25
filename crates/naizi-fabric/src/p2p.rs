@@ -196,6 +196,11 @@ impl DualRailRdmaAllReduce {
         let always_spin = std::env::var("NAIZI_RDMA_ALWAYS_SPIN")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let deep_idle_ms: u64 = std::env::var("NAIZI_RDMA_IDLE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(1, 20))
+            .unwrap_or(2);
         let poller = thread::Builder::new()
             .name("naizi-rdma-poller".to_string())
             .spawn(move || {
@@ -252,9 +257,11 @@ impl DualRailRdmaAllReduce {
                         //Stay hot-awake across 10us..50ms inter-layer gaps (0.0us wakeup penalty on DSpark & Prefill!)
                         idle_spins = 0;
                         std::hint::spin_loop();
-                    } else {
-                        //Truly idle (>120ms since last AllReduce): sleep 250us -> 0.0% idle CPU & 0W TDP!
+                    } else if last_active.elapsed() < Duration::from_millis(500) {
                         thread::sleep(Duration::from_micros(250));
+                    } else {
+                        // Thermal-first deep idle backoff: cuts idle Grace CPU wakeups 8x with zero active latency impact.
+                        thread::sleep(Duration::from_millis(deep_idle_ms));
                     }
                 }
             })?;
@@ -449,6 +456,11 @@ impl DualRailRdmaAllReduce {
         let always_spin = std::env::var("NAIZI_RDMA_ALWAYS_SPIN")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let deep_idle_ms: u64 = std::env::var("NAIZI_RDMA_IDLE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(1, 20))
+            .unwrap_or(2);
         let poller = thread::Builder::new()
             .name("naizi-ring4-poller".to_string())
             .spawn(move || {
@@ -522,8 +534,11 @@ impl DualRailRdmaAllReduce {
                     } else if last_active.elapsed() < Duration::from_millis(120) {
                         idle_spins = 0;
                         std::hint::spin_loop();
-                    } else {
+                    } else if last_active.elapsed() < Duration::from_millis(500) {
                         thread::sleep(Duration::from_micros(250));
+                    } else {
+                        // Thermal-first deep idle backoff: cuts idle Grace CPU wakeups 8x with zero active latency impact.
+                        thread::sleep(Duration::from_millis(deep_idle_ms));
                     }
                 }
             })?;

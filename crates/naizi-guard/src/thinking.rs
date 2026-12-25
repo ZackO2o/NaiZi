@@ -120,6 +120,17 @@ impl ThinkingGuard {
     }
 }
 
+/// Guarded repetition loop trigger combining exact cycle detection with short-visible protection.
+/// Inside `<think>`, loops are always caught so reasoning closes cleanly; in visible answer text,
+/// short completions (`max_tokens <= 1024`) are exempt so valid repetitive JSON/SQL/code templates
+/// are never prematurely terminated.
+pub fn should_break_repetition_loop(ids: &[i32], in_thinking: bool, max_tokens: usize) -> bool {
+    if !in_thinking && max_tokens <= 1024 {
+        return false;
+    }
+    has_repetition_loop(ids, in_thinking)
+}
+
 /// Detect exact periodic repetition loops (`period 1..=64`) over generated token IDs.
 pub fn has_repetition_loop(ids: &[i32], in_thinking: bool) -> bool {
     let n = ids.len();
@@ -240,6 +251,12 @@ mod tests {
         // Short 2-token phrase stutter >= 16 repeats (32 tokens)
         let phrase: Vec<i32> = [11, 22].into_iter().cycle().take(36).collect();
         assert!(has_repetition_loop(&phrase, true));
+        // Short visible completions (max_tokens <= 1024) are exempt from visible loop abort,
+        // while thinking mode and long visible completions (> 1024) remain strictly guarded.
+        assert!(!should_break_repetition_loop(&stutter, false, 400));
+        assert!(!should_break_repetition_loop(&stutter, false, 1024));
+        assert!(should_break_repetition_loop(&stutter, false, 2048));
+        assert!(should_break_repetition_loop(&stutter, true, 400));
     }
 
     #[test]

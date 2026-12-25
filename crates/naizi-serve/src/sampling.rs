@@ -1054,9 +1054,13 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             });
         }
 
-        //Anti-infinite-repetition & anti-fuzzy-thinking-spiral guard!
+        // Anti-infinite-repetition & anti-fuzzy-thinking-spiral guard (with short-visible exemption <= 1024 tok).
         if !(self.in_thinking && self.force_close_think) {
-            if naizi_guard::has_repetition_loop(&self.generated_ids, self.in_thinking) {
+            if naizi_guard::should_break_repetition_loop(
+                &self.generated_ids,
+                self.in_thinking,
+                self.params.max_tokens,
+            ) {
                 loop_breaks.fetch_add(1, Ordering::Relaxed);
                 if self.in_thinking {
                     //Force-exit thinking on next token so model recovers cleanly with a final answer!

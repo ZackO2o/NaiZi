@@ -3053,6 +3053,24 @@ void r4_markov_stage2_batched_4rank_kernel(
     }
 }
 
+// Hybrid RoCE direct-vs-large-ring threshold (`NAIZI_RING_DIRECT_MAX_BYTES`).
+// Defaults to kR4SmallThresholdElems (<= 64 MiB uses 0-CPU 2-hop; > 64 MiB uses dual-direction 4-chunk ring);
+// operators can tighten via `NAIZI_RING_DIRECT_MAX_BYTES=1048576` (1 MiB) for strict 0-drop large-payload pacing.
+static inline uint32_t r4_small_threshold_elems() {
+    static uint32_t cached = 0u;
+    if (cached == 0u) {
+        const char* e = getenv("NAIZI_RING_DIRECT_MAX_BYTES");
+        if (e && e[0]) {
+            const unsigned long long bytes = strtoull(e, nullptr, 10);
+            const uint32_t elems = (bytes >= 16384ull) ? static_cast<uint32_t>(bytes >> 1) : 8192u;
+            cached = (elems < kR4SmallThresholdElems) ? elems : kR4SmallThresholdElems;
+        } else {
+            cached = kR4SmallThresholdElems;
+        }
+    }
+    return cached;
+}
+
 } // anonymous namespace
 
 extern "C" {
@@ -3255,7 +3273,7 @@ int naizi_ring4_allreduce_mhc_post(
         int rows = M - row_off;
         if (rows > max_rows) rows = max_rows;
         const uint32_t ne = static_cast<uint32_t>(rows * H);
-        const bool use_large = (ne > kR4SmallThresholdElems);
+        const bool use_large = (ne > r4_small_threshold_elems());
         uint32_t blks = (((ne + 7u) >> 3) + 255u) / 256u;
         if (blks > 192u) blks = 192u;
         const uint8_t* in_p = reinterpret_cast<const uint8_t*>(local_in) + static_cast<size_t>(row_off) * H * in_stride;
@@ -3342,9 +3360,10 @@ int naizi_ring4_allreduce_mhc_post_and_next_pre(
         if (rows > max_rows) rows = max_rows;
         const uint32_t ne = static_cast<uint32_t>(rows * H);
         const uint32_t wire_bf16_elems = (ne + (ne >> 5)) >> 1;
+        const uint32_t small_lim = r4_small_threshold_elems();
         const bool use_mxfp8_2hop = (r4_mxfp8_ar_on != 0) && ((H & 31) == 0) && (rows >= 32)
-            && (wire_bf16_elems <= kR4SmallThresholdElems) && (wire_bf16_elems <= max_payload_elems);
-        const bool use_large = !use_mxfp8_2hop && (ne > kR4SmallThresholdElems);
+            && (wire_bf16_elems <= small_lim) && (wire_bf16_elems <= max_payload_elems);
+        const bool use_large = !use_mxfp8_2hop && (ne > small_lim);
         uint32_t blks = (((ne + 7u) >> 3) + 255u) / 256u;
         if (blks > 192u) blks = 192u;
         const uint8_t* in_p = reinterpret_cast<const uint8_t*>(local_in) + static_cast<size_t>(row_off) * H * in_stride;
