@@ -76,10 +76,28 @@ impl ThinkingGuard {
                 _ => self.cfg.default_budget,
             }
         };
-        let reserve = ((max_tokens * self.cfg.answer_reserve_ratio_num)
-            / self.cfg.answer_reserve_ratio_den.max(1))
-        .max(self.cfg.min_answer_reserve)
-        .min(max_tokens.saturating_sub(1));
+        // Monotonically non-decreasing answer reserve & thinking cap across all max_tokens when no
+        // explicit thinking budget was requested:
+        //   - M <= 2048      : 50% answer reserve (cap grows 0 -> 1024, reserve grows 0 -> 1024)
+        //   - 2048 < M <= 5120: cap stays 1024 while reserve grows 1024 -> 4096 (at 4096: 1024 think / 3072 answer)
+        //   - 5120 < M <= 16384: reserve stays 4096 while cap grows 1024 -> 12288 (at 8192: 4096 think / 4096 answer)
+        //   - M > 16384      : default 25% answer reserve (reserve >= 4096, cap >= 12288)
+        let base_reserve = (max_tokens * self.cfg.answer_reserve_ratio_num)
+            / self.cfg.answer_reserve_ratio_den.max(1);
+        let target_reserve = if explicit.is_some() || max_tokens < 256 {
+            base_reserve
+        } else if max_tokens <= 2048 {
+            base_reserve.max(max_tokens / 2)
+        } else if max_tokens <= 5120 {
+            base_reserve.max(max_tokens.saturating_sub(1024))
+        } else if max_tokens <= 16384 {
+            base_reserve.max(4096)
+        } else {
+            base_reserve
+        };
+        let reserve = target_reserve
+            .max(self.cfg.min_answer_reserve)
+            .min(max_tokens.saturating_sub(1));
         let cap = max_tokens.saturating_sub(reserve);
         raw.min(cap).max(16).min(max_tokens)
     }
@@ -152,12 +170,29 @@ mod tests {
     #[test]
     fn thinking_budget_respects_efforts_and_reserves_answer_space() {
         assert_eq!(resolve_thinking_budget(false, 1024, None, Some("high")), 0);
-        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("low")), 3072);
-        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 3072);
+        // For max_tokens <= 4096 (no explicit budget), 75% answer reserve (1024 think / 3072 answer)
+        // ensures long structured XML/SVG/code completes cleanly even in high effort mode.
+        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("low")), 1024);
+        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 1024);
+        // Explicit thinking budget still honors 25% answer reserve.
+        assert_eq!(resolve_thinking_budget(true, 4096, Some(3072), Some("high")), 3072);
+        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("low")), 3500);
+        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("high")), 4096);
         assert_eq!(resolve_thinking_budget(true, 16384, None, Some("low")), 3500);
         assert_eq!(resolve_thinking_budget(true, 16384, None, Some("high")), 12288);
         assert_eq!(resolve_thinking_budget(true, 64, None, None), 32);
         assert_eq!(resolve_thinking_budget(true, 12, None, None), 12);
+        // Verify strict monotonicity of both thinking budget and reserved answer space across 256..=32768
+        let mut prev_t = 0usize;
+        let mut prev_a = 0usize;
+        for m in [256usize, 512, 1024, 2048, 4096, 5120, 6144, 8192, 12288, 16384, 32768] {
+            let t = resolve_thinking_budget(true, m, None, Some("high"));
+            let a = m.saturating_sub(t);
+            assert!(t >= prev_t, "thinking budget dropped at m={m}: {t} < {prev_t}");
+            assert!(a >= prev_a, "answer reserve dropped at m={m}: {a} < {prev_a}");
+            prev_t = t;
+            prev_a = a;
+        }
     }
 
     #[test]

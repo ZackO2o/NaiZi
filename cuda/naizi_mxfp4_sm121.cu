@@ -21,7 +21,9 @@ namespace naizi_mx {
 // ============================================================================
 
 __device__ __forceinline__ float ue8m0_to_f32(uint8_t s) {
-    return (s == 0xFFu || s == 0u) ? 0.0f : __uint_as_float(static_cast<uint32_t>(s) << 23);
+    // IEEE OCP MXFP UE8M0: 0xFF -> 0.0f, 0x00 -> 2^-127 (0x00400000), 1..254 -> s << 23 (0 extra FP regs).
+    const uint32_t u = (s == 0xFFu) ? 0u : ((s == 0u) ? 0x00400000u : (static_cast<uint32_t>(s) << 23));
+    return __uint_as_float(u);
 }
 
 __device__ __forceinline__ uint64_t make_evict_first_pol() {
@@ -31,6 +33,27 @@ __device__ __forceinline__ uint64_t make_evict_first_pol() {
     return pol;
 #else
     return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint64_t make_evict_last_pol() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint32_t mx_atom_acq_rel_gpu_add_u32(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old) : "l"(addr), "r"(val) : "memory");
+    return old;
+#else
+    return atomicAdd(addr, val);
 #endif
 }
 
@@ -55,6 +78,16 @@ __device__ __forceinline__ void cp_async16(void* smem_ptr, const void* glob_ptr)
 }
 
 __device__ __forceinline__ void cp_async16_ef(void* smem_ptr, const void* glob_ptr, uint64_t pol) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" :: "r"(addr), "l"(glob_ptr), "l"(pol));
+#else
+    (void)pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(glob_ptr));
+#endif
+}
+
+__device__ __forceinline__ void cp_async16_el(void* smem_ptr, const void* glob_ptr, uint64_t pol) {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" :: "r"(addr), "l"(glob_ptr), "l"(pol));
@@ -10681,7 +10714,7 @@ void bf16_mma_binv_1pass_kernel(
     const int group = lane >> 2, tid = lane & 3;
     const int k_iters = (K + 63) >> 6;
     const bool reuse_l2 = (gridDim.x > 1);
-    const uint64_t pol = make_evict_first_pol();
+    const uint64_t b_pol = reuse_l2 ? make_evict_last_pol() : make_evict_first_pol();
 
     extern __shared__ uint4 dyn_smem_u4[];
     __nv_bfloat16* dyn_smem_bf16 = reinterpret_cast<__nv_bfloat16*>(dyn_smem_u4);
@@ -10699,7 +10732,7 @@ void bf16_mma_binv_1pass_kernel(
             const int br = idx >> 3, bc8 = (idx & 7) << 3, bsc = bc8 ^ ((br & 3) << 3);
             if (bn + br < N && k0 + bc8 < K) {
                 const __nv_bfloat16* wp = w + static_cast<size_t>(bn + br) * K + k0 + bc8;
-                cp_async16(&sm_b[st][br][bsc], wp);
+                cp_async16_ef(&sm_b[st][br][bsc], wp, b_pol);
             } else {
                 *reinterpret_cast<uint4*>(&sm_b[st][br][bsc]) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -12284,9 +12317,11 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
     static int det_slot_cfg = -1;
     if (det_slot_cfg < 0) {
         const char* env_d = getenv("NAIZI_MOE_DET_SLOT");
+        // Default 0 for peak C=1 decode throughput; set NAIZI_MOE_DET_SLOT=1 (or strict_det) for atomic-free BINV=1.
         det_slot_cfg = (env_d && env_d[0]) ? atoi(env_d) : 0;
     }
-    __nv_bfloat16* det_slot_bf16 = ((strict_det || det_slot_cfg != 0) && g_mx.moe_w2_slot_bf16 != nullptr && need_slot_bf16 <= g_mx.moe_w2_slot_bf16_cap && (hidden & 7) == 0)
+    const bool use_det_slot = strict_det || (det_slot_cfg > 1) || (det_slot_cfg == 1 && M <= 64);
+    __nv_bfloat16* det_slot_bf16 = (use_det_slot && g_mx.moe_w2_slot_bf16 != nullptr && need_slot_bf16 <= g_mx.moe_w2_slot_bf16_cap && (hidden & 7) == 0)
         ? g_mx.moe_w2_slot_bf16 : nullptr;
 
     // Zero-Loss Native Decode Dispatch (100% pure BF16 + 8-bit MXFP8 e4m3 x e2m1, 0% FP4 activations):

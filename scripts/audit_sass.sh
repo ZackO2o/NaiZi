@@ -51,10 +51,12 @@ fi
   }
 '
 
-# Also guard against CUDA 13.5 sm_121a ptxas mis-allocating odd uniform register pairs in LDGSTS/LDG desc[UR<odd>] (Xid 13)!
+# Also guard against CUDA 13.5 sm_121a ptxas mis-allocating odd uniform register pairs in LDGSTS/LDG desc[UR<odd>] (Xid 13),
+# and confirm L2::evict_first cache-policy descriptors (0x120) were not silently optimized away!
 NVD="$(command -v nvdisasm || find /usr/local/cuda* -maxdepth 2 -name nvdisasm 2>/dev/null | head -n 1 || true)"
 if [[ -n "$NVD" ]]; then
-  ODD_UR="$(PATH="$(dirname "$NVD"):$PATH" "$CUOBJDUMP" --dump-sass "$BINARY" 2>/dev/null | awk '
+  SASS_OUT="$(PATH="$(dirname "$NVD"):$PATH" "$CUOBJDUMP" --dump-sass "$BINARY" 2>/dev/null)"
+  ODD_UR="$(printf '%s\n' "$SASS_OUT" | awk '
     /Function :/ { fn=$0 }
     /desc\[UR[0-9]*[13579]\]/ { print fn " >>> " $0 }
   ')"
@@ -63,5 +65,10 @@ if [[ -n "$NVD" ]]; then
     echo "$ODD_UR" >&2
     exit 1
   fi
-  echo "[audit_sass] sm_121a desc[UR<even>] check: PASS (0 odd descriptors)"
+  EF_CNT="$(printf '%s\n' "$SASS_OUT" | awk '/UMOV UR[0-9]+, 0x120 / { c++ } END { print c + 0 }')"
+  if [[ "$EF_CNT" -eq 0 ]]; then
+    echo "[audit_sass] ERROR: No L2::evict_first policy (0x120) found in SASS — ptxas dropped cache hints!" >&2
+    exit 1
+  fi
+  echo "[audit_sass] sm_121a desc[UR<even>] + L2::evict_first (0x120 x $EF_CNT) check: PASS"
 fi

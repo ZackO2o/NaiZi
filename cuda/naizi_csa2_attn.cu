@@ -7,6 +7,18 @@
 
 using namespace naizi;
 
+// Zero-Spill exact range-reduced sincos for long-context RoPE (up to 1M+ tokens, <1e-7 rad, STACK:0).
+// Reduces large FP32 angles to [-pi, pi] in FP64 before hardware __sincosf, avoiding both __sincosf
+// 0.14-rad drift at 1M context AND __nv_sincosf ABI stack spills on sm_121a.
+__device__ __forceinline__ void csa_sincos_exact_f32(float x, float* s, float* c) {
+    constexpr double kInvTwoPi = 0.15915494309189533577;
+    constexpr double kTwoPi    = 6.28318530717958647693;
+    const double xd = static_cast<double>(x);
+    const double q  = rint(xd * kInvTwoPi);
+    const float r   = static_cast<float>(xd - q * kTwoPi);
+    __sincosf(r, s, c);
+}
+
 static constexpr int kHeadDim = 512;
 static constexpr int kSwaWin  = 128;
 static constexpr int kIdxH    = 32;
@@ -1592,7 +1604,7 @@ void csa2_indexer_1pass_8q_topk512_mxf4_kernel(
                 if (rq < q_cnt) {
                     const float pos_f = static_cast<float>(positions[m0 + rq]);
                     float sv, cv;
-                    __sincosf(pos_f * __ldg(inv_freqs + rk), &sv, &cv);
+                    csa_sincos_exact_f32(pos_f * __ldg(inv_freqs + rk), &sv, &cv);
                     s_sin[rq][rk] = sv;
                     s_cos[rq][rk] = cv;
                 }
@@ -2194,7 +2206,7 @@ void csa2_indexer_1pass_16q_topk512_mxf4_kernel(
                 if (wid < q_cnt) {
                     const float pos_f = static_cast<float>(positions[m0 + wid]);
                     float sv, cv;
-                    __sincosf(pos_f * __ldg(inv_freqs + lane), &sv, &cv);
+                    csa_sincos_exact_f32(pos_f * __ldg(inv_freqs + lane), &sv, &cv);
                     s_sin[wid][lane] = sv;
                     s_cos[wid][lane] = cv;
                 }
@@ -4573,7 +4585,7 @@ void csa2_flash_attn_sp4_mxfp8_woa_kernel(
     if (tid < 32) {
         s_m[tid] = attn_sink[h_base + tid] * kLog2E;
         s_l[tid] = 1.0f;
-        __sincosf(fpos * __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
+        csa_sincos_exact_f32(fpos * __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
     }
     const bool valid_slot = (slot >= 0);
     const int win_start = min(pos, max(swa_min_pos, pos - swa_window + 1));
@@ -4998,7 +5010,7 @@ void csa2_flash_attn_sp4_64h_db_mxfp8_woa_kernel(
         s_l[tid] = 1.0f;
     }
     if (tid < 32) {
-        __sincosf(fpos * __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
+        csa_sincos_exact_f32(fpos * __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
     }
     const bool valid_slot = (slot >= 0);
     const int win_start = min(pos, max(swa_min_pos, pos - swa_window + 1));

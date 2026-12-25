@@ -45,7 +45,9 @@ impl AsyncEngramWorker {
                     libc::CPU_SET(10, &mut set);
                     let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
                 }
+                engram.ensure_apst_keepalive();
                 while let Ok(req) = req_rx.recv() {
+                    engram.set_active_decode(true);
                     match req {
                         EngramWorkerReq::Both(ctx4_batch) => {
                             let t0 = Instant::now();
@@ -59,6 +61,7 @@ impl AsyncEngramWorker {
                                 e1.fill(0);
                             }
                             let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            engram.set_active_decode(false);
                             if resp_tx.send(([e0, e1], ms)).is_err() {
                                 break;
                             }
@@ -73,12 +76,14 @@ impl AsyncEngramWorker {
                                 e0.fill(0);
                             }
                             if split_tx.send(e0).is_err() {
+                                engram.set_active_decode(false);
                                 break;
                             }
                             if let Err(err) = engram.gather_batch_bf16(1, &ctx4_batch, &mut e1) {
                                 eprintln!("[NaiZi Engram] gather_batch_bf16(L14) error: {}", err);
                                 e1.fill(0);
                             }
+                            engram.set_active_decode(false);
                             if split_tx.send(e1).is_err() {
                                 break;
                             }

@@ -1,7 +1,107 @@
 //! 12-Path Cluster Fatal Watchdog for Production Self-Healing (`systemd` clean restart on exit code 2).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Sentinel score emitted by sampling kernels when a row's hidden-state norm or logits are non-finite.
+/// Every cross-rank max-reduction keeps the larger score, so a fault on any rank automatically
+/// wins and reaches Rank 0 with zero extra collective fields or kernel launches.
+pub const FAULT_SCORE_F64: f64 = f64::INFINITY;
+
+/// Per-slot sticky numerical quarantine ledger (zero hot-path overhead, lock-free).
+/// Isolates a corrupted/NaN request so it never pollutes shared prefix caches or healthy concurrent slots.
+pub struct NaiziSlotQuarantine {
+    bits: AtomicU64,
+}
+
+impl NaiziSlotQuarantine {
+    pub const MAX_SLOTS: usize = 64;
+
+    pub const fn new() -> Self {
+        Self {
+            bits: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn is_score_faulted(score: f64) -> bool {
+        !(score > -1.0e299 && score < 1.0e300)
+    }
+
+    #[inline]
+    pub fn row_norm_ok(x_norm: f32) -> bool {
+        x_norm.is_finite() && x_norm > 1.0e-30
+    }
+
+    #[inline]
+    pub fn mark_faulted(&self, slot: usize) {
+        if slot < Self::MAX_SLOTS {
+            self.bits.fetch_or(1u64 << slot, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn is_faulted(&self, slot: usize) -> bool {
+        slot < Self::MAX_SLOTS && (self.bits.load(Ordering::Acquire) & (1u64 << slot)) != 0
+    }
+
+    #[inline]
+    pub fn clear(&self, slot: usize) {
+        if slot < Self::MAX_SLOTS {
+            self.bits.fetch_and(!(1u64 << slot), Ordering::Release);
+        }
+    }
+
+    /// Quarantined slots are strictly barred from shared prefix cache adoption.
+    #[inline]
+    pub fn can_adopt_prefix_cache(&self, slot: usize) -> bool {
+        !self.is_faulted(slot)
+    }
+}
+
+impl Default for NaiziSlotQuarantine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Grace ARM64 thermal-friendly spin-then-park wait helper.
+/// Keeps hot decode bursts in pure spin (`spin_grace_us`, default 500 us) and parks gently
+/// during idle gaps (`park_us`, default 2 us) to avoid LPDDR5X coherence heat & GPU clock throttling.
+#[derive(Clone, Copy, Debug)]
+pub struct NaiziGraceWait {
+    spin_grace: Duration,
+    park_step: Duration,
+}
+
+impl NaiziGraceWait {
+    pub fn from_env() -> Self {
+        let spin_us = std::env::var("NAIZI_GRACE_SPIN_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(500)
+            .min(1_000);
+        let park_us = std::env::var("NAIZI_GRACE_PARK_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+            .clamp(1, 50);
+        Self {
+            spin_grace: Duration::from_micros(spin_us),
+            park_step: Duration::from_micros(park_us),
+        }
+    }
+
+    #[inline]
+    pub fn pause_step(&self, wait_start: Instant) {
+        if wait_start.elapsed() < self.spin_grace {
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(self.park_step);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -101,7 +201,12 @@ impl FatalFaultKind {
 pub struct FatalWatchdog {
     tripped: AtomicBool,
     exit_on_trip: AtomicBool,
+    /// Fail-closed RDMA control channel poison latch: once poisoned, callers MUST NOT fall back to TCP.
+    rdma_ctrl_poisoned: AtomicBool,
+    /// Atomic First-Fault code (0 = healthy, 1..=COUNT = first root-cause fault kind, latched via CAS).
+    first_fault_code: AtomicU32,
     counts: [AtomicU64; FatalFaultKind::COUNT],
+    first_reason: Mutex<Option<(FatalFaultKind, String)>>,
     last_reason: Mutex<Option<(FatalFaultKind, String)>>,
 }
 
@@ -110,13 +215,26 @@ impl FatalWatchdog {
         Arc::new(Self {
             tripped: AtomicBool::new(false),
             exit_on_trip: AtomicBool::new(exit_on_trip),
+            rdma_ctrl_poisoned: AtomicBool::new(false),
+            first_fault_code: AtomicU32::new(0),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            first_reason: Mutex::new(None),
             last_reason: Mutex::new(None),
         })
     }
 
     pub fn is_tripped(&self) -> bool {
         self.tripped.load(Ordering::Acquire)
+    }
+
+    /// Permanently poison the RDMA control channel (fail-closed: never fall back to out-of-order TCP).
+    pub fn poison_rdma_ctrl(&self, detail: impl Into<String>) {
+        self.rdma_ctrl_poisoned.store(true, Ordering::Release);
+        self.trip(FatalFaultKind::RdmaExchangeTimeout, detail);
+    }
+
+    pub fn is_rdma_ctrl_poisoned(&self) -> bool {
+        self.rdma_ctrl_poisoned.load(Ordering::Acquire)
     }
 
     pub fn total_trips(&self) -> u64 {
@@ -127,15 +245,35 @@ impl FatalWatchdog {
         self.counts[kind as usize].load(Ordering::Relaxed)
     }
 
+    /// Returns the latched first root-cause fault code (1-indexed), or 0 if healthy.
+    pub fn first_fault_code(&self) -> u32 {
+        self.first_fault_code.load(Ordering::Acquire)
+    }
+
+    /// Returns the preserved first root-cause reason (never overwritten by cascading secondary faults).
+    pub fn first_reason(&self) -> Option<(FatalFaultKind, String)> {
+        self.first_reason.lock().ok().and_then(|g| g.clone())
+    }
+
     pub fn last_reason(&self) -> Option<(FatalFaultKind, String)> {
         self.last_reason.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Record a fatal fault; if `exit_on_trip` is true, flushes diagnostics and exits with code 2
-    /// so `systemd` cleanly restarts the node pair without hanging clients.
+    /// Record a fatal fault using atomic CAS to latch the first root cause; if `exit_on_trip` is true,
+    /// flushes diagnostics and exits with code 2 for clean systemd recovery.
     pub fn trip(&self, kind: FatalFaultKind, detail: impl Into<String>) {
         let msg = detail.into();
         self.counts[kind as usize].fetch_add(1, Ordering::Relaxed);
+        let code = (kind as u32) + 1;
+        let latched_first = self
+            .first_fault_code
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if latched_first {
+            if let Ok(mut g) = self.first_reason.lock() {
+                *g = Some((kind, msg.clone()));
+            }
+        }
         if let Ok(mut g) = self.last_reason.lock() {
             *g = Some((kind, msg.clone()));
         }
@@ -249,5 +387,39 @@ mod tests {
         assert_eq!(wd.fault_count(FatalFaultKind::RdmaExchangeTimeout), 1);
         assert_eq!(wd.total_trips(), 1);
         assert_eq!(wd.last_reason().unwrap().0, FatalFaultKind::RdmaExchangeTimeout);
+    }
+
+    #[test]
+    fn watchdog_latches_first_fault_cas_and_poisons_rdma_ctrl() {
+        let wd = FatalWatchdog::new(false);
+        assert_eq!(wd.first_fault_code(), 0);
+        assert!(!wd.is_rdma_ctrl_poisoned());
+
+        wd.trip(FatalFaultKind::CudaXidOrStickyError, "root xid 13");
+        wd.poison_rdma_ctrl("cascading rdma timeout");
+
+        assert!(wd.is_rdma_ctrl_poisoned());
+        assert_eq!(wd.first_reason().unwrap().0, FatalFaultKind::CudaXidOrStickyError);
+        assert_eq!(wd.last_reason().unwrap().0, FatalFaultKind::RdmaExchangeTimeout);
+        assert_eq!(wd.first_fault_code(), (FatalFaultKind::CudaXidOrStickyError as u32) + 1);
+    }
+
+    #[test]
+    fn slot_quarantine_isolates_faulted_slots_and_detects_inf_score() {
+        let q = NaiziSlotQuarantine::new();
+        assert!(NaiziSlotQuarantine::is_score_faulted(FAULT_SCORE_F64));
+        assert!(NaiziSlotQuarantine::is_score_faulted(f64::NAN));
+        assert!(!NaiziSlotQuarantine::is_score_faulted(12.5));
+        assert!(NaiziSlotQuarantine::row_norm_ok(1.0));
+        assert!(!NaiziSlotQuarantine::row_norm_ok(f32::NAN));
+        assert!(!NaiziSlotQuarantine::row_norm_ok(0.0));
+
+        assert!(q.can_adopt_prefix_cache(3));
+        q.mark_faulted(3);
+        assert!(q.is_faulted(3));
+        assert!(!q.can_adopt_prefix_cache(3));
+        assert!(q.can_adopt_prefix_cache(4));
+        q.clear(3);
+        assert!(q.can_adopt_prefix_cache(3));
     }
 }

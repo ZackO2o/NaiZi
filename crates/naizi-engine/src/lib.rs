@@ -8,9 +8,11 @@
 //! - `dspark`: 3-layer D-Spark + Binary-Root Tree + Markov-256 emitter
 //! - `runner`: Local GPU execution engine (Paged FP4 CoW KV, CUDA Graph LRU, Vision)
 //! - `engram_worker`: Async `io_uring` + `O_DIRECT` Engram prefetcher
+//! - `cert_head`: 0-ULP 2-plane split-nibble LM-head certification, compact UE8M0 scales, causal L20 gate
 //! - `orchestrator`: Rank-0 coordinator with 12-path `FatalWatchdog` & `Result`-based hot path
 //! - `worker`: Generic N-rank worker daemon (`run_worker` / `run_rank1_worker`)
 
+pub mod cert_head;
 pub mod dspark;
 pub mod engram_worker;
 pub mod forward;
@@ -23,6 +25,10 @@ pub mod runner;
 pub mod scratch;
 pub mod worker;
 
+pub use cert_head::{
+    certify_hi4_dot_interval, integer_gumbel_bounds, split_nibble_decode, split_nibble_encode,
+    NaiziCompactUe8m0, NaiziL20CausalGate,
+};
 pub use engram_worker::DsparkStats;
 pub use lora::LoraAdapterGpu;
 pub use naizi_core::ParallelMode;

@@ -730,6 +730,24 @@ int naizi_ring4_dspark_markov_tree_4rank(
     cudaStream_t stream
 );
 
+int naizi_ring4_paired_rs_step1_f32(
+    const float* local_a, const float* peer_a,
+    const float* local_b, const float* peer_b,
+    float* out_a, float* out_b,
+    uint32_t quarter_elems, cudaStream_t stream
+);
+
+int naizi_ring4_paired_rs_step2_bf16(
+    const float* s01, const float* s23,
+    void* dst_bf16, uint32_t quarter_elems, cudaStream_t stream
+);
+
+int naizi_ring4_sparse_swa_pack_bf16(
+    const void* src_bf16, void* dst_bf16,
+    uint32_t row_offset, uint32_t boundary_rows, uint32_t row_elems,
+    cudaStream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

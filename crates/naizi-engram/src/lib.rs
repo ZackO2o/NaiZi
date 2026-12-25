@@ -724,6 +724,117 @@ impl EngramClockCache {
     }
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Background NVMe APST keepalive preventing Samsung Gen4 NVMe Stage-1 power-save wakeup stalls
+/// (+500-950 us) during low-concurrency / single-stream decode idle gaps.
+/// Configurable via `NAIZI_ENGRAM_APST_MS` (default: 7 ms; 0 = disabled).
+pub struct EngramApstKeepalive {
+    stop: Arc<AtomicBool>,
+    active_decode: Arc<AtomicBool>,
+    last_io_ns: Arc<AtomicU64>,
+    epoch: Instant,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EngramApstKeepalive {
+    pub fn default_interval_ms() -> u64 {
+        std::env::var("NAIZI_ENGRAM_APST_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(7)
+    }
+
+    /// Spawn a lightweight `O_DIRECT` 4 KB keepalive thread for `fd` (duplicates fd so lifetime is self-contained).
+    pub fn start_for_fd(fd: i32, interval_ms: u64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_decode = Arc::new(AtomicBool::new(false));
+        let last_io_ns = Arc::new(AtomicU64::new(0));
+        let epoch = Instant::now();
+
+        #[cfg(target_os = "linux")]
+        let handle = if fd >= 0 && interval_ms > 0 {
+            // SAFETY: dup() creates an independent fd closed cleanly on worker exit.
+            let dup_fd = unsafe { libc::dup(fd) };
+            if dup_fd >= 0 {
+                let stop_c = Arc::clone(&stop);
+                let active_c = Arc::clone(&active_decode);
+                let last_c = Arc::clone(&last_io_ns);
+                let iv_ns = interval_ms.saturating_mul(1_000_000);
+                std::thread::Builder::new()
+                    .name("naizi-apst-ka".to_string())
+                    .spawn(move || {
+                        if let Ok(buf) = AlignedDirectPool::new(1, DIRECT_ALIGN) {
+                            let sleep_dur = Duration::from_millis((interval_ms / 2).max(1));
+                            while !stop_c.load(Ordering::Acquire) {
+                                std::thread::sleep(sleep_dur);
+                                if stop_c.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                // Yield immediately while an active decode burst is already driving NVMe I/O.
+                                if active_c.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                let now_ns = epoch.elapsed().as_nanos() as u64;
+                                let prev_ns = last_c.load(Ordering::Acquire);
+                                if now_ns.saturating_sub(prev_ns) >= iv_ns {
+                                    // SAFETY: `buf.slot_ptr(0)` is 4096-byte aligned for O_DIRECT pread.
+                                    let _ = unsafe {
+                                        libc::pread(dup_fd, buf.slot_ptr(0), DIRECT_ALIGN, 0)
+                                    };
+                                    last_c.store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
+                                }
+                            }
+                        }
+                        // SAFETY: `dup_fd` is exclusively owned by this thread.
+                        unsafe { libc::close(dup_fd) };
+                    })
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let handle: Option<std::thread::JoinHandle<()>> = {
+            let _ = (fd, interval_ms);
+            None
+        };
+
+        Self {
+            stop,
+            active_decode,
+            last_io_ns,
+            epoch,
+            handle,
+        }
+    }
+
+    #[inline]
+    pub fn touch_io(&self) {
+        self.last_io_ns
+            .store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_active_decode(&self, active: bool) {
+        self.active_decode.store(active, Ordering::Release);
+    }
+}
+
+impl Drop for EngramApstKeepalive {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct UringEngramReader {
     uring: *mut NaiZiUringCtx,
     pool: AlignedDirectPool,
@@ -732,6 +843,7 @@ pub struct UringEngramReader {
     ue8m0_lut: [f32; 256],
     ///Bounded O(1) CLOCK hot cache: row_id -> decoded [u16; 256] BF16 (512B/row, zero clear-cliff!)
     hot_cache: EngramClockCache,
+    apst_keepalive: Option<EngramApstKeepalive>,
     pub cache_hits: u64,
     pub cache_misses: u64,
 }
@@ -790,9 +902,27 @@ impl UringEngramReader {
             fp8_lut,
             ue8m0_lut,
             hot_cache: EngramClockCache::new(max_cache_rows),
+            apst_keepalive: None,
             cache_hits: 0,
             cache_misses: 0,
         })
+    }
+
+    /// Attach the 7 ms Samsung Gen4 NVMe APST keepalive to a table file descriptor (idempotent).
+    pub fn ensure_apst_keepalive(&mut self, table: &DirectEngramTable) {
+        if self.apst_keepalive.is_none() {
+            let iv = EngramApstKeepalive::default_interval_ms();
+            if iv > 0 && table.fd >= 0 {
+                self.apst_keepalive = Some(EngramApstKeepalive::start_for_fd(table.fd, iv));
+            }
+        }
+    }
+
+    /// Hint active-decode state so background maintenance yields cleanly during decode bursts.
+    pub fn set_active_decode(&self, active: bool) {
+        if let Some(ref ka) = self.apst_keepalive {
+            ka.set_active_decode(active);
+        }
     }
 
     ///Fetch and dequantize arbitrary Engram `row_ids` from `table` into `out_bf16` (row_ids.len() * 256 u16).
@@ -829,6 +959,10 @@ impl UringEngramReader {
 
         if miss_positions.is_empty() {
             return Ok(());
+        }
+        self.ensure_apst_keepalive(table);
+        if let Some(ref ka) = self.apst_keepalive {
+            ka.touch_io();
         }
 
         //Batch O_DIRECT reads (with 3-bit packed scales in RAM, only 1 weight SQE per miss!)
@@ -1452,12 +1586,23 @@ impl UringEngramEngine {
         }
     }
 
+    /// Start the background 7 ms NVMe APST keepalive on the Engram shard fd (idempotent).
+    pub fn ensure_apst_keepalive(&mut self) {
+        self.reader.ensure_apst_keepalive(&self.tables[0]);
+    }
+
+    /// Hint active-decode bursts so background APST maintenance yields cleanly.
+    pub fn set_active_decode(&self, active: bool) {
+        self.reader.set_active_decode(active);
+    }
+
     pub fn gather_both_layers_bf16(
         &mut self,
         ctx4_batch: &[[i32; 4]],
         out_l1: &mut [u16],
         out_l14: &mut [u16],
     ) -> Result<()> {
+        self.reader.ensure_apst_keepalive(&self.tables[0]);
         let m = ctx4_batch.len();
         let mut rids_0 = Vec::with_capacity(m * 24);
         let mut rids_1 = Vec::with_capacity(m * 24);

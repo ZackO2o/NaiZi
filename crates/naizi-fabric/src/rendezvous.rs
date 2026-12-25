@@ -326,6 +326,147 @@ pub fn rendezvous_ring_endpoints_tcp(
     }
 }
 
+/// Canonical cluster startup digest exchanged across all ranks at rendezvous.
+/// Fails closed if any rank runs a mismatched ABI, topology, model, or numerical flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NaiziClusterDigest {
+    pub abi_version: u32,
+    pub world_size: u32,
+    pub num_rails: u32,
+    pub config_hash: u64,
+}
+
+impl NaiziClusterDigest {
+    pub const ABI_V1_5: u32 = 0x0001_0500;
+
+    fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+
+    /// Compute deterministic startup agreement hash from topology, model identity, and active `NAIZI_*` flags.
+    pub fn compute(world_size: usize, num_rails: usize, model_tag: &str, lora_active: bool) -> Self {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        h = Self::fnv1a_update(h, &Self::ABI_V1_5.to_le_bytes());
+        h = Self::fnv1a_update(h, &(world_size as u32).to_le_bytes());
+        h = Self::fnv1a_update(h, &(num_rails as u32).to_le_bytes());
+        h = Self::fnv1a_update(h, model_tag.as_bytes());
+        h = Self::fnv1a_update(h, &[lora_active as u8]);
+        for key in [
+            "NAIZI_MOE_DET_SLOT",
+            "NAIZI_RING4_PAIRED_RS",
+            "NAIZI_RING4_SPARSE_SWA",
+            "NAIZI_CERT_LM_HEAD",
+            "NAIZI_L20_CAUSAL_PRUNE",
+            "NAIZI_ENGRAM_DOUBLE_BUF",
+            "NAIZI_CSA2_BALL_MIN_PAGES",
+        ] {
+            h = Self::fnv1a_update(h, key.as_bytes());
+            h = Self::fnv1a_update(h, b"=");
+            if let Ok(v) = std::env::var(key) {
+                h = Self::fnv1a_update(h, v.trim().as_bytes());
+            }
+            h = Self::fnv1a_update(h, b";");
+        }
+        Self {
+            abi_version: Self::ABI_V1_5,
+            world_size: world_size as u32,
+            num_rails: num_rails as u32,
+            config_hash: h,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&self.abi_version.to_le_bytes());
+        out[4..8].copy_from_slice(&self.world_size.to_le_bytes());
+        out[8..12].copy_from_slice(&self.num_rails.to_le_bytes());
+        out[12..20].copy_from_slice(&self.config_hash.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8; 20]) -> Self {
+        Self {
+            abi_version: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            world_size: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            num_rails: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            config_hash: u64::from_le_bytes([
+                raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
+            ]),
+        }
+    }
+}
+
+/// Fail-closed check comparing a worker rank's startup digest against Rank 0's digest.
+pub fn verify_cluster_digest_match(
+    rank0: NaiziClusterDigest,
+    worker_rank: usize,
+    worker: NaiziClusterDigest,
+) -> Result<()> {
+    if rank0 != worker {
+        bail!(
+            "NaiZi startup agreement mismatch on rank {} (fail-closed): \
+             rank0=(abi=0x{:08x}, world={}, rails={}, hash=0x{:016x}) vs \
+             rank{}=(abi=0x{:08x}, world={}, rails={}, hash=0x{:016x}). \
+             Ensure all nodes run the same binary, NAIZI_* flags, and model config.",
+            worker_rank,
+            rank0.abi_version,
+            rank0.world_size,
+            rank0.num_rails,
+            rank0.config_hash,
+            worker_rank,
+            worker.abi_version,
+            worker.world_size,
+            worker.num_rails,
+            worker.config_hash
+        );
+    }
+    Ok(())
+}
+
+/// Zero-Relay 2-Step Paired Reduce-Scatter on a 4-node cable ring (`0-1-2-3-0`).
+/// Preserves exact canonical FP32 order `((r0 + r1) + (r2 + r3))` -> RNE BF16 (`0-ULP`)
+/// using ONLY physical adjacent cables (`0<->1`, `2<->3` then `0<->3`, `1<->2`), reducing
+/// wire volume from `4S` to `3S` (-25%) with zero opposite-rank CPU relay.
+pub fn sim_ring4_paired_rs_f32_to_bf16(ranks: [&[f32]; 4]) -> [Vec<u16>; 4] {
+    let n = ranks[0].len();
+    assert!(ranks.iter().all(|r| r.len() == n && n % 4 == 0));
+    let q = n / 4;
+
+    // Step 1: Direct adjacent inner-pair reductions (0<->1) and (2<->3).
+    // Each rank owns 2 quarters after Step 1:
+    //   rank 0 holds S01[q0], S01[q3]; rank 1 holds S01[q1], S01[q2];
+    //   rank 2 holds S23[q1], S23[q2]; rank 3 holds S23[q0], S23[q3].
+    let sum_pair = |a: &[f32], b: &[f32], qi: usize| -> Vec<f32> {
+        let base = qi * q;
+        (0..q).map(|i| a[base + i] + b[base + i]).collect()
+    };
+    let s01_q0 = sum_pair(ranks[0], ranks[1], 0);
+    let s01_q1 = sum_pair(ranks[0], ranks[1], 1);
+    let s01_q2 = sum_pair(ranks[0], ranks[1], 2);
+    let s01_q3 = sum_pair(ranks[0], ranks[1], 3);
+    let s23_q0 = sum_pair(ranks[2], ranks[3], 0);
+    let s23_q1 = sum_pair(ranks[2], ranks[3], 1);
+    let s23_q2 = sum_pair(ranks[2], ranks[3], 2);
+    let s23_q3 = sum_pair(ranks[2], ranks[3], 3);
+
+    // Step 2: Direct adjacent outer-pair exchanges (0<->3) and (1<->2), forming ((r0+r1)+(r2+r3)).
+    let combine = |s01: &[f32], s23: &[f32]| -> Vec<u16> {
+        (0..q)
+            .map(|i| naizi_core::f32_to_bf16_bits(s01[i] + s23[i]))
+            .collect()
+    };
+    [
+        combine(&s01_q0, &s23_q0), // rank 0 final quarter 0
+        combine(&s01_q1, &s23_q1), // rank 1 final quarter 1
+        combine(&s01_q2, &s23_q2), // rank 2 final quarter 2
+        combine(&s01_q3, &s23_q3), // rank 3 final quarter 3
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +546,35 @@ mod tests {
         let rem0 = h0.join().unwrap();
         assert_eq!(rem0[0].qpn, 222);
         assert_eq!(rem1[0].qpn, 111);
+    }
+
+    #[test]
+    fn cluster_digest_roundtrips_and_fails_closed_on_mismatch() {
+        let d0 = NaiziClusterDigest::compute(4, 2, "DeepSeek-V4.1-Flash-1214", false);
+        let raw = d0.to_bytes();
+        assert_eq!(NaiziClusterDigest::from_bytes(&raw), d0);
+        assert!(verify_cluster_digest_match(d0, 1, d0).is_ok());
+
+        let d_bad = NaiziClusterDigest::compute(4, 2, "DeepSeek-V4.1-Flash-1214", true);
+        assert!(verify_cluster_digest_match(d0, 2, d_bad).is_err());
+    }
+
+    #[test]
+    fn sim_ring4_paired_rs_matches_canonical_order_bit_for_bit() {
+        let n = 64usize;
+        let r0: Vec<f32> = (0..n).map(|i| (i as f32) * 0.125 - 3.0).collect();
+        let r1: Vec<f32> = (0..n).map(|i| ((i * 7) % 19) as f32 * 0.03125 - 0.5).collect();
+        let r2: Vec<f32> = (0..n).map(|i| -(((i * 11) % 23) as f32) * 0.0625 + 1.25).collect();
+        let r3: Vec<f32> = (0..n).map(|i| ((i * 5) % 13) as f32 * 0.25 - 1.0).collect();
+
+        let quarters = sim_ring4_paired_rs_f32_to_bf16([&r0, &r1, &r2, &r3]);
+        let q = n / 4;
+        for rank in 0..4usize {
+            for j in 0..q {
+                let idx = rank * q + j;
+                let expected = naizi_core::f32_to_bf16_bits((r0[idx] + r1[idx]) + (r2[idx] + r3[idx]));
+                assert_eq!(quarters[rank][j], expected, "0-ULP mismatch at rank={} idx={}", rank, idx);
+            }
+        }
     }
 }

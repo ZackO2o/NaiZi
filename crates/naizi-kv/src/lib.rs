@@ -556,7 +556,38 @@ impl NvmeL3KvStore {
             src_off += chunk;
             i += run;
         }
+        self.sync_data()?;
         Ok(())
+    }
+
+    /// Flush written L3 NVMe KV blocks durably to storage (prevents torn writes on crash/restart).
+    pub fn sync_data(&self) -> Result<()> {
+        #[cfg(unix)]
+        if self.fd >= 0 {
+            // SAFETY: `self.fd` is a valid open file descriptor owned by `NvmeL3KvStore`.
+            let rc = unsafe { libc::fdatasync(self.fd) };
+            if rc != 0 {
+                bail!("L3 NVMe KV fdatasync failed (rc={})", rc);
+            }
+        }
+        Ok(())
+    }
+
+    /// Transactionally allocate pages across multiple KV tables; if any later table exhausts pages,
+    /// atomically rolls back all previously allocated pages so zero pages leak.
+    pub fn alloc_multi_table_atomic(&mut self, table_page_counts: &[usize]) -> Option<Vec<Vec<u32>>> {
+        let mut allocated: Vec<Vec<u32>> = Vec::with_capacity(table_page_counts.len());
+        for &need in table_page_counts {
+            if self.free_pages.len() < need {
+                for pages in allocated.drain(..) {
+                    self.free_pages.extend(pages);
+                }
+                return None;
+            }
+            let start = self.free_pages.len() - need;
+            allocated.push(self.free_pages.split_off(start));
+        }
+        Some(allocated)
     }
 
     ///Read NVMe L3 pages -> aligned staging[0..total_bytes] via O_DIRECT pread (coalesced runs!)
@@ -608,6 +639,45 @@ impl Drop for NvmeL3KvStore {
             // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
             unsafe { libc::close(self.fd) };
         }
+    }
+}
+
+/// Per-slot KV rollback lineage & 2:1 pending-carry validator (for layers [2, 8, 14]).
+/// Rejects stale sibling-branch rollbacks even when token lengths match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvLineageSnapshot {
+    pub lineage_gen_id: u64,
+    pub committed_len: usize,
+    pub compressed_lens: [usize; 3],
+    pub has_pending_carry: bool,
+}
+
+impl KvLineageSnapshot {
+    /// Validate that a rollback target matches the active branch generation and 2:1 carry parity.
+    pub fn validate_rollback(&self, expected_gen: u64, target_len: usize) -> Result<()> {
+        if self.lineage_gen_id != expected_gen {
+            bail!(
+                "KV rollback rejected: stale lineage_gen_id {} != expected {}",
+                self.lineage_gen_id,
+                expected_gen
+            );
+        }
+        if target_len > self.committed_len {
+            bail!(
+                "KV rollback rejected: target_len {} > committed_len {}",
+                target_len,
+                self.committed_len
+            );
+        }
+        let expected_pending = (self.committed_len & 1) == 1;
+        if self.has_pending_carry != expected_pending {
+            bail!(
+                "KV rollback rejected: pending_carry={} disagrees with committed_len={}",
+                self.has_pending_carry,
+                self.committed_len
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1471,5 +1541,24 @@ mod tests {
             *slab.ptr.add(4095) = 0xAB;
             assert_eq!(*slab.ptr.add(4095), 0xAB);
         }
+    }
+
+    #[test]
+    fn kv_lineage_snapshot_rejects_stale_branch_and_carry_mismatch() {
+        let snap = KvLineageSnapshot {
+            lineage_gen_id: 42,
+            committed_len: 101,
+            compressed_lens: [50, 50, 50],
+            has_pending_carry: true,
+        };
+        assert!(snap.validate_rollback(42, 99).is_ok());
+        assert!(snap.validate_rollback(99, 99).is_err());
+        assert!(snap.validate_rollback(42, 102).is_err());
+
+        let bad_carry = KvLineageSnapshot {
+            has_pending_carry: false,
+            ..snap
+        };
+        assert!(bad_carry.validate_rollback(42, 99).is_err());
     }
 }

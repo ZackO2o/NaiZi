@@ -625,9 +625,13 @@ void mxfp8_wqb_rope_3stage_kernel(
             const float fp1 = (rr1 < M) ? static_cast<float>(__ldg(positions + rr1)) : 0.0f;
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
+                constexpr double kInvTwoPi = 0.15915494309189533577;
+                constexpr double kTwoPi    = 6.28318530717958647693;
                 float s0, c0, s1, c1;
-                __sincosf(fp0 * fq[ni], &s0, &c0);
-                __sincosf(fp1 * fq[ni], &s1, &c1);
+                const double a0 = static_cast<double>(fp0 * fq[ni]);
+                const double a1 = static_cast<double>(fp1 * fq[ni]);
+                __sincosf(static_cast<float>(a0 - rint(a0 * kInvTwoPi) * kTwoPi), &s0, &c0);
+                __sincosf(static_cast<float>(a1 - rint(a1 * kInvTwoPi) * kTwoPi), &s1, &c1);
                 float e0 = acc[mi][ni][0], o0 = acc[mi][ni][1];
                 float e1 = acc[mi][ni][2], o1 = acc[mi][ni][3];
                 acc[mi][ni][0] = e0 * c0 - o0 * s0; acc[mi][ni][1] = e0 * s0 + o0 * c0;

@@ -60,6 +60,19 @@ __device__ __forceinline__ uint32_t r4_ld_acquire_sys_u32(const volatile uint32_
     return val;
 }
 
+__device__ __forceinline__ uint32_t r4_atom_acq_rel_gpu_add_u32(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old) : "l"(addr), "r"(val) : "memory");
+    return old;
+#else
+    return atomicAdd(addr, val);
+#endif
+}
+
+// Called exclusively by lane 0 (`if (tid == 0)`), followed by `__syncthreads()` at the call site.
+// Must NOT call full-mask `__syncwarp()` inside the single-lane branch!
 __device__ __forceinline__ void r4_spin_wait_seq(const naizi_rdma_ctrl_t* ctrl, uint32_t seq) {
     uint32_t v;
     do {
@@ -4367,6 +4380,159 @@ int naizi_ring4_dspark_markov_tree_4rank(
             ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
             1, 5, 3, step_j);
     }
+    return static_cast<int>(cudaGetLastError());
+}
+
+// ============================================================================
+// 11. Zero-Relay 2-Step Paired Reduce-Scatter ((r0+r1)+(r2+r3)) -> RNE BF16
+//     and Sparse SWA Boundary Exchange (Blackwell sm_121a, 0-ULP, 0-Spill)
+// ============================================================================
+
+namespace {
+
+/// Step 1 of Zero-Relay Paired-RS on a 4-node cable ring (0-1-2-3-0):
+/// Adjacent pairs (0<->1) and (2<->3) sum two FP32 quarters over direct cables (`4S -> 3S`, 0 relay).
+__global__ __launch_bounds__(256)
+void r4_paired_rs_step1_f32_kernel(
+    const float* __restrict__ local_a,
+    const float* __restrict__ peer_a,
+    const float* __restrict__ local_b,
+    const float* __restrict__ peer_b,
+    float* __restrict__ out_a,
+    float* __restrict__ out_b,
+    uint32_t quarter_elems
+) {
+    const uint32_t n4 = quarter_elems >> 2;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint64_t ef_pol = r4_evict_first_policy();
+    const float4* la4 = reinterpret_cast<const float4*>(local_a);
+    const float4* pa4 = reinterpret_cast<const float4*>(peer_a);
+    const float4* lb4 = reinterpret_cast<const float4*>(local_b);
+    const float4* pb4 = reinterpret_cast<const float4*>(peer_b);
+    float4* oa4 = reinterpret_cast<float4*>(out_a);
+    float4* ob4 = reinterpret_cast<float4*>(out_b);
+    for (uint32_t i = idx; i < n4; i += stride) {
+        const uint4 ula = r4_ld_ef_u4(la4 + i, ef_pol);
+        const uint4 upa = r4_ld_sys_u4(reinterpret_cast<const uint4*>(pa4 + i));
+        const float4 fa = *reinterpret_cast<const float4*>(&ula);
+        const float4 fpa = *reinterpret_cast<const float4*>(&upa);
+        const float4 sa = make_float4(
+            __fadd_rn(fa.x, fpa.x), __fadd_rn(fa.y, fpa.y),
+            __fadd_rn(fa.z, fpa.z), __fadd_rn(fa.w, fpa.w)
+        );
+        r4_st_cs_u4(oa4 + i, *reinterpret_cast<const uint4*>(&sa));
+
+        const uint4 ulb = r4_ld_ef_u4(lb4 + i, ef_pol);
+        const uint4 upb = r4_ld_sys_u4(reinterpret_cast<const uint4*>(pb4 + i));
+        const float4 fb = *reinterpret_cast<const float4*>(&ulb);
+        const float4 fpb = *reinterpret_cast<const float4*>(&upb);
+        const float4 sb = make_float4(
+            __fadd_rn(fb.x, fpb.x), __fadd_rn(fb.y, fpb.y),
+            __fadd_rn(fb.z, fpb.z), __fadd_rn(fb.w, fpb.w)
+        );
+        r4_st_cs_u4(ob4 + i, *reinterpret_cast<const uint4*>(&sb));
+    }
+}
+
+/// Step 2 of Zero-Relay Paired-RS: outer adjacent pairs (0<->3) and (1<->2) combine
+/// S01 + S23 in strict canonical FP32 order `((r0 + r1) + (r2 + r3))` and round RNE to BF16.
+__global__ __launch_bounds__(256)
+void r4_paired_rs_step2_bf16_kernel(
+    const float* __restrict__ s01,
+    const float* __restrict__ s23,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    uint32_t quarter_elems
+) {
+    const uint32_t n4 = quarter_elems >> 2;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const float4* a4 = reinterpret_cast<const float4*>(s01);
+    const float4* b4 = reinterpret_cast<const float4*>(s23);
+    uint2* d2 = reinterpret_cast<uint2*>(dst_bf16);
+    for (uint32_t i = idx; i < n4; i += stride) {
+        const float4 fa = __ldg(a4 + i);
+        const uint4 ub = r4_ld_sys_u4(reinterpret_cast<const uint4*>(b4 + i));
+        const float4 fb = *reinterpret_cast<const float4*>(&ub);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(__fadd_rn(fa.x, fb.x), __fadd_rn(fa.y, fb.y));
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(__fadd_rn(fa.z, fb.z), __fadd_rn(fa.w, fb.w));
+        uint2 packed;
+        packed.x = *reinterpret_cast<const uint32_t*>(&lo);
+        packed.y = *reinterpret_cast<const uint32_t*>(&hi);
+        r4_st_cs_u2(d2 + i, packed);
+    }
+}
+
+/// Sparse SWA Boundary Pack: extracts only the trailing `boundary_rows` rows of a rank's
+/// activation chunk (`[total_rows - boundary_rows .. total_rows)`) for relay-free ring transfer.
+__global__ __launch_bounds__(256)
+void r4_sparse_swa_pack_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    uint32_t row_offset,
+    uint32_t boundary_rows,
+    uint32_t row_elems
+) {
+    const uint32_t total_elems = boundary_rows * row_elems;
+    const uint32_t n8 = total_elems >> 3;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint64_t ef_pol = r4_evict_first_policy();
+    const uint4* s4 = reinterpret_cast<const uint4*>(
+        src_bf16 + static_cast<size_t>(row_offset) * row_elems
+    );
+    uint4* d4 = reinterpret_cast<uint4*>(dst_bf16);
+    for (uint32_t i = idx; i < n8; i += stride) {
+        r4_st_cs_u4(d4 + i, r4_ld_ef_u4(s4 + i, ef_pol));
+    }
+}
+
+} // namespace
+
+int naizi_ring4_paired_rs_step1_f32(
+    const float* local_a, const float* peer_a,
+    const float* local_b, const float* peer_b,
+    float* out_a, float* out_b,
+    uint32_t quarter_elems, cudaStream_t stream
+) {
+    if (quarter_elems == 0u || (quarter_elems & 3u) != 0u) return -1;
+    const uint32_t n4 = quarter_elems >> 2;
+    const uint32_t blocks = (n4 + 255u) / 256u;
+    const uint32_t grid = blocks > 192u ? 192u : (blocks < 1u ? 1u : blocks);
+    r4_paired_rs_step1_f32_kernel<<<grid, 256, 0, stream>>>(
+        local_a, peer_a, local_b, peer_b, out_a, out_b, quarter_elems
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+int naizi_ring4_paired_rs_step2_bf16(
+    const float* s01, const float* s23,
+    void* dst_bf16, uint32_t quarter_elems, cudaStream_t stream
+) {
+    if (quarter_elems == 0u || (quarter_elems & 3u) != 0u) return -1;
+    const uint32_t n4 = quarter_elems >> 2;
+    const uint32_t blocks = (n4 + 255u) / 256u;
+    const uint32_t grid = blocks > 192u ? 192u : (blocks < 1u ? 1u : blocks);
+    r4_paired_rs_step2_bf16_kernel<<<grid, 256, 0, stream>>>(
+        s01, s23, reinterpret_cast<__nv_bfloat16*>(dst_bf16), quarter_elems
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+int naizi_ring4_sparse_swa_pack_bf16(
+    const void* src_bf16, void* dst_bf16,
+    uint32_t row_offset, uint32_t boundary_rows, uint32_t row_elems,
+    cudaStream_t stream
+) {
+    if (boundary_rows == 0u || row_elems == 0u || ((boundary_rows * row_elems) & 7u) != 0u) return -1;
+    const uint32_t n8 = (boundary_rows * row_elems) >> 3;
+    const uint32_t blocks = (n8 + 255u) / 256u;
+    const uint32_t grid = blocks > 192u ? 192u : (blocks < 1u ? 1u : blocks);
+    r4_sparse_swa_pack_bf16_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src_bf16),
+        reinterpret_cast<__nv_bfloat16*>(dst_bf16),
+        row_offset, boundary_rows, row_elems
+    );
     return static_cast<int>(cudaGetLastError());
 }
 

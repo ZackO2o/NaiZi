@@ -374,7 +374,9 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             }
             "user" => {
                 ids.push(TOK_USER);
-                let mut txt = extract_content_text_and_images(&m.content, &mut dummy_imgs);
+                let mut txt = naizi_guard::neutralize_injected_control_tokens(
+                    &extract_content_text_and_images(&m.content, &mut dummy_imgs),
+                );
                 if txt.contains("</tool_response>") {
                     txt.push_str("\nThe tool calls above have already completed. Answer the user's original question directly and concisely in plain text using these results.");
                 }
@@ -391,10 +393,13 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                     if !combined.is_empty() {
                         combined.push('\n');
                     }
+                    let safe_tool_body = naizi_guard::neutralize_injected_control_tokens(
+                        &extract_content_text_and_images(&tm.content, &mut dummy_imgs),
+                    );
                     combined.push_str(&format!(
                         "<tool_response name=\"{}\">\n{}\n</tool_response>",
                         name,
-                        extract_content_text_and_images(&tm.content, &mut dummy_imgs)
+                        safe_tool_body
                     ));
                     mi += 1;
                 }

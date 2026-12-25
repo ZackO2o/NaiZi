@@ -100,6 +100,8 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
         "gpus": st.world_size,
         "watchdog_tripped": tripped,
         "watchdog_total_trips": st.watchdog.total_trips(),
+        "watchdog_first_fault_code": st.watchdog.first_fault_code(),
+        "watchdog_rdma_ctrl_poisoned": st.watchdog.is_rdma_ctrl_poisoned(),
         "topology": match st.parallel_mode {
             ParallelMode::Tp1 => "1x NVIDIA DGX Spark GB10 Single-Node TP1",
             ParallelMode::Tp2 => "2x NVIDIA DGX Spark GB10 Full-Symmetric TP2 + Dual-Rail 200GbE ConnectX-7 RoCEv2",
@@ -148,7 +150,7 @@ pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl Into
         "max_thinking_tokens",
         "thinking_budget",
     ]);
-    let max_output = st.max_ctx.min(393_216);
+    let max_output = st.max_ctx.min(naizi_guard::max_output_tokens_limit());
     let make_entry = |id: &str| {
         json!({
             "id": id,
@@ -241,6 +243,12 @@ pub(crate) async fn chat_completions_handler(
 ) -> Response {
     if st.waiting_count.load(Ordering::Relaxed) >= MAX_WAITING_QUEUE {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "Server queue full, please retry", "type": "rate_limit_error"}}))).into_response();
+    }
+    if let Some(avail_mib) = read_uma_mem_available_mib() {
+        if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
+            let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            return (sc, Json(json!({"error": {"message": msg, "type": "overloaded_error"}}))).into_response();
+        }
     }
     let _tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
 
@@ -362,7 +370,22 @@ pub(crate) async fn chat_completions_handler(
     }
 
     let avail = st.max_ctx.saturating_sub(prompt_tokens.len()).max(1);
-    let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(1024).max(1).min(avail);
+    let max_tokens = match naizi_guard::validate_max_tokens_bounds(
+        req.max_completion_tokens.or(req.max_tokens),
+        1024,
+        avail,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": {
+                    "message": e.to_string(),
+                    "type": "invalid_request_error",
+                    "param": "max_tokens"
+                }
+            }))).into_response();
+        }
+    };
     let max_thinking_tokens = resolve_thinking_budget(
         enable_thinking,
         max_tokens,
@@ -692,6 +715,12 @@ pub(crate) async fn completions_handler(
     if st.waiting_count.load(Ordering::Relaxed) >= MAX_WAITING_QUEUE {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "Server queue full, please retry", "type": "rate_limit_error"}}))).into_response();
     }
+    if let Some(avail_mib) = read_uma_mem_available_mib() {
+        if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
+            let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            return (sc, Json(json!({"error": {"message": msg, "type": "overloaded_error"}}))).into_response();
+        }
+    }
     let _tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
     let Some(model) = resolve_valid_model(req.model.as_deref(), &st.cfg.model_name) else {
         let bad = req.model.as_deref().unwrap_or("");
@@ -773,8 +802,20 @@ pub(crate) async fn completions_handler(
     let prompt_echo_logprobs = want_echo && want_lp;
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
     let eff_cache_salt = merge_lora_cache_salt(req.cache_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
+    let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_tokens, 128, avail) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": {
+                    "message": e.to_string(),
+                    "type": "invalid_request_error",
+                    "param": "max_tokens"
+                }
+            }))).into_response();
+        }
+    };
     let params = GenParams {
-        max_tokens: req.max_tokens.unwrap_or(128).max(1).min(avail),
+        max_tokens,
         max_thinking_tokens: 0,
         temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
         top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
@@ -904,6 +945,12 @@ pub(crate) async fn anthropic_messages_handler(
     if st.waiting_count.load(Ordering::Relaxed) >= MAX_WAITING_QUEUE {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"type": "overloaded_error", "message": "Server queue full, please retry"}}))).into_response();
     }
+    if let Some(avail_mib) = read_uma_mem_available_mib() {
+        if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
+            let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            return (sc, Json(json!({"type": "error", "error": {"type": "overloaded_error", "message": msg}}))).into_response();
+        }
+    }
     let _tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
     let Some(model) = resolve_valid_model(req.model.as_deref(), &st.cfg.model_name) else {
         let bad = req.model.as_deref().unwrap_or("");
@@ -987,7 +1034,18 @@ pub(crate) async fn anthropic_messages_handler(
     }
 
     let avail = st.max_ctx.saturating_sub(prompt_tokens.len()).max(1);
-    let max_tokens = req.max_tokens.unwrap_or(1024).max(1).min(avail);
+    let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_tokens, 1024, avail) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": e.to_string()
+                }
+            }))).into_response();
+        }
+    };
     let max_thinking_tokens = resolve_thinking_budget(enable_thinking, max_tokens, explicit_budget, None);
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
     let eff_cache_salt = merge_lora_cache_salt(None, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
@@ -1284,6 +1342,12 @@ pub(crate) async fn responses_handler(
     if st.waiting_count.load(Ordering::Relaxed) >= MAX_WAITING_QUEUE {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "Server queue full, please retry", "type": "rate_limit_error"}}))).into_response();
     }
+    if let Some(avail_mib) = read_uma_mem_available_mib() {
+        if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
+            let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            return (sc, Json(json!({"error": {"message": msg, "type": "overloaded_error"}}))).into_response();
+        }
+    }
     let _tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
     let Some(model) = resolve_valid_model(req.model.as_deref(), &st.cfg.model_name) else {
         let bad = req.model.as_deref().unwrap_or("");
@@ -1355,7 +1419,18 @@ pub(crate) async fn responses_handler(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e.to_string(), "type": "invalid_request_error", "code": "context_length_exceeded"}}))).into_response(),
     };
 
-    let max_tokens = req.max_output_tokens.unwrap_or(1024).max(1).min(avail);
+    let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_output_tokens, 1024, avail) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": {
+                    "message": e.to_string(),
+                    "type": "invalid_request_error",
+                    "param": "max_output_tokens"
+                }
+            }))).into_response();
+        }
+    };
     let max_thinking_tokens = resolve_thinking_budget(enable_thinking, max_tokens, None, effort);
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
     let eff_cache_salt = merge_lora_cache_salt(None, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);

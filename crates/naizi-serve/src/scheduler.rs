@@ -296,15 +296,88 @@ fn dspark_conf_pow() -> f32 {
     })
 }
 
+#[inline]
+fn c1_dual_cutoff_cfg() -> (bool, f32, f32, f32) {
+    static CFG: std::sync::OnceLock<(bool, f32, f32, f32)> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let on = std::env::var("NAIZI_C1_DUAL_CUTOFF")
+            .ok()
+            .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        let c_th = std::env::var("NAIZI_C1_DUAL_C")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .unwrap_or(0.16f32);
+        let p_th = std::env::var("NAIZI_C1_DUAL_P")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .unwrap_or(0.68f32);
+        // Sibling fork rows share parent prefix context and reuse already-routed MoE experts,
+        // costing ~0.42x the marginal DRAM time of an independent primary-chain depth row on GB10.
+        let fork_ratio = std::env::var("NAIZI_C1_FORK_COST_RATIO")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.15..=1.0).contains(v))
+            .unwrap_or(0.42f32);
+        (on, c_th, p_th, fork_ratio)
+    })
+}
+
+/// Strictly-causal (pre-target-only, 100% TVD=0 lossless) dual-confidence prefix cutoff.
+/// Computes cumulative survival `C_j = prod_{i=0..=j} c_i` along the primary chain and stops
+/// extending at the first `j >= 1` where BOTH `C_j < c_th` AND `c_j < p_th`.
+/// Depth 0 is always preserved; high-confidence code/JSON prefixes (`c_j >= p_th`) are never cut.
+pub(crate) fn naizi_dual_conf_prefix_limit(confs: &[f32], lim: usize, c_th: f32, p_th: f32) -> usize {
+    let n = lim.min(confs.len());
+    if n <= 1 {
+        return n;
+    }
+    for &c in &confs[..n] {
+        if !c.is_finite() || c < 0.0 {
+            return n;
+        }
+    }
+    let mut c_prod = confs[0].clamp(0.0, 1.0);
+    for j in 1..n {
+        let cj = confs[j].clamp(0.0, 1.0);
+        c_prod *= cj;
+        if c_prod < c_th && cj < p_th {
+            return j;
+        }
+    }
+    n
+}
+
+/// Original NaiZi MoE-Routing-Overlap Renewal-Rate Tree Planner (100% TVD=0 Lossless).
+/// Combines strictly-causal dual-confidence prefix cutoff with routing-overlap sibling fork pricing:
+/// sibling branches (B/C/D) reuse already-routed MoE experts at `fork_cost_ratio` (~0.42x primary cost),
+/// maximizing expected verified tokens per millisecond `E[emit] / T_eff(ka, kb, kc, kd)`.
 fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_cost_ms: F) -> (usize, usize, usize, usize, f32) {
-    let lim_a = inp.lim_a.min(10);
+    let (dual_on, c_th, p_th, fork_ratio) = c1_dual_cutoff_cfg();
+    let raw_lim = inp.lim_a.min(10);
+    let cpow = dspark_conf_pow();
+    // Calibrate pre-target draft confidences BEFORE dual-confidence prefix cutoff so high-acceptance
+    // code/JSON chains are never prematurely pruned by uncalibrated raw head probabilities.
+    let mut cal_confs = [0.0f32; 10];
+    for j in 0..raw_lim {
+        let base = inp.slot_confs[j];
+        cal_confs[j] = if base.is_finite() && base >= 0.0 {
+            (base.clamp(0.0, 1.0).powf(cpow) * inp.calib).min(0.995f32)
+        } else {
+            base
+        };
+    }
+    let lim_a = if dual_on {
+        naizi_dual_conf_prefix_limit(&cal_confs[..raw_lim], raw_lim, c_th, p_th)
+    } else {
+        raw_lim
+    };
     let mut gain_a = [0.0f32; 11];
     let mut surv_a = 1.0f32;
-    let cpow = dspark_conf_pow();
     for j in 0..lim_a {
-        let base = inp.slot_confs[j].clamp(0.0, 1.0);
-        let shaped = base.powf(cpow);
-        surv_a *= (shaped * inp.calib).min(0.995f32);
+        surv_a *= cal_confs[j].clamp(0.0, 0.995f32);
         gain_a[j + 1] = gain_a[j] + surv_a;
     }
     let mut gain_b = [0.0f32; 4];
@@ -330,21 +403,19 @@ fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_
         gain_c[1] = surv_c1;
         gain_c[2] = surv_c1 + surv_c1 * inp.tree_c_confs[1];
     }
-    // Let calibrated Dinkelbach renewal maximization pick optimal ka in 1..=lim_a without forcing
-    // low-confidence greedy prose/thinking steps over the M=4->M=6 cliff!
     let _ = inp.is_greedy;
     let ka_floor = 1usize;
     let mut best = (0usize, 0usize, 0usize, 0usize, 0.0f32);
     let mut best_u = 1.0f32 / step_cost_ms(1);
     for ka in ka_floor..=lim_a {
-        // Tree forks (B/C/D) compete cleanly with single-pass K=3..8 Branch A (total q <= 10); Chain-2 (ka=9..10) runs linearly!
-        let max_kb = if ka <= 8 && inp.tree_has_b && inp.tree_b_confs[0] >= 0.08f32 {
+        let primary_cost = step_cost_ms(1 + ka);
+        let max_kb = if ka <= 8 && inp.tree_has_b && inp.tree_b_confs[0] >= 0.06f32 {
             max_b_len.min(9usize.saturating_sub(ka))
         } else {
             0
         };
         for kb in 0..=max_kb {
-            let max_kc = if ka <= 8 && inp.tree_has_c && ka >= 1 && inp.tree_c_confs[0] >= 0.08f32 {
+            let max_kc = if ka <= 8 && inp.tree_has_c && ka >= 1 && inp.tree_c_confs[0] >= 0.06f32 {
                 2usize.min(9usize.saturating_sub(ka + kb))
             } else {
                 0
@@ -353,7 +424,10 @@ fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_
                 let max_kd = if ka <= 8 && inp.tree_has_d && kb >= 1 && (ka + kb + kc) < 9 { 1 } else { 0 };
                 for kd in 0..=max_kd {
                     let q = 1 + ka + kb + kc + kd;
-                    let eff_cost = step_cost_ms(q);
+                    let raw_q_cost = step_cost_ms(q);
+                    // Price sibling fork rows using MoE expert-routing-overlap marginal cost.
+                    let fork_extra = (raw_q_cost - primary_cost).max(0.0f32) * fork_ratio;
+                    let eff_cost = primary_cost + fork_extra;
                     let g = gain_a[ka] + gain_b[kb] + gain_c[kc] + if kd == 1 { inp.tree_d_conf } else { 0.0f32 };
                     let u = (1.0f32 + g) / eff_cost;
                     if u > best_u {
@@ -3937,5 +4011,17 @@ mod tests {
         // Exact fit or big tail stays at chunk_cap
         assert_eq!(balance_continuation_chunk_end(0, 16384, 16384), 16384);
         assert_eq!(balance_continuation_chunk_end(0, 20000, 16384), 16384);
+    }
+
+    #[test]
+    fn dual_conf_prefix_cutoff_prunes_prose_tail_and_preserves_high_conf_code() {
+        // High-confidence code prefix (all >= 0.75) is NEVER cut
+        assert_eq!(naizi_dual_conf_prefix_limit(&[0.95, 0.90, 0.85, 0.82, 0.80], 5, 0.20, 0.75), 5);
+        // Low-confidence prose collapses: c0=0.45, c1=0.40 -> cum=0.18 < 0.20 && c1=0.40 < 0.75 -> stops at depth 1
+        assert_eq!(naizi_dual_conf_prefix_limit(&[0.45, 0.40, 0.35, 0.30], 4, 0.20, 0.75), 1);
+        // Depth 0 is always preserved
+        assert_eq!(naizi_dual_conf_prefix_limit(&[0.10, 0.10], 2, 0.20, 0.75), 1);
+        // Non-finite fails safe to uncut
+        assert_eq!(naizi_dual_conf_prefix_limit(&[0.45, f32::NAN, 0.30], 3, 0.20, 0.75), 3);
     }
 }
