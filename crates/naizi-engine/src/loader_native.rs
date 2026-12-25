@@ -1,4 +1,4 @@
-//! NaiZi-G Native Official Unquantized Lossless Weight Loader (MXFP8 + MXFP4 + BF16)
+//! NaiZi Native Official Unquantized Lossless Weight Loader (MXFP8 + MXFP4 + BF16)
 //!
 //! Zero quantization, zero Python, 100% bit-exact loading of official DeepSeek-V4.1-Flash-1214
 //! safetensors shards directly from local NVMe on every TP4/TP2/TP1 rank in parallel:
@@ -9,22 +9,19 @@
 //! - Immediate `MADV_DONTNEED` + `POSIX_FADV_DONTNEED` shard eviction -> zero Linux 7.0 64KB page cache bloat!
 
 use crate::loader::{
-    ArenaBuilder, CompressorGpuWeights, DsparkGpuWeights, EngramGpuWeights, EngramWkvWeight,
-    EpMxFp4Experts, Fp8Weight, FullModelGpuWeights, HeadWeight, IndexerGpuWeights,
-    LayerExl3GpuWeights, LinearWeight, RoutedExpertsWeight, SafetensorsIndex, Sp4FullAttnGpu,
-    WoBWeight,
+    ArenaBuilder, CompressorGpuWeights, DsparkGpuWeights, EngramGpuWeights, EpMxFp4Experts,
+    Fp8Weight, FullModelGpuWeights, HeadWeight, IndexerGpuWeights, LayerGpuWeights,
+    SafetensorsIndex, Sp4FullAttnGpu,
 };
 use anyhow::{bail, Result};
 use naizi_core::ModelConfig;
 use std::path::Path;
 use std::time::Instant;
 
-/// Detect whether `model_dir` holds official unquantized MXFP8+MXFP4+BF16 weights (not EXL3).
+/// Detect whether `model_dir` holds official unquantized MXFP8+MXFP4+BF16 safetensors weights.
 pub fn is_native_mxfp_model_dir(model_dir: &Path) -> bool {
     if let Ok(idx) = SafetensorsIndex::open_lazy(model_dir) {
-        idx.has("layers.0.attn.wq_a.weight")
-            && idx.has("layers.0.attn.wq_a.scale")
-            && !idx.has("layers.0.attn.wq_a.trellis")
+        idx.has("layers.0.attn.wq_a.weight") && idx.has("layers.0.attn.wq_a.scale")
     } else {
         false
     }
@@ -215,7 +212,7 @@ fn load_native_layer(
     n_experts: usize,
     rank: usize,
     world_size: usize,
-) -> Result<LayerExl3GpuWeights> {
+) -> Result<LayerGpuWeights> {
     let tc = &cfg.text_config;
     let h_local = tc.num_attention_heads / world_size;
     let inter_local = tc.moe_intermediate_size / world_size;
@@ -572,18 +569,18 @@ fn load_native_layer(
             norm: base.add(norm) as *mut u16,
         });
         let indexer = indexer_off.map(|(wqb, wp, wk, kn)| IndexerGpuWeights {
-            wq_b: LinearWeight::MxFp8(wqb.resolve(base)),
+            wq_b: wqb.resolve(base),
             weights_proj: base.add(wp) as *mut u16,
             wk: wk.map(|o| base.add(o) as *mut u16).unwrap_or(std::ptr::null_mut()),
             k_norm: kn.map(|o| base.add(o) as *mut u16).unwrap_or(std::ptr::null_mut()),
         });
         let engram = engram_off.map(|(wkv, qw, kw)| EngramGpuWeights {
-            wkv: EngramWkvWeight::Fp8 { w: base.add(wkv.w_off), s: base.add(wkv.s_off) },
+            wkv: wkv.resolve(base),
             q_weight: base.add(qw) as *mut u16,
             k_weight: base.add(kw) as *mut u16,
         });
 
-        Ok(LayerExl3GpuWeights {
+        Ok(LayerGpuWeights {
             _arena: gpu_arena,
             _ptr_arena: ptr_arena,
             attn_norm: base.add(attn_norm_off) as *mut u16,
@@ -594,19 +591,14 @@ fn load_native_layer(
             hc_ffn_fn: base.add(hc_ffn_fn_off) as *mut f32,
             hc_ffn_scale: base.add(hc_ffn_scale_off) as *mut f32,
             hc_ffn_base: base.add(hc_ffn_base_off) as *mut f32,
-            wq_a: LinearWeight::MxFp8(wq_a_off.resolve(base)),
+            wq_a: wq_a_off.resolve(base),
             q_norm: base.add(q_norm_off) as *mut u16,
-            wq_b: LinearWeight::MxFp8(wq_b_off.resolve(base)),
-            wkv: LinearWeight::MxFp8(wkv_off.resolve(base)),
+            wq_b: wq_b_off.resolve(base),
+            wkv: wkv_off.resolve(base),
             kv_norm: base.add(kv_norm_off) as *mut u16,
             attn_sink: base.add(attn_sink_off) as *mut f32,
-            wo_a_slices: Vec::new(),
-            wo_a_trellis_ptrs: std::ptr::null(),
-            wo_a_suh_ptrs: std::ptr::null(),
-            wo_a_svh_ptrs: std::ptr::null(),
-            wo_a_mxfp8: Some(wo_a_off.resolve(base)),
-            wo_b: WoBWeight::NativeFp8(wo_b_off.resolve(base)),
-            sp2_peer: None,
+            wo_a: wo_a_off.resolve(base),
+            wo_b: wo_b_off.resolve(base),
             sp4_full: sp4_attn_offs.zip(sp4_sh_offs).map(|((wqb_f, sink_f, woa_f, wob_f), (sw1_f, sw3_f, sw2_f))| {
                 Sp4FullAttnGpu {
                     wq_b: wqb_f.resolve(base),
@@ -624,10 +616,10 @@ fn load_native_layer(
             gate_w_bf16: base.add(gate_w_off) as *mut u16,
             gate_bias_f32: base.add(gate_bias_off) as *mut f32,
             gate_bias_vl_f32: gate_bias_vl_off.map(|o| base.add(o) as *mut f32).unwrap_or(std::ptr::null_mut()),
-            shared_w1: LinearWeight::MxFp8(sh_w1_off.resolve(base)),
-            shared_w3: LinearWeight::MxFp8(sh_w3_off.resolve(base)),
-            shared_w2: LinearWeight::MxFp8(sh_w2_off.resolve(base)),
-            routed: RoutedExpertsWeight::MxFp4(EpMxFp4Experts {
+            shared_w1: sh_w1_off.resolve(base),
+            shared_w3: sh_w3_off.resolve(base),
+            shared_w2: sh_w2_off.resolve(base),
+            routed: EpMxFp4Experts {
                 exp_start: routed_exp_start,
                 exp_count: routed_exp_count as i32,
                 inter: routed_inter as i32,
@@ -637,19 +629,42 @@ fn load_native_layer(
                 s3_ptrs: pbase.add(s3_po) as *mut *const u8,
                 w2_ptrs: pbase.add(w2_po) as *mut *const u8,
                 s2_ptrs: pbase.add(s2_po) as *mut *const u8,
-            }),
+            },
             total_gpu_bytes,
         })
     }
 }
 
-/// Load a rank's exact TP/EP shard of official unquantized MXFP8+MXFP4+BF16 weights directly from local NVMe!
+/// Load a rank's exact TP/EP shard of official unquantized MXFP8+MXFP4+BF16 weights directly from local NVMe.
 /// Returns `(FullModelGpuWeights, embed_host_bf16)` so EVERY rank can look up tokens locally with 0 TCP bloat.
 pub fn load_native_mxfp_local(
     model_dir: &Path,
     cfg: &ModelConfig,
     rank: usize,
     world_size: usize,
+    load_dspark: bool,
+) -> Result<(FullModelGpuWeights, Vec<u16>)> {
+    load_native_mxfp_range(
+        model_dir,
+        cfg,
+        rank,
+        world_size,
+        0,
+        cfg.text_config.num_hidden_layers,
+        true,
+        load_dspark,
+    )
+}
+
+/// Load a contiguous layer slice `[layer_start..layer_end)` of official unquantized weights (supports TP1/TP2/TP4/PP2).
+pub fn load_native_mxfp_range(
+    model_dir: &Path,
+    cfg: &ModelConfig,
+    rank: usize,
+    world_size: usize,
+    layer_start: usize,
+    layer_end: usize,
+    has_head: bool,
     load_dspark: bool,
 ) -> Result<(FullModelGpuWeights, Vec<u16>)> {
     let t0 = Instant::now();
@@ -678,10 +693,14 @@ pub fn load_native_mxfp_local(
     };
 
     // 2. Load head + final_norm + RoPE inv_freqs into _head_arena
-    let mut hab = ArenaBuilder::new(vocab_local * tc.hidden_size * 2 + 4096 * 16);
-    let final_norm_off = push_bf16_tensor(&mut store, &mut hab, "norm.weight")?;
-    let (head_off, head_n, head_k) =
-        push_bf16_row_slice(&mut store, &mut hab, "head.weight", vocab_start, vocab_local)?;
+    let mut hab = ArenaBuilder::new(if has_head { vocab_local * tc.hidden_size * 2 } else { 0 } + 4096 * 16);
+    let (final_norm_off, head_off, head_n, head_k) = if has_head {
+        let fn_off = push_bf16_tensor(&mut store, &mut hab, "norm.weight")?;
+        let (ho, hn, hk) = push_bf16_row_slice(&mut store, &mut hab, "head.weight", vocab_start, vocab_local)?;
+        (fn_off, ho, hn, hk)
+    } else {
+        (0, 0, 0, 0)
+    };
     let swa_freqs = cfg.compute_rope_inv_freqs(false);
     let comp_freqs = cfg.compute_rope_inv_freqs(true);
     // SAFETY: f32 slices are valid POD byte views.
@@ -692,9 +711,9 @@ pub fn load_native_mxfp_local(
     let head_arena = hab.finalize()?;
     let mut total_gpu_bytes = head_arena.size;
 
-    // 3. Load all 40 transformer layers sequentially, evicting OS page cache after each layer!
-    let mut layers = Vec::with_capacity(tc.num_hidden_layers);
-    for lid in 0..tc.num_hidden_layers {
+    // 3. Load transformer layers `[layer_start..layer_end)` sequentially, evicting OS page cache after each layer.
+    let mut layers = Vec::with_capacity(layer_end.saturating_sub(layer_start));
+    for lid in layer_start..layer_end {
         let lw = load_native_layer(
             &mut store,
             &format!("layers.{}", lid),
@@ -706,29 +725,31 @@ pub fn load_native_mxfp_local(
         )?;
         total_gpu_bytes += lw.total_gpu_bytes;
         layers.push(lw);
-        let next_pfx = if lid + 1 < tc.num_hidden_layers {
+        let next_pfx = if lid + 1 < layer_end {
             Some(format!("layers.{}.", lid + 1))
-        } else if load_dspark {
+        } else if load_dspark && has_head {
             Some("mtp.".to_string())
         } else {
             None
         };
         store.evict_shards_except_prefix(next_pfx.as_deref());
-        if (lid + 1) % 10 == 0 || lid + 1 == tc.num_hidden_layers {
+        let done = lid + 1 - layer_start;
+        let tot = layer_end - layer_start;
+        if done % 10 == 0 || done == tot {
             eprintln!(
                 "[NaiZi Native Rank {}/{}] Loaded {}/{} layers ({:.2} GiB GPU) in {:.1}s",
                 rank,
                 world_size,
-                lid + 1,
-                tc.num_hidden_layers,
+                done,
+                tot,
                 total_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 t0.elapsed().as_secs_f64()
             );
         }
     }
 
-    // 4. Load 3-layer D-Spark MTP drafter (native lossless MXFP8 + MXFP4 + BF16 Markov-256!)
-    let dspark = if load_dspark && store.has("mtp.0.main_proj.weight") {
+    // 4. Load 3-layer D-Spark MTP drafter (native lossless MXFP8 + MXFP4 + BF16 Markov-256)
+    let dspark = if load_dspark && has_head && store.has("mtp.0.main_proj.weight") {
         let mut dab = ArenaBuilder::new(192 * 1024 * 1024);
         let main_proj_off = push_mxfp8_full(&mut store, &mut dab, "mtp.0.main_proj")?;
         let main_norm_off = push_bf16_tensor(&mut store, &mut dab, "mtp.0.main_norm.weight")?;
@@ -774,7 +795,7 @@ pub fn load_native_mxfp_local(
         unsafe {
             Some(DsparkGpuWeights {
                 _arena: d_arena,
-                main_proj: LinearWeight::MxFp8(main_proj_off.resolve(db)),
+                main_proj: main_proj_off.resolve(db),
                 main_norm: db.add(main_norm_off) as *mut u16,
                 layers: d_layers,
                 final_norm: db.add(final_norm_off) as *mut u16,
@@ -796,15 +817,16 @@ pub fn load_native_mxfp_local(
             FullModelGpuWeights {
                 rank,
                 world_size,
-                layer_start: 0,
-                layer_end: tc.num_hidden_layers,
-                has_head: true,
+                layer_start,
+                layer_end,
+                has_head,
                 _head_arena: head_arena,
                 layers,
                 dspark,
-                final_norm: hb.add(final_norm_off) as *mut u16,
-                head: HeadWeight::Bf16 {
-                    w: hb.add(head_off) as *mut u16,
+                lora: None,
+                final_norm: if has_head { hb.add(final_norm_off) as *mut u16 } else { std::ptr::null_mut() },
+                head: HeadWeight {
+                    w: if has_head { hb.add(head_off) as *mut u16 } else { std::ptr::null_mut() },
                     n: head_n,
                     k: head_k,
                 },

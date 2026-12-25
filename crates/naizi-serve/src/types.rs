@@ -20,6 +20,12 @@ pub struct ServerConfig {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct TokenLogprob {
+    pub(crate) logprob: f32,
+    pub(crate) top_logprobs: Vec<(i32, f32)>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct GenParams {
     pub(crate) max_tokens: usize,
     pub(crate) max_thinking_tokens: usize,
@@ -32,6 +38,48 @@ pub(crate) struct GenParams {
     pub(crate) explicit_seed: bool,
     pub(crate) start_in_thinking: bool,
     pub(crate) json_mode: Option<bool>,
+    pub(crate) logprobs: bool,
+    pub(crate) top_logprobs: usize,
+    pub(crate) ignore_eos: bool,
+    pub(crate) prompt_echo_logprobs: bool,
+    pub(crate) lora_scale_q8: u8,
+}
+
+pub(crate) enum LoraCmd {
+    List(tokio::sync::oneshot::Sender<Value>),
+    Load(String, tokio::sync::oneshot::Sender<std::result::Result<Value, String>>),
+    Unload(tokio::sync::oneshot::Sender<std::result::Result<Value, String>>),
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LoraLoadReq {
+    pub(crate) path: String,
+}
+
+#[inline]
+pub(crate) fn resolve_lora_scale_q8(model: &str, explicit: Option<f32>) -> u8 {
+    if let Some(s) = explicit {
+        if !s.is_finite() || s <= 0.0 {
+            return 0;
+        }
+        return (s * 100.0).round().clamp(0.0, 255.0) as u8;
+    }
+    if naizi_guard::is_uncensored_model(model) {
+        100
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub(crate) fn merge_lora_cache_salt(base: Option<String>, epoch: u64, scale_q8: u8) -> Option<String> {
+    if scale_q8 == 0 {
+        return base;
+    }
+    match base {
+        Some(b) if !b.is_empty() => Some(format!("{}|lora:{}:{}", b, epoch, scale_q8)),
+        _ => Some(format!("lora:{}:{}", epoch, scale_q8)),
+    }
 }
 
 pub(crate) enum TokenEvent {
@@ -39,17 +87,23 @@ pub(crate) enum TokenEvent {
         _token_id: i32,
         text_delta: String,
         is_reasoning: bool,
+        logprob: Option<TokenLogprob>,
+    },
+    PromptLogprobs {
+        token_logprobs: Vec<Option<f32>>,
     },
     Done {
         finish_reason: String,
         prompt_tokens: usize,
         completion_tokens: usize,
+        cached_tokens: usize,
     },
 }
 
 pub(crate) struct PendingRequest {
     pub(crate) prompt_tokens: Vec<i32>,
     pub(crate) shared_prefix_len: Option<usize>,
+    pub(crate) cache_salt: Option<String>,
     pub(crate) images: Vec<(usize, naizi_vision::PreparedImage)>,
     pub(crate) params: GenParams,
     pub(crate) tx: mpsc::UnboundedSender<TokenEvent>,
@@ -109,6 +163,23 @@ pub(crate) struct ChatCompletionReq {
     pub(crate) reasoning_effort: Option<Value>,
     #[serde(default)]
     pub(crate) repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub(crate) logprobs: Option<bool>,
+    #[serde(default)]
+    pub(crate) top_logprobs: Option<usize>,
+    #[serde(default)]
+    pub(crate) cache_salt: Option<String>,
+    #[serde(default)]
+    pub(crate) lora_scale: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TokenizeReq {
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    pub(crate) prompt: String,
+    #[serde(default)]
+    pub(crate) add_special_tokens: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +201,18 @@ pub(crate) struct RawCompletionReq {
     pub(crate) stop: Option<Value>,
     #[serde(default)]
     pub(crate) seed: Option<u64>,
+    #[serde(default)]
+    pub(crate) add_special_tokens: Option<bool>,
+    #[serde(default)]
+    pub(crate) ignore_eos: Option<bool>,
+    #[serde(default)]
+    pub(crate) echo: Option<bool>,
+    #[serde(default)]
+    pub(crate) logprobs: Option<Value>,
+    #[serde(default)]
+    pub(crate) cache_salt: Option<String>,
+    #[serde(default)]
+    pub(crate) lora_scale: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +238,8 @@ pub(crate) struct AnthropicReq {
     pub(crate) thinking: Option<Value>,
     #[serde(default)]
     pub(crate) tools: Option<Value>,
+    #[serde(default)]
+    pub(crate) lora_scale: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,6 +276,8 @@ pub(crate) struct ResponsesReq {
     pub(crate) top_p: Option<f32>,
     #[serde(default)]
     pub(crate) reasoning: Option<Value>,
+    #[serde(default)]
+    pub(crate) lora_scale: Option<f32>,
 }
 
 pub(crate) fn now_unix() -> u64 {

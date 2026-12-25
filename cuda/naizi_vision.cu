@@ -428,7 +428,7 @@ static inline cudaError_t gemm_bf16(
 
 } // namespace
 
-extern "C" int mz_vision_encode_image_bf16(
+extern "C" int naizi_vision_encode_image_bf16(
     cublasHandle_t cublas,
     const VisionWeightsC* w,
     const void* patches_bf16_host,

@@ -6,7 +6,8 @@ pub mod system;
 pub mod thinking;
 
 pub use input::{
-    resolve_valid_model, validate_prompt_budget, validate_sampling_bounds, ValidatedSampling,
+    is_uncensored_model, resolve_valid_model, validate_prompt_budget, validate_sampling_bounds,
+    ValidatedSampling, MODEL_OFFICIAL_ID, MODEL_UNCENSORED_ID,
 };
 pub use json_grammar::{response_format_json_mode, JsonGrammarState};
 pub use system::{

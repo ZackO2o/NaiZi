@@ -140,7 +140,6 @@ fn main() -> Result<()> {
                 arg_val(&args[2..], "--master").unwrap_or_else(|| "10.10.1.1".to_string());
             let ctrl_addr = format!("{}:{}", master, ctrl_port);
             let rdma_addr = format!("{}:{}", master, rdma_port);
-            let has_ov = has_flag(&args[2..], "--has-dwm-overlay");
             let model_dir = arg_val(&args[2..], "--model-dir").map(PathBuf::from);
             let engram_dir = if has_flag(&args[2..], "--no-engram") {
                 None
@@ -149,10 +148,12 @@ fn main() -> Result<()> {
                     .map(PathBuf::from)
                     .or_else(|| model_dir.clone())
             };
+            let default_engram_mib = if parallel_mode == ParallelMode::Tp4 { 8192 } else { 512 };
             let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(512);
+                .unwrap_or(default_engram_mib);
             let load_dspark = !has_flag(&args[2..], "--no-dspark");
+            let is_pp2_stage1 = parallel_mode == ParallelMode::Pp2;
             let r4 = if world_size == 4 {
                 Some(parse_ring4_rails(&args[2..], rank))
             } else {
@@ -170,10 +171,10 @@ fn main() -> Result<()> {
                 engram_dir.as_deref(),
                 engram_cache_mib,
                 load_dspark,
+                is_pp2_stage1,
                 max_chunk,
                 max_slots,
                 max_comp_len,
-                has_ov,
             )
         }
         "rank1" => {
@@ -181,32 +182,39 @@ fn main() -> Result<()> {
                 arg_val(&args[2..], "--master").unwrap_or_else(|| "10.10.1.1".to_string());
             let ctrl_addr = format!("{}:{}", master, ctrl_port);
             let rdma_addr = format!("{}:{}", master, rdma_port);
-            let has_ov = has_flag(&args[2..], "--has-dwm-overlay");
+            let model_dir = arg_val(&args[2..], "--model-dir").map(PathBuf::from);
+            let engram_dir = if has_flag(&args[2..], "--no-engram") {
+                None
+            } else {
+                arg_val(&args[2..], "--engram-dir")
+                    .map(PathBuf::from)
+                    .or_else(|| model_dir.clone())
+            };
             run_rank1_worker(
                 &ctrl_addr,
                 &rdma_addr,
                 &rails,
                 &gids,
+                model_dir.as_deref(),
+                engram_dir.as_deref(),
                 max_chunk,
                 max_slots,
                 max_comp_len,
-                has_ov,
             )
         }
         "bench" => {
             let model_dir = PathBuf::from(
                 arg_val(&args[2..], "--model-dir")
-                    .unwrap_or_else(|| "/data/models/deepseek-v4.1-flash-exl3".to_string()),
+                    .unwrap_or_else(|| "/data/models/DeepSeek-V4.1-Flash-1214".to_string()),
             );
             let engram_dir = if has_flag(&args[2..], "--no-engram") {
                 None
             } else {
                 Some(PathBuf::from(
                     arg_val(&args[2..], "--engram-dir")
-                        .unwrap_or_else(|| "/data/models/engram_fp8".to_string()),
+                        .unwrap_or_else(|| model_dir.to_string_lossy().into_owned()),
                 ))
             };
-            let dwm_overlay = arg_val(&args[2..], "--dwm-overlay").map(PathBuf::from);
             let bind_ip = arg_val(&args[2..], "--bind-ip")
                 .or_else(|| arg_val(&args[2..], "--master"))
                 .unwrap_or_else(|| "0.0.0.0".to_string());
@@ -215,9 +223,10 @@ fn main() -> Result<()> {
             let max_tokens: usize = arg_val(&args[2..], "--max-tokens")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(96);
+            let default_engram_mib = if parallel_mode == ParallelMode::Tp4 { 8192 } else { 512 };
             let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(512);
+                .unwrap_or(default_engram_mib);
             let use_graph = !has_flag(&args[2..], "--no-cuda-graph");
             let dspark = has_flag(&args[2..], "--dspark");
             let verify_dspark = has_flag(&args[2..], "--verify-dspark");
@@ -232,7 +241,6 @@ fn main() -> Result<()> {
             let mut eng = NaiZiEngine::load_rank0_with_ring4(
                 &model_dir,
                 engram_dir.as_deref(),
-                dwm_overlay.as_deref(),
                 &ctrl_addr,
                 &rdma_addr,
                 &rails,
@@ -327,17 +335,16 @@ fn main() -> Result<()> {
         "serve" => {
             let model_dir = PathBuf::from(
                 arg_val(&args[2..], "--model-dir")
-                    .unwrap_or_else(|| "/data/models/deepseek-v4.1-flash-exl3".to_string()),
+                    .unwrap_or_else(|| "/data/models/DeepSeek-V4.1-Flash-1214".to_string()),
             );
             let engram_dir = if has_flag(&args[2..], "--no-engram") {
                 None
             } else {
                 Some(PathBuf::from(
                     arg_val(&args[2..], "--engram-dir")
-                        .unwrap_or_else(|| "/data/models/engram_fp8".to_string()),
+                        .unwrap_or_else(|| model_dir.to_string_lossy().into_owned()),
                 ))
             };
-            let dwm_overlay = arg_val(&args[2..], "--dwm-overlay").map(PathBuf::from);
             let bind_ip = arg_val(&args[2..], "--bind-ip")
                 .or_else(|| arg_val(&args[2..], "--master"))
                 .unwrap_or_else(|| "0.0.0.0".to_string());
@@ -348,10 +355,19 @@ fn main() -> Result<()> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8100);
             let model_name = arg_val(&args[2..], "--model-name")
-                .unwrap_or_else(|| "DeepSeek-V4.1-Flash-1214-DERISKED".to_string());
+                .unwrap_or_else(|| naizi_guard::MODEL_OFFICIAL_ID.to_string());
+            let lora_dir = if has_flag(&args[2..], "--no-lora") {
+                None
+            } else {
+                arg_val(&args[2..], "--lora-dir").map(PathBuf::from).or_else(|| {
+                    let def = PathBuf::from("/root/models-official/loras/dgx0104-uncensored");
+                    if def.join("adapter_model.safetensors").exists() { Some(def) } else { None }
+                })
+            };
+            let default_engram_mib = if parallel_mode == ParallelMode::Tp4 { 8192 } else { 512 };
             let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(512);
+                .unwrap_or(default_engram_mib);
             let use_graph = !has_flag(&args[2..], "--no-cuda-graph");
             let enable_dspark = !has_flag(&args[2..], "--no-dspark");
 
@@ -360,10 +376,9 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let eng = NaiZiEngine::load_rank0_with_ring4(
+            let mut eng = NaiZiEngine::load_rank0_with_ring4(
                 &model_dir,
                 engram_dir.as_deref(),
-                dwm_overlay.as_deref(),
                 &ctrl_addr,
                 &rdma_addr,
                 &rails,
@@ -377,6 +392,9 @@ fn main() -> Result<()> {
                 engram_cache_mib,
                 parallel_mode,
             )?;
+            if let Some(ref lp) = lora_dir {
+                eng.swap_lora(Some(lp.as_path()))?;
+            }
             let scfg = ServerConfig {
                 host,
                 port,

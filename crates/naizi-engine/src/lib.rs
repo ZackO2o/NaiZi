@@ -16,6 +16,7 @@ pub mod engram_worker;
 pub mod forward;
 pub mod loader;
 pub mod loader_native;
+pub mod lora;
 pub mod orchestrator;
 pub mod rpc;
 pub mod runner;
@@ -23,6 +24,7 @@ pub mod scratch;
 pub mod worker;
 
 pub use engram_worker::DsparkStats;
+pub use lora::LoraAdapterGpu;
 pub use naizi_core::ParallelMode;
 pub use naizi_ffi::{DsparkSampleParams, ValIdPair};
 pub use orchestrator::NaiZiEngine;
@@ -31,7 +33,7 @@ pub use worker::{default_ring4_rails_for_rank, run_rank1_worker, run_worker, run
 
 use anyhow::Result;
 
-/// Pluggable precision/execution backend seam (enables EXL3 on 2xGB10 and FP8/NVFP4 on 4x/8xGB10
+/// Pluggable precision/execution backend seam (enables 100% native MXFP8/MXFP4/BF16 on 1x/2x/4x/8x GB10
 /// to share the exact same `naizi-serve`, `naizi-guard`, `naizi-vision`, and `naizi-cli` layers).
 pub trait ForwardBackend: Send {
     fn backend_name(&self) -> &'static str;
@@ -43,7 +45,7 @@ pub trait ForwardBackend: Send {
 
 impl ForwardBackend for NaiZiEngine {
     fn backend_name(&self) -> &'static str {
-        "naizi-exl3-sm121a"
+        "naizi-native-sm121a"
     }
 
     fn parallel_mode(&self) -> ParallelMode {

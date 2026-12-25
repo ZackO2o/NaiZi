@@ -20,7 +20,7 @@ use axum::{
 use naizi_core::{FatalWatchdog, ParallelMode, VisionConfig};
 use naizi_engine::NaiZiEngine;
 use naizi_kv::KvStoreTelemetry;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -41,7 +41,12 @@ pub(crate) struct AppState {
     pub(crate) has_dspark: bool,
     pub(crate) engram_warm: Arc<AtomicBool>,
     pub(crate) req_tx: mpsc::UnboundedSender<types::PendingRequest>,
+    pub(crate) lora_cmd_tx: Option<mpsc::UnboundedSender<types::LoraCmd>>,
+    pub(crate) lora_epoch: Arc<AtomicU64>,
     pub(crate) req_counter: AtomicU64,
+    pub(crate) prompt_tokens_total: Arc<AtomicU64>,
+    pub(crate) generation_tokens_total: Arc<AtomicU64>,
+    pub(crate) tokenizing_inflight: Arc<AtomicUsize>,
     pub(crate) active_count: Arc<AtomicU64>,
     pub(crate) waiting_count: Arc<AtomicU64>,
     pub(crate) thinking_forced_closes: Arc<AtomicU64>,
@@ -61,12 +66,16 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(handlers::health_handler))
         .route("/metrics", get(metrics::metrics_handler))
+        .route("/tokenize", post(handlers::tokenize_handler))
         .route("/v1/models", get(handlers::models_handler))
         .route("/v1/chat/completions", post(handlers::chat_completions_handler))
         .route("/v1/completions", post(handlers::completions_handler))
         .route("/v1/messages", post(handlers::anthropic_messages_handler))
         .route("/v1/messages/count_tokens", post(handlers::anthropic_count_tokens_handler))
         .route("/v1/responses", post(handlers::responses_handler))
+        .route("/v1/lora/list", get(handlers::lora_list_handler))
+        .route("/v1/lora/load", post(handlers::lora_load_handler))
+        .route("/v1/lora/unload", post(handlers::lora_unload_handler))
         .route("/v1/state/stats", get(handlers::state_stats_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
@@ -88,6 +97,9 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
     let engram_warm = Arc::new(AtomicBool::new(engine.is_engram_warm()));
     let active_count = Arc::new(AtomicU64::new(0));
     let waiting_count = Arc::new(AtomicU64::new(0));
+    let prompt_tokens_total = Arc::new(AtomicU64::new(0));
+    let generation_tokens_total = Arc::new(AtomicU64::new(0));
+    let tokenizing_inflight = Arc::new(AtomicUsize::new(0));
     let thinking_forced_closes = Arc::new(AtomicU64::new(0));
     let loop_breaks = Arc::new(AtomicU64::new(0));
     let prefix_cache_hits = Arc::new(AtomicU64::new(0));
@@ -99,9 +111,13 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
     let kv_telemetry = engine.kv_store_telemetry();
 
     let (req_tx, req_rx) = mpsc::unbounded_channel();
+    let (lora_cmd_tx, lora_cmd_rx) = mpsc::unbounded_channel();
+    let lora_epoch = Arc::new(AtomicU64::new(if engine.active_lora_info().is_some() { 1 } else { 0 }));
     scheduler::spawn_scheduler_thread(
         engine,
         req_rx,
+        lora_cmd_rx,
+        Arc::clone(&lora_epoch),
         Arc::clone(&engram_warm),
         Arc::clone(&active_count),
         Arc::clone(&waiting_count),
@@ -112,6 +128,8 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
         Arc::clone(&cow_fork_hits),
         Arc::clone(&cow_pages_shared),
         Arc::clone(&kv_pool_used_pages),
+        Arc::clone(&generation_tokens_total),
+        Arc::clone(&tokenizing_inflight),
         max_ctx,
         cfg.enable_dspark,
     );
@@ -131,7 +149,12 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
         has_dspark,
         engram_warm,
         req_tx,
+        lora_cmd_tx: Some(lora_cmd_tx),
+        lora_epoch,
         req_counter: AtomicU64::new(1),
+        prompt_tokens_total,
+        generation_tokens_total,
+        tokenizing_inflight,
         active_count,
         waiting_count,
         thinking_forced_closes,
@@ -207,7 +230,7 @@ mod http_integration_tests {
             cfg: ServerConfig {
                 host: "127.0.0.1".into(),
                 port: 0,
-                model_name: "DeepSeek-V4.1-Flash-1214-DERISKED".into(),
+                model_name: naizi_guard::MODEL_OFFICIAL_ID.into(),
                 enable_dspark: true,
             },
             tokenizer: test_tokenizer(),
@@ -223,7 +246,12 @@ mod http_integration_tests {
             has_dspark: true,
             engram_warm: Arc::new(AtomicBool::new(true)),
             req_tx,
+            lora_cmd_tx: None,
+            lora_epoch: Arc::new(AtomicU64::new(1)),
             req_counter: AtomicU64::new(1),
+            prompt_tokens_total: Arc::new(AtomicU64::new(0)),
+            generation_tokens_total: Arc::new(AtomicU64::new(0)),
+            tokenizing_inflight: Arc::new(AtomicUsize::new(0)),
             active_count: Arc::new(AtomicU64::new(0)),
             waiting_count: Arc::new(AtomicU64::new(0)),
             thinking_forced_closes: Arc::new(AtomicU64::new(0)),
@@ -314,15 +342,52 @@ mod http_integration_tests {
         let (st, body) = http_req(&addr, "GET", "/v1/models", None).await;
         assert_eq!(st, 200);
         let j: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(j["data"][0]["id"], "DeepSeek-V4.1-Flash-1214-DERISKED");
-        assert_eq!(j["data"][0]["created"], 1_700_000_000);
+        let arr = j["data"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], naizi_guard::MODEL_OFFICIAL_ID);
+        assert_eq!(arr[1]["id"], naizi_guard::MODEL_UNCENSORED_ID);
+        assert_eq!(arr[0]["created"], 1_700_000_000);
+    }
+
+    #[tokio::test]
+    async fn http_dual_model_routes_lora_scale_and_isolates_kv_cache_salt() {
+        let (addr, mut rx) = spawn_test_server().await;
+        let p_off = json!({
+            "model": naizi_guard::MODEL_OFFICIAL_ID,
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 4
+        })
+        .to_string();
+        let addr1 = addr.clone();
+        let h1 = tokio::spawn(async move { http_req(&addr1, "POST", "/v1/chat/completions", Some(&p_off)).await });
+        let req1 = rx.recv().await.unwrap();
+        assert_eq!(req1.params.lora_scale_q8, 0);
+        assert!(req1.cache_salt.is_none());
+        let _ = req1.tx.send(TokenEvent::Done { finish_reason: "stop".into(), prompt_tokens: 3, completion_tokens: 1, cached_tokens: 0 });
+        let (st1, _) = h1.await.unwrap();
+        assert_eq!(st1, 200);
+
+        let p_unc = json!({
+            "model": naizi_guard::MODEL_UNCENSORED_ID,
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 4
+        })
+        .to_string();
+        let addr2 = addr.clone();
+        let h2 = tokio::spawn(async move { http_req(&addr2, "POST", "/v1/chat/completions", Some(&p_unc)).await });
+        let req2 = rx.recv().await.unwrap();
+        assert_eq!(req2.params.lora_scale_q8, 100);
+        assert_eq!(req2.cache_salt.as_deref(), Some("lora:1:100"));
+        let _ = req2.tx.send(TokenEvent::Done { finish_reason: "stop".into(), prompt_tokens: 3, completion_tokens: 1, cached_tokens: 0 });
+        let (st2, _) = h2.await.unwrap();
+        assert_eq!(st2, 200);
     }
 
     #[tokio::test]
     async fn http_anthropic_count_tokens_returns_exact_input_tokens() {
         let (addr, _rx) = spawn_test_server().await;
         let payload = json!({
-            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "model": "DeepSeek-V4.1-Flash-1214",
             "system": "hello",
             "messages": [{"role": "user", "content": "hello world"}]
         })
@@ -389,7 +454,7 @@ mod http_integration_tests {
     async fn http_chat_completions_rejects_invalid_sampling_bounds_400() {
         let (addr, _rx) = spawn_test_server().await;
         let p1 = json!({
-            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "model": "DeepSeek-V4.1-Flash-1214",
             "messages": [{"role": "user", "content": "hi"}],
             "temperature": -0.5
         })
@@ -397,7 +462,7 @@ mod http_integration_tests {
         assert_eq!(http_req(&addr, "POST", "/v1/chat/completions", Some(&p1)).await.0, 400);
 
         let p2 = json!({
-            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "model": "DeepSeek-V4.1-Flash-1214",
             "messages": [{"role": "user", "content": "hi"}],
             "top_p": 0.0
         })
@@ -409,7 +474,7 @@ mod http_integration_tests {
     async fn http_chat_completions_blocks_ssrf_metadata_url_400() {
         let (addr, _rx) = spawn_test_server().await;
         let payload = json!({
-            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "model": "DeepSeek-V4.1-Flash-1214",
             "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": "http://169.254.169.254/latest/meta-data/"}},
                 {"type": "text", "text": "describe"}
@@ -423,7 +488,7 @@ mod http_integration_tests {
     async fn http_chat_completions_blocks_ssrf_loopback_url_400() {
         let (addr, _rx) = spawn_test_server().await;
         let payload = json!({
-            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "model": "DeepSeek-V4.1-Flash-1214",
             "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": "http://127.0.0.1:8100/health"}},
                 {"type": "text", "text": "describe"}
@@ -443,16 +508,18 @@ mod http_integration_tests {
                     _token_id: 3,
                     text_delta: dsml.to_string(),
                     is_reasoning: false,
+                    logprob: None,
                 });
                 let _ = req.tx.send(TokenEvent::Done {
                     finish_reason: "stop".to_string(),
                     prompt_tokens: req.prompt_tokens.len(),
                     completion_tokens: 12,
+                    cached_tokens: 0,
                 });
             }
         });
         let payload = json!({
-            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "model": "DeepSeek-V4.1-Flash-1214",
             "messages": [{"role": "user", "content": "hello"}],
             "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
         })
@@ -474,16 +541,18 @@ mod http_integration_tests {
                     _token_id: 3,
                     text_delta: "OK-NAIZI".to_string(),
                     is_reasoning: false,
+                    logprob: None,
                 });
                 let _ = req.tx.send(TokenEvent::Done {
                     finish_reason: "stop".to_string(),
                     prompt_tokens: req.prompt_tokens.len(),
                     completion_tokens: 2,
+                    cached_tokens: 0,
                 });
             }
         });
         let payload = json!({
-            "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+            "model": "DeepSeek-V4.1-Flash-1214",
             "input": "hello",
             "max_output_tokens": 32
         })
@@ -506,5 +575,59 @@ mod http_integration_tests {
         assert_eq!(j["max_ctx"], 1_048_576);
         assert_eq!(j["l0_kv_pool_used_pages"], 12);
         assert_eq!(j["l0_kv_pool_total_pages"], 5372);
+    }
+
+    #[tokio::test]
+    async fn http_tokenize_returns_exact_token_ids() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "prompt": "hello world",
+            "add_special_tokens": false
+        })
+        .to_string();
+        let (st, body) = http_req(&addr, "POST", "/tokenize", Some(&payload)).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["tokens"], json!([3, 4]));
+        assert_eq!(j["count"], 2);
+    }
+
+    #[tokio::test]
+    async fn http_completions_accepts_token_id_array_and_cached_tokens() {
+        let (addr, mut rx) = spawn_test_server().await;
+        tokio::spawn(async move {
+            if let Some(req) = rx.recv().await {
+                assert_eq!(req.prompt_tokens, vec![3, 4, 5]);
+                assert!(req.params.ignore_eos);
+                assert_eq!(req.cache_salt.as_deref(), Some("salt-123"));
+                let _ = req.tx.send(TokenEvent::Token {
+                    _token_id: 6,
+                    text_delta: "test".to_string(),
+                    is_reasoning: false,
+                    logprob: None,
+                });
+                let _ = req.tx.send(TokenEvent::Done {
+                    finish_reason: "length".to_string(),
+                    prompt_tokens: req.prompt_tokens.len(),
+                    completion_tokens: 1,
+                    cached_tokens: 3,
+                });
+            }
+        });
+        let payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "prompt": [3, 4, 5],
+            "add_special_tokens": false,
+            "ignore_eos": true,
+            "cache_salt": "salt-123",
+            "max_tokens": 1
+        })
+        .to_string();
+        let (st, body) = http_req(&addr, "POST", "/v1/completions", Some(&payload)).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["usage"]["prompt_tokens"], 3);
+        assert_eq!(j["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
     }
 }

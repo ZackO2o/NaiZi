@@ -18,10 +18,10 @@ pub struct ThinkingGuardConfig {
 impl Default for ThinkingGuardConfig {
     fn default() -> Self {
         Self {
-            default_budget: 4096,
-            low_budget: 2048,
-            medium_budget: 4096,
-            high_budget: 8192,
+            default_budget: 8192,
+            low_budget: 3500,
+            medium_budget: 10240,
+            high_budget: 12288,
             answer_reserve_ratio_num: 1,
             answer_reserve_ratio_den: 4,
             min_answer_reserve: 32,
@@ -152,9 +152,10 @@ mod tests {
     #[test]
     fn thinking_budget_respects_efforts_and_reserves_answer_space() {
         assert_eq!(resolve_thinking_budget(false, 1024, None, Some("high")), 0);
-        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("low")), 2048);
+        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("low")), 3072);
         assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 3072);
-        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("high")), 8192);
+        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("low")), 3500);
+        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("high")), 12288);
         assert_eq!(resolve_thinking_budget(true, 64, None, None), 32);
         assert_eq!(resolve_thinking_budget(true, 12, None, None), 12);
     }

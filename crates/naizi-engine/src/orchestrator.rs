@@ -2,11 +2,8 @@
 //! Binary-Root Tree-DSpark, 3-Tier KV Store, and 12-Path Fatal Watchdog integration.
 
 use crate::engram_worker::{AsyncEngramWorker, DsparkStats};
-use crate::loader::{
-    load_full_model_pp2_rank0_and_stream, load_full_model_rank0_and_stream, load_vision_weights,
-    VisionGpuWeights,
-};
-use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local};
+use crate::loader::{load_vision_weights, VisionGpuWeights};
+use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local, load_native_mxfp_range};
 use crate::rpc::*;
 use crate::runner::LocalGpuRunner;
 use crate::scratch::{
@@ -51,6 +48,7 @@ pub struct NaiZiEngine {
     rank0_emb_buf: Vec<u16>,
     rank0_eng_buf: Option<[Vec<u16>; 2]>,
     use_local_token_rpc: bool,
+    last_lora_active: bool,
     pub parallel_mode: ParallelMode,
     pub max_m: usize,
     pub max_slots: usize,
@@ -66,7 +64,6 @@ impl NaiZiEngine {
     pub fn load_rank0(
         model_dir: &Path,
         engram_dir: Option<&Path>,
-        dwm_overlay_dir: Option<&Path>,
         ctrl_bind_addr: &str,
         rdma_bind_addr: &str,
         rail_devs: &[String],
@@ -82,7 +79,6 @@ impl NaiZiEngine {
         Self::load_rank0_with_ring4(
             model_dir,
             engram_dir,
-            dwm_overlay_dir,
             ctrl_bind_addr,
             rdma_bind_addr,
             rail_devs,
@@ -101,7 +97,6 @@ impl NaiZiEngine {
     pub fn load_rank0_with_ring4(
         model_dir: &Path,
         engram_dir: Option<&Path>,
-        dwm_overlay_dir: Option<&Path>,
         ctrl_bind_addr: &str,
         rdma_bind_addr: &str,
         rail_devs: &[String],
@@ -138,9 +133,16 @@ impl NaiZiEngine {
             }
         };
 
+        if !is_native_mxfp_model_dir(model_dir) {
+            anyhow::bail!(
+                "NaiZi requires official unmodified MXFP8+MXFP4+BF16 safetensors weights in {}",
+                model_dir.display()
+            );
+        }
+
         // 1. Accept (world_size - 1) worker control connections ordered by rank (0 for TP1, 1 for TP2/PP2, N-1 for TP4/TP8)
         let world_size = parallel_mode.world_size();
-        let mut workers = if world_size > 1 {
+        let workers = if world_size > 1 {
             let listener = TcpListener::bind(ctrl_bind_addr)
                 .with_context(|| format!("Rank 0 failed binding control addr {}", ctrl_bind_addr))?;
             eprintln!(
@@ -162,12 +164,10 @@ impl NaiZiEngine {
 
         match parallel_mode {
             ParallelMode::Tp1 => {
-                let (weights, embed_host) = load_full_model_rank0_and_stream(
-                    model_dir, dwm_overlay_dir, engram_dir, &cfg, 1, load_dspark, None,
-                )?;
+                let (weights, embed_host) = load_native_mxfp_local(model_dir, &cfg, 0, 1, load_dspark)?;
                 let has_dspark = weights.dspark.is_some();
                 let runner = LocalGpuRunner::new(
-                    cfg.clone(), weights, None, max_m, max_slots, max_comp_len, dwm_overlay_dir.is_some(),
+                    cfg.clone(), weights, None, max_m, max_slots, max_comp_len,
                 )?;
                 let vision = if std::env::var("NAIZI_DISABLE_VISION").map(|v| v == "1").unwrap_or(false) {
                     None
@@ -185,16 +185,11 @@ impl NaiZiEngine {
                     prefetched_rdma_chunk_sig: None,
                     rank0_emb_buf: Vec::new(), rank0_eng_buf: None,
                     use_local_token_rpc: false,
+                    last_lora_active: false,
                     parallel_mode, max_m, max_slots, max_comp_len, use_cuda_graph, has_dspark,
                 })
             }
             ParallelMode::Tp4 => {
-                if !is_native_mxfp_model_dir(model_dir) {
-                    anyhow::bail!(
-                        "TP4 requires official unquantized MXFP8+MXFP4+BF16 weights in {}",
-                        model_dir.display()
-                    );
-                }
                 let (weights, embed_host) = load_native_mxfp_local(model_dir, &cfg, 0, 4, load_dspark)?;
                 let has_dspark = weights.dspark.is_some();
 
@@ -215,7 +210,7 @@ impl NaiZiEngine {
                 )?;
 
                 let runner = LocalGpuRunner::new(
-                    cfg.clone(), weights, Some(rdma), max_m, max_slots, max_comp_len, false,
+                    cfg.clone(), weights, Some(rdma), max_m, max_slots, max_comp_len,
                 )?;
                 let vision = if std::env::var("NAIZI_DISABLE_VISION").map(|v| v == "1").unwrap_or(false) {
                     None
@@ -254,6 +249,7 @@ impl NaiZiEngine {
                     rank0_emb_buf: Vec::new(),
                     rank0_eng_buf: None,
                     use_local_token_rpc: true,
+                    last_lora_active: false,
                     parallel_mode,
                     max_m,
                     max_slots,
@@ -270,19 +266,17 @@ impl NaiZiEngine {
                 );
             }
             ParallelMode::Tp2 => {
-                //2. Load Rank 0 + stream Rank 1 pre-sharded single-slab arenas in ONE NVMe pass
-                let (weights, embed_host) = load_full_model_rank0_and_stream(
-                    model_dir, dwm_overlay_dir, engram_dir, &cfg, 2, load_dspark, workers.primary_mut(),
-                )?;
+                // 2. Load Rank 0 exact TP2 shard directly from local NVMe
+                let (weights, embed_host) = load_native_mxfp_local(model_dir, &cfg, 0, 2, load_dspark)?;
                 let has_dspark = weights.dspark.is_some();
 
-                //3. Establish Dual-Rail 200GbE ConnectX-7 RoCEv2 Zero-Copy UMA AllReduce (80 MiB cap with 2-Half Pipeline!)
+                // 3. Establish Dual-Rail 200GbE ConnectX-7 RoCEv2 Zero-Copy UMA AllReduce
                 let max_payload = max_m.min(8192) * cfg.text_config.hidden_size * 2;
                 let poller_core = rdma_poller_core();
                 let rdma = DualRailRdmaAllReduce::init_with_watchdog(0, rdma_bind_addr, rail_devs, gid_indices, max_payload, poller_core, Some(Arc::clone(&watchdog)))?;
 
                 let runner = LocalGpuRunner::new(
-                    cfg.clone(), weights, Some(rdma), max_m, max_slots, max_comp_len, dwm_overlay_dir.is_some(),
+                    cfg.clone(), weights, Some(rdma), max_m, max_slots, max_comp_len,
                 )?;
 
                 //4. Hash-Sharded-Style 3-Tier Cross-Node CX-7 RDMA + O_DIRECT NVMe KV Store!
@@ -360,6 +354,7 @@ impl NaiZiEngine {
                     rank0_emb_buf,
                     rank0_eng_buf: None,
                     use_local_token_rpc: false,
+                    last_lora_active: false,
                     parallel_mode,
                     max_m,
                     max_slots,
@@ -369,16 +364,15 @@ impl NaiZiEngine {
                 })
             }
             ParallelMode::Pp2 => {
-                //2. Asymmetric PP2: Stage 0 (node0 = L0..20 + local Engram) + Stage 1 (node1 = L20..40 + full Head + full 3L DSpark)
-                let (weights, embed_host, has_dspark) = load_full_model_pp2_rank0_and_stream(
-                    model_dir, dwm_overlay_dir, engram_dir, &cfg, 20, load_dspark, workers.primary_mut().ok_or_else(|| anyhow::anyhow!("PP2 requires rank 1 worker"))?,
-                )?;
+                // 2. Asymmetric PP2: Stage 0 (Rank 0 = L0..20 + local Engram) + Stage 1 (Rank 1 = L20..40 + full Head + 3L DSpark)
+                let (weights, embed_host) = load_native_mxfp_range(model_dir, &cfg, 0, 1, 0, 20, false, false)?;
+                let has_dspark = load_dspark;
 
-                //3. Dual-Rail 400GbE One-Sided CX-7 Activation Pipeline (328 MiB >= 2 x 161 MiB double-buffer!)
+                // 3. Dual-Rail 400GbE One-Sided CX-7 Activation Pipeline (328 MiB >= 2 x 161 MiB double-buffer)
                 let pp2_pipe = KvRdmaTransport::init(0, rdma_bind_addr, rail_devs, gid_indices, 200)?;
 
                 let runner = LocalGpuRunner::new(
-                    cfg.clone(), weights, None, max_m, max_slots, max_comp_len, dwm_overlay_dir.is_some(),
+                    cfg.clone(), weights, None, max_m, max_slots, max_comp_len,
                 )?;
 
                 //4. Split-Node Zero-Network-Hop Local L2 KV Pool (both nodes hold their own 20L locally!)
@@ -419,6 +413,7 @@ impl NaiZiEngine {
                     rank0_emb_buf: Vec::new(),
                     rank0_eng_buf: None,
                     use_local_token_rpc: false,
+                    last_lora_active: false,
                     parallel_mode,
                     max_m,
                     max_slots,
@@ -474,7 +469,7 @@ impl NaiZiEngine {
         cuda_check(
             // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
             unsafe {
-                mz_vision_encode_image_bf16(
+                naizi_vision_encode_image_bf16(
                     self.runner.cublas,
                     &c_weights,
                     img.patches_bf16.as_ptr() as *const c_void,
@@ -484,7 +479,7 @@ impl NaiZiEngine {
                     self.runner.stream,
                 )
             },
-            "mz_vision_encode_image_bf16",
+            "naizi_vision_encode_image_bf16",
         )?;
         Ok(naizi_vision::assemble_image_span_bf16(
             &aligner_out,
@@ -763,6 +758,39 @@ impl NaiZiEngine {
             let _ = send_rpc_reset_slot(s, &mut self.rpc_tx_buf, slot);
         }
         let _ = self.runner.exec_reset_slot(slot);
+    }
+
+    /// Update per-row LoRA scale mask (`0` = 0-ULP skip, `100` = 1.00x) across all ranks.
+    /// Zero TCP/CUDA overhead when all rows are 0 and previous step was already inactive!
+    pub fn set_lora_rows(&mut self, rows: &[u8]) -> Result<()> {
+        let has_adapter = self.runner.weights.lora.is_some();
+        let active = has_adapter && !rows.is_empty() && rows.iter().any(|&v| v != 0);
+        if !active && !self.last_lora_active {
+            return Ok(());
+        }
+        let payload: &[u8] = if active { rows } else { &[] };
+        for s in self.workers.iter_mut() {
+            send_rpc_set_lora_mask(s, &mut self.rpc_tx_buf, payload)?;
+        }
+        self.runner.exec_set_lora_rows(payload)?;
+        self.last_lora_active = active;
+        Ok(())
+    }
+
+    /// Hot-swap or unload a PEFT LoRA adapter across all ranks in lockstep (zero server restart!).
+    pub fn swap_lora(&mut self, dir: Option<&Path>) -> Result<Option<(String, usize, f32, usize, usize)>> {
+        let path_str = dir.map(|p| p.to_string_lossy().into_owned());
+        for s in self.workers.iter_mut() {
+            send_rpc_swap_lora(s, &mut self.rpc_tx_buf, path_str.as_deref())?;
+        }
+        self.last_lora_active = false;
+        self.runner.exec_swap_lora(dir)
+    }
+
+    pub fn active_lora_info(&self) -> Option<(String, String, usize, f32, usize, usize)> {
+        self.runner.weights.lora.as_ref().map(|a| {
+            (a.name.clone(), a.path.clone(), a.rank_r, a.alpha, a.num_tensors, a.total_gpu_bytes)
+        })
     }
 
     ///Zero-Copy L0 CoW Prefix Fork on ALL ranks in lockstep (0 B RDMA, ~0.03 ms, 1x physical FP4 pages!).
@@ -1168,6 +1196,7 @@ impl NaiZiEngine {
             m_chunk as i32,
             yoco_keep,
             single_slot,
+            head_mode == HeadMode::PrefillOnly,
         );
         let next_sp4 = next_ctx4.as_ref().map(|nxt| {
             will_sp4_prefill(
@@ -1177,6 +1206,7 @@ impl NaiZiEngine {
                 self.runner.weights.layer_start,
                 nxt.len() as i32,
                 next_yoco_keep,
+                true,
                 true,
             )
         }).unwrap_or(false);
@@ -1453,7 +1483,7 @@ impl NaiZiEngine {
                 let want_h2d_ack = next_rdma_plan.is_some();
 
                 let t_gpu = Instant::now();
-                //Phase 1: Send ONLY 80 MiB embed (~1.9 ms) & trigger Layer 0 IMMEDIATELY on both GPUs!
+                //Send ONLY 80 MiB embed (~1.9 ms) & trigger Layer 0 IMMEDIATELY on both GPUs!
                 self.kv_store.as_ref().context("kv_store missing")?.transport.write_to_remote(0, 0, emb_bytes)
                     .context("split_l0 embed RDMA_WRITE failed")?;
                 if let Some(s) = self.workers.primary_mut() {
@@ -1467,7 +1497,7 @@ impl NaiZiEngine {
                     slot_ids, positions, self.rank0_emb_buf.as_ptr(), yoco_keep, yoco_swa_min_pos, single_slot,
                 ).context("Rank 0 split_l0_start failed")?;
 
-                //Phase 2 (CONCURRENT WITH LAYER 0 ~105 ms): Wait ONLY for Layer-1 eng0 (~70 ms), RDMA-write eng0, launch L1..14!
+                //(CONCURRENT WITH LAYER 0 ~105 ms): Wait ONLY for Layer-1 eng0 (~70 ms), RDMA-write eng0, launch L1..14!
                 let e0 = self.engram.as_mut().context("engram worker missing")?.recv_split_layer()?;
                 // SAFETY: Pointer and FFI invariants are upheld by the owning struct's lifecycle and bounds checks.
                 unsafe {
@@ -1497,7 +1527,7 @@ impl NaiZiEngine {
                     m_chunk, e0.as_ptr(), yoco_keep, yoco_swa_min_pos, single_slot,
                 ).context("Rank 0 split_l0_mid failed")?;
 
-                //Phase 3 (CONCURRENT WITH LAYERS 1..13 ~1,400 ms): Wait for Layer-14 eng1 (~70 ms), RDMA-write eng1,
+                //(CONCURRENT WITH LAYERS 1..13 ~1,400 ms): Wait for Layer-14 eng1 (~70 ms), RDMA-write eng1,
                 //fire next chunk's NVMe prefetch, and launch Layers 14..end!
                 let e1 = self.engram.as_mut().context("engram worker missing")?.recv_split_layer()?;
                 if let (Some(eng), Some(ref nxt)) = (self.engram.as_mut(), &next_ctx4) {
@@ -1895,7 +1925,7 @@ impl NaiZiEngine {
                 token_ids,
                 ctx4_batch,
                 use_engram_cfg,
-                self.use_cuda_graph,
+                false,
                 HeadMode::AllRowsLogits,
                 -1,
                 0,
@@ -1908,7 +1938,7 @@ impl NaiZiEngine {
             let mut r_logits = vec![0.0f32; m * v_local];
             let mut full_logits = vec![0.0f32; m * v_full];
             self.runner.exec_step(
-                slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+                slot_ids, positions, &embed_bf16, &engram_full, use_engram, false,
                 HeadMode::AllRowsLogits, -1, 0, Some(&mut r_logits), None,
             ).context("Rank 0 TP4 all_rows_logits failed")?;
             for row in 0..m {
@@ -2227,11 +2257,10 @@ impl NaiZiEngine {
     }
 
     ///100% Lossless 2-Level Adaptive Tree-DSpark (`B==1, TP2`) with Exact Top-32 Nucleus Coupled Gumbel-Max!
-    ///Single-pass FP4 Markov drafts Branch A `[a0..a(k-1)]`, Branch B `[b0..b2]`, Branch C `[c1..c2]`, AND Branch D `[d0]` (`0.00 ms` extra mk_head DRAM!)
-    ///When `k_tree == 3` (fast prose mode), skips Markov steps 3..4 & shrinks DSpark LM-head to M=3 (-1.0 ms/step!).
-    ///Returns `(drafts[12], confs[12], ms)`:
-    ///- `drafts`: `[a0, a1, a2, a3, a4, b0, b1, b2, c1, c2, d0, _]`
-    ///- `confs`:  `[ca0, ca1, ca2, ca3, ca4, gap_b0, cb1, cb2, gap_c1, cc2, gap_d0, _]`
+    ///Single-pass FP4 Markov drafts Branch A `[a0..a(k-1)]` (K=3..8!), Branch B `[b0..b2]`, Branch C `[c1..c2]`, AND Branch D `[d0]`.
+    ///Returns `(drafts[16], confs[16], top32, ms)`:
+    ///- `drafts`: `[a0..a4, b0, b1, b2, c1, c2, d0, a5, a6, a7, _, _]`
+    ///- `confs`:  `[ca0..ca4, gap_b0, cb1, cb2, gap_c1, cc2, gap_d0, ca5, ca6, ca7, _, _]`
     pub fn draft_dspark_tree(
         &mut self,
         slot_id: i32,
@@ -2239,10 +2268,11 @@ impl NaiZiEngine {
         anchor_pos: i32,
         k_tree: usize,
         sample_params: DsparkSampleParams,
-    ) -> Result<([i32; 12], [f32; 12], Vec<ValIdPair>, f64)> {
+    ) -> Result<([i32; 16], [f32; 16], Vec<ValIdPair>, f64)> {
         let tc = &self.cfg.text_config;
-        let blk = tc.dspark_block_size;
-        let k_use = k_tree.clamp(3, blk) as i32;
+        let k_use_u = k_tree.clamp(3, 8);
+        let blk = k_use_u.max(tc.dspark_block_size);
+        let k_use = k_use_u as i32;
         let h = tc.hidden_size;
         let noise_tok = tc.dspark_noise_token_id;
         let swa = tc.sliding_window as i32;
@@ -2279,9 +2309,9 @@ impl NaiZiEngine {
                 ).context("Rank 0 DraftDsparkTree RPC failed")?;
             }
         }
-        let mut out_draft = [0i32; 12];
-        let mut out_conf = [1.0f32; 12];
-        let mut out_top32 = if need_top32 { vec![ValIdPair::default(); 8 * 32] } else { Vec::new() };
+        let mut out_draft = [0i32; 16];
+        let mut out_conf = [1.0f32; 16];
+        let mut out_top32 = if need_top32 { vec![ValIdPair::default(); 11 * 32] } else { Vec::new() };
         self.runner.exec_draft_dspark(
             &slot_ids, &win_start, &win_count, &draft_positions, &prev_toks,
             &embed_bf16, blk as i32, k_use, 2, self.use_cuda_graph, &sp_arr,
@@ -2386,10 +2416,9 @@ impl NaiZiEngine {
     ) -> Result<(Vec<i32>, Vec<f32>, Vec<ValIdPair>, f64)> {
         let tc = &self.cfg.text_config;
         let b = items.len();
-        // Always keep full trained bidirectional diffusion block size (blk=5) across B=1..32
-        // so multi-slot DSpark hidden representations never degrade; k_steps controls Markov horizon!
-        let blk = tc.dspark_block_size;
-        let k = k_steps.clamp(1, blk);
+        // Keep at least the trained bidirectional diffusion block size (blk>=5), and allow single-pass K=6..8!
+        let k = k_steps.clamp(1, 8);
+        let blk = k.max(tc.dspark_block_size);
         let h = tc.hidden_size;
         let noise_tok = tc.dspark_noise_token_id;
         let swa = tc.sliding_window as i32;

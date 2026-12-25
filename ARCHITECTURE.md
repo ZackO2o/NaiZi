@@ -1,86 +1,65 @@
-# NaiZi v1.0.0 — System & Kernel Architecture
+# NaiZi v1.1.0 — System & Kernel Architecture
 
-**NaiZi** is a dedicated **Pure Rust + CUDA `sm_121a`** distributed inference engine engineered for **2× GB10 Grace-Blackwell Unified Memory Architecture (UMA)** nodes interconnected by **Dual-Rail 200GbE (400GbE aggregate) ConnectX-7 RoCEv2**.
+**NaiZi** is a **100% Native Zero-Loss Pure Rust + Blackwell `sm_121a`** distributed inference engine engineered for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters interconnected by **ConnectX-7 RoCEv2** (`4× GB10` switchless `16× 200GbE` Ring-4 TP4 + SP4 flagship, plus unified TP1/TP2/PP2 support).
 
 ---
 
-## 1. Target Hardware & Verified Model Weights
+## 1. Target Hardware & Official Unmodified Weights
 
-- **Target Model Weights (Zero Modification)**:
-  - **Quantized Backbone (`198.24 GiB`, 41 shards)**: [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) (`exl3` v1.7.1, `2.92 bpw` backbone, `6 bpw` `lm_head`, `mul1` codebook; `40L`, `H=5120`, `V=129,280`, `384` routed MoE experts Top-6 + `1` shared, `kv_source=[2,8,14,20]`, `index_source=[2,8,14,20,24,28,32,36]`, `candidate_source=20`, `SWA=128`, `hc_mult=4` Sinkhorn-20, `1,048,576` context YaRN 16×, `3`-layer DSpark, bundled lossless 32L BF16 ViT + 3×3 Aligner).
-  - **Lossless Conditional Engram (`189.0 GiB`, 2 shards)**: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`model-00047-of-00048.safetensors` + `model-00048-of-00048.safetensors`, `engram_layer_ids=[1, 14]`, `384M` rows/layer, Block-32 FP8 streamed via `O_DIRECT` + 4-ring `io_uring` on Node 0; **0 GiB local disk on Node 1**).
-- **Compute**: 2× GB10 (`sm_121a`, 48 SMs / 6,144 CUDA cores, 5th-gen Tensor Cores, 3003 MHz max; 20-core Grace ARM: 10× Cortex-X925 @ 3.9 GHz + 10× Cortex-A725 @ 2.8 GHz)
-- **Unified Memory**: 2× 123.7 GiB OS-usable LPDDR5X-8533 (**247.4 GiB aggregate**, `263.8 GB/s` clean-L2 measured read peak per node → **`527.6 GB/s`** cluster effective)
-- **Dual-Rail RoCEv2 Interconnect**:
-  - Rail 0: PCIe Gen5 ×4, 200GbE RoCEv2 MTU 4096 (e.g., `10.10.1.1/30 ↔ 10.10.1.2/30`)
-  - Rail 1: PCIe Gen5 ×4, 200GbE RoCEv2 MTU 4096 (e.g., `10.10.2.1/30 ↔ 10.10.2.2/30`)
-- **Storage**: NVMe on Node 0 with Linux 64 KB page kernel; **Node 1 requires 0 GiB local model storage** via zero-disk RDMA weight streaming.
+- **Target Model Weights (100% Unmodified Official Hugging Face `safetensors`, Zero Conversion)**:
+  - **Repository**: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+  - **On-Disk Format**: Standard Hugging Face `config.json`, `tokenizer.json`, `model.safetensors.index.json`, and `*.safetensors` shards (no third-party containers or overlays).
+  - **Precision Layout**: Native Block-32 **MXFP8** Attention & Shared MLP, Block-32 **MXFP4** 384-expert MoE, **BF16** Embeddings / Norms / LM Head, **`189.0 GiB`** lossless Block-32 FP8 Conditional Engram (`engram_layer_ids=[1, 14]`, `384M` rows/layer), and **`925.58 MiB`** lossless **BF16** 32-Layer ViT + 3×3 Aligner.
+  - **Model Geometry**: `40L`, `H=5120`, `V=129,280`, `64` heads (`d=512`, `q_lora=1280`), `384` routed MoE experts (`inter=2304`, exact Full `top_k=6` + `1` shared), `kv_source=[2,8,14,20]`, `index_source=[2,8,14,20,24,28,32,36]`, `candidate_source=20`, `SWA=128`, `hc_mult=4` Sinkhorn-20, `1,048,576` context (YaRN 16×), `3`-layer D-Spark MTP.
+- **Compute (`4× GB10` Flagship)**: `4×` Blackwell `sm_121a` (`48` SMs / `6,144` CUDA cores per node, 5th-gen Tensor Cores, 20-core Grace ARM CPU per node).
+- **Unified Memory**: `4× 123.7 GiB` OS-usable LPDDR5X-8533 (**`~512 GiB` aggregate cluster UMA**).
+- **ConnectX-7 RoCEv2 Interconnect**: Switchless `16× 200GbE` Ring-4 fabric (`MTU 9000`, PCIe `MaxReadReq 4096B`, auto-discovered HCAs & IPv4 RoCEv2 GIDs).
 
 ---
 
 ## 2. Core Architectural Components
 
-### 2.1 Full-Symmetric TP2, SP=2 Replicated Attention & Zero-Disk Arena Streaming (`src/config.rs`, `src/loader.rs`, `src/engine.rs`)
-- **Bit-Exact Symmetric TP2 Sharding**: Every split projection (`wq_b: 16384`, `wo_a: 4 slices`, `wo_b: 4096`, `shared MLP: 1152`, `384 routed experts × 1152`, `128 draft experts × 1152`, `lm_head: 64640`) aligns cleanly to 128-dim Hadamard blocks, eliminating MoE straggler variance across nodes.
-- **SP=2 Replicated 64-Head Attention (`NAIZI_SP2_ATTN=1`, `+1.45 GiB/node`)**: Replicates peer attention projections (`wq_b`, `attn_sink`, `wo_a`, `wo_b`) across both nodes so each node runs full 64-head attention over its local half-chunk with zero `d_qr` AllGather, zero `d_topk_kv` AllGather, and zero Attention RDMA ReduceScatter — synchronizing only a `128 KiB` (`4 µs`) SWA-128 boundary followed by local `LocalMode` fused `mHC Post + Sinkhorn-20 + Next Pre`.
-- **Single-Slab `GpuArena`**: Allocates one contiguous slab per layer to prevent 2 MiB UMA page fragmentation, streaming Node 1's pre-sharded slabs directly over 200GbE at startup and immediately releasing OS page cache via `posix_fadvise(POSIX_FADV_DONTNEED)`.
-- **Optional Asymmetric PP2 Mode (`--parallel pp2`)**: Supports 20L + 20L pipeline sharding across the natural Layer-20 KV-source boundary with double-buffered micro-batching.
+### 2.1 10-Crate Pure-Rust Modular Workspace (`crates/`)
+- **`naizi-core`**: Model configuration, BF16 math helpers, `ParallelMode` (`Tp1`, `Tp2`, `Tp4`, `Pp2`), N-rank topology descriptors, and 12-path `FatalWatchdog`.
+- **`naizi-guard`**: Strict OpenAI/Anthropic/Responses request validators, RFC 8259 incremental JSON grammar FSM (`<think>` bypass), thinking-budget & repetition-spiral guards, and GB10 UMA/ACPI thermal admission control.
+- **`naizi-vision`**: Pure-Rust `SOF0/1/2` Progressive JPEG, PNG, WebP, GIF, BMP decoding + SSRF IP-pinning guard.
+- **`naizi-ffi`**: Checked `extern "C"` bindings for the unified `naizi_*` CUDA/RDMA ABI (`cuda/`), plus `NAIZI_STUB_FFI=1` GPU-less CI stub mode.
+- **`naizi-fabric`**: Auto-GID ConnectX-7 discovery, Dual-Rail & Ring-4 `libibverbs` transport orchestration, and ARM NEON Ring-N host collectives.
+- **`naizi-engram`**: Zero-page-cache `O_DIRECT` + 4-ring `io_uring` 189 GiB FP8 Engram streamer with `O(1)` CLOCK hot cache and bit-exact 3-bit packed in-RAM scales.
+- **`naizi-kv`**: 3-tier hash-sharded KV pool (`L0` GPU paged FP4 CoW, `L2` one-sided CX-7 RDMA RAM slabs, `L3` `O_DIRECT` NVMe `naizi_kv_l3.bin`).
+- **`naizi-engine`**: Native `safetensors` memory-mapped loader (`loader.rs`, `loader_native.rs`), single-slab `GpuArena`, `ForwardCtx`, `DsparkState`, N-rank coordinator/worker RPC, and batched execution engine.
+- **`naizi-serve`**: Axum HTTP/SSE server, interleaved prefill-decode `SchedulerLoop`, prompt-scoped lossless `SpecMem`, streaming & non-streaming DSML `tool_calls` parser, and Prometheus `/metrics`.
+- **`naizi-cli`**: Single zero-env binary (`probe | serve | worker | rank1 | bench`).
 
-### 2.2 Blackwell `sm_121a` Decode & Prefill Compute (`cuda/naizi_exl3_sm121.cu`, `cuda/naizi_exl3_blackwell_prefill.cu`)
-- **3-Stage Ring-Buffered `cp.async` Decode Kernels (`785/785 STACK:0`)**:
-  - Exact 48-SM multiples (`140 / 144 / 192 / 240 / 432 CTAs`) with union SMEM (`5 CTAs/SM`), `L2::evict_first` weight streaming (`cp_async_16b_w`) across single-pass decode kernels, and Blackwell hardware Programmatic Dependent Launch (`cudaLaunchKernelEx` + `cudaLaunchAttributeProgrammaticStreamSerialization=1`).
-  - Achieves **`252.0 GB/s`** (`95.5%` of measured GB10 peak) on 6.0bpw TP2 `lm_head` (`M=6`) and cosine parity `1.0000000` across all quantization bitrates (`2.5–6.0 bpw`).
-- **Block-Scaled MXFP8 / NVFP4 Hybrid Prefill (`NAIZI_PREFILL_PREC=hybrid`, `--max-chunk 16384`)**:
-  - Executes cached-layout Top-8 autotuned weight-folded post-Hadamard `cuBLASLt 13.8` `NVFP4` (`VEC16_UE4M3`, `kNvf4ScaleA=64, kNvf4ScaleW=8`, 4×8 MiB PDL ring) on dense projections, lossless `MXFP8` on `shared_mlp`, and **In-CTA Fused EXL3 `W1+W3+SwiGLU+PreHad+MXFP8`** (`BK=128`, `REG:119–125, STACK:0`, 2 CTAs/SM) on routed MoE.
-  - **Layer-20 KV Compaction**: Intermediate chunks short-circuit after Layer 20 commits global `comp_kv` and `index_k`, while final/checkpoint chunks compact the tail cleanly to the exact SWA-128 boundary.
+### 2.2 Native Block-32 MXFP8 / MXFP4 Blackwell `sm_121a` Compute (`cuda/naizi_mxfp4_sm121.cu`, `cuda/naizi_mxfp8_cublaslt.cu`)
+- **Zero-Loss Precision Contract**:
+  - Dense projections (`wq_a`, `wq_b`, `wk`, `wv`, `wo_a`, `wo_b`, `shared_mlp`) execute native Block-32 MXFP8 via `cuBLASLt` / custom `sm_121a` Split-K kernels.
+  - Routed 384-expert MoE runs native Block-32 MXFP4 weights against high-precision BF16/FP8 activations (`0%` FP4 activation quantization) with **100% Full Top-6 routing** (`cuda/naizi_norm_mhc_rope.cu`).
+  - `lm_head` and norms stay in native BF16/FP32 with zero weight mutation.
+- **Zero-Spill SASS Gate (`420 / 420`, `0 LOCAL / 0 STACK`)**: Every compiled kernel is enforced by `scripts/audit_sass.sh` (`spills=0`), utilizing 3-stage `cp.async`, `L2::evict_first` weight streaming, Blackwell Programmatic Dependent Launch (PDL), and post-consume `discard.global.L2`.
 
 ### 2.3 Fused CSA2 Attention & 500-TFLOPS MXFP4 Paged Indexer (`cuda/naizi_csa2_attn.cu`)
-- **Physically Packed FP4 Paged Global KV Pool**: Stores `comp_kv` in `288 B/vec` (`256 B` E2M1 + `32 B` Block-16 E4M3, `3.56×` smaller than BF16) and `index_k` in `68 B/vec` (`64 B` E2M1 + `4 B` Block-32 UE8M0, `3.76×` smaller), requiring only **`890 B/logical token` (`933.8 MiB/node` for 1M context across 5,372 pages)**.
-- **Native MXFP4 Lightning Indexer (`REG:99 STACK:0`)**: Runs `sm_121a` `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64` directly over paged 68 B `index_k`, paired with 3-pass 1024-bin order-preserving float radix Top-512 and 1-µs iota skip for short contexts.
-- **Co-Resident SP=2 Fused CSA2-`wo_a` Tile Attention (`41.5 KiB`, `REG:128`, `STACK:0`, 2 CTAs/SM)**: Launches `dim3(2, M_eff)` dual-half 64-head MQA for 100% L2 KV reuse across both halves, fusing XOR-swizzled `ldmatrix.x4` QK, zero-shuffle `ldmatrix.m8n8.x4.trans` + 4×`__byte_perm` PV, Q-RoPE, and `wo_a` Pre-Hadamard + NVFP4 quantization.
+- **Physically Packed FP4 Paged Global KV Pool**: Stores `comp_kv` in `288 B/vec` (`256 B` E2M1 + `32 B` Block-16 E4M3) and `index_k` in `68 B/vec` (`64 B` E2M1 + `4 B` Block-32 UE8M0), fitting **`1,048,576` tokens across 32 concurrent slots** comfortably in GB10 UMA.
+- **Native MXFP4 Lightning Indexer**: Runs `sm_121a` `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64` directly over paged `index_k`, paired with 3-pass 1024-bin order-preserving float radix Top-512 selection and 1-µs iota skip for short contexts.
+- **Co-Resident SP4 CSA2 Attention**: Runs full 64-head MQA over local sequence-parallel shards with `ldmatrix` XOR-swizzled QK/PV tiles, Q-RoPE, and SWA-128 cross-rank boundary exchange.
 
-### 2.4 Dual-Rail 400GbE ConnectX-7 RDMA & System-Scope UMA Coherence (`cuda/naizi_ibv_bridge.c`, `cuda/naizi_rdma_sync.cu`, `src/rdma.rs`)
-- **Lock-Free Verbs Thread Domain (`ibv_alloc_td` + `ibv_create_qp_ex` / `ibv_wr_rdma_write_imm`, `inline=924`)**: Achieves **`10.35 µs`** `M=1` direct / **`10.38 µs`** CUDA-Graph AllReduce and **`18.61 GB/s`** dual-rail `M=512` AllReduce with unsignaled 31/32 TX and 32-WR batched RX.
-- **Zero-Copy RDMA Slab (`160 MiB` inside `ibv_reg_mr` UMA)** + deferred-range MoE gather overlaps `my_half` gather behind the Dual-Rail 400GbE wire and eliminates `13.4 GB/chunk` staging copies.
-- **System-Scope Grace-Blackwell DMA Coherence**: Uses `ld.acquire.sys.global.u32` / `st.release.sys.global.u32` fences and system-scope `ld.relaxed.sys.global.*` loads on ConnectX-7 UMA `rx_buf` (including small-packet argmax & DSpark Markov stages), delivering `16/16 = 100%` bit-exact `M=8` repeatability.
-- **Atomic-Free Fused RDMA + mHC Sinkhorn-20 + Pre-RMSNorm (`STACK:0`)**: Uses 16-thread/token warp-register Sinkhorn-20, pre-packed MMA-native BF16 `hc_fn`, and zero-atomic fixed-order 8-warp reduction aliased onto dead `s_x` SMEM (`0 B` extra SMEM).
+### 2.4 Ring-4 800GbE ConnectX-7 RDMA & System-Scope UMA Coherence (`cuda/naizi_ibv_bridge.c`, `cuda/naizi_rdma_sync.cu`, `cuda/naizi_rdma_ring4.cu`)
+- **Lock-Free Verbs Thread Domain (`ibv_alloc_td` + `ibv_create_qp_ex` / `ibv_wr_rdma_write_imm`)**: Supports both 2-node dual-rail and 4-node switchless Ring-4 (`NAIZI_RDMA_MAX_PEERS`) with 3-slice unequal ping-pong overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, and **exact BF16 Ring-4 decode AllReduce**.
+- **System-Scope Grace-Blackwell DMA Coherence**: Uses `ld.acquire.sys.global.u32` / `st.release.sys.global.u32` fences and `ld.relaxed.sys.global.*` loads on ConnectX-7 UMA `rx_buf`, guaranteeing bit-exact cross-node repeatability.
 
-### 2.5 Native Block-32 FP8 189 GiB Engram Subsystem (`src/engram_uring.rs`, `cuda/naizi_fp8_sm80.cu`)
-- **4-Ring Continuous Sliding-Window `io_uring + O_DIRECT` + `O(1)` CLOCK Hot Cache**: Streams cold n-gram lookups from the 189 GiB table on Node 0 with **0 bytes of Linux 64 KB page-cache bloat**, pinned to Grace performance cores `{3..6}` and overlapped in 3 phases behind Layer 0 and Layers 1–13 (`0 ms` Chunk-0 GPU bubble).
-- **Replicated Full-K `[25600, 6144]` FP8 `engram.wkv`**: Eliminates `838.8 MB/chunk` of CX-7 AllReduce traffic and executes native `cvt.rn.f16x2.e4m3x2` + `L2::evict_first` + 4-stream fused gating.
+### 2.5 Native Block-32 FP8 189 GiB Conditional Engram (`crates/naizi-engram/`, `cuda/naizi_fp8_sm80.cu`)
+- **4-Ring Continuous Sliding-Window `io_uring + O_DIRECT` + `O(1)` CLOCK Hot Cache**: Streams cold n-gram lookups directly from NVMe with **`0 B` Linux page-cache bloat**, overlapped in 3 phases behind Layer 0 and Layers 1–13 (`Split-L0/L1/L14`).
+- **Bit-Exact 3-Bit Packed In-RAM Scales**: Keeps all `768M` row scales resident in `2.14 GiB` RAM for zero-stall dequantization.
 
-### 2.6 `NaiZi-KVPool`: 3-Tier CoW Paged KV Hierarchy (`src/kv_store.rs`, `src/engine.rs`, `src/server.rs`)
-- **L0 Zero-Copy CoW Paged FP4 Pool**: Reference-counted 512-vec global pages (`~0.03 ms` lockstep dual-rank CoW fork) with 128-aligned leader-follower prefix coalescing and non-destructive warm-slot fan-out (`10.6×` physical KV reduction on 16-agent 47K storms).
-- **L2 16384-Slot Hash-Sharded One-Sided CX-7 RDMA Pool**: Shards 1 MiB fixed slabs across Node 0 (`512 MiB` local) and Node 1 (`4 GiB` remote, 0% remote CPU) using pinned UMA staging (`cudaHostRegisterMapped`) and ONE `STACK:0` 250 GB/s GPU gather/scatter kernel (`kv_paged_fp4_transfer_kernel`, **`0.637 ms`** average restore, `0xB5` dual-GPU completion barrier).
-- **L3 `32 GiB` `O_DIRECT` NVMe Pool**: 24-bit logarithmic LFU counter with 1-minute decay demotes cold snapshots to `O_DIRECT` NVMe with zero page-cache pressure.
+### 2.6 `NaiZi-KVPool`: 3-Tier CoW Paged KV Hierarchy (`crates/naizi-kv/`)
+- **L0 Zero-Copy CoW Paged FP4 Pool**: Reference-counted 512-vec global pages (`~0.03 ms` lockstep CoW fork) with 128-aligned leader-follower prefix coalescing.
+- **L2 Hash-Sharded One-Sided CX-7 RDMA Pool**: Shards 1 MiB slabs across cluster nodes using pinned UMA staging and a single `STACK:0` GPU gather/scatter kernel.
+- **L3 `O_DIRECT` NVMe Pool (`naizi_kv_l3.bin`)**: 24-bit logarithmic LFU counter with decay demotes cold snapshots to `O_DIRECT` NVMe with zero page-cache pressure.
 
-### 2.7 Native Multimodal Vision (`src/vision.rs`, `cuda/naizi_vision.cu`)
-- **100% Lossless BF16 32-Layer ViT + 3×3 Aligner (`925.58 MiB`, Node 0 only)**: Pure Rust decoding (PNG/WebP/GIF/BMP + JPEG), 2D split-half RoPE, dual-rank `gate.bias_vl` MoE routing over RDMA, Engram visual-span masking, and Blackwell `mma.sync.aligned.m16n8k16` BF16→FP32 bidirectional FlashAttention-2 (`REG:128, STACK:0, SHARED:9.25 KiB`) encoding 1080p in **`1.28s`** and 4K posters in **`3.12s`**.
+### 2.7 Native 32-Layer BF16 Vision (`crates/naizi-vision/`, `cuda/naizi_vision.cu`)
+- **100% Lossless BF16 32L ViT + 3×3 Aligner (`925.58 MiB`)**: Pure Rust image decoding, 2D split-half RoPE, cross-rank `gate.bias_vl` MoE routing, Engram visual-span masking, and `mma.sync.aligned.m16n8k16` BF16→FP32 bidirectional FlashAttention-2.
 
-### 2.8 Determinism, Speculation, Automated SASS Gate & Production Server (`src/server.rs`, `cuda/naizi_dspark.cu`, `scripts/audit_sass.py`)
-- **Atomic-Free Determinism & Stateless Gumbel-Max `seed`**: Eliminates MoE W2, RDMA+mHC, and cuBLASLt split-K atomics; uses stateless `(seed, abs_pos, token_id)` Gumbel-Max coupled speculative verification with `explicit_seed` fixed-`M` pinning.
-- **KV-Source Protection & Decode/Prefill Routing Isolation**: Protects critical layers (`L0, L1, L14, L19, L38, L39`) at 100% Full Top-6 and isolates decode/DSpark verification (`M < 256`) from long-prefill entropy-adaptive Top-P (`min_k=3`).
-- **Batched Speculative Decode (`C=1..16`)**: 3-layer DSpark draft engine with Block-32 FP4 L2-resident Markov head, dual-chain `CHAIN2`, `O(1)` 3/4-gram lookup (`165.3 tok/s`), adaptive draft horizon, GPU Top-64 logit reduction, and bounded LRU CUDA Graph cache (`GRAPH_CAP=64`).
-- **Production HTTP/SSE Server**: OpenAI + Anthropic compatible (`64 MiB` body limit), interleaved prefill-decode scheduling, GB10-aware `/proc/meminfo` `max(MemAvailable, MemFree)` UMA admission control (`NAIZI_MIN_FREE_UMA_MIB=3072`), live `/health` ACPI thermal (`gpu_temp_c`, `uncore_temp_c`) & UMA telemetry, strict KV-exact thinking-budget & repetition-spiral guards, zero-leak UTF-8/stop-sequence streaming, and full multi-format tool parser (`<tool_call>`, spaced/unspaced DeepSeek DSML in direct & `<think>` modes, fenced JSON) with `tool_choice="none"` enforcement, HTTP `404` model validation, `reasoning_effort` auto-thinking, and `/v1/models` metadata.
-- **Automated Zero-Spill Build Gate**: `scripts/audit_sass.py` verifies **`785/785` CUDA kernels `STACK:0 / LOCAL:0`** with `CUDA 13.4.92 + libcublasLt 13.8.0.4` (`BUILD_WARNINGS=0`).
-
----
-
-## 3. Production Environment Tuning Reference
-
-```bash
-NAIZI_PREFILL_PREC=hybrid
-NAIZI_SP2_ATTN=1
-NAIZI_KV_L2_LOCAL_MIB=512
-NAIZI_LAGGED_MHC=1
-NAIZI_FUSE_MHC_SMALL=1
-NAIZI_NARROW_DSPARK=0
-NAIZI_EXPERT_TOPP=0.78
-NAIZI_EXPERT_TOPP_PREFILL=0.68
-NAIZI_EXPERT_TOPP_MIN_K=3
-NAIZI_EXPERT_TOPP_MODE=energy
-NAIZI_EXPERT_TOPP_LAYER_PROTECT=2
-NAIZI_ENTROPY_TOPP_BOOST=0.16
-NAIZI_ENTROPY_TOPP_THRESH=0.960
-NAIZI_MIN_FREE_UMA_MIB=3072
-```
+### 2.8 Unbiased Speculation, Exact Logprobs & Production Serving (`crates/naizi-serve/`, `cuda/naizi_dspark.cu`)
+- **Batched Speculative Decoding (`B = 1..32`)**: 3-layer D-Spark draft engine with 4-Branch Wide-Root Tree (`a0..a4`, `b0..b2`, `c1..c2`, `d0`), Exact Maximal Coupling (EMC) for `T > 0` (`KL = 0`), stateless `(seed, abs_pos, token_id)` Gumbel-Max verification, prompt-scoped lossless `SpecMem`, and bucketed CUDA Graph caching.
+- **Exact `logprobs` Parity**: Computes exact log-softmax over full `V=129,280` logits with identical results across streaming and non-streaming responses (`max diff = 0.000000`).
+- **Automated Zero-Spill & Static Quality Gate**: `.github/workflows/ci.yml` + `scripts/audit_sass.sh` enforce zero Python files, zero secrets, zero prod `unwrap/expect/panic!`, `RUSTFLAGS="-D warnings"`, and `0-spill` SASS on every change.

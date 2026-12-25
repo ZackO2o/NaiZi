@@ -2,7 +2,7 @@
 
 use crate::dspark::emit_dspark_3layers_and_markov;
 use crate::forward::emit_40_layers_and_head;
-use crate::loader::{FullModelGpuWeights, HeadWeight, LinearWeight, WoBWeight};
+use crate::loader::{Fp8Weight, FullModelGpuWeights};
 use crate::scratch::{GpuScratch, HeadMode, KV_PAGE_SIZE, MAX_SNAP_SLOTS};
 use anyhow::{bail, Result};
 use libc::c_void;
@@ -23,11 +23,12 @@ pub(crate) struct LocalGpuRunner {
     pub(crate) aux_done_ev: CudaEvent,
     pub(crate) h2d_done_ev: CudaEvent,
     pub(crate) cublas: CublasHandle,
-    pub(crate) graphs: HashMap<(i32, bool, HeadMode, u8, bool), CudaGraphExec>,
-    pub(crate) graph_lru: std::collections::VecDeque<(i32, bool, HeadMode, u8, bool)>,
+    pub(crate) graphs: HashMap<(i32, bool, HeadMode, u8, bool, bool), CudaGraphExec>,
+    pub(crate) graph_lru: std::collections::VecDeque<(i32, bool, HeadMode, u8, bool, bool)>,
     pub(crate) graph_cap: usize,
-    pub(crate) transient_graph_hits: HashMap<(i32, bool, HeadMode, u8, bool), u8>,
+    pub(crate) transient_graph_hits: HashMap<(i32, bool, HeadMode, u8, bool, bool), u8>,
     pub(crate) dspark_graphs: HashMap<(i32, i32, i32, i32), CudaGraphExec>,
+    pub(crate) seed_dspark_graphs: HashMap<i32, CudaGraphExec>,
     pub(crate) host_page_table: Vec<i32>,
     pub(crate) free_pages: Vec<i32>,
     pub(crate) page_refcnt: Vec<u16>,
@@ -46,18 +47,17 @@ impl LocalGpuRunner {
         max_m: usize,
         max_slots: usize,
         max_comp_len: usize,
-        has_fp8_overlay: bool,
     ) -> Result<Self> {
         let local_num_layers = weights.layer_end - weights.layer_start;
         let has_engram_layers = weights.layers.iter().any(|l| l.engram.is_some());
         let scratch = GpuScratch::alloc(
             &cfg, weights.world_size, local_num_layers, has_engram_layers,
-            max_m, max_slots, max_comp_len, weights.vocab_local, has_fp8_overlay, rdma.as_ref(),
+            max_m, max_slots, max_comp_len, weights.vocab_local, rdma.as_ref(),
         )?;
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
-        cuda_check(unsafe { mz_init_luts_on_current_device() }, "mz_init_luts_on_current_device")?;
-        cuda_check(unsafe { dgx_mxfp8_ensure_static_scratch() }, "dgx_mxfp8_ensure_static_scratch")?;
-        cuda_check(unsafe { mz_csa2_tree_init(local_num_layers as i32) }, "mz_csa2_tree_init")?;
+        cuda_check(unsafe { naizi_init_luts_on_current_device() }, "naizi_init_luts_on_current_device")?;
+        cuda_check(unsafe { naizi_mxfp8_ensure_static_scratch() }, "naizi_mxfp8_ensure_static_scratch")?;
+        cuda_check(unsafe { naizi_csa2_tree_init(local_num_layers as i32) }, "naizi_csa2_tree_init")?;
         let mut stream: CudaStream = std::ptr::null_mut();
         let mut aux_stream: CudaStream = std::ptr::null_mut();
         let mut aux_start_ev: CudaEvent = std::ptr::null_mut();
@@ -79,26 +79,34 @@ impl LocalGpuRunner {
         let h_dim = cfg.text_config.hidden_size as i32;
         for lw in &weights.layers {
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-            cuda_check(unsafe { dgx_rdma_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack rdma hc_attn")?;
-            cuda_check(unsafe { dgx_rdma_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack rdma hc_ffn")?;
+            cuda_check(unsafe { naizi_rdma_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack rdma hc_attn")?;
+            cuda_check(unsafe { naizi_rdma_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack rdma hc_ffn")?;
             if weights.world_size == 4 {
-                cuda_check(unsafe { dgx_ring4_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack r4 hc_attn")?;
-                cuda_check(unsafe { dgx_ring4_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack r4 hc_ffn")?;
+                cuda_check(unsafe { naizi_ring4_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack r4 hc_attn")?;
+                cuda_check(unsafe { naizi_ring4_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack r4 hc_ffn")?;
             }
-            cuda_check(unsafe { mz_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack mz hc_attn")?;
+            cuda_check(unsafe { naizi_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack mz hc_attn")?;
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-            cuda_check(unsafe { mz_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack mz hc_ffn")?;
+            cuda_check(unsafe { naizi_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack mz hc_ffn")?;
+            cuda_check(
+                unsafe { naizi_mxfp4_prepack_s2_u64(lw.routed.s2_ptrs, lw.routed.exp_count, h_dim, lw.routed.inter, stream) },
+                "prepack s2_u64",
+            )?;
+            cuda_check(
+                unsafe { naizi_mxfp4_prepack_s13_u32(lw.routed.s1_ptrs, lw.routed.s3_ptrs, lw.routed.exp_count, h_dim, lw.routed.inter, stream) },
+                "prepack s13_u32",
+            )?;
         }
-        // Phase 7S: Pre-allocate cuBLASLt MXFP8 scratch + pre-expand swizzled weight scales at boot
-        // -> 100% CUDA-Graph-capture safe cuBLASLt MXFP8 for M >= 96 (-5.0 ms @ M=192)!
-        let has_mxfp8 = weights.layers.iter().any(|l| matches!(l.wq_a, LinearWeight::MxFp8(_)));
-        if has_mxfp8 {
+        // Pre-allocate cuBLASLt MXFP8 scratch + pre-expand swizzled weight scales at boot
+        // for 100% CUDA-Graph-capture safe cuBLASLt MXFP8 across decode batches.
+        {
             let g_local = (cfg.text_config.o_groups / weights.world_size) as i32;
-            cuda_check(unsafe { dgx_fp8_block32_mxfp8_prewarm_decode(256, 8192, 5120) }, "prewarm_decode_lt")?;
-            let precache_lin = |lin: LinearWeight| -> Result<()> {
-                if let LinearWeight::MxFp8(f) = lin {
-                    cuda_check(unsafe { dgx_fp8_block32_mxfp8_precache_wsf(f.s, f.n, f.k, stream) }, "precache_wsf")?;
-                }
+            cuda_check(unsafe { naizi_fp8_block32_mxfp8_prewarm_decode(256, 8192, 5120) }, "prewarm_decode_lt")?;
+            if weights.world_size == 4 {
+                cuda_check(unsafe { naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(stream) }, "prewarm_prefill_sp4_lt")?;
+            }
+            let precache_lin = |f: Fp8Weight| -> Result<()> {
+                cuda_check(unsafe { naizi_fp8_block32_mxfp8_precache_wsf(f.s, f.n, f.k, stream) }, "precache_wsf")?;
                 Ok(())
             };
             for lw in &weights.layers {
@@ -111,76 +119,69 @@ impl LocalGpuRunner {
                 if let Some(ref idx) = lw.indexer {
                     precache_lin(idx.wq_b)?;
                 }
-                if let Some(woa) = lw.wo_a_mxfp8 {
-                    let n_g = woa.n / g_local;
-                    let k_g = woa.k;
-                    let s_g_bytes = ((n_g as usize) >> 5) * ((k_g as usize) >> 5);
-                    for g in 0..(g_local as usize) {
-                        cuda_check(
-                            unsafe { dgx_fp8_block32_mxfp8_precache_wsf(woa.s.add(g * s_g_bytes), n_g, k_g, stream) },
-                            "precache_wsf_woa",
-                        )?;
-                    }
+                let woa = lw.wo_a;
+                let n_g = woa.n / g_local;
+                let k_g = woa.k;
+                let s_g_bytes = ((n_g as usize) >> 5) * ((k_g as usize) >> 5);
+                for g in 0..(g_local as usize) {
+                    cuda_check(
+                        unsafe { naizi_fp8_block32_mxfp8_precache_wsf(woa.s.add(g * s_g_bytes), n_g, k_g, stream) },
+                        "precache_wsf_woa",
+                    )?;
                 }
-                if let WoBWeight::NativeFp8(wb) = lw.wo_b {
-                    cuda_check(unsafe { dgx_fp8_block32_mxfp8_precache_wsf(wb.s, wb.n, wb.k, stream) }, "precache_wsf_wob")?;
-                }
+                precache_lin(lw.wo_b)?;
             }
         }
         if let Some(ref dsp) = weights.dspark {
             for lw in &dsp.layers {
                 // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-                cuda_check(unsafe { dgx_rdma_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp rdma hc_attn")?;
-                cuda_check(unsafe { dgx_rdma_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp rdma hc_ffn")?;
+                cuda_check(unsafe { naizi_rdma_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp rdma hc_attn")?;
+                cuda_check(unsafe { naizi_rdma_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp rdma hc_ffn")?;
                 if weights.world_size == 4 {
-                    cuda_check(unsafe { dgx_ring4_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp r4 hc_attn")?;
-                    cuda_check(unsafe { dgx_ring4_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp r4 hc_ffn")?;
+                    cuda_check(unsafe { naizi_ring4_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp r4 hc_attn")?;
+                    cuda_check(unsafe { naizi_ring4_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp r4 hc_ffn")?;
                 }
-                cuda_check(unsafe { mz_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp mz hc_attn")?;
+                cuda_check(unsafe { naizi_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp mz hc_attn")?;
                 // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-                cuda_check(unsafe { mz_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp mz hc_ffn")?;
+                cuda_check(unsafe { naizi_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp mz hc_ffn")?;
+                cuda_check(
+                    unsafe { naizi_mxfp4_prepack_s2_u64(lw.routed.s2_ptrs, lw.routed.exp_count, h_dim, lw.routed.inter, stream) },
+                    "prepack dsp s2_u64",
+                )?;
+                cuda_check(
+                    unsafe { naizi_mxfp4_prepack_s13_u32(lw.routed.s1_ptrs, lw.routed.s3_ptrs, lw.routed.exp_count, h_dim, lw.routed.inter, stream) },
+                    "prepack dsp s13_u32",
+                )?;
             }
             cuda_check(
                 // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-                unsafe { dgx_rdma_prepack_markov_head_fp4(dsp.markov_head as *const c_void, weights.vocab_local as i32, dsp.markov_rank, stream) },
+                unsafe { naizi_rdma_prepack_markov_head_fp4(dsp.markov_head as *const c_void, weights.vocab_local as i32, dsp.markov_rank, stream) },
                 "prepack dsp markov_head_fp4",
             )?;
             if weights.world_size == 4 {
                 cuda_check(
                     // SAFETY: Ring4 prepack allocates FP4 markov_head cache once before CUDA Graph capture.
-                    unsafe { dgx_ring4_prepack_markov_head_fp4(dsp.markov_head as *const c_void, weights.vocab_local as i32, dsp.markov_rank, stream) },
+                    unsafe { naizi_ring4_prepack_markov_head_fp4(dsp.markov_head as *const c_void, weights.vocab_local as i32, dsp.markov_rank, stream) },
                     "prepack r4 dsp markov_head_fp4",
                 )?;
             }
-            if weights.has_head && std::env::var("NAIZI_DSPARK_HEAD_FP4").map(|v| v != "0").unwrap_or(true) {
-                if let HeadWeight::Bf16 { w: hw, n, k } = weights.head {
-                    // SAFETY: Pre-packs an in-memory MXFP4 drafter-only copy of lm_head once at startup (main model stays 100% BF16).
-                    cuda_check(
-                        unsafe { dgx_mxfp4_prepack_dspark_head(hw as *const c_void, n, k, stream) },
-                        "prepack dsp head_mxfp4",
-                    )?;
-                }
-            }
         }
-        let want_head_int3 = std::env::var("NAIZI_HEAD_INT3").map(|v| v == "1").unwrap_or(false)
-            || std::env::var("NAIZI_HEAD_CERT2").map(|v| v == "1").unwrap_or(false);
-        if want_head_int3 && weights.has_head {
-            if let HeadWeight::Exl3(hw) = weights.head {
-                if hw.rate_x2 == 12 && hw.codebook == 2 {
-                    // SAFETY: `weights.head` is live on the active CUDA device for the lifetime of this runner.
-                    cuda_check(
-                        unsafe {
-                            dgx_exl3_head_int3_init(
-                                hw.trellis, hw.svh, hw.n, hw.k, hw.rate_x2, hw.codebook, stream,
-                            )
-                        },
-                        "prepack head_int3_cert2",
-                    )?;
-                }
-            }
+        let need_head_fp4 = std::env::var("NAIZI_DSPARK_HEAD_FP4").map(|v| v != "0").unwrap_or(true)
+            || std::env::var("NAIZI_CERT_HEAD").map(|v| v != "0").unwrap_or(true);
+        if weights.has_head && need_head_fp4 {
+            // SAFETY: Pre-packs an in-memory MXFP4 shortlist copy of lm_head once at startup (exact BF16 head stays intact).
+            cuda_check(
+                unsafe { naizi_mxfp4_prepack_dspark_head(weights.head.w as *const c_void, weights.head.n, weights.head.k, stream) },
+                "prepack head_mxfp4",
+            )?;
         }
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         cuda_check(unsafe { cudaStreamSynchronize(stream) }, "prepack hc_fn sync")?;
+        // Optional GB10 18 MiB Persisting L2 Cache window (pins hot residual/activation slab when NAIZI_L2_PERSIST_MB > 0)
+        {
+            let h4_bytes = cfg.text_config.hc_mult * cfg.text_config.hidden_size * 2 * 192;
+            let _ = unsafe { naizi_set_l2_persist_window(stream, scratch.d_h4_a as *mut c_void, h4_bytes, 1.0f32) };
+        }
         let mut kv_src_ratios = [2usize; 4];
         for s in 0..4 {
             let src_layer = cfg.text_config.kv_source_layer_ids.get(s).copied().unwrap_or(0);
@@ -213,10 +214,11 @@ impl LocalGpuRunner {
             graph_cap: std::env::var("NAIZI_GRAPH_CAP")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(128)
+                .unwrap_or(384)
                 .max(8),
             transient_graph_hits: HashMap::new(),
             dspark_graphs: HashMap::new(),
+            seed_dspark_graphs: HashMap::new(),
             host_page_table,
             free_pages,
             page_refcnt,
@@ -459,6 +461,80 @@ impl LocalGpuRunner {
         Ok(())
     }
 
+    pub(crate) fn exec_set_lora_rows(&mut self, rows: &[u8]) -> Result<()> {
+        let has_any = !rows.is_empty() && rows.iter().any(|&v| v != 0) && self.weights.lora.is_some();
+        if has_any {
+            // SAFETY: `d_lora_rows` is pre-allocated for `max_m` rows and `rows.len() <= max_m`.
+            unsafe {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.d_lora_rows as *mut c_void,
+                        rows.as_ptr() as *const c_void,
+                        rows.len(),
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "h2d lora_rows",
+                )?;
+            }
+            self.scratch.active_lora.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_swap_lora(&mut self, dir: Option<&std::path::Path>) -> Result<Option<(String, usize, f32, usize, usize)>> {
+        // Synchronize stream and clear CUDA Graphs referencing old LoRA device pointers before freeing!
+        // SAFETY: Stream and graphs are exclusively owned by `LocalGpuRunner`.
+        unsafe {
+            cuda_check(cudaStreamSynchronize(self.stream), "swap_lora sync")?;
+            for (_, ge) in self.graphs.drain() {
+                let _ = cudaGraphExecDestroy(ge);
+            }
+        }
+        self.graph_lru.clear();
+        self.transient_graph_hits.clear();
+        self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.weights.lora = None;
+
+        if let Some(p) = dir {
+            let adapter = crate::lora::load_peft_adapter(
+                p,
+                &self.cfg,
+                self.weights.rank,
+                self.weights.world_size,
+                self.weights.layer_start,
+                self.weights.layer_end,
+            )?;
+            let summary = (
+                adapter.name.clone(),
+                adapter.rank_r,
+                adapter.alpha,
+                adapter.num_tensors,
+                adapter.total_gpu_bytes,
+            );
+            if self.weights.rank == 0 {
+                eprintln!(
+                    "[NaiZi LoRA] Loaded `{}` (r={}, alpha={}, tensors={}, {:.1} KiB/rank) from {}",
+                    summary.0,
+                    summary.1,
+                    summary.2,
+                    summary.3,
+                    summary.4 as f64 / 1024.0,
+                    p.display()
+                );
+            }
+            self.weights.lora = Some(adapter);
+            Ok(Some(summary))
+        } else {
+            if self.weights.rank == 0 {
+                eprintln!("[NaiZi LoRA] Unloaded active LoRA adapter (100% pure base weights)");
+            }
+            Ok(None)
+        }
+    }
+
     pub(crate) fn exec_step_top64(
         &mut self,
         slot_ids: &[i32],
@@ -588,28 +664,34 @@ impl LocalGpuRunner {
             }
 
             let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
-            let prof_bypass_graph = self.weights.rank == 0 && std::path::Path::new("/tmp/naizi_prof").exists();
+            let prof_bypass_graph = self.weights.rank == 0
+                && (std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
+                    || std::path::Path::new("/tmp/naizi_prof").exists());
             if use_cuda_graph && !prof_bypass_graph && m <= 192 && head_mode != HeadMode::LastLogits && head_mode != HeadMode::PrefillOnly && yoco_keep < 0 && yoco_swa_min_pos == 0 {
-                //5-tier context-bucketed CUDA Graph key:
+                //6-tier context-bucketed CUDA Graph key:
                 //  b0 (<512):   skip all 24 Indexers (iota, -62MB DRAM & -120 launches/step!)
                 //  b1 (<1024):  skip 18 ratio=2 Indexers (-46MB DRAM & -90 launches/step!)
-                //  b2 (<64K):   score_stride=64K (idx_sub_m=256, 1 MXFP4 launch!)
-                //  b3 (<256K):  score_stride=256K (idx_sub_m=64)
-                //  b4 (1M):     score_stride=max_comp_len (1M, idx_sub_m=16)
+                //  b2 (<8192):  score_stride=4096/8192 (tight 1K..8K code/prose decode bucket!)
+                //  b3 (<64K):   score_stride=64K (idx_sub_m=256, 1 MXFP4 launch!)
+                //  b4 (<256K):  score_stride=256K (idx_sub_m=64)
+                //  b5 (1M):     score_stride=max_comp_len (1M, idx_sub_m=16)
                 let ctx_bucket: u8 = if max_batch_pos < 512 {
                     0
                 } else if max_batch_pos < 1024 {
                     1
-                } else if max_batch_pos < 65_536 {
+                } else if max_batch_pos < 8_192 {
                     2
-                } else if max_batch_pos < 262_144 {
+                } else if max_batch_pos < 65_536 {
                     3
-                } else {
+                } else if max_batch_pos < 262_144 {
                     4
+                } else {
+                    5
                 };
-                let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -2, 3 => -3, _ => -1 };
-                let key = (m, use_engram, head_mode, ctx_bucket, single_slot);
-                let is_transient_shape = m > 16 && (m & 7) != 0;
+                let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -6, 3 => -2, 4 => -3, _ => -1 };
+                let lora_active = self.scratch.active_lora.load(std::sync::atomic::Ordering::Relaxed) && self.weights.lora.is_some();
+                let key = (m, use_engram, head_mode, ctx_bucket, single_slot, lora_active);
+                let is_transient_shape = (m > 32 && (m & 7) != 0) || (m > 16 && m <= 32 && (m & 3) != 0);
                 if let Some(&ge) = self.graphs.get(&key) {
                     if let Some(pos) = self.graph_lru.iter().position(|k| k == &key) {
                         self.graph_lru.remove(pos);
@@ -704,7 +786,7 @@ impl LocalGpuRunner {
         Ok(())
     }
 
-    ///3-Phase Async Split-Engram Chunk-0 (Phase 1: H2D embed + launch Layer 0 asynchronously!).
+    ///3-Phase Async Split-Engram Chunk-0 (H2D embed + launch Layer 0 asynchronously!).
     pub(crate) fn exec_split_l0_start(
         &mut self,
         slot_ids: &[i32],
@@ -745,7 +827,7 @@ impl LocalGpuRunner {
         Ok(())
     }
 
-    ///Phase 2 (H2D Layer-1 eng0 + launch Layers 1..14 asynchronously while CPU fetches Layer-14 eng1!).
+    ///(H2D Layer-1 eng0 + launch Layers 1..14 asynchronously while CPU fetches Layer-14 eng1!).
     pub(crate) fn exec_split_l0_mid(
         &mut self,
         mu: usize,
@@ -771,7 +853,7 @@ impl LocalGpuRunner {
         Ok(())
     }
 
-    ///Phase 3 (H2D Layer-14 eng1 + launch Layers 14..end + overlap next chunk behind L14..L19!).
+    ///(H2D Layer-14 eng1 + launch Layers 14..end + overlap next chunk behind L14..L19!).
     pub(crate) fn exec_split_l0_finish<F>(
         &mut self,
         mu: usize,
@@ -790,7 +872,7 @@ impl LocalGpuRunner {
         )
     }
 
-    ///Phase 3 with optional `HeadMode::LastLogits` support (hides 100% of Chunk-0 NVMe Engram behind L0..L13 on single-chunk 4K-32K prefills!).
+    ///with optional `HeadMode::LastLogits` support (hides 100% of Chunk-0 NVMe Engram behind L0..L13 on single-chunk 4K-32K prefills!).
     pub(crate) fn exec_split_l0_finish_with_head<F>(
         &mut self,
         mu: usize,
@@ -864,86 +946,118 @@ impl LocalGpuRunner {
     }
 
     pub(crate) fn exec_seed_dspark_rows(&mut self, slot_ids: &[i32], positions: &[i32], row_ids: &[i32]) -> Result<()> {
-        let dsp = match &self.weights.dspark {
-            Some(d) => d,
-            None => return Ok(()),
-        };
+        if self.weights.dspark.is_none() {
+            return Ok(());
+        }
         let tc = &self.cfg.text_config;
         let count = positions.len() as i32;
         if count <= 0 {
             return Ok(());
         }
         let cu = count as usize;
-        let s = &self.scratch;
-        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
-        unsafe {
-            cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb slots")?;
-            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb pos")?;
-            cuda_check(cudaMemcpyAsync(s.d_emit_cpos as *mut c_void, row_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb rows")?;
-            //Gather non-contiguous accepted tap rows [count, 3*H] into d_attn_out (512 MiB scratch) -> ONE main_proj read!
-            cuda_check(
-                mz_gather_rows_bf16(
-                    s.d_batch_taps as *const c_void, s.d_emit_cpos, s.d_attn_out as *mut c_void,
-                    count, (3 * tc.hidden_size) as i32, self.stream,
-                ),
-                "dspark_seedb_gather",
-            )?;
-            match dsp.main_proj {
-                LinearWeight::Exl3(mp) => {
+        let emit_seed_body = |weights: &FullModelGpuWeights,
+                              s: &GpuScratch,
+                              rdma: Option<&DualRailRdmaAllReduce>,
+                              stream: CudaStream|
+         -> Result<()> {
+            let dsp = weights.dspark.as_ref().ok_or_else(|| anyhow::anyhow!("DSpark weights not loaded"))?;
+            // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+            unsafe {
+                //Gather non-contiguous accepted tap rows [count, 3*H] into d_attn_out (512 MiB scratch) -> ONE main_proj read!
+                cuda_check(
+                    naizi_gather_rows_bf16(
+                        s.d_batch_taps as *const c_void, s.d_emit_cpos, s.d_attn_out as *mut c_void,
+                        count, (3 * tc.hidden_size) as i32, stream,
+                    ),
+                    "dspark_seedb_gather",
+                )?;
+                let mp = dsp.main_proj;
+                if weights.world_size == 4 && rdma.is_some() && (mp.n & 127) == 0 && (mp.k & 31) == 0 && (cu * mp.n as usize) <= (8 * 1024 * 1024) {
+                    let r = rdma.ok_or_else(|| anyhow::anyhow!("RDMA fabric required"))?;
+                    let n_q = (mp.n >> 2) as usize;
+                    let k_u = mp.k as usize;
+                    let w_sub = mp.w.add(weights.rank * n_q * k_u);
+                    let s_sub = mp.s.add(weights.rank * (n_q >> 5) * (k_u >> 5));
+                    let chunk_elems = cu * n_q;
+                    let my_out = s.d_sub_out.add(weights.rank * chunk_elems);
                     cuda_check(
-                        dgx_exl3_linear_bf16_ex(
-                            s.d_attn_out as *const c_void, mp.trellis, mp.suh, mp.svh,
-                            s.d_x_norm as *mut c_void, s.d_a_had, s.d_splitk,
-                            count, mp.n, mp.k, mp.rate_x2, mp.codebook, 0, 0, 1.0, self.stream,
+                        naizi_mxfp8_linear_bf16_ex(
+                            s.d_attn_out as *const c_void, w_sub, s_sub,
+                            my_out as *mut c_void, count, n_q as i32, mp.k, 0, 0, stream,
                         ),
-                        "dspark_seedb_main_proj",
+                        "dspark_seedb_main_proj_tp4",
                     )?;
-                }
-                LinearWeight::MxFp8(mp) => {
+                    r.allgather_bf16_4rank(
+                        my_out as *const c_void,
+                        s.d_sub_out as *mut c_void,
+                        chunk_elems as u32,
+                        stream,
+                    )?;
                     cuda_check(
-                        dgx_mxfp8_linear_bf16_ex(
+                        naizi_unpack_4rank_cols_bf16(
+                            s.d_sub_out as *const c_void,
+                            s.d_x_norm as *mut c_void,
+                            count, n_q as i32, stream,
+                        ),
+                        "dspark_seedb_main_proj_unpack",
+                    )?;
+                } else {
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
                             s.d_attn_out as *const c_void, mp.w, mp.s,
-                            s.d_x_norm as *mut c_void, count, mp.n, mp.k, 0, 0, self.stream,
+                            s.d_x_norm as *mut c_void, count, mp.n, mp.k, 0, 0, stream,
                         ),
                         "dspark_seedb_main_proj_mxfp8",
                     )?;
                 }
-            }
-            cuda_check(
-                mz_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, self.stream),
-                "dspark_seedb_main_norm",
-            )?;
-            for (ml_idx, lw) in dsp.layers.iter().enumerate() {
-                match lw.wkv {
-                    LinearWeight::Exl3(wkv) => {
-                        cuda_check(
-                            dgx_exl3_linear_bf16_ex(
-                                s.d_x_norm as *const c_void, wkv.trellis, wkv.suh, wkv.svh,
-                                s.d_kv_win as *mut c_void, s.d_a_had, s.d_splitk,
-                                count, wkv.n, wkv.k, wkv.rate_x2, wkv.codebook, 0, 0, 1.0, self.stream,
-                            ),
-                            "dspark_seedb_wkv",
-                        )?;
-                    }
-                    LinearWeight::MxFp8(wkv) => {
-                        cuda_check(
-                            dgx_mxfp8_linear_bf16_ex(
-                                s.d_x_norm as *const c_void, wkv.w, wkv.s,
-                                s.d_kv_win as *mut c_void, count, wkv.n, wkv.k, 0, 0, self.stream,
-                            ),
-                            "dspark_seedb_wkv_mxfp8",
-                        )?;
-                    }
-                }
                 cuda_check(
-                    mz_dspark_kv_norm_rope_qdq_scatter_bf16(
-                        s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
-                        s.d_positions, self.weights.inv_freqs_swa,
-                        s.d_slot_ids, s.dspark_win_kv[ml_idx] as *mut c_void,
-                        count, tc.rms_norm_eps, self.stream,
-                    ),
-                    "dspark_seedb_scatter",
+                    naizi_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, stream),
+                    "dspark_seedb_main_norm",
                 )?;
+                for (ml_idx, lw) in dsp.layers.iter().enumerate() {
+                    let wkv = lw.wkv;
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
+                            s.d_x_norm as *const c_void, wkv.w, wkv.s,
+                            s.d_kv_win as *mut c_void, count, wkv.n, wkv.k, 0, 0, stream,
+                        ),
+                        "dspark_seedb_wkv_mxfp8",
+                    )?;
+                    cuda_check(
+                        naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
+                            s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
+                            s.d_positions, weights.inv_freqs_swa,
+                            s.d_slot_ids, s.dspark_win_kv[ml_idx] as *mut c_void,
+                            count, tc.rms_norm_eps, stream,
+                        ),
+                        "dspark_seedb_scatter",
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            cuda_check(cudaMemcpyAsync(self.scratch.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb slots")?;
+            cuda_check(cudaMemcpyAsync(self.scratch.d_positions as *mut c_void, positions.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb pos")?;
+            cuda_check(cudaMemcpyAsync(self.scratch.d_emit_cpos as *mut c_void, row_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seedb rows")?;
+            if count <= 32 {
+                if let Some(&ge) = self.seed_dspark_graphs.get(&count) {
+                    cuda_check(cudaGraphLaunch(ge, self.stream), "seed_dspark_graph_launch")?;
+                } else {
+                    cuda_check(cudaStreamSynchronize(self.stream), "seed_dspark_pre_cap")?;
+                    cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "seed_dspark_begin_cap")?;
+                    emit_seed_body(&self.weights, &self.scratch, self.rdma.as_ref(), self.stream)?;
+                    let mut g: CudaGraph = std::ptr::null_mut();
+                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "seed_dspark_end_cap")?;
+                    let mut ge: CudaGraphExec = std::ptr::null_mut();
+                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "seed_dspark_inst")?;
+                    cuda_check(cudaGraphDestroy(g), "seed_dspark_dest")?;
+                    self.seed_dspark_graphs.insert(count, ge);
+                    cuda_check(cudaGraphLaunch(ge, self.stream), "seed_dspark_graph_launch")?;
+                }
+            } else {
+                emit_seed_body(&self.weights, &self.scratch, self.rdma.as_ref(), self.stream)?;
             }
         }
         Ok(())
@@ -966,55 +1080,60 @@ impl LocalGpuRunner {
             cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seed slots")?;
             cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seed pos")?;
             let tap_src = s.d_batch_taps.add(start_row * 3 * tc.hidden_size);
-            match dsp.main_proj {
-                LinearWeight::Exl3(mp) => {
-                    cuda_check(
-                        dgx_exl3_linear_bf16_ex(
-                            tap_src as *const c_void, mp.trellis, mp.suh, mp.svh,
-                            s.d_x_norm as *mut c_void, s.d_a_had, s.d_splitk,
-                            count, mp.n, mp.k, mp.rate_x2, mp.codebook, 0, 0, 1.0, self.stream,
-                        ),
-                        "dspark_seed_main_proj",
-                    )?;
-                }
-                LinearWeight::MxFp8(mp) => {
-                    cuda_check(
-                        dgx_mxfp8_linear_bf16_ex(
-                            tap_src as *const c_void, mp.w, mp.s,
-                            s.d_x_norm as *mut c_void, count, mp.n, mp.k, 0, 0, self.stream,
-                        ),
-                        "dspark_seed_main_proj_mxfp8",
-                    )?;
-                }
+            let mp = dsp.main_proj;
+            if self.weights.world_size == 4 && self.rdma.is_some() && (mp.n & 127) == 0 && (mp.k & 31) == 0 && (cu * mp.n as usize) <= (8 * 1024 * 1024) {
+                let r = self.rdma.as_ref().ok_or_else(|| anyhow::anyhow!("RDMA fabric required"))?;
+                let n_q = (mp.n >> 2) as usize;
+                let k_u = mp.k as usize;
+                let w_sub = mp.w.add(self.weights.rank * n_q * k_u);
+                let s_sub = mp.s.add(self.weights.rank * (n_q >> 5) * (k_u >> 5));
+                let chunk_elems = cu * n_q;
+                let my_out = s.d_sub_out.add(self.weights.rank * chunk_elems);
+                cuda_check(
+                    naizi_mxfp8_linear_bf16_ex(
+                        tap_src as *const c_void, w_sub, s_sub,
+                        my_out as *mut c_void, count, n_q as i32, mp.k, 0, 0, self.stream,
+                    ),
+                    "dspark_seed_main_proj_tp4",
+                )?;
+                r.allgather_bf16_4rank(
+                    my_out as *const c_void,
+                    s.d_sub_out as *mut c_void,
+                    chunk_elems as u32,
+                    self.stream,
+                )?;
+                cuda_check(
+                    naizi_unpack_4rank_cols_bf16(
+                        s.d_sub_out as *const c_void,
+                        s.d_x_norm as *mut c_void,
+                        count, n_q as i32, self.stream,
+                    ),
+                    "dspark_seed_main_proj_unpack",
+                )?;
+            } else {
+                cuda_check(
+                    naizi_mxfp8_linear_bf16_ex(
+                        tap_src as *const c_void, mp.w, mp.s,
+                        s.d_x_norm as *mut c_void, count, mp.n, mp.k, 0, 0, self.stream,
+                    ),
+                    "dspark_seed_main_proj_mxfp8",
+                )?;
             }
             cuda_check(
-                mz_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, self.stream),
+                naizi_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, self.stream),
                 "dspark_seed_main_norm",
             )?;
             for (ml_idx, lw) in dsp.layers.iter().enumerate() {
-                match lw.wkv {
-                    LinearWeight::Exl3(wkv) => {
-                        cuda_check(
-                            dgx_exl3_linear_bf16_ex(
-                                s.d_x_norm as *const c_void, wkv.trellis, wkv.suh, wkv.svh,
-                                s.d_kv_win as *mut c_void, s.d_a_had, s.d_splitk,
-                                count, wkv.n, wkv.k, wkv.rate_x2, wkv.codebook, 0, 0, 1.0, self.stream,
-                            ),
-                            "dspark_seed_wkv",
-                        )?;
-                    }
-                    LinearWeight::MxFp8(wkv) => {
-                        cuda_check(
-                            dgx_mxfp8_linear_bf16_ex(
-                                s.d_x_norm as *const c_void, wkv.w, wkv.s,
-                                s.d_kv_win as *mut c_void, count, wkv.n, wkv.k, 0, 0, self.stream,
-                            ),
-                            "dspark_seed_wkv_mxfp8",
-                        )?;
-                    }
-                }
+                let wkv = lw.wkv;
                 cuda_check(
-                    mz_dspark_kv_norm_rope_qdq_scatter_bf16(
+                    naizi_mxfp8_linear_bf16_ex(
+                        s.d_x_norm as *const c_void, wkv.w, wkv.s,
+                        s.d_kv_win as *mut c_void, count, wkv.n, wkv.k, 0, 0, self.stream,
+                    ),
+                    "dspark_seed_wkv_mxfp8",
+                )?;
+                cuda_check(
+                    naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
                         s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
                         s.d_positions, self.weights.inv_freqs_swa,
                         s.d_slot_ids, s.dspark_win_kv[ml_idx] as *mut c_void,
@@ -1040,7 +1159,7 @@ impl LocalGpuRunner {
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         unsafe {
             cuda_check(
-                mz_csa2_tree_set(
+                naizi_csa2_tree_set(
                     active as i32,
                     slot_id,
                     base_pos,
@@ -1050,7 +1169,7 @@ impl LocalGpuRunner {
                     b_idx_16.as_ptr(),
                     self.stream,
                 ),
-                "mz_csa2_tree_set",
+                "naizi_csa2_tree_set",
             )?;
         }
         Ok(())
@@ -1065,7 +1184,7 @@ impl LocalGpuRunner {
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         unsafe {
             cuda_check(
-                mz_csa2_tree_b_commit_bf16(
+                naizi_csa2_tree_b_commit_bf16(
                     s.win_ring as *mut c_void,
                     s.d_kv_page_table,
                     s.pool_ckv_q,
@@ -1086,7 +1205,7 @@ impl LocalGpuRunner {
                     s.max_pages as i32,
                     self.stream,
                 ),
-                "mz_csa2_tree_b_commit",
+                "naizi_csa2_tree_b_commit",
             )?;
         }
         Ok(())
@@ -1183,7 +1302,10 @@ impl LocalGpuRunner {
                 cuda_check(cudaMemcpyAsync(s.d_dspark_sample_params as *mut c_void, sp_ref.as_ptr() as *const c_void, sp_cnt * std::mem::size_of::<DsparkSampleParams>(), CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d dsp sp")?;
             }
 
-            if use_cuda_graph && m_d <= 192 {
+            let prof_bypass_dsp = self.weights.rank == 0
+                && (std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
+                    || std::path::Path::new("/tmp/naizi_prof").exists());
+            if use_cuda_graph && !prof_bypass_dsp && m_d <= 192 {
                 let key = (b_pad, blk, k, chain_mode);
                 let exec = if let Some(&ge) = self.dspark_graphs.get(&key) {
                     ge
@@ -1207,7 +1329,7 @@ impl LocalGpuRunner {
                 emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b_pad, blk, k, chain_mode)?;
             }
 
-            let out_cnt = if chain_mode == 2 && b == 1 { 12usize } else { bu * (k as usize) };
+            let out_cnt = if chain_mode == 2 && b == 1 { 16usize } else { bu * (k as usize) };
             if let Some(dst) = out_draft {
                 cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, s.d_dspark_draft_out as *const c_void, out_cnt * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "d2h dsp draft")?;
             }
@@ -1270,7 +1392,8 @@ impl LocalGpuRunner {
             if use_cuda_graph && m <= 48 {
                 let ctx_bucket: u8 = if max_batch_pos < 65_536 { 0 } else if max_batch_pos < 262_144 { 1 } else { 2 };
                 let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -2, 1 => -3, _ => -1 };
-                let key = (m, use_engram, HeadMode::PrefillOnly, ctx_bucket, single_slot);
+                let lora_active = self.scratch.active_lora.load(std::sync::atomic::Ordering::Relaxed) && self.weights.lora.is_some();
+                let key = (m, use_engram, HeadMode::PrefillOnly, ctx_bucket, single_slot, lora_active);
                 let exec = if let Some(&ge) = self.graphs.get(&key) {
                     ge
                 } else {
@@ -1333,7 +1456,8 @@ impl LocalGpuRunner {
             if use_cuda_graph && m <= 96 && head_mode != HeadMode::LastLogits {
                 let ctx_bucket: u8 = if max_batch_pos < 65_536 { 0 } else if max_batch_pos < 262_144 { 1 } else { 2 };
                 let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -2, 1 => -3, _ => -1 };
-                let key = (m, false, head_mode, ctx_bucket, single_slot);
+                let lora_active = self.scratch.active_lora.load(std::sync::atomic::Ordering::Relaxed) && self.weights.lora.is_some();
+                let key = (m, false, head_mode, ctx_bucket, single_slot, lora_active);
                 let exec = if let Some(&ge) = self.graphs.get(&key) {
                     ge
                 } else {
@@ -1384,7 +1508,7 @@ impl LocalGpuRunner {
         unsafe {
             let snap_ptr = self.scratch.snap_win_ring.add((slot_id as usize) * slot_stride);
             cuda_check(
-                mz_spec_win_ring_snapshot_bf16(
+                naizi_spec_win_ring_snapshot_bf16(
                     self.scratch.win_ring as *const c_void, snap_ptr as *mut c_void,
                     slot_id, base_pos, snap_cnt, local_layers as i32, self.stream,
                 ),
@@ -1403,7 +1527,7 @@ impl LocalGpuRunner {
             if restore_cnt > 0 {
                 let snap_ptr = self.scratch.snap_win_ring.add((slot_id as usize) * slot_stride);
                 cuda_check(
-                    mz_spec_win_ring_restore_bf16(
+                    naizi_spec_win_ring_restore_bf16(
                         snap_ptr as *const c_void, self.scratch.win_ring as *mut c_void,
                         slot_id, base_pos, new_len, restore_cnt, local_layers as i32, self.stream,
                     ),
@@ -1411,7 +1535,7 @@ impl LocalGpuRunner {
                 )?;
             }
             cuda_check(
-                mz_spec_carry_restore_bf16(
+                naizi_spec_carry_restore_bf16(
                     self.scratch.even_ring_ckv as *const c_void, self.scratch.even_ring_cgate as *const c_void,
                     self.scratch.carry_ckv as *mut c_void, self.scratch.carry_cgate as *mut c_void,
                     slot_id, self.scratch.max_slots as i32, new_len, self.stream,
@@ -1553,7 +1677,7 @@ impl LocalGpuRunner {
             if !dst_dev_ptr.is_null() {
                 //1-Kernel 250 GB/s GPU Gather straight into pinned UMA staging (replaces up to 5,120 cudaMemcpyAsync!)
                 cuda_check(
-                    mz_kv_pack_paged_fp4(
+                    naizi_kv_pack_paged_fp4(
                         self.scratch.d_kv_page_table,
                         self.scratch.pool_ckv_q, self.scratch.pool_ckv_sf,
                         self.scratch.pool_ik_q,  self.scratch.pool_ik_sf,
@@ -1729,7 +1853,7 @@ impl LocalGpuRunner {
             if !src_dev_ptr.is_null() {
                 //1-Kernel 250 GB/s GPU Scatter directly from pinned UMA staging!
                 cuda_check(
-                    mz_kv_unpack_paged_fp4(
+                    naizi_kv_unpack_paged_fp4(
                         self.scratch.d_kv_page_table,
                         self.scratch.pool_ckv_q, self.scratch.pool_ckv_sf,
                         self.scratch.pool_ik_q,  self.scratch.pool_ik_sf,
@@ -1803,6 +1927,7 @@ impl Drop for LocalGpuRunner {
         unsafe {
             for (_, ge) in self.graphs.drain() { let _ = cudaGraphExecDestroy(ge); }
             for (_, ge) in self.dspark_graphs.drain() { let _ = cudaGraphExecDestroy(ge); }
+            for (_, ge) in self.seed_dspark_graphs.drain() { let _ = cudaGraphExecDestroy(ge); }
             let _ = cublasDestroy_v2(self.cublas);
             let _ = cudaEventDestroy(self.h2d_done_ev);
             let _ = cudaEventDestroy(self.aux_done_ev);

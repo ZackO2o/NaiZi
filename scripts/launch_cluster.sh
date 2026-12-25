@@ -34,7 +34,7 @@ MAX_SLOTS="${NAIZI_MAX_SLOTS:-16}"
 MAX_CHUNK="${NAIZI_MAX_CHUNK:-16384}"
 MAX_CTX="${NAIZI_MAX_CTX:-1048576}"
 ENGRAM_DIR="${ENGRAM_DIR:-}"
-MODEL_DIR="${MODEL_ARG:-${MODEL_DIR:-/data/models/DeepSeek-V4.1-Flash}}"
+MODEL_DIR="${MODEL_ARG:-${MODEL_DIR:-/data/models/DeepSeek-V4.1-Flash-1214}}"
 LOG_DIR="${NAIZI_LOG_DIR:-/var/log/naizi}"
 
 NODES=("$NODE0")
@@ -63,7 +63,7 @@ case "$CMD" in
   build)
     echo "[NaiZi] Building workspace with RUSTFLAGS=-Dwarnings + running 100+ tests + 0-Spill SASS audit..."
     (cd "$ROOT_DIR" && RUSTFLAGS=-Dwarnings cargo test --workspace && RUSTFLAGS=-Dwarnings cargo build --release)
-    python3 "$SCRIPT_DIR/audit_sass.py" "$ROOT_DIR/target/release/naizi"
+    bash "$SCRIPT_DIR/audit_sass.sh" "$ROOT_DIR/target/release/naizi"
     for ((r=1; r<WORLD_SIZE; r++)); do
       echo "  -> Syncing binary to Rank $r (${NODES[$r]})..."
       scp $SSH_OPTS "$ROOT_DIR/target/release/naizi" "${SSH_USER}@${NODES[$r]}:/usr/local/bin/naizi"
@@ -94,6 +94,7 @@ case "$CMD" in
       ssh_run "${NODES[$r]}" "mkdir -p '$LOG_DIR'; pkill -x naizi 2>/dev/null || true; sleep 0.3; \
         nohup '$BIN' worker --rank $r --world-size $WORLD_SIZE --master '$BIND_IP' \
           --ctrl-port '$CTRL_PORT' --rdma-port '$RDMA_PORT' --gids auto \
+          --model-dir '$MODEL_DIR' \
           --max-slots '$MAX_SLOTS' --max-chunk '$MAX_CHUNK' --max-comp-len '$MAX_CTX' \
           >'$LOG_DIR/rank${r}.log' 2>&1 </dev/null &"
     done

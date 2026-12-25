@@ -110,32 +110,37 @@ pub(crate) fn will_sp4_prefill(
     m: i32,
     yoco_keep: i32,
     single_slot: bool,
+    prefill_only: bool,
 ) -> bool {
     let sp4_env = std::env::var("NAIZI_SP4_PREFILL").map(|v| v != "0").unwrap_or(true);
-    sp4_env
+    let base = sp4_env
         && world_size == 4
         && has_sp4_weights
         && has_rdma
         && layer_start == 0
-        && single_slot
         && m >= 1024
-        && (m & 15) == 0
-        && (m / 4) >= 256
-        && yoco_keep >= 0
-        && yoco_keep <= (m / 4)
-        && yoco_keep <= 2048
+        && (m / 4) >= 256;
+    if !base {
+        return false;
+    }
+    if single_slot {
+        (m & 15) == 0 && yoco_keep >= 0 && yoco_keep <= (m / 4) && yoco_keep <= 2048
+    } else {
+        // Multi-slot packed PrefillOnly (e.g., News/Short C8..C64): 4x faster Attn/CSA/SharedMLP & 0ms Attn AllReduce!
+        prefill_only && yoco_keep < 0 && (m & 63) == 0 && m <= 16384
+    }
 }
 
 //// Ultra-lightweight TCP trigger after 400GbE One-Sided CX-7 RDMA_WRITE of embed+engram!
 ///When `rs_half_staged == true`, Rank 0 sends ONLY Rank 1's `[m/2..m)` half (272 MiB at 16K <= 304 MiB staging!).
 
 pub(crate) fn rdma_poller_core() -> usize {
-    //Default to Cortex-A725 efficiency core 2 (2.8 GHz) instead of Cortex-X925 big core 5 (3.9 GHz)
-    //to preserve GB10 shared SoC TDP budget for Blackwell SMs!
+    //Default to Cortex-X925 big core 5 (3.9 GHz) for minimum Ring-4 2-hop RDMA polling latency
+    //(-0.8..1.0 ms/step across 120 exchanges vs Cortex-A725 core 2 @ 2.8 GHz on GB10!).
     std::env::var("NAIZI_RDMA_CORE")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(2)
+        .unwrap_or(5)
 }
 
 
@@ -165,11 +170,9 @@ pub(crate) struct GpuScratch {
     pub(crate) d_sub_out: *mut u16,
     pub(crate) d_sub_out_zc_off: Option<u64>,
 
-    //EXL3 shared scratch
-    pub(crate) d_a_had: *mut c_void,
+    // Scratch & MoE grouping
     pub(crate) d_splitk: *mut f32,
     pub(crate) d_moe_group_scratch: *mut c_void,
-    pub(crate) d_fp8_scratch: *mut c_void,
 
     //Attention
     pub(crate) d_qr: *mut u16,
@@ -200,7 +203,6 @@ pub(crate) struct GpuScratch {
     pub(crate) d_sh_gate: *mut u16,
     pub(crate) d_sh_up: *mut u16,
     pub(crate) d_moe_gate: *mut u16,
-    pub(crate) d_moe_up: *mut u16,
     pub(crate) d_moe_accum_f32: *mut f32,
 
     //SP4 4-Node Sequence-Parallel Prefill Scratch (allocated only when world_size == 4)
@@ -245,6 +247,10 @@ pub(crate) struct GpuScratch {
     //Vision multimodal token mask (1=image span token -> selects gate_bias_vl, 0=text)
     pub(crate) d_image_mask: *mut u8,
     pub(crate) active_image_mask: std::sync::atomic::AtomicBool,
+    //Row-masked Blackwell sm_121a Multi-LoRA state (0=0-ULP skip, 1..=255 = scale * 0.01f; 100 = 1.00x)
+    pub(crate) d_lora_rows: *mut u8,
+    pub(crate) d_lora_part: *mut f32,
+    pub(crate) active_lora: std::sync::atomic::AtomicBool,
 }
 
 impl GpuScratch {
@@ -257,7 +263,6 @@ impl GpuScratch {
         max_slots: usize,
         max_comp_len: usize,
         vocab_local: usize,
-        has_fp8_overlay: bool,
         rdma: Option<&DualRailRdmaAllReduce>,
     ) -> Result<Self> {
         let tc = &cfg.text_config;
@@ -297,14 +302,13 @@ impl GpuScratch {
         let moe_gate_elems = (max_m * tc.num_experts_per_tok * sh_inter_local)
             .max(256 * tc.num_experts_per_tok * tc.moe_intermediate_size);
         //Disjoint-phase VRAM Aliasing (enables --max-chunk 16384 with ~0 MiB extra UMA!):
-        //  - d_q (512 MiB) <-> d_moe_gate + d_moe_up (432 MiB) <-> d_wo_mid (64 MiB)
+        //  - d_q (512 MiB) <-> d_moe_gate (216 MiB) <-> d_wo_mid (64 MiB)
         //  - d_attn_out (512 MiB) <-> d_engram_kv (400 MiB) <-> d_iq (256 MiB) <-> d_sh_gate + d_sh_up (72 MiB)
         //  - d_sub_out (160 MiB) <-> d_attn_partial (160 MiB)
-        let (d_moe_gate_ptr, d_moe_up_ptr) = if 2 * moe_gate_elems <= q_elems {
-            // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
-            (d_q_ptr, unsafe { d_q_ptr.add(moe_gate_elems) })
+        let d_moe_gate_ptr = if moe_gate_elems <= q_elems {
+            d_q_ptr
         } else {
-            (cuda_alloc_typed::<u16>(moe_gate_elems)?, cuda_alloc_typed::<u16>(moe_gate_elems)?)
+            cuda_alloc_typed::<u16>(moe_gate_elems)?
         };
         let wo_mid_elems = max_m * g_local * tc.o_lora_rank;
         let d_wo_mid_ptr = if wo_mid_elems <= q_elems {
@@ -358,15 +362,8 @@ impl GpuScratch {
             d_sub_out: d_sub_out_ptr,
             d_sub_out_zc_off,
 
-            //Covers M<128 FP16 pre-Had path (M>=128 uses Blackwell MXFP8/NVFP4!) -> saves 504 MiB UMA at M=16384!
-            d_a_had: cuda_alloc_typed::<u16>(max_m.min(256) * 16384)? as *mut c_void,
             d_splitk: cuda_alloc_typed::<f32>((max_m.min(256) * 16384).max(4 * 1024 * 1024).max(vocab_local * 4))?,
             d_moe_group_scratch: cuda_alloc_zeroed::<u8>((512 * 1024).max(262_144 + max_m * tc.num_experts_per_tok * 12))? as *mut c_void,
-            d_fp8_scratch: if has_fp8_overlay {
-                cuda_alloc_typed::<u16>(5120 * 4096)? as *mut c_void
-            } else {
-                std::ptr::null_mut()
-            },
 
             d_qr: cuda_alloc_typed::<u16>(max_m * tc.q_lora_rank)?,
             d_q: d_q_ptr,
@@ -402,10 +399,8 @@ impl GpuScratch {
             d_sh_gate: d_sh_gate_ptr,
             d_sh_up: d_sh_up_ptr,
             d_moe_gate: d_moe_gate_ptr,
-            d_moe_up: d_moe_up_ptr,
-            //TP2 EXL3 uses Pure-BF16 d_sub_out fusion for M>1024; TP4 SP4 uses prequant MXFP4->BF16 for M>=1024!
-            d_moe_accum_f32: cuda_alloc_typed::<f32>(if world_size == 2 { max_m.min(1024) * h } else { max_m.min(8192) * h })?,
-            d_sp4_x_q4: if world_size == 4 { cuda_alloc_typed::<u8>(max_m * (h / 2))? } else { std::ptr::null_mut() },
+            d_moe_accum_f32: cuda_alloc_typed::<f32>(max_m.min(8192) * h)?,
+            d_sp4_x_q4: if world_size == 4 { cuda_alloc_typed::<u8>(max_m * h)? } else { std::ptr::null_mut() },
             d_sp4_x_sf: if world_size == 4 { cuda_alloc_typed::<u8>(max_m * (h / 32))? } else { std::ptr::null_mut() },
             d_sp4_x_fp8: if world_size == 4 { cuda_alloc_typed::<u8>(m_shard * h)? } else { std::ptr::null_mut() },
             d_sp4_x_fp8_sf: if world_size == 4 { cuda_alloc_typed::<u8>(((m_shard + 127) & !127) * (((h >> 5) + 3) & !3))? } else { std::ptr::null_mut() },
@@ -429,16 +424,16 @@ impl GpuScratch {
             even_ring_cgate: cuda_alloc_zeroed::<u16>(4 * max_slots * 16 * tc.head_dim)?,
             snap_win_ring: cuda_alloc_zeroed::<u16>(max_slots * local_num_layers * MAX_SNAP_SLOTS * tc.head_dim)?,
 
-            d_batch_taps: cuda_alloc_typed::<u16>(max_m.min(1024) * 3 * h)?,
+            d_batch_taps: cuda_alloc_typed::<u16>(max_m.min(4096) * 3 * h)?,
             dspark_win_kv: [
                 cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
                 cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
                 cuda_alloc_zeroed::<u16>(max_slots * tc.sliding_window * tc.head_dim)?,
             ],
             dspark_chain1_kv: [
-                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size * tc.head_dim)?,
-                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size * tc.head_dim)?,
-                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size * tc.head_dim)?,
+                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
+                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
+                cuda_alloc_zeroed::<u16>(4 * tc.dspark_block_size.max(8) * tc.head_dim)?,
             ],
             d_dspark_slot_ids: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
             d_dspark_win_start: cuda_alloc_typed::<i32>(MAX_HEAD_ROWS)?,
@@ -450,6 +445,9 @@ impl GpuScratch {
             d_dspark_draft_top32: cuda_alloc_zeroed::<ValIdPair>(32 * 8 * 32)?,
             d_image_mask: cuda_alloc_zeroed::<u8>(max_m)?,
             active_image_mask: std::sync::atomic::AtomicBool::new(false),
+            d_lora_rows: cuda_alloc_zeroed::<u8>(max_m)?,
+            d_lora_part: cuda_alloc_typed::<f32>(max_m * 8 * 64)?,
+            active_lora: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -490,7 +488,7 @@ mod tests {
     fn will_row_shard_prefill_guards_alignment_and_yoco() {
         assert!(will_row_shard_prefill(true, 0, 16384, 5120, 1152, 0));
         assert!(will_row_shard_prefill(true, 0, 16384, 5120, 1152, 64));
-        // Non-128-multiple sh_inter_local (e.g., TP4 576) cleanly declines EXL3 row-shard
+        // Non-128-multiple sh_inter_local (e.g., TP4 576) cleanly declines TP2 row-shard
         assert!(!will_row_shard_prefill(true, 0, 16384, 5120, 576, 0));
         assert!(!will_row_shard_prefill(false, 0, 16384, 5120, 1152, 0));
         assert!(!will_row_shard_prefill(true, 0, 128, 5120, 1152, 0));

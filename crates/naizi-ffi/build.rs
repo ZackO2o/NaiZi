@@ -48,9 +48,10 @@ fn main() {
 
     for hdr in [
         "naizi_rdma_ops.h",
-        "naizi_exl3_sm121.h",
+        "naizi_mxfp8_cublaslt.h",
         "naizi_mxfp4_sm121.h",
         "naizi_ops.h",
+        "naizi_lora_sm121.h",
         "naizi_vision.h",
         "naizi_quant_dequant.cuh",
         "naizi_ibv_bridge.h",
@@ -97,13 +98,13 @@ fn main() {
     let cu_files = [
         "naizi_rdma_sync.cu",
         "naizi_rdma_ring4.cu",
-        "naizi_exl3_sm121.cu",
-        "naizi_exl3_blackwell_prefill.cu",
+        "naizi_mxfp8_cublaslt.cu",
         "naizi_mxfp4_sm121.cu",
         "naizi_fp8_sm80.cu",
         "naizi_norm_mhc_rope.cu",
         "naizi_csa2_attn.cu",
         "naizi_dspark.cu",
+        "naizi_lora_sm121.cu",
         "naizi_vision.cu",
     ];
 

@@ -5,5 +5,5 @@
 - [ ] **No secrets or internal infrastructure**: Zero API tokens, SSH keys, private IPs, or internal hostnames committed.
 - [ ] **Static Quality Gate**: `0` runtime production `.unwrap()` / `.expect()` / `panic!()`, all `unsafe` blocks documented with `// SAFETY:`, `RUSTFLAGS="-D warnings"` clean.
 - [ ] **Unit & Integration Tests**: `NAIZI_STUB_FFI=1 RUSTFLAGS="-D warnings" cargo test --workspace` passes locally.
-- [ ] **Blackwell SASS Gate** *(if CUDA `.cu`/`.cuh` modified)*: `python3 scripts/audit_sass.py target/release/naizi` confirms `spills=0`.
+- [ ] **Blackwell SASS Gate** *(if CUDA `.cu`/`.cuh` modified)*: `bash scripts/audit_sass.sh target/release/naizi` confirms `spills=0`.
 - [ ] **License Compliance**: Contribution complies with [MITNC-1.0](../LICENSE).

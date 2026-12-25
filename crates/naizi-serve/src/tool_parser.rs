@@ -3,8 +3,170 @@
 use crate::types::now_unix;
 use serde_json::{json, Value};
 
+/// Declared tool schema hint used solely to recover a missing `"name"` field when a
+/// `<tool_call>{"arguments": {...}}</tool_call>` payload uniquely matches exactly one declared tool.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolSchemaHint {
+    pub(crate) name: String,
+    pub(crate) required: Vec<String>,
+    pub(crate) properties: Vec<String>,
+}
+
+pub(crate) fn extract_tool_schema_hints(tools: Option<&Value>) -> Vec<ToolSchemaHint> {
+    let mut hints = Vec::new();
+    let Some(arr) = tools.and_then(|v| v.as_array()) else {
+        return hints;
+    };
+    for t in arr {
+        let f = t.get("function").unwrap_or(t);
+        let Some(name) = f.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let params = f.get("parameters").or_else(|| f.get("input_schema"));
+        let required: Vec<String> = params
+            .and_then(|p| p.get("required"))
+            .and_then(|r| r.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let properties: Vec<String> = params
+            .and_then(|p| p.get("properties"))
+            .and_then(|pr| pr.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        hints.push(ToolSchemaHint {
+            name: name.to_string(),
+            required,
+            properties,
+        });
+    }
+    hints
+}
+
+fn infer_unique_tool_name(args_val: Option<&Value>, hints: &[ToolSchemaHint]) -> Option<String> {
+    if hints.is_empty() {
+        return None;
+    }
+    let parsed_str;
+    let args_obj = match args_val {
+        Some(Value::Object(m)) => m,
+        Some(Value::String(s)) => {
+            parsed_str = serde_json::from_str::<Value>(s).ok()?;
+            parsed_str.as_object()?
+        }
+        _ => return None,
+    };
+    if args_obj.is_empty() {
+        return None;
+    }
+    let mut matched: Option<&str> = None;
+    for h in hints {
+        if h.properties.is_empty() {
+            continue;
+        }
+        let all_keys_known = args_obj.keys().all(|k| h.properties.iter().any(|p| p == k));
+        let all_req_present = h.required.iter().all(|r| args_obj.contains_key(r));
+        if all_keys_known && all_req_present {
+            if matched.is_some() {
+                return None; // Ambiguous — never guess!
+            }
+            matched = Some(h.name.as_str());
+        }
+    }
+    matched.map(String::from)
+}
+
+/// Strip orphan and post-invoke DSML / tool wrapper closing tags without touching normal text.
+pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
+    if !s.contains("DSML") && !s.contains("dsml:") && !s.contains("tool▁calls") {
+        return s.to_string();
+    }
+    let mut out = s.to_string();
+    for w in [
+        "<｜DSML｜function_calls>", "</｜DSML｜function_calls>",
+        "<｜DSML｜ function_calls>", "</｜DSML｜ function_calls>",
+        "<｜DSML｜calls>", "</｜DSML｜calls>",
+        "<｜DSML｜ calls>", "</｜DSML｜ calls>",
+        "</｜DSML｜invoke>", "</｜DSML｜ invoke>",
+        "</｜DSML｜parameter>", "</｜DSML｜ parameter>",
+        "<|DSML|function_calls>", "</|DSML|function_calls>",
+        "<|DSML| function_calls>", "</|DSML| function_calls>",
+        "<|DSML|calls>", "</|DSML|calls>",
+        "<|DSML| calls>", "</|DSML| calls>",
+        "</|DSML|invoke>", "</|DSML| invoke>",
+        "</|DSML|parameter>", "</|DSML| parameter>",
+        "<dsml:function_calls>", "</dsml:function_calls>",
+        "<dsml:calls>", "</dsml:calls>",
+        "</dsml:invoke>", "</dsml: invoke>",
+        "</dsml:parameter>", "</dsml: parameter>",
+        "<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>",
+    ] {
+        if out.contains(w) {
+            out = out.replace(w, "");
+        }
+    }
+    out
+}
+
+fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
+    let mut scan = 0usize;
+    while let Some(prel) = tail[scan..].find("parameter ") {
+        let tag_s = scan + prel;
+        let Some(gt_rel) = tail[tag_s..].find('>') else { break };
+        let open_tag = &tail[tag_s..tag_s + gt_rel];
+        let val_s = tag_s + gt_rel + 1;
+        if open_tag.contains("name=\"name\"") {
+            if let Some(end_rel) = tail[val_s..].find('<') {
+                let nm = tail[val_s..val_s + end_rel].trim();
+                if !nm.is_empty() {
+                    return Some(nm.to_string());
+                }
+            }
+        }
+        scan = val_s;
+    }
+    None
+}
+
+fn parse_tool_json_with_recovery(raw: &str) -> (Option<Value>, Option<String>) {
+    // Handle mixed `<tool_call>{"arguments":{...}</｜DSML｜ parameter>...` tails cleanly.
+    let dsml_cut = ["</｜DSML｜", "</|DSML|", "<｜DSML｜", "<|DSML|", "</dsml:", "<dsml:"]
+        .iter()
+        .filter_map(|tag| raw.find(tag))
+        .min();
+    let (json_part, dsml_name) = match dsml_cut {
+        Some(pos) => (raw[..pos].trim(), extract_trailing_dsml_name(&raw[pos..])),
+        None => (raw.trim(), None),
+    };
+    let parsed = serde_json::from_str::<Value>(json_part)
+        .ok()
+        .or_else(|| {
+            let mut de = serde_json::Deserializer::from_str(json_part).into_iter::<Value>();
+            de.next().and_then(|r| r.ok())
+        })
+        .or_else(|| {
+            // Recover missing outer closing brace(s) e.g. `{"arguments":{"path":"pool.go","content":"..."}`
+            if json_part.starts_with('{') {
+                let mut cand = String::with_capacity(json_part.len() + 2);
+                cand.push_str(json_part);
+                for _ in 0..2 {
+                    cand.push('}');
+                    if let Ok(v) = serde_json::from_str::<Value>(&cand) {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        });
+    (parsed, dsml_name)
+}
+
 ///Parse one or multiple `<tool_call>...</tool_call>` blocks (supports parallel tool calling!).
 pub(crate) fn parse_tool_calls_from_text(text: &str) -> (String, Option<Value>) {
+    parse_tool_calls_from_text_with_hints(text, &[])
+}
+
+///Parse tool calls with optional declared-tool schema hints for missing-`"name"` recovery.
+pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSchemaHint]) -> (String, Option<Value>) {
     let mut formatted = Vec::new();
     let mut cleaned = String::new();
     let mut cursor = 0usize;
@@ -34,16 +196,20 @@ pub(crate) fn parse_tool_calls_from_text(text: &str) -> (String, Option<Value>) 
             cursor = next_cursor;
             continue;
         }
-        //Parse either exact JSON or a leading balanced JSON object/array (in case trailing prose follows an unclosed tag).
-        let parsed = serde_json::from_str::<Value>(inner).ok().or_else(|| {
-            let mut de = serde_json::Deserializer::from_str(inner).into_iter::<Value>();
-            de.next().and_then(|r| r.ok())
-        });
+        //Parse exact JSON, leading balanced JSON, or recover missing outer `}` / mixed DSML tail.
+        let (parsed, dsml_name) = parse_tool_json_with_recovery(inner);
         if let Some(v) = parsed {
             cleaned.push_str(&text[cursor..start]);
             let calls = if v.is_array() { v.as_array().cloned().unwrap_or_default() } else { vec![v] };
             for c in calls {
-                if let Some(name) = c.get("name").and_then(|x| x.as_str()) {
+                let resolved_name = c
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| dsml_name.clone())
+                    .or_else(|| infer_unique_tool_name(c.get("arguments"), hints));
+                if let Some(name) = resolved_name {
                     let args = match c.get("arguments") {
                         Some(Value::String(s)) => s.clone(),
                         Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
@@ -270,7 +436,11 @@ pub(crate) fn parse_tool_calls_from_text(text: &str) -> (String, Option<Value>) 
     }
     if !fenced_calls.is_empty() {
         fcleaned.push_str(&text[fcur..]);
-        return (fcleaned.trim().to_string(), Some(Value::Array(fenced_calls)));
+        return (strip_dsml_wrapper_tags(&fcleaned).trim().to_string(), Some(Value::Array(fenced_calls)));
+    }
+    let cleaned_plain = strip_dsml_wrapper_tags(text);
+    if cleaned_plain.len() != text.len() {
+        return (cleaned_plain.trim_end().to_string(), None);
     }
     (text.to_string(), None)
 }
@@ -351,10 +521,15 @@ pub(crate) struct StreamToolParser {
     pub(crate) tool_buf: String,
     pub(crate) next_call_idx: usize,
     pub(crate) ts: u64,
+    pub(crate) hints: Vec<ToolSchemaHint>,
 }
 
 impl StreamToolParser {
     pub(crate) fn new(watch_fences: bool) -> Self {
+        Self::with_hints(watch_fences, Vec::new())
+    }
+
+    pub(crate) fn with_hints(watch_fences: bool, hints: Vec<ToolSchemaHint>) -> Self {
         Self {
             watch_fences,
             buffering_tools: false,
@@ -362,6 +537,7 @@ impl StreamToolParser {
             tool_buf: String::new(),
             next_call_idx: 0,
             ts: now_unix(),
+            hints,
         }
     }
 
@@ -396,7 +572,7 @@ impl StreamToolParser {
             if let Some(close_rel) = self.tool_buf.find("</tool_call>") {
                 if self.tool_buf[..close_rel].contains("<tool_call>") {
                     let seg_end = close_rel + "</tool_call>".len();
-                    let (clean, parsed) = parse_tool_calls_from_text(&self.tool_buf[..seg_end]);
+                    let (clean, parsed) = parse_tool_calls_from_text_with_hints(&self.tool_buf[..seg_end], &self.hints);
                     if let Some(Value::Array(arr)) = parsed {
                         if !arr.is_empty() {
                             if !clean.is_empty() {
@@ -527,35 +703,26 @@ impl StreamToolParser {
             return (String::new(), Vec::new());
         }
         if self.buffering_tools {
-            let (clean, parsed) = parse_tool_calls_from_text(&rem);
+            let (clean, parsed) = parse_tool_calls_from_text_with_hints(&rem, &self.hints);
             if let Some(Value::Array(arr)) = parsed {
                 if !arr.is_empty() {
                     let calls = self.convert_value_calls(&arr);
                     return (clean, calls);
                 }
             }
-            //Only stray whitespace/closing tags left after incremental emission? Drop cleanly!
-            let mut stripped = rem.replace("</tool_call>", "").replace("<tool_call>", "");
-            for w in [
-                "<｜DSML｜function_calls>", "</｜DSML｜function_calls>",
-                "<｜DSML｜ function_calls>", "</｜DSML｜ function_calls>",
-                "<｜DSML｜calls>", "</｜DSML｜calls>",
-                "<｜DSML｜ calls>", "</｜DSML｜ calls>",
-                "<|DSML|function_calls>", "</|DSML|function_calls>",
-                "<|DSML| function_calls>", "</|DSML| function_calls>",
-                "<|DSML|calls>", "</|DSML|calls>",
-                "<|DSML| calls>", "</|DSML| calls>",
-                "<dsml:function_calls>", "</dsml:function_calls>",
-                "<dsml:calls>", "</dsml:calls>",
-                "<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>",
-            ] {
-                stripped = stripped.replace(w, "");
-            }
-            if self.next_call_idx > 0 && stripped.trim().is_empty() {
+            // Strip orphan & post-invoke DSML/XML closing wrapper tags cleanly (both with and without prior calls).
+            let stripped = strip_dsml_wrapper_tags(&rem)
+                .replace("</tool_call>", "")
+                .replace("<tool_call>", "");
+            if stripped.trim().is_empty() {
                 return (String::new(), Vec::new());
             }
+            if stripped.len() != rem.len() {
+                return (stripped, Vec::new());
+            }
         }
-        (rem, Vec::new())
+        let cleaned_rem = strip_dsml_wrapper_tags(&rem);
+        (cleaned_rem, Vec::new())
     }
 }
 
@@ -635,5 +802,87 @@ mod tests {
         let (clean, calls) = parse_tool_calls_from_text("Just a normal answer with {braces}.");
         assert_eq!(clean, "Just a normal answer with {braces}.");
         assert!(calls.is_none());
+    }
+
+    #[test]
+    fn recovers_missing_tool_name_when_schema_matches_uniquely() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}}, "required": ["path"]}}},
+            {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}
+        ]);
+        let hints = extract_tool_schema_hints(Some(&tools));
+        let txt = r#"<tool_call>{"arguments":{"path":"redact_statement.py","content":"print(1)"}}</tool_call>"#;
+        let (clean, calls) = parse_tool_calls_from_text_with_hints(txt, &hints);
+        assert!(clean.is_empty());
+        let arr = calls.unwrap();
+        let arr = arr.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["function"]["name"], "write_file");
+        assert!(arr[0]["function"]["arguments"].as_str().unwrap().contains("redact_statement.py"));
+    }
+
+    #[test]
+    fn refuses_ambiguous_missing_tool_name_recovery() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "tool_a", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+            {"type": "function", "function": {"name": "tool_b", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}
+        ]);
+        let hints = extract_tool_schema_hints(Some(&tools));
+        let txt = r#"<tool_call>{"arguments":{"path":"a.txt"}}</tool_call>"#;
+        let (_clean, calls) = parse_tool_calls_from_text_with_hints(txt, &hints);
+        assert!(calls.is_none());
+    }
+
+    #[test]
+    fn recovers_missing_outer_brace_and_mixed_dsml_tail_tool_calls() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+            {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}
+        ]);
+        let hints = extract_tool_schema_hints(Some(&tools));
+        // Exact go-worker-pool failure shape (missing outer closing `}`)
+        let go_txt = r#"<tool_call>{"arguments":{"path":"pool.go","content":"package pool\n"}</tool_call>"#;
+        let (clean_go, calls_go) = parse_tool_calls_from_text_with_hints(go_txt, &hints);
+        assert!(clean_go.is_empty());
+        let arr_go = calls_go.unwrap();
+        assert_eq!(arr_go[0]["function"]["name"], "write_file");
+        assert!(arr_go[0]["function"]["arguments"].as_str().unwrap().contains("pool.go"));
+
+        // Exact statement-redact failure shape (mixed `<tool_call>` + DSML parameter tail)
+        let py_txt = "<tool_call>{\"arguments\":{\"path\":\"redact_statement.py\",\"content\":\"print(1)\\n\"}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"name\" string=\"true\">write_file</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let (clean_py, calls_py) = parse_tool_calls_from_text_with_hints(py_txt, &hints);
+        assert!(clean_py.is_empty());
+        let arr_py = calls_py.unwrap();
+        assert_eq!(arr_py[0]["function"]["name"], "write_file");
+        assert!(arr_py[0]["function"]["arguments"].as_str().unwrap().contains("redact_statement.py"));
+    }
+
+    #[test]
+    fn strips_orphan_and_post_invoke_dsml_closing_tags_streaming_and_non_streaming() {
+        let orphan = "Done updating the file.\n</｜DSML｜ invoke>\n</｜DSML｜function_calls>";
+        let (clean, calls) = parse_tool_calls_from_text(orphan);
+        assert!(calls.is_none());
+        assert_eq!(clean, "Done updating the file.");
+
+        let mut p = StreamToolParser::new(false);
+        let chunks = [
+            "Checking now.",
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"ping\"><｜DSML｜parameter name=\"x\" string=\"true\">1</｜DSML｜parameter></｜DSML｜invoke>",
+            "\n</｜DSML｜function_calls>",
+        ];
+        let mut out_text = String::new();
+        let mut out_calls = Vec::new();
+        for ch in chunks {
+            let (t, c) = p.push_text(ch);
+            out_text.push_str(&t);
+            out_calls.extend(c);
+        }
+        let (t2, c2) = p.finish();
+        out_text.push_str(&t2);
+        out_calls.extend(c2);
+        assert_eq!(out_calls.len(), 1);
+        assert_eq!(out_calls[0].name, "ping");
+        assert!(!out_text.contains("DSML"));
+        assert_eq!(out_text.trim(), "Checking now.");
     }
 }

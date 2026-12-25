@@ -10,7 +10,16 @@ pub struct ValidatedSampling {
     pub repetition_penalty: f32,
 }
 
-/// Validate requested model name against configured model + canonical NaiZi aliases.
+pub const MODEL_OFFICIAL_ID: &str = "DeepSeek-V4.1-Flash-1214-0104";
+pub const MODEL_UNCENSORED_ID: &str = "DeepSeek-V4.1-Flash-1214-DGX0104-Uncensored";
+
+/// Returns `true` when the requested model ID selects the LoRA Uncensored model variant.
+pub fn is_uncensored_model(model: &str) -> bool {
+    let t = model.trim();
+    t.eq_ignore_ascii_case(MODEL_UNCENSORED_ID)
+}
+
+/// Validate requested model name against configured model + canonical NaiZi dual-model IDs.
 /// Returns `None` for unknown model IDs (handlers return HTTP 404).
 pub fn resolve_valid_model(requested: Option<&str>, configured: &str) -> Option<String> {
     match requested {
@@ -19,10 +28,11 @@ pub fn resolve_valid_model(requested: Option<&str>, configured: &str) -> Option<
             let trimmed = m.trim();
             if trimmed.is_empty()
                 || trimmed.eq_ignore_ascii_case(configured)
+                || trimmed.eq_ignore_ascii_case(MODEL_OFFICIAL_ID)
+                || trimmed.eq_ignore_ascii_case(MODEL_UNCENSORED_ID)
                 || trimmed.eq_ignore_ascii_case("deepseek-flash")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214")
-                || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214-derisked")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214-tp4")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214-tp2")
                 || trimmed.eq_ignore_ascii_case("naizi")
@@ -92,8 +102,8 @@ mod tests {
     #[test]
     fn model_validation_accepts_aliases_and_rejects_unknown() {
         assert_eq!(
-            resolve_valid_model(None, "DeepSeek-V4.1-Flash-1214-DERISKED").as_deref(),
-            Some("DeepSeek-V4.1-Flash-1214-DERISKED")
+            resolve_valid_model(None, "DeepSeek-V4.1-Flash-1214").as_deref(),
+            Some("DeepSeek-V4.1-Flash-1214")
         );
         assert!(resolve_valid_model(Some("deepseek-v4.1-flash"), "M").is_some());
         assert!(resolve_valid_model(Some("DeepSeek-V4.1-Flash-1214-TP2"), "M").is_some());

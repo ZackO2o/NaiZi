@@ -201,6 +201,8 @@ pub(crate) const RPC_TAG_POST_SPEC_COMMIT: u8 = 22;
 pub(crate) const RPC_TAG_STEP_TOKENS: u8 = 23;
 pub(crate) const RPC_TAG_DRAFT_DSPARK_LOCAL: u8 = 24;
 pub(crate) const RPC_TAG_STEP_TOKENS_COMPACT: u8 = 25;
+pub(crate) const RPC_TAG_SET_LORA_MASK: u8 = 26;
+pub(crate) const RPC_TAG_SWAP_LORA: u8 = 27;
 
 #[inline]
 pub(crate) fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -912,6 +914,37 @@ pub(crate) fn read_i32_slice_exact(stream: &mut TcpStream, dst: &mut [i32]) -> R
 
 pub(crate) fn send_rpc_shutdown(stream: &mut TcpStream) -> Result<()> {
     stream.write_all(&[RPC_TAG_SHUTDOWN])?;
+    Ok(())
+}
+
+pub(crate) fn send_rpc_set_lora_mask(stream: &mut TcpStream, tx: &mut Vec<u8>, rows: &[u8]) -> Result<()> {
+    tx.clear();
+    tx.push(RPC_TAG_SET_LORA_MASK);
+    let active = !rows.is_empty() && rows.iter().any(|&v| v != 0);
+    tx.push(active as u8);
+    if active {
+        push_u32(tx, rows.len() as u32);
+        tx.extend_from_slice(rows);
+    }
+    stream.write_all(tx)?;
+    Ok(())
+}
+
+pub(crate) fn send_rpc_swap_lora(stream: &mut TcpStream, tx: &mut Vec<u8>, path: Option<&str>) -> Result<()> {
+    tx.clear();
+    tx.push(RPC_TAG_SWAP_LORA);
+    if let Some(p) = path {
+        let b = p.as_bytes();
+        push_u32(tx, b.len() as u32);
+        tx.extend_from_slice(b);
+    } else {
+        push_u32(tx, 0);
+    }
+    stream.write_all(tx)?;
+    let status = read_u8(stream)?;
+    if status != 0 {
+        anyhow::bail!("Worker failed swapping LoRA (status={})", status);
+    }
     Ok(())
 }
 

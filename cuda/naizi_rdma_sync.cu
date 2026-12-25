@@ -93,7 +93,7 @@ __device__ __forceinline__ uint8_t ld_cv_u8(const uint8_t* addr) {
 }
 
 //Tight zero-jitter Blackwell acquire spin-wait (nanosleep has coarse wakeup jitter on sm_121a!)
-__device__ __forceinline__ void rdma_spin_wait_seq(const dgx_rdma_ctrl_t* ctrl, uint32_t seq) {
+__device__ __forceinline__ void rdma_spin_wait_seq(const naizi_rdma_ctrl_t* ctrl, uint32_t seq) {
     uint32_t v;
     do {
         asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(&ctrl->rdma_done_seq));
@@ -133,7 +133,7 @@ static bool rdma_fp8_wire_enabled() {
 
 //One-time pre-pack of static next_hc_fn [24, 4*H] FP32 -> MMA-native [n_dblks][8][3][32] uint2 BF16!
 //Cuts L2 cache-line reads by 24x (eliminates 80KB-strided FP32 loads & 960 float->bf16 conversions/thread/tile)!
-__global__ void dgx_pack_hc_fn_bf16_kernel(
+__global__ void naizi_pack_hc_fn_bf16_kernel(
     const float* __restrict__ hc_fn,
     uint2* __restrict__ packed_out,
     int H
@@ -171,7 +171,7 @@ static const uint2* get_packed_hc_fn_bf16(const float* hc_fn, int H, cudaStream_
         auto it = g_cache.find(hc_fn);
         if (it != g_cache.end()) return it->second;
     }
-    //Never call cudaMalloc during CUDA Graph capture (pre-packed at startup via dgx_rdma_prepack_hc_fn_bf16!)
+    //Never call cudaMalloc during CUDA Graph capture (pre-packed at startup via naizi_rdma_prepack_hc_fn_bf16!)
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
         return nullptr;
@@ -180,7 +180,7 @@ static const uint2* get_packed_hc_fn_bf16(const float* hc_fn, int H, cudaStream_
     const size_t bytes = static_cast<size_t>(n_dblks) * 8u * 3u * 32u * sizeof(uint2);
     uint2* dev_buf = nullptr;
     if (cudaMalloc(&dev_buf, bytes) != cudaSuccess) return nullptr;
-    dgx_pack_hc_fn_bf16_kernel<<<n_dblks, 256, 0, stream>>>(hc_fn, dev_buf, H);
+    naizi_pack_hc_fn_bf16_kernel<<<n_dblks, 256, 0, stream>>>(hc_fn, dev_buf, H);
     std::lock_guard<std::mutex> lk(g_mu);
     auto ins = g_cache.emplace(hc_fn, dev_buf);
     if (!ins.second) {
@@ -190,7 +190,7 @@ static const uint2* get_packed_hc_fn_bf16(const float* hc_fn, int H, cudaStream_
     return dev_buf;
 }
 
-extern "C" int dgx_rdma_prepack_hc_fn_bf16(const float* hc_fn, int H, cudaStream_t stream) {
+extern "C" int naizi_rdma_prepack_hc_fn_bf16(const float* hc_fn, int H, cudaStream_t stream) {
     if (!hc_fn || (H & 31) != 0) return 0;
     (void)get_packed_hc_fn_bf16(hc_fn, H, stream);
     return static_cast<int>(cudaGetLastError());
@@ -241,13 +241,13 @@ __device__ __forceinline__ uint4 bf16x8_add(uint4 a, uint4 b) {
 //  - Covers M <= 8 @ H=5120 (up to 40,960 BF16 = 80 KB) in ONE kernel launch!
 //  - 100% CUDA Graph captureable via GPU-side monotonic ctrl->gpu_seq_counter.
 //============================================================================
-__global__ void dgx_rdma_allreduce_fused_small_bf16_kernel(
+__global__ void naizi_rdma_allreduce_fused_small_bf16_kernel(
     const __nv_bfloat16* __restrict__ local_in,
     __nv_bfloat16* __restrict__ tx0,
     __nv_bfloat16* __restrict__ tx1,
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out,
     uint32_t num_elems
 ) {
@@ -307,11 +307,11 @@ __global__ void dgx_rdma_allreduce_fused_small_bf16_kernel(
 //Path 2: Multi-Block High-Bandwidth Stage -> Wait -> Reduce (Prefill)
 //  - Saturates 273 GB/s LPDDR5X across all 48 SMs + Dual-Rail 250Gbps RoCE.
 //============================================================================
-__global__ void dgx_rdma_stage_large_bf16_kernel(
+__global__ void naizi_rdma_stage_large_bf16_kernel(
     const __nv_bfloat16* __restrict__ local_in,
     __nv_bfloat16* __restrict__ tx0,
     __nv_bfloat16* __restrict__ tx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     uint32_t num_elems
 ) {
     const uint32_t seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u;
@@ -332,8 +332,8 @@ __global__ void dgx_rdma_stage_large_bf16_kernel(
     }
 }
 
-__global__ void dgx_rdma_signal_and_wait_kernel(
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+__global__ void naizi_rdma_signal_and_wait_kernel(
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     uint32_t num_elems
 ) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -346,11 +346,11 @@ __global__ void dgx_rdma_signal_and_wait_kernel(
     }
 }
 
-__global__ void dgx_rdma_reduce_large_bf16_kernel(
+__global__ void naizi_rdma_reduce_large_bf16_kernel(
     const __nv_bfloat16* __restrict__ local_in,
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out,
     uint32_t num_elems
 ) {
@@ -379,7 +379,7 @@ __global__ void dgx_rdma_reduce_large_bf16_kernel(
 //  Saves 1-2 kernel launches per sub-layer (120 kernel launches / 40 layers!)
 //============================================================================
 template <bool INPUT_F32>
-__global__ void dgx_rdma_allreduce_mhc_post_small_kernel(
+__global__ void naizi_rdma_allreduce_mhc_post_small_kernel(
     const void* __restrict__ local_in,
     const __nv_bfloat16* __restrict__ res_h4,
     const float* __restrict__ post_mix,
@@ -388,7 +388,7 @@ __global__ void dgx_rdma_allreduce_mhc_post_small_kernel(
     __nv_bfloat16* __restrict__ tx1,
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out_h4,
     int M, int H
 ) {
@@ -463,11 +463,11 @@ __global__ void dgx_rdma_allreduce_mhc_post_small_kernel(
 }
 
 template <bool INPUT_F32>
-__global__ void dgx_rdma_stage_wait_only_kernel(
+__global__ void naizi_rdma_stage_wait_only_kernel(
     const void* __restrict__ local_in,
     __nv_bfloat16* __restrict__ tx0,
     __nv_bfloat16* __restrict__ tx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     uint32_t num_elems
 ) {
     __shared__ uint32_t s_seq;
@@ -513,7 +513,7 @@ __global__ void dgx_rdma_stage_wait_only_kernel(
 //Eliminates re-reading h4_nxt from DRAM & deletes 78 separate Pre-RMSNorm kernel launches per decode step!
 template <bool INPUT_F32>
 __global__ __launch_bounds__(512)
-void dgx_rdma_allreduce_mhc_post_and_pre_norm_small_kernel(
+void naizi_rdma_allreduce_mhc_post_and_pre_norm_small_kernel(
     const void* __restrict__ local_in,
     const __nv_bfloat16* __restrict__ res_h4,
     const float* __restrict__ post_mix,
@@ -524,7 +524,7 @@ void dgx_rdma_allreduce_mhc_post_and_pre_norm_small_kernel(
     __nv_bfloat16* __restrict__ tx1,
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out_h4,
     __nv_bfloat16* __restrict__ out_x_norm,
     int M, int H, float rms_eps
@@ -670,13 +670,13 @@ void dgx_rdma_allreduce_mhc_post_and_pre_norm_small_kernel(
 //Multi-CTA (M CTAs x 512 threads, 1 SM/token!) Fused mHC Post-Combine + Pre-Collapse RMSNorm!
 //Unlocks lagged_mhc for M=2..16 (C=1 DSpark M=4..8, C=2/3!) with single-pass register-buffered x_norm!
 __global__ __launch_bounds__(512)
-void dgx_rdma_mhc_post_and_pre_norm_multi_cta_kernel(
+void naizi_rdma_mhc_post_and_pre_norm_multi_cta_kernel(
     const __nv_bfloat16* __restrict__ res_h4,
     const __nv_bfloat16* __restrict__ tx0,
     const __nv_bfloat16* __restrict__ tx1,
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     const float* __restrict__ post_mix,
     const float* __restrict__ comb_mix,
     const float* __restrict__ in_pre_cur,
@@ -804,11 +804,11 @@ __device__ __forceinline__ uint4 rdma_ld_ef_u4(const void* ptr, uint64_t pol) {
 }
 
 template <bool INPUT_F32>
-__global__ void dgx_rdma_stage_large_ex_kernel(
+__global__ void naizi_rdma_stage_large_ex_kernel(
     const void* __restrict__ local_in,
     __nv_bfloat16* __restrict__ tx0,
     __nv_bfloat16* __restrict__ tx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     uint32_t num_elems
 ) {
     __shared__ uint32_t s_slot;
@@ -846,13 +846,13 @@ __global__ void dgx_rdma_stage_large_ex_kernel(
 }
 
 __global__ __launch_bounds__(256)
-void dgx_rdma_mhc_post_combine_multi_sm_kernel(
+void naizi_rdma_mhc_post_combine_multi_sm_kernel(
     const __nv_bfloat16* __restrict__ res_h4,
     const __nv_bfloat16* __restrict__ tx0,
     const __nv_bfloat16* __restrict__ tx1,
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     const float* __restrict__ post_mix,
     const float* __restrict__ comb_mix,
     __nv_bfloat16* __restrict__ out_h4,
@@ -950,7 +950,7 @@ __device__ __forceinline__ void rdma_cp_async_commit() { asm volatile("cp.async.
 template <int N> __device__ __forceinline__ void rdma_cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
 
 //2-Half / 4-Quarter Pipelined RDMA Control Kernels (zero CPU poller changes!)
-__global__ void dgx_rdma_signal_only_kernel(dgx_rdma_ctrl_t* __restrict__ ctrl, uint32_t num_elems) {
+__global__ void naizi_rdma_signal_only_kernel(naizi_rdma_ctrl_t* __restrict__ ctrl, uint32_t num_elems) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         uint32_t seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u;
         st_release_sys_u32(&ctrl->gpu_seq_counter, seq);
@@ -960,7 +960,7 @@ __global__ void dgx_rdma_signal_only_kernel(dgx_rdma_ctrl_t* __restrict__ ctrl, 
     }
 }
 
-__global__ void dgx_rdma_wait_and_signal_next_kernel(dgx_rdma_ctrl_t* __restrict__ ctrl, uint32_t next_elems) {
+__global__ void naizi_rdma_wait_and_signal_next_kernel(naizi_rdma_ctrl_t* __restrict__ ctrl, uint32_t next_elems) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         uint32_t cur_seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter);
         while (ld_acquire_sys_u32(&ctrl->rdma_done_seq) < cur_seq) {}
@@ -972,7 +972,7 @@ __global__ void dgx_rdma_wait_and_signal_next_kernel(dgx_rdma_ctrl_t* __restrict
     }
 }
 
-__global__ void dgx_rdma_signal_only_zc_kernel(dgx_rdma_ctrl_t* __restrict__ ctrl, uint64_t tx_off_bytes, uint32_t num_elems) {
+__global__ void naizi_rdma_signal_only_zc_kernel(naizi_rdma_ctrl_t* __restrict__ ctrl, uint64_t tx_off_bytes, uint32_t num_elems) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         uint32_t seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u;
         st_release_sys_u32(&ctrl->gpu_seq_counter, seq);
@@ -983,7 +983,7 @@ __global__ void dgx_rdma_signal_only_zc_kernel(dgx_rdma_ctrl_t* __restrict__ ctr
     }
 }
 
-__global__ void dgx_rdma_wait_and_signal_next_zc_kernel(dgx_rdma_ctrl_t* __restrict__ ctrl, uint64_t next_tx_off_bytes, uint32_t next_elems) {
+__global__ void naizi_rdma_wait_and_signal_next_zc_kernel(naizi_rdma_ctrl_t* __restrict__ ctrl, uint64_t next_tx_off_bytes, uint32_t next_elems) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         uint32_t cur_seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter);
         while (ld_acquire_sys_u32(&ctrl->rdma_done_seq) < cur_seq) {}
@@ -996,7 +996,7 @@ __global__ void dgx_rdma_wait_and_signal_next_zc_kernel(dgx_rdma_ctrl_t* __restr
     }
 }
 
-__global__ void dgx_rdma_wait_only_kernel(const dgx_rdma_ctrl_t* __restrict__ ctrl) {
+__global__ void naizi_rdma_wait_only_kernel(const naizi_rdma_ctrl_t* __restrict__ ctrl) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         uint32_t cur_seq = ld_acquire_sys_u32(&ctrl->gpu_seq_counter);
         while (ld_acquire_sys_u32(&ctrl->rdma_done_seq) < cur_seq) {}
@@ -1012,13 +1012,13 @@ __global__ void dgx_rdma_wait_only_kernel(const dgx_rdma_ctrl_t* __restrict__ ct
 //============================================================================
 template <bool LocalMode = false>
 __global__ __launch_bounds__(256, 2)
-void dgx_rdma_mhc_post_and_next_pre_kernel(
+void naizi_rdma_mhc_post_and_next_pre_kernel(
     const __nv_bfloat16* __restrict__ res_h4,
     const __nv_bfloat16* __restrict__ tx0,
     const __nv_bfloat16* __restrict__ tx1,
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     const float* post_mix,           //may alias out_post_next (safe: tile-private!)
     const float* comb_mix,           //may alias out_comb_next (safe: tile-private!)
     __nv_bfloat16* __restrict__ out_h4,
@@ -1157,16 +1157,22 @@ void dgx_rdma_mhc_post_and_next_pre_kernel(
                 float xc[8] = {0,0,0,0,0,0,0,0};
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
+                    const float pms = s_post[r_tok][s];
+                    const float pcs = s_pre_cur[r_tok][s];
+                    const float c0 = s_comb[r_tok][s][0];
+                    const float c1 = s_comb[r_tok][s][1];
+                    const float c2 = s_comb[r_tok][s][2];
+                    const float c3 = s_comb[r_tok][s][3];
                     __nv_bfloat162 out2[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        float vx = fmaf(pm[s], sx[2*j],   fmaf(cm[s][0], r0f[2*j],   fmaf(cm[s][1], r1f[2*j],   fmaf(cm[s][2], r2f[2*j],   cm[s][3] * r3f[2*j]))));
-                        float vy = fmaf(pm[s], sx[2*j+1], fmaf(cm[s][0], r0f[2*j+1], fmaf(cm[s][1], r1f[2*j+1], fmaf(cm[s][2], r2f[2*j+1], cm[s][3] * r3f[2*j+1]))));
+                        float vx = fmaf(pms, sx[2*j],   fmaf(c0, r0f[2*j],   fmaf(c1, r1f[2*j],   fmaf(c2, r2f[2*j],   c3 * r3f[2*j]))));
+                        float vy = fmaf(pms, sx[2*j+1], fmaf(c0, r0f[2*j+1], fmaf(c1, r1f[2*j+1], fmaf(c2, r2f[2*j+1], c3 * r3f[2*j+1]))));
                         out2[j] = __floats2bfloat162_rn(vx, vy);
                         float2 rbf = __bfloat1622float2(out2[j]);
                         sq_local  = fmaf(rbf.x, rbf.x, fmaf(rbf.y, rbf.y, sq_local));
-                        xc[2*j]   = fmaf(pc[s], rbf.x, xc[2*j]);
-                        xc[2*j+1] = fmaf(pc[s], rbf.y, xc[2*j+1]);
+                        xc[2*j]   = fmaf(pcs, rbf.x, xc[2*j]);
+                        xc[2*j+1] = fmaf(pcs, rbf.y, xc[2*j+1]);
                     }
                     const float4 out4v = *reinterpret_cast<const float4*>(out2);
                     if (out_h4 != nullptr) rdma_st_cs_f4(out_base + s * H + d_off, out4v);
@@ -1337,11 +1343,11 @@ void dgx_rdma_mhc_post_and_next_pre_kernel(
 //  96-tile (exact 2.00 x 48 SMs!) pipeline for M>=4096 (0.43 ms Q0 wire bubble!).
 //============================================================================
 __global__ __launch_bounds__(256)
-void dgx_rdma_stage_mxfp8_kernel(
+void naizi_rdma_stage_mxfp8_kernel(
     const __nv_bfloat16* __restrict__ local_bf16,
     uint8_t* __restrict__ tx0,
     uint8_t* __restrict__ tx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     int rows, int H
 ) {
     const uint32_t next_slot = (ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u) & 1u;
@@ -1379,12 +1385,12 @@ void dgx_rdma_stage_mxfp8_kernel(
 }
 
 __global__ __launch_bounds__(256, 2)
-void dgx_rdma_mhc_post_and_next_pre_mxfp8_kernel(
+void naizi_rdma_mhc_post_and_next_pre_mxfp8_kernel(
     const __nv_bfloat16* __restrict__ res_h4,
     const __nv_bfloat16* __restrict__ local_bf16,
     const uint8_t* __restrict__ rx0,
     const uint8_t* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     const float* post_mix,
     const float* comb_mix,
     __nv_bfloat16* __restrict__ out_h4,
@@ -1479,15 +1485,6 @@ void dgx_rdma_mhc_post_and_next_pre_mxfp8_kernel(
         const uint8_t* rx_sf_row       = rx_sf_base + static_cast<size_t>(gm) * nb;
         __nv_bfloat16* x_row           = out_x_norm + static_cast<size_t>(gm) * H;
 
-        float pm[4], cm[4][4], pc[4];
-        #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            pm[s] = row_ok ? s_post[r_tok][s] : 0.0f;
-            pc[s] = row_ok ? s_pre_cur[r_tok][s] : 0.0f;
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) cm[s][r] = row_ok ? s_comb[r_tok][s][r] : 0.0f;
-        }
-
         for (int b128 = 0; b128 < n_b128; ++b128) {
             const int d_off = (b128 << 7) + c8_128;
             if (row_ok) {
@@ -1529,16 +1526,22 @@ void dgx_rdma_mhc_post_and_next_pre_mxfp8_kernel(
                 float xc[8] = {0,0,0,0,0,0,0,0};
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
+                    const float pms = s_post[r_tok][s];
+                    const float pcs = s_pre_cur[r_tok][s];
+                    const float c0 = s_comb[r_tok][s][0];
+                    const float c1 = s_comb[r_tok][s][1];
+                    const float c2 = s_comb[r_tok][s][2];
+                    const float c3 = s_comb[r_tok][s][3];
                     __nv_bfloat162 out2[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        float vx = fmaf(pm[s], sx[2*j],   fmaf(cm[s][0], r0f[2*j],   fmaf(cm[s][1], r1f[2*j],   fmaf(cm[s][2], r2f[2*j],   cm[s][3] * r3f[2*j]))));
-                        float vy = fmaf(pm[s], sx[2*j+1], fmaf(cm[s][0], r0f[2*j+1], fmaf(cm[s][1], r1f[2*j+1], fmaf(cm[s][2], r2f[2*j+1], cm[s][3] * r3f[2*j+1]))));
+                        float vx = fmaf(pms, sx[2*j],   fmaf(c0, r0f[2*j],   fmaf(c1, r1f[2*j],   fmaf(c2, r2f[2*j],   c3 * r3f[2*j]))));
+                        float vy = fmaf(pms, sx[2*j+1], fmaf(c0, r0f[2*j+1], fmaf(c1, r1f[2*j+1], fmaf(c2, r2f[2*j+1], c3 * r3f[2*j+1]))));
                         out2[j] = __floats2bfloat162_rn(vx, vy);
                         float2 rbf = __bfloat1622float2(out2[j]);
                         sq_local  = fmaf(rbf.x, rbf.x, fmaf(rbf.y, rbf.y, sq_local));
-                        xc[2*j]   = fmaf(pc[s], rbf.x, xc[2*j]);
-                        xc[2*j+1] = fmaf(pc[s], rbf.y, xc[2*j+1]);
+                        xc[2*j]   = fmaf(pcs, rbf.x, xc[2*j]);
+                        xc[2*j+1] = fmaf(pcs, rbf.y, xc[2*j+1]);
                     }
                     const float4 out4v = *reinterpret_cast<const float4*>(out2);
                     if (out_h4 != nullptr) rdma_st_cs_f4(out_base + s * H + d_off, out4v);
@@ -1705,7 +1708,7 @@ void dgx_rdma_mhc_post_and_next_pre_mxfp8_kernel(
     }
 }
 
-__global__ void dgx_f32_to_bf16_vec_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, uint32_t n) {
+__global__ void naizi_f32_to_bf16_vec_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, uint32_t n) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2bfloat16(src[i]);
 }
@@ -1718,13 +1721,13 @@ struct RdmaValIdPair {
     int32_t id;
 };
 
-__global__ void dgx_rdma_argmax_2rank_kernel(
+__global__ void naizi_rdma_argmax_2rank_kernel(
     const RdmaValIdPair* __restrict__ local_pairs,
     void* __restrict__ tx0,
     void* __restrict__ tx1,
     const void* __restrict__ rx0,
     const void* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     int32_t* __restrict__ out_global_ids,
     int M
 ) {
@@ -1796,7 +1799,7 @@ static __device__ __forceinline__ float2 rdma_e2m1x2_to_f32x2(uint8_t packed, fl
 }
 
 __global__ __launch_bounds__(256)
-void dgx_pack_markov_head_fp4_kernel(
+void naizi_pack_markov_head_fp4_kernel(
     const __nv_bfloat16* __restrict__ m_head, //[V_local, 256]
     uint8_t* __restrict__ out_q,              //[V_local, 128]
     uint8_t* __restrict__ out_sf,             //[V_local, 8]
@@ -1855,7 +1858,7 @@ static const PackedMarkovFp4* get_packed_markov_head_fp4(const void* m_head_bf16
     if (cudaMalloc(&dq, static_cast<size_t>(V_local) * 128u) != cudaSuccess) return nullptr;
     if (cudaMalloc(&dsf, static_cast<size_t>(V_local) * 8u) != cudaSuccess) { cudaFree(dq); return nullptr; }
     int g = (V_local + 7) / 8;
-    dgx_pack_markov_head_fp4_kernel<<<g, 256, 0, stream>>>(
+    naizi_pack_markov_head_fp4_kernel<<<g, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(m_head_bf16), dq, dsf, V_local
     );
     std::lock_guard<std::mutex> lk(g_mu);
@@ -1866,13 +1869,13 @@ static const PackedMarkovFp4* get_packed_markov_head_fp4(const void* m_head_bf16
     return &ins.first->second;
 }
 
-extern "C" int dgx_rdma_prepack_markov_head_fp4(const void* m_head_bf16, int vocab_local, int markov_rank, cudaStream_t stream) {
+extern "C" int naizi_rdma_prepack_markov_head_fp4(const void* m_head_bf16, int vocab_local, int markov_rank, cudaStream_t stream) {
     (void)get_packed_markov_head_fp4(m_head_bf16, vocab_local, markov_rank, stream);
     return static_cast<int>(cudaGetLastError());
 }
 
 __global__ __launch_bounds__(256)
-void dgx_markov_stage1_fp4_kernel(
+void naizi_markov_stage1_fp4_kernel(
     const float* __restrict__ base_logits_local,
     const int32_t* __restrict__ prev_toks,
     const int32_t* __restrict__ draft_out_ids,
@@ -1950,7 +1953,7 @@ void dgx_markov_stage1_fp4_kernel(
 
 //Shared-Weight Batched FP4 Markov Kernel (B=2..16 -> loads 8.79 MB markov_head ONCE for all B slots! 16x less DRAM & ALU!)
 __global__ __launch_bounds__(256, 2)
-void dgx_markov_stage1_fp4_batched_kernel(
+void naizi_markov_stage1_fp4_batched_kernel(
     const float* __restrict__ base_logits_local,
     const int32_t* __restrict__ prev_toks,
     const int32_t* __restrict__ draft_out_ids,
@@ -2035,7 +2038,7 @@ void dgx_markov_stage1_fp4_batched_kernel(
 }
 
 // Exact Stateless SplitMix64 Uniform(0,1) for Exact Maximal Coupling (0 local arrays!)
-__device__ __forceinline__ float dgx_uniform_f32(uint64_t seed, int32_t abs_pos, int32_t salt) {
+__device__ __forceinline__ float naizi_uniform_f32(uint64_t seed, int32_t abs_pos, int32_t salt) {
     uint64_t z = seed
         + (static_cast<uint64_t>(static_cast<uint32_t>(abs_pos)) * 0x9E3779B97F4A7C15ULL)
         + (static_cast<uint64_t>(static_cast<uint32_t>(salt))    * 0xBF58476D1CE4E5B9ULL);
@@ -2048,7 +2051,7 @@ __device__ __forceinline__ float dgx_uniform_f32(uint64_t seed, int32_t abs_pos,
 }
 
 // Exact Stateless SplitMix64 Gumbel(0,1) noise matching CPU `ActiveSlot::naizi_gumbel_noise` bit-for-bit!
-__device__ __forceinline__ float dgx_gumbel_noise_f32(uint64_t seed, int32_t abs_pos, int32_t tok_id) {
+__device__ __forceinline__ float naizi_gumbel_noise_f32(uint64_t seed, int32_t abs_pos, int32_t tok_id) {
     uint64_t z = seed
         + (static_cast<uint64_t>(static_cast<uint32_t>(abs_pos)) * 0x9E3779B97F4A7C15ULL)
         + (static_cast<uint64_t>(static_cast<uint32_t>(tok_id))  * 0xBF58476D1CE4E5B9ULL);
@@ -2102,7 +2105,7 @@ __device__ __forceinline__ void rdma_warp_select_top32(
 // - inv_temp > 0.0f && emc_mode == 0: exact Coupled Gumbel-Max Top-1, Top-2 & Top-3.
 __device__ __forceinline__ void rdma_warp_sample_top32_top3(
     const float* top_v, const int32_t* top_i,
-    const dgx_dspark_sample_params_t* sp, int step_j, int32_t branch_salt, int lane,
+    const naizi_dspark_sample_params_t* sp, int step_j, int32_t branch_salt, int lane,
     RdmaValIdPair* out_q_top32,
     int32_t& out_id1, int32_t& out_id2, float& out_gap2, int32_t& out_id3, float& out_gap3
 ) {
@@ -2154,7 +2157,7 @@ __device__ __forceinline__ void rdma_warp_sample_top32_top3(
         if (out_q_top32 != nullptr) {
             out_q_top32[lane] = RdmaValIdPair{q_l, (lane < keep && id_l >= 0 && id_l < 0x7FFFFFFF) ? id_l : -1};
         }
-        const float u = dgx_uniform_f32(sp->seed, sp->base_pos + step_j, 0x3A5B0000 + branch_salt);
+        const float u = naizi_uniform_f32(sp->seed, sp->base_pos + step_j, 0x3A5B0000 + branch_salt);
         const unsigned mask_u = __ballot_sync(0xFFFFFFFFu, lane < keep && cdf_l >= u);
         const int win_lane = (mask_u != 0u) ? (__ffs(mask_u) - 1) : (keep - 1);
         out_id1 = __shfl_sync(0xFFFFFFFFu, id_l, win_lane);
@@ -2183,7 +2186,7 @@ __device__ __forceinline__ void rdma_warp_sample_top32_top3(
 
     float sc = -1e38f;
     if (lane < keep && id_l >= 0 && id_l < 0x7FFFFFFF) {
-        sc = (v_l - max_v) * inv_t + dgx_gumbel_noise_f32(sp->seed, sp->base_pos + step_j, id_l);
+        sc = (v_l - max_v) * inv_t + naizi_gumbel_noise_f32(sp->seed, sp->base_pos + step_j, id_l);
     }
     // Find #1 Gumbel-Max
     float sc1 = sc;
@@ -2235,7 +2238,7 @@ __device__ __forceinline__ void rdma_warp_sample_top32_top3(
 
 // Single-Pass FP4 Markov Top-8 Extractor (1 branch: Step 0, Step 3, Step 4, and B=1 Chain-2! 0 extra DRAM, 0 spills!)
 __global__ __launch_bounds__(256)
-void dgx_markov_stage1_fp4_top8_kernel(
+void naizi_markov_stage1_fp4_top8_kernel(
     const float* __restrict__ base_logits_local,
     const int32_t* __restrict__ prev_toks,
     const int32_t* __restrict__ draft_out_ids,
@@ -2251,7 +2254,9 @@ void dgx_markov_stage1_fp4_top8_kernel(
     const int blk = lane >> 2;
 
     __shared__ __align__(16) __nv_bfloat16 s_emb[256];
-    const int prev_tok = (step_j == 0) ? prev_toks[0] : draft_out_ids[step_j - 1];
+    const int prev_tok = (step_j == 0) ? prev_toks[0]
+                       : (step_j <= 5) ? draft_out_ids[step_j - 1]
+                       :                 draft_out_ids[11 + step_j - 6];
     s_emb[tid] = __ldg(m_embed + static_cast<size_t>(prev_tok) * 256u + tid);
     __syncthreads();
 
@@ -2320,7 +2325,7 @@ void dgx_markov_stage1_fp4_top8_kernel(
 
 // Single-Pass Dual-Branch FP4 Markov Top-8 Extractor (Step 1: Branch A [a1, c1] + Branch B [b1])
 __global__ __launch_bounds__(256)
-void dgx_markov_stage1_fp4_tree2_top8_kernel(
+void naizi_markov_stage1_fp4_tree2_top8_kernel(
     const float* __restrict__ base_logits_local,
     const int32_t* __restrict__ draft_out_ids,
     const __nv_bfloat16* __restrict__ m_embed,
@@ -2412,7 +2417,7 @@ void dgx_markov_stage1_fp4_tree2_top8_kernel(
 
 // Single-Pass Triple-Branch FP4 Markov Top-8 Extractor (Step 2: Branch A [a2] + Branch B [b2] + Branch C [c2])
 __global__ __launch_bounds__(256)
-void dgx_markov_stage1_fp4_tree3_top8_kernel(
+void naizi_markov_stage1_fp4_tree3_top8_kernel(
     const float* __restrict__ base_logits_local,
     const int32_t* __restrict__ draft_out_ids,
     const __nv_bfloat16* __restrict__ m_embed,
@@ -2520,14 +2525,14 @@ void dgx_markov_stage1_fp4_tree3_top8_kernel(
 // mode 2 (3 branches, step 2): out[2]=a2, out[7]=b2, out[9]=c2; top32 slots 2 (a2), 6 (b2), 7 (c2)
 // mode 3 (1 branch, step j):   out[step_j]=a_j; top32 slot step_j
 __global__ __launch_bounds__(32)
-void dgx_markov_stage2_multi_top32_rdma_kernel(
+void naizi_markov_stage2_multi_top32_rdma_kernel(
     const RdmaValIdPair* __restrict__ part_in,
     void* __restrict__ tx0,
     void* __restrict__ tx1,
     const void* __restrict__ rx0,
     const void* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
-    const dgx_dspark_sample_params_t* __restrict__ sample_params,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_dspark_sample_params_t* __restrict__ sample_params,
     int32_t* __restrict__ draft_out_ids,
     float* __restrict__ out_conf,
     RdmaValIdPair* __restrict__ out_top32,
@@ -2584,7 +2589,7 @@ void dgx_markov_stage2_multi_top32_rdma_kernel(
         __syncwarp();
         rdma_warp_select_top32(s_in_v, s_in_i, 64, s_top_v, s_top_i, lane);
 
-        int q_slot = step_j;
+        int q_slot = (step_j < 5) ? step_j : (8 + step_j - 5);
         if (mode == 0) q_slot = 0;
         else if (mode == 1) q_slot = (br == 0) ? 1 : 5;
         else if (mode == 2) q_slot = (br == 0) ? 2 : ((br == 1) ? 6 : 7);
@@ -2598,11 +2603,13 @@ void dgx_markov_stage2_multi_top32_rdma_kernel(
                 draft_out_ids[0] = id1;
                 draft_out_ids[5] = id2;
                 draft_out_ids[10] = id3;
-                draft_out_ids[11] = -1;
+                draft_out_ids[11] = -1; draft_out_ids[12] = -1; draft_out_ids[13] = -1;
+                draft_out_ids[14] = -1; draft_out_ids[15] = -1;
                 if (out_conf != nullptr) {
                     out_conf[5] = gap;
                     out_conf[10] = gap3;
-                    out_conf[11] = 0.0f;
+                    out_conf[11] = 0.0f; out_conf[12] = 0.0f; out_conf[13] = 0.0f;
+                    out_conf[14] = 0.0f; out_conf[15] = 0.0f;
                 }
             } else if (mode == 1) {
                 if (br == 0) {
@@ -2617,7 +2624,8 @@ void dgx_markov_stage2_multi_top32_rdma_kernel(
                 else if (br == 1) draft_out_ids[7] = id1;
                 else draft_out_ids[9] = id1;
             } else {
-                draft_out_ids[step_j] = id1;
+                const int dst_slot = (step_j < 5) ? step_j : (11 + step_j - 5);
+                draft_out_ids[dst_slot] = id1;
             }
         }
         __syncwarp();
@@ -2626,7 +2634,7 @@ void dgx_markov_stage2_multi_top32_rdma_kernel(
 
 // Batched B=2..16 Single-Pass FP4 Markov Top-8 Extractor (loads 8.79 MB markov_head ONCE for all B slots! 0 spills!)
 __global__ __launch_bounds__(256, 2)
-void dgx_markov_stage1_fp4_batched_top8_kernel(
+void naizi_markov_stage1_fp4_batched_top8_kernel(
     const float* __restrict__ base_logits_local,
     const int32_t* __restrict__ prev_toks,
     const int32_t* __restrict__ draft_out_ids,
@@ -2732,14 +2740,14 @@ void dgx_markov_stage1_fp4_batched_top8_kernel(
 
 // Batched B=2..16 1-Warp Top-32 RDMA Exact-Nucleus EMC Stage 2 Kernel (1 RDMA msg for ALL B slots, 0 spills!)
 __global__ __launch_bounds__(32)
-void dgx_markov_stage2_batched_top32_rdma_kernel(
+void naizi_markov_stage2_batched_top32_rdma_kernel(
     const RdmaValIdPair* __restrict__ part_in,
     void* __restrict__ tx0,
     void* __restrict__ tx1,
     const void* __restrict__ rx0,
     const void* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
-    const dgx_dspark_sample_params_t* __restrict__ sample_params,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_dspark_sample_params_t* __restrict__ sample_params,
     int32_t* __restrict__ draft_out_ids,
     RdmaValIdPair* __restrict__ out_top32,
     int B, int K, int step_j
@@ -2817,7 +2825,7 @@ struct RdmaTop2Pair {
 
 //Tree-DSpark Step 0: Single-Pass FP4 Markov Top-2 Extractor (0.00 ms extra mk_head DRAM!)
 __global__ __launch_bounds__(256)
-void dgx_markov_stage1_fp4_top2_kernel(
+void naizi_markov_stage1_fp4_top2_kernel(
     const float* __restrict__ base_logits_local,
     const int32_t* __restrict__ prev_toks,
     const __nv_bfloat16* __restrict__ m_embed,
@@ -2902,13 +2910,13 @@ void dgx_markov_stage1_fp4_top2_kernel(
     }
 }
 
-__global__ void dgx_markov_stage2_top2_rdma_kernel(
+__global__ void naizi_markov_stage2_top2_rdma_kernel(
     const RdmaTop2Pair* __restrict__ part_in,
     void* __restrict__ tx0,
     void* __restrict__ tx1,
     const void* __restrict__ rx0,
     const void* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     int32_t* __restrict__ draft_out_ids,
     float* __restrict__ out_conf
 ) {
@@ -2953,7 +2961,7 @@ __global__ void dgx_markov_stage2_top2_rdma_kernel(
 
 //Tree-DSpark Steps 1 & 2: Single-Pass Dual-Branch (Branch A + Branch B) FP4 Markov (0.00 ms extra mk_head DRAM!)
 __global__ __launch_bounds__(256)
-void dgx_markov_stage1_fp4_tree2_kernel(
+void naizi_markov_stage1_fp4_tree2_kernel(
     const float* __restrict__ base_logits_local,
     const int32_t* __restrict__ draft_out_ids,
     const __nv_bfloat16* __restrict__ m_embed,
@@ -3045,13 +3053,13 @@ void dgx_markov_stage1_fp4_tree2_kernel(
     }
 }
 
-__global__ void dgx_markov_stage2_tree2_rdma_kernel(
+__global__ void naizi_markov_stage2_tree2_rdma_kernel(
     const RdmaValIdPair* __restrict__ part_in,
     void* __restrict__ tx0,
     void* __restrict__ tx1,
     const void* __restrict__ rx0,
     const void* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     int32_t* __restrict__ draft_out_ids,
     int step_j
 ) {
@@ -3097,7 +3105,7 @@ __global__ void dgx_markov_stage2_tree2_rdma_kernel(
     }
 }
 
-__global__ void dgx_markov_stage1_kernel(
+__global__ void naizi_markov_stage1_kernel(
     const float* __restrict__ base_logits_local, //[B * blk_stride, V_local]
     const int32_t* __restrict__ prev_toks,       //[B]
     const int32_t* __restrict__ draft_out_ids,   //[B * K]
@@ -3171,13 +3179,13 @@ __global__ void dgx_markov_stage1_kernel(
     }
 }
 
-__global__ void dgx_markov_stage2_rdma_kernel(
+__global__ void naizi_markov_stage2_rdma_kernel(
     const RdmaValIdPair* __restrict__ part_in,
     void* __restrict__ tx0,
     void* __restrict__ tx1,
     const void* __restrict__ rx0,
     const void* __restrict__ rx1,
-    dgx_rdma_ctrl_t* __restrict__ ctrl,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
     int32_t* __restrict__ draft_out_ids,
     int B, int K, int step_j
 ) {
@@ -3229,7 +3237,7 @@ __global__ void dgx_markov_stage2_rdma_kernel(
     }
 }
 
-__global__ void dgx_markov_stage2_local_kernel(
+__global__ void naizi_markov_stage2_local_kernel(
     const RdmaValIdPair* __restrict__ part_in,
     int32_t* __restrict__ draft_out_ids,
     int B, int K, int step_j
@@ -3249,7 +3257,7 @@ __global__ void dgx_markov_stage2_local_kernel(
     }
 }
 
-__global__ void dgx_argmax_extract_ids_kernel(
+__global__ void naizi_argmax_extract_ids_kernel(
     const RdmaValIdPair* __restrict__ local_pairs,
     int32_t* __restrict__ out_ids,
     int M
@@ -3260,7 +3268,7 @@ __global__ void dgx_argmax_extract_ids_kernel(
     }
 }
 
-__global__ void dgx_fill_bf16_pattern_kernel(
+__global__ void naizi_fill_bf16_pattern_kernel(
     __nv_bfloat16* __restrict__ dst,
     uint32_t num_elems,
     float base_val
@@ -3279,9 +3287,9 @@ std::mutex g_uma_reg_mu;
 std::unordered_set<void*> g_uma_reg_ptrs;
 } // namespace
 
-int dgx_uma_alloc_mapped(size_t bytes, void** out_host_ptr, void** out_dev_ptr) {
+int naizi_uma_alloc_mapped(size_t bytes, void** out_host_ptr, void** out_dev_ptr) {
 #ifdef __linux__
-    // Phase 6A GB10 Silicon Breakthrough:
+    // GB10 Silicon Breakthrough:
     // posix_memalign(2 MiB) + MADV_HUGEPAGE + cudaHostRegisterMapped maps coherent 2 MiB THP UMA
     // at FULL native LPDDR5X bandwidth (~234 GB/s vs ~111 GB/s on 4 KB uncached cudaHostAllocMapped!),
     // while remaining 100% compatible with ibv_reg_mr() and CPU<->GPU<->CX-7 hardware coherence!
@@ -3327,7 +3335,7 @@ int dgx_uma_alloc_mapped(size_t bytes, void** out_host_ptr, void** out_dev_ptr) 
     return 0;
 }
 
-int dgx_uma_free_mapped(void* host_ptr) {
+int naizi_uma_free_mapped(void* host_ptr) {
     if (!host_ptr) return 0;
 #ifdef __linux__
     bool was_reg = false;
@@ -3348,20 +3356,20 @@ int dgx_uma_free_mapped(void* host_ptr) {
     return static_cast<int>(cudaFreeHost(host_ptr));
 }
 
-int dgx_rdma_allreduce_bf16(
+int naizi_rdma_allreduce_bf16(
     const void* local_in_bf16,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_bf16,
     uint32_t num_elems,
     cudaStream_t stream
 ) {
     if (num_elems <= 40960u) {
         //Single block of 512 threads: zero multi-kernel launch latency!
-        dgx_rdma_allreduce_fused_small_bf16_kernel<<<1, 512, 0, stream>>>(
+        naizi_rdma_allreduce_fused_small_bf16_kernel<<<1, 512, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(local_in_bf16),
             reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
             reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
@@ -3376,15 +3384,15 @@ int dgx_rdma_allreduce_bf16(
         const uint32_t threads = 256u;
         uint32_t blocks = (n8 + threads - 1u) / threads;
         if (blocks > 192u) blocks = 192u;
-        dgx_rdma_stage_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
+        naizi_rdma_stage_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(local_in_bf16),
             reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
             reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
             ctrl_dev,
             num_elems
         );
-        dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
-        dgx_rdma_reduce_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
+        naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
+        naizi_rdma_reduce_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(local_in_bf16),
             reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev),
             reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
@@ -3396,7 +3404,7 @@ int dgx_rdma_allreduce_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_rdma_allreduce_mhc_post(
+int naizi_rdma_allreduce_mhc_post(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -3406,7 +3414,7 @@ int dgx_rdma_allreduce_mhc_post(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     void* tmp_sub_bf16,
     int M, int H,
@@ -3415,7 +3423,7 @@ int dgx_rdma_allreduce_mhc_post(
     const uint32_t num_elems = static_cast<uint32_t>(M * H);
     if (M <= 2 && num_elems <= 10240u) {
         if (input_is_f32) {
-            dgx_rdma_allreduce_mhc_post_small_kernel<true><<<1, 512, 0, stream>>>(
+            naizi_rdma_allreduce_mhc_post_small_kernel<true><<<1, 512, 0, stream>>>(
                 local_in,
                 reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
                 post_mix, comb_mix,
@@ -3428,7 +3436,7 @@ int dgx_rdma_allreduce_mhc_post(
                 M, H
             );
         } else {
-            dgx_rdma_allreduce_mhc_post_small_kernel<false><<<1, 512, 0, stream>>>(
+            naizi_rdma_allreduce_mhc_post_small_kernel<false><<<1, 512, 0, stream>>>(
                 local_in,
                 reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
                 post_mix, comb_mix,
@@ -3459,27 +3467,27 @@ int dgx_rdma_allreduce_mhc_post(
                 uint32_t b = (((ne + 7u) >> 3) + 255u) / 256u;
                 if (b > 192u) b = 192u;
                 if (input_is_f32) {
-                    dgx_rdma_stage_large_ex_kernel<true><<<b, 256, 0, stream>>>(
+                    naizi_rdma_stage_large_ex_kernel<true><<<b, 256, 0, stream>>>(
                         src, reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, ne);
                 } else {
-                    dgx_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
+                    naizi_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
                         src, reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, ne);
                 }
             };
             //1. Stage H0 -> Signal H0 (non-blocking) -> Stage H1 (overlapped with H0 wire!) -> Wait H0 + Signal H1
             launch_stage(local_in, elems0);
-            dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, elems0);
+            naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, elems0);
             launch_stage(in1, elems1);
-            dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, elems1);
+            naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, elems1);
             //2. Compute H0 (overlapped with H1 wire!) using slot_xor=1
-            dgx_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
+            naizi_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(tx_buf1_dev),
                 reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
                 ctrl_dev, post_mix, comb_mix, reinterpret_cast<__nv_bfloat16*>(out_h4_bf16), M0, H, 1u);
             //3. Wait H1 (usually already done -> 0 us!) -> Compute H1 using slot_xor=0
-            dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
-            dgx_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
+            naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+            naizi_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16) + static_cast<size_t>(M0) * 4u * H,
                 reinterpret_cast<const __nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(tx_buf1_dev),
                 reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
@@ -3489,14 +3497,14 @@ int dgx_rdma_allreduce_mhc_post(
         }
         if (num_elems <= 40960u) {
             if (input_is_f32) {
-                dgx_rdma_stage_wait_only_kernel<true><<<1, 512, 0, stream>>>(
+                naizi_rdma_stage_wait_only_kernel<true><<<1, 512, 0, stream>>>(
                     local_in,
                     reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                     reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                     ctrl_dev, num_elems
                 );
             } else {
-                dgx_rdma_stage_wait_only_kernel<false><<<1, 512, 0, stream>>>(
+                naizi_rdma_stage_wait_only_kernel<false><<<1, 512, 0, stream>>>(
                     local_in,
                     reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                     reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
@@ -3508,26 +3516,26 @@ int dgx_rdma_allreduce_mhc_post(
             uint32_t blocks = (units + 255u) / 256u;
             if (blocks > 192u) blocks = 192u;
             if (input_is_f32) {
-                dgx_rdma_stage_large_ex_kernel<true><<<blocks, 256, 0, stream>>>(
+                naizi_rdma_stage_large_ex_kernel<true><<<blocks, 256, 0, stream>>>(
                     local_in,
                     reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                     reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                     ctrl_dev, num_elems
                 );
             } else {
-                dgx_rdma_stage_large_ex_kernel<false><<<blocks, 256, 0, stream>>>(
+                naizi_rdma_stage_large_ex_kernel<false><<<blocks, 256, 0, stream>>>(
                     local_in,
                     reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                     reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                     ctrl_dev, num_elems
                 );
             }
-            dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
+            naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
         }
         const size_t total8 = static_cast<size_t>(M) * static_cast<size_t>(H >> 3);
         uint32_t post_blocks = static_cast<uint32_t>((total8 + 255u) / 256u);
         if (post_blocks > 192u) post_blocks = 192u;
-        dgx_rdma_mhc_post_combine_multi_sm_kernel<<<post_blocks, 256, 0, stream>>>(
+        naizi_rdma_mhc_post_combine_multi_sm_kernel<<<post_blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
             reinterpret_cast<const __nv_bfloat16*>(tx_buf0_dev),
             reinterpret_cast<const __nv_bfloat16*>(tx_buf1_dev),
@@ -3541,7 +3549,7 @@ int dgx_rdma_allreduce_mhc_post(
     }
 }
 
-int dgx_rdma_allreduce_mhc_post_and_next_pre(
+int naizi_rdma_allreduce_mhc_post_and_next_pre(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -3551,7 +3559,7 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -3596,7 +3604,7 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
             uint32_t blks = static_cast<uint32_t>(rows * nb);
             uint32_t g = (blks + 31u) >> 5;
             if (g > 192u) g = 192u;
-            dgx_rdma_stage_mxfp8_kernel<<<g, 256, 0, stream>>>(
+            naizi_rdma_stage_mxfp8_kernel<<<g, 256, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(local_in) + static_cast<size_t>(row_off) * H,
                 reinterpret_cast<uint8_t*>(tx_buf0_dev),
                 reinterpret_cast<uint8_t*>(tx_buf1_dev),
@@ -3606,7 +3614,7 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
         const uint2* hc_packed_fp8 = get_packed_hc_fn_bf16(next_hc_fn, H, stream);
         auto launch_compute_fp8 = [&](int row_off, int rows, uint32_t slot_xor) {
             uint32_t g = static_cast<uint32_t>((rows + 15) / 16);
-            dgx_rdma_mhc_post_and_next_pre_mxfp8_kernel<<<g, 256, 0, stream>>>(
+            naizi_rdma_mhc_post_and_next_pre_mxfp8_kernel<<<g, 256, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16) + static_cast<size_t>(row_off) * 4u * H,
                 reinterpret_cast<const __nv_bfloat16*>(local_in) + static_cast<size_t>(row_off) * H,
                 reinterpret_cast<const uint8_t*>(rx_buf0_dev),
@@ -3628,21 +3636,21 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
 
         if (kQ == 1) {
             launch_stage_fp8(0, M);
-            dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(M) * row_bf16_units);
+            naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(M) * row_bf16_units);
             launch_compute_fp8(0, M, 0u);
             return static_cast<int>(cudaGetLastError());
         }
 
         launch_stage_fp8(q_off[0], q_off[1] - q_off[0]);
-        dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(q_off[1] - q_off[0]) * row_bf16_units);
+        naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(q_off[1] - q_off[0]) * row_bf16_units);
         for (int q = 0; q < kQ - 1; ++q) {
             const int r_cur = q_off[q + 1] - q_off[q];
             const int r_nxt = q_off[q + 2] - q_off[q + 1];
             launch_stage_fp8(q_off[q + 1], r_nxt);
-            dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt) * row_bf16_units);
+            naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt) * row_bf16_units);
             launch_compute_fp8(q_off[q], r_cur, 1u);
         }
-        dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+        naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
         launch_compute_fp8(q_off[kQ - 1], q_off[kQ] - q_off[kQ - 1], 0u);
         return static_cast<int>(cudaGetLastError());
     }
@@ -3683,16 +3691,16 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
             uint32_t b = (((ne + 7u) >> 3) + 255u) / 256u;
             if (b > 192u) b = 192u;
             if (input_is_f32) {
-                dgx_rdma_stage_large_ex_kernel<true><<<b, 256, 0, stream>>>(
+                naizi_rdma_stage_large_ex_kernel<true><<<b, 256, 0, stream>>>(
                     in_ptr_at(row_off), reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, ne);
             } else {
-                dgx_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
+                naizi_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
                     in_ptr_at(row_off), reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, ne);
             }
         };
         auto launch_compute = [&](int row_off, int rows, uint32_t slot_xor) {
             uint32_t g = static_cast<uint32_t>((rows + 15) / 16);
-            dgx_rdma_mhc_post_and_next_pre_kernel<false><<<g, 256, 0, stream>>>(
+            naizi_rdma_mhc_post_and_next_pre_kernel<false><<<g, 256, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16) + static_cast<size_t>(row_off) * 4u * H,
                 reinterpret_cast<const __nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(tx_buf1_dev),
                 reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
@@ -3713,19 +3721,19 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
 
         //Q0 stage + non-blocking signal
         launch_stage(q_off[0], q_off[1] - q_off[0]);
-        dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>((q_off[1] - q_off[0]) * H));
+        naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>((q_off[1] - q_off[0]) * H));
         for (int q = 0; q < kQ - 1; ++q) {
             const int r_cur = q_off[q + 1] - q_off[q];
             const int r_nxt = q_off[q + 2] - q_off[q + 1];
             //Stage Q(q+1) overlaps with Wire Q(q)
             launch_stage(q_off[q + 1], r_nxt);
             //Wait Wire Q(q) + fire Wire Q(q+1)
-            dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt * H));
+            naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt * H));
             //Compute Q(q) (slot_xor=1) overlaps 100% with Wire Q(q+1)!
             launch_compute(q_off[q], r_cur, 1u);
         }
         //Wait final Wire Q3 (already finished -> 0 us!) + Compute Q3 (slot_xor=0)
-        dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+        naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
         launch_compute(q_off[kQ - 1], q_off[kQ] - q_off[kQ - 1], 0u);
         return static_cast<int>(cudaGetLastError());
     }
@@ -3733,14 +3741,14 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
     const uint32_t num_elems = static_cast<uint32_t>(M * H);
     if (M <= 64) {
         if (input_is_f32) {
-            dgx_rdma_stage_wait_only_kernel<true><<<1, 256, 0, stream>>>(
+            naizi_rdma_stage_wait_only_kernel<true><<<1, 256, 0, stream>>>(
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                 ctrl_dev, num_elems
             );
         } else {
-            dgx_rdma_stage_wait_only_kernel<false><<<1, 256, 0, stream>>>(
+            naizi_rdma_stage_wait_only_kernel<false><<<1, 256, 0, stream>>>(
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
@@ -3752,26 +3760,26 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
         uint32_t blocks = (units + 255u) / 256u;
         if (blocks > 192u) blocks = 192u;
         if (input_is_f32) {
-            dgx_rdma_stage_large_ex_kernel<true><<<blocks, 256, 0, stream>>>(
+            naizi_rdma_stage_large_ex_kernel<true><<<blocks, 256, 0, stream>>>(
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                 ctrl_dev, num_elems
             );
         } else {
-            dgx_rdma_stage_large_ex_kernel<false><<<blocks, 256, 0, stream>>>(
+            naizi_rdma_stage_large_ex_kernel<false><<<blocks, 256, 0, stream>>>(
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                 ctrl_dev, num_elems
             );
         }
-        dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
+        naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
     }
 
     uint32_t tiles = static_cast<uint32_t>((M + 15) / 16);
     uint32_t grid_x = (tiles < 144u) ? tiles : 144u;
-    dgx_rdma_mhc_post_and_next_pre_kernel<<<grid_x, 256, 0, stream>>>(
+    naizi_rdma_mhc_post_and_next_pre_kernel<<<grid_x, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
         reinterpret_cast<const __nv_bfloat16*>(tx_buf0_dev),
         reinterpret_cast<const __nv_bfloat16*>(tx_buf1_dev),
@@ -3794,12 +3802,12 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
 //  Reads local_kv_25600 (__ldg) + rx_buf[slot] (ld_cv_u4) in registers,
 //  computes pure-FP32 RMSNorm + signed-sqrt sigmoid gate + in-place h4 update!
 //============================================================================
-__global__ void dgx_rdma_engram_gate_add_stripe_kernel(
+__global__ void naizi_rdma_engram_gate_add_stripe_kernel(
     __nv_bfloat16* __restrict__ h4,                 //[cur_m, 4, H]
     const __nv_bfloat16* __restrict__ local_kv,     //[cur_m, 5, H]
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     const __nv_bfloat16* __restrict__ q_weight,
     const __nv_bfloat16* __restrict__ k_weight,
     int cur_m, int H, float eps, uint32_t slot_xor
@@ -3884,7 +3892,7 @@ __global__ void dgx_rdma_engram_gate_add_stripe_kernel(
     }
 }
 
-int dgx_rdma_allreduce_engram_gate_add(
+int naizi_rdma_allreduce_engram_gate_add(
     void* h4_bf16,
     const void* local_kv_25600_bf16,
     const void* q_weight_bf16,
@@ -3893,7 +3901,7 @@ int dgx_rdma_allreduce_engram_gate_add(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int M, int H, float eps,
     cudaStream_t stream
 ) {
@@ -3906,7 +3914,7 @@ int dgx_rdma_allreduce_engram_gate_add(
         uint32_t ne = static_cast<uint32_t>(rows) * static_cast<uint32_t>(row_elems);
         uint32_t b = (((ne + 7u) >> 3) + 255u) / 256u;
         if (b > 192u) b = 192u;
-        dgx_rdma_stage_large_bf16_kernel<<<b, 256, 0, stream>>>(
+        naizi_rdma_stage_large_bf16_kernel<<<b, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(local_kv_25600_bf16) + static_cast<size_t>(row_off) * row_elems,
             reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
             reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
@@ -3915,7 +3923,7 @@ int dgx_rdma_allreduce_engram_gate_add(
     };
     auto launch_gate = [&](int row_off, int rows, uint32_t slot_xor) {
         dim3 grid(4, rows);
-        dgx_rdma_engram_gate_add_stripe_kernel<<<grid, 256, 0, stream>>>(
+        naizi_rdma_engram_gate_add_stripe_kernel<<<grid, 256, 0, stream>>>(
             reinterpret_cast<__nv_bfloat16*>(h4_bf16) + static_cast<size_t>(row_off) * 4u * H,
             reinterpret_cast<const __nv_bfloat16*>(local_kv_25600_bf16) + static_cast<size_t>(row_off) * row_elems,
             reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev),
@@ -3929,34 +3937,34 @@ int dgx_rdma_allreduce_engram_gate_add(
 
     if (num_stripes == 1) {
         launch_stage(0, M);
-        dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(M) * static_cast<uint32_t>(row_elems));
+        naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(M) * static_cast<uint32_t>(row_elems));
         launch_gate(0, M, 0u);
         return static_cast<int>(cudaGetLastError());
     }
 
     int r0 = (M < kStripeM) ? M : kStripeM;
     launch_stage(0, r0);
-    dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r0) * static_cast<uint32_t>(row_elems));
+    naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r0) * static_cast<uint32_t>(row_elems));
     for (int s = 0; s < num_stripes - 1; ++s) {
         int off_cur = s * kStripeM;
         int r_cur   = (M - off_cur < kStripeM) ? (M - off_cur) : kStripeM;
         int off_nxt = (s + 1) * kStripeM;
         int r_nxt   = (M - off_nxt < kStripeM) ? (M - off_nxt) : kStripeM;
         launch_stage(off_nxt, r_nxt);
-        dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt) * static_cast<uint32_t>(row_elems));
+        naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt) * static_cast<uint32_t>(row_elems));
         launch_gate(off_cur, r_cur, 1u);
     }
     int off_last = (num_stripes - 1) * kStripeM;
     int r_last   = M - off_last;
-    dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+    naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
     launch_gate(off_last, r_last, 0u);
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void dgx_rdma_copy_rx_large_bf16_kernel(
+__global__ void naizi_rdma_copy_rx_large_bf16_kernel(
     const __nv_bfloat16* __restrict__ rx0,
     const __nv_bfloat16* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out,
     uint32_t num_elems
 ) {
@@ -3977,14 +3985,14 @@ __global__ void dgx_rdma_copy_rx_large_bf16_kernel(
     }
 }
 
-int dgx_rdma_allgather_i32(
+int naizi_rdma_allgather_i32(
     const int32_t* local_in,
     int32_t* peer_out,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     uint32_t count_i32,
     cudaStream_t stream
 ) {
@@ -3995,14 +4003,14 @@ int dgx_rdma_allgather_i32(
     uint32_t blocks = (n8 + threads - 1u) / threads;
     if (blocks < 1u) blocks = 1u;
     if (blocks > 192u) blocks = 192u;
-    dgx_rdma_stage_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
+    naizi_rdma_stage_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(local_in),
         reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
         reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
         ctrl_dev, bf16_elems
     );
-    dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, bf16_elems);
-    dgx_rdma_copy_rx_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
+    naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, bf16_elems);
+    naizi_rdma_copy_rx_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev),
         reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
         ctrl_dev,
@@ -4014,14 +4022,14 @@ int dgx_rdma_allgather_i32(
 
 //2-Half Pipelined Dual-Rail CX-7 AllGather (BF16) for Row-Sharded Prefill!
 //For large payloads (>= 8M BF16 = 16 MiB), overlaps Stage H1 + Wire H1 behind Copy H0!
-int dgx_rdma_allgather_bf16(
+int naizi_rdma_allgather_bf16(
     const void* local_in_bf16,
     void* peer_out_bf16,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     uint32_t num_elems,
     cudaStream_t stream
 ) {
@@ -4040,18 +4048,18 @@ int dgx_rdma_allgather_bf16(
         const uint32_t b0 = calc_blks(n0);
         const uint32_t b1 = calc_blks(n1);
         //Stage H0 -> Signal H0 -> Stage H1 -> Wait H0 + Signal H1 -> Copy H0 -> Wait H1 -> Copy H1
-        dgx_rdma_stage_large_bf16_kernel<<<b0, threads, 0, stream>>>(
+        naizi_rdma_stage_large_bf16_kernel<<<b0, threads, 0, stream>>>(
             src, reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, n0);
-        dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, n0);
-        dgx_rdma_stage_large_bf16_kernel<<<b1, threads, 0, stream>>>(
+        naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, n0);
+        naizi_rdma_stage_large_bf16_kernel<<<b1, threads, 0, stream>>>(
             src + n0, reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, n1);
-        dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, n1);
+        naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, n1);
         //Note: copy_rx reads (gpu_seq_counter & 1), while H1 already bumped gpu_seq_counter by 1!
         //So pass swapped (rx1, rx0) for H0 to read slot ^ 1 cleanly!
-        dgx_rdma_copy_rx_large_bf16_kernel<<<b0, threads, 0, stream>>>(
+        naizi_rdma_copy_rx_large_bf16_kernel<<<b0, threads, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), ctrl_dev, dst, n0);
-        dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
-        dgx_rdma_copy_rx_large_bf16_kernel<<<b1, threads, 0, stream>>>(
+        naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+        naizi_rdma_copy_rx_large_bf16_kernel<<<b1, threads, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev), ctrl_dev, dst + n0, n1);
         return static_cast<int>(cudaGetLastError());
     }
@@ -4060,20 +4068,20 @@ int dgx_rdma_allgather_bf16(
     uint32_t blocks = (n8 + threads - 1u) / threads;
     if (blocks < 1u) blocks = 1u;
     if (blocks > 192u) blocks = 192u;
-    dgx_rdma_stage_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
+    naizi_rdma_stage_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
         src, reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, num_elems);
-    dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
-    dgx_rdma_copy_rx_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
+    naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
+    naizi_rdma_copy_rx_large_bf16_kernel<<<blocks, threads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev), ctrl_dev, dst, num_elems);
     return static_cast<int>(cudaGetLastError());
 }
 
-//Block-32 MXFP8 RX Dequantizer (companion to dgx_rdma_stage_mxfp8_kernel!)
+//Block-32 MXFP8 RX Dequantizer (companion to naizi_rdma_stage_mxfp8_kernel!)
 __global__ __launch_bounds__(256)
-void dgx_rdma_dequant_rx_mxfp8_kernel(
+void naizi_rdma_dequant_rx_mxfp8_kernel(
     const uint8_t* __restrict__ rx0,
     const uint8_t* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out_bf16,
     int rows, int cols, uint32_t slot_xor
 ) {
@@ -4107,20 +4115,20 @@ void dgx_rdma_dequant_rx_mxfp8_kernel(
 }
 
 //2-Half Pipelined Block-32 MXFP8 Wire-Compressed AllGather (48.4% less CX-7 wire traffic!)
-int dgx_rdma_allgather_bf16_mxfp8(
+int naizi_rdma_allgather_bf16_mxfp8(
     const void* local_in_bf16,
     void* peer_out_bf16,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int rows, int cols,
     cudaStream_t stream
 ) {
     if (rows <= 0 || cols <= 0) return 0;
     if ((cols & 31) != 0) {
-        return dgx_rdma_allgather_bf16(local_in_bf16, peer_out_bf16, tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev, ctrl_dev, static_cast<uint32_t>(rows * cols), stream);
+        return naizi_rdma_allgather_bf16(local_in_bf16, peer_out_bf16, tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev, ctrl_dev, static_cast<uint32_t>(rows * cols), stream);
     }
     const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(local_in_bf16);
     __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(peer_out_bf16);
@@ -4137,25 +4145,25 @@ int dgx_rdma_allgather_bf16_mxfp8(
         const int r1 = rows - r0;
         const uint32_t g0 = calc_g(r0);
         const uint32_t g1 = calc_g(r1);
-        dgx_rdma_stage_mxfp8_kernel<<<g0, 256, 0, stream>>>(
+        naizi_rdma_stage_mxfp8_kernel<<<g0, 256, 0, stream>>>(
             src, reinterpret_cast<uint8_t*>(tx_buf0_dev), reinterpret_cast<uint8_t*>(tx_buf1_dev), ctrl_dev, r0, cols);
-        dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r0) * row_bf16_units);
-        dgx_rdma_stage_mxfp8_kernel<<<g1, 256, 0, stream>>>(
+        naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r0) * row_bf16_units);
+        naizi_rdma_stage_mxfp8_kernel<<<g1, 256, 0, stream>>>(
             src + static_cast<size_t>(r0) * cols, reinterpret_cast<uint8_t*>(tx_buf0_dev), reinterpret_cast<uint8_t*>(tx_buf1_dev), ctrl_dev, r1, cols);
-        dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r1) * row_bf16_units);
-        dgx_rdma_dequant_rx_mxfp8_kernel<<<g0, 256, 0, stream>>>(
+        naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r1) * row_bf16_units);
+        naizi_rdma_dequant_rx_mxfp8_kernel<<<g0, 256, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(rx_buf0_dev), reinterpret_cast<const uint8_t*>(rx_buf1_dev), ctrl_dev, dst, r0, cols, 1u);
-        dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
-        dgx_rdma_dequant_rx_mxfp8_kernel<<<g1, 256, 0, stream>>>(
+        naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+        naizi_rdma_dequant_rx_mxfp8_kernel<<<g1, 256, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(rx_buf0_dev), reinterpret_cast<const uint8_t*>(rx_buf1_dev), ctrl_dev, dst + static_cast<size_t>(r0) * cols, r1, cols, 0u);
         return static_cast<int>(cudaGetLastError());
     }
 
     const uint32_t g = calc_g(rows);
-    dgx_rdma_stage_mxfp8_kernel<<<g, 256, 0, stream>>>(
+    naizi_rdma_stage_mxfp8_kernel<<<g, 256, 0, stream>>>(
         src, reinterpret_cast<uint8_t*>(tx_buf0_dev), reinterpret_cast<uint8_t*>(tx_buf1_dev), ctrl_dev, rows, cols);
-    dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(rows) * row_bf16_units);
-    dgx_rdma_dequant_rx_mxfp8_kernel<<<g, 256, 0, stream>>>(
+    naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(rows) * row_bf16_units);
+    naizi_rdma_dequant_rx_mxfp8_kernel<<<g, 256, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(rx_buf0_dev), reinterpret_cast<const uint8_t*>(rx_buf1_dev), ctrl_dev, dst, rows, cols, 0u);
     return static_cast<int>(cudaGetLastError());
 }
@@ -4167,10 +4175,10 @@ int dgx_rdma_allgather_bf16_mxfp8(
 //  shared_mlp(my_half) concurrently with 100% of the CX-7 wire transfer!
 //============================================================================
 __global__ __launch_bounds__(256)
-void dgx_rdma_append_raw_u4_kernel(
+void naizi_rdma_append_raw_u4_kernel(
     uint8_t* __restrict__ tx0,
     uint8_t* __restrict__ tx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     const uint8_t* __restrict__ raw1_src, size_t raw1_off, size_t raw1_bytes,
     const uint8_t* __restrict__ raw2_src, size_t raw2_off, size_t raw2_bytes
 ) {
@@ -4195,10 +4203,10 @@ void dgx_rdma_append_raw_u4_kernel(
 }
 
 __global__ __launch_bounds__(256)
-void dgx_rdma_extract_raw_u4_kernel(
+void naizi_rdma_extract_raw_u4_kernel(
     const uint8_t* __restrict__ rx0,
     const uint8_t* __restrict__ rx1,
-    const dgx_rdma_ctrl_t* __restrict__ ctrl,
+    const naizi_rdma_ctrl_t* __restrict__ ctrl,
     uint8_t* __restrict__ raw1_dst, size_t raw1_off, size_t raw1_bytes,
     uint8_t* __restrict__ raw2_dst, size_t raw2_off, size_t raw2_bytes
 ) {
@@ -4222,14 +4230,14 @@ void dgx_rdma_extract_raw_u4_kernel(
     }
 }
 
-int dgx_rdma_allgather_mxfp8_plus_raw_begin(
+int naizi_rdma_allgather_mxfp8_plus_raw_begin(
     const void* local_in_bf16,
     int rows, int cols,
     const void* raw1_src, uint32_t raw1_bytes,
     const void* raw2_src, uint32_t raw2_bytes,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     cudaStream_t stream
 ) {
     if (rows <= 0 || cols <= 0) return 0;
@@ -4244,7 +4252,7 @@ int dgx_rdma_allgather_mxfp8_plus_raw_begin(
     uint32_t g = (blks + 31u) >> 5;
     if (g < 1u) g = 1u;
     if (g > 192u) g = 192u;
-    dgx_rdma_stage_mxfp8_kernel<<<g, 256, 0, stream>>>(
+    naizi_rdma_stage_mxfp8_kernel<<<g, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(local_in_bf16),
         reinterpret_cast<uint8_t*>(tx_buf0_dev),
         reinterpret_cast<uint8_t*>(tx_buf1_dev),
@@ -4255,7 +4263,7 @@ int dgx_rdma_allgather_mxfp8_plus_raw_begin(
         uint32_t gb = static_cast<uint32_t>(((max_raw + 15u) >> 4) + 255u) / 256u;
         if (gb < 1u) gb = 1u;
         if (gb > 192u) gb = 192u;
-        dgx_rdma_append_raw_u4_kernel<<<gb, 256, 0, stream>>>(
+        naizi_rdma_append_raw_u4_kernel<<<gb, 256, 0, stream>>>(
             reinterpret_cast<uint8_t*>(tx_buf0_dev),
             reinterpret_cast<uint8_t*>(tx_buf1_dev),
             ctrl_dev,
@@ -4263,18 +4271,18 @@ int dgx_rdma_allgather_mxfp8_plus_raw_begin(
             reinterpret_cast<const uint8_t*>(raw2_src), raw2_off, raw2_bytes
         );
     }
-    dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, total_bf16_units);
+    naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, total_bf16_units);
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_rdma_allgather_mxfp8_plus_raw_finish(
+int naizi_rdma_allgather_mxfp8_plus_raw_finish(
     void* peer_out_bf16,
     int rows, int cols,
     void* raw1_dst, uint32_t raw1_bytes,
     void* raw2_dst, uint32_t raw2_bytes,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     cudaStream_t stream
 ) {
     if (rows <= 0 || cols <= 0) return 0;
@@ -4283,13 +4291,13 @@ int dgx_rdma_allgather_mxfp8_plus_raw_finish(
     const size_t raw1_off = (mxfp8_bytes + 15u) & ~static_cast<size_t>(15u);
     const size_t raw2_off = (raw1_off + raw1_bytes + 15u) & ~static_cast<size_t>(15u);
 
-    dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+    naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
 
     uint32_t blks = static_cast<uint32_t>(rows * nb);
     uint32_t g = (blks + 31u) >> 5;
     if (g < 1u) g = 1u;
     if (g > 192u) g = 192u;
-    dgx_rdma_dequant_rx_mxfp8_kernel<<<g, 256, 0, stream>>>(
+    naizi_rdma_dequant_rx_mxfp8_kernel<<<g, 256, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(rx_buf0_dev),
         reinterpret_cast<const uint8_t*>(rx_buf1_dev),
         ctrl_dev,
@@ -4301,7 +4309,7 @@ int dgx_rdma_allgather_mxfp8_plus_raw_finish(
         uint32_t gb = static_cast<uint32_t>(((max_raw + 15u) >> 4) + 255u) / 256u;
         if (gb < 1u) gb = 1u;
         if (gb > 192u) gb = 192u;
-        dgx_rdma_extract_raw_u4_kernel<<<gb, 256, 0, stream>>>(
+        naizi_rdma_extract_raw_u4_kernel<<<gb, 256, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(rx_buf0_dev),
             reinterpret_cast<const uint8_t*>(rx_buf1_dev),
             ctrl_dev,
@@ -4312,7 +4320,7 @@ int dgx_rdma_allgather_mxfp8_plus_raw_finish(
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
+int naizi_rdma_allreduce_mhc_post_and_pre_norm_small(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -4324,7 +4332,7 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     void* out_x_norm_bf16,
     int M, int H, float rms_eps,
@@ -4336,24 +4344,24 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
         if (M >= 17) {
             // Multi-CTA staging for M=17..96 (saturates all 48 SMs instead of 1 CTA!) + 1-thread RDMA wait
             if (input_is_f32) {
-                dgx_rdma_stage_large_ex_kernel<true><<<48, 256, 0, stream>>>(
+                naizi_rdma_stage_large_ex_kernel<true><<<48, 256, 0, stream>>>(
                     local_in,
                     reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                     reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                     ctrl_dev, num_elems
                 );
             } else {
-                dgx_rdma_stage_large_ex_kernel<false><<<48, 256, 0, stream>>>(
+                naizi_rdma_stage_large_ex_kernel<false><<<48, 256, 0, stream>>>(
                     local_in,
                     reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                     reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
                     ctrl_dev, num_elems
                 );
             }
-            dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
+            naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, num_elems);
         } else if (input_is_f32) {
             rdma_launch_pdl(
-                dim3(1), dim3(512), stream, dgx_rdma_stage_wait_only_kernel<true>,
+                dim3(1), dim3(512), stream, naizi_rdma_stage_wait_only_kernel<true>,
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
@@ -4361,7 +4369,7 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
             );
         } else {
             rdma_launch_pdl(
-                dim3(1), dim3(512), stream, dgx_rdma_stage_wait_only_kernel<false>,
+                dim3(1), dim3(512), stream, naizi_rdma_stage_wait_only_kernel<false>,
                 local_in,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
@@ -4369,7 +4377,7 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
             );
         }
         rdma_launch_pdl(
-            dim3(M), dim3(512), stream, dgx_rdma_mhc_post_and_pre_norm_multi_cta_kernel,
+            dim3(M), dim3(512), stream, naizi_rdma_mhc_post_and_pre_norm_multi_cta_kernel,
             reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
             reinterpret_cast<const __nv_bfloat16*>(tx_buf0_dev),
             reinterpret_cast<const __nv_bfloat16*>(tx_buf1_dev),
@@ -4385,7 +4393,7 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
         return static_cast<int>(cudaGetLastError());
     }
     if (input_is_f32) {
-        dgx_rdma_allreduce_mhc_post_and_pre_norm_small_kernel<true><<<1, 512, 0, stream>>>(
+        naizi_rdma_allreduce_mhc_post_and_pre_norm_small_kernel<true><<<1, 512, 0, stream>>>(
             local_in,
             reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
             post_mix, comb_mix, in_pre_cur,
@@ -4400,7 +4408,7 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
             M, H, rms_eps
         );
     } else {
-        dgx_rdma_allreduce_mhc_post_and_pre_norm_small_kernel<false><<<1, 512, 0, stream>>>(
+        naizi_rdma_allreduce_mhc_post_and_pre_norm_small_kernel<false><<<1, 512, 0, stream>>>(
             local_in,
             reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
             post_mix, comb_mix, in_pre_cur,
@@ -4421,7 +4429,7 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
 //Row-Sharded ReduceScatter + mHC Post-Combine (M_half rows, 2x faster!)
 //Stages `send_local_in_bf16` (peer's half) into tx_buf, receives peer's contribution to OUR half in rx_buf,
 //and combines `my_local_in_bf16 + rx_buf` directly into `out_h4_bf16`!
-int dgx_rdma_reduce_scatter_mhc_post(
+int naizi_rdma_reduce_scatter_mhc_post(
     const void* send_local_in_bf16,
     const void* my_local_in_bf16,
     const void* residual_h4_bf16,
@@ -4431,7 +4439,7 @@ int dgx_rdma_reduce_scatter_mhc_post(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     int M_half, int H,
     cudaStream_t stream
@@ -4450,20 +4458,20 @@ int dgx_rdma_reduce_scatter_mhc_post(
         auto launch_stage = [&](const __nv_bfloat16* src, uint32_t ne) {
             uint32_t b = (((ne + 7u) >> 3) + 255u) / 256u;
             if (b > 192u) b = 192u;
-            dgx_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
+            naizi_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
                 src, reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, ne);
         };
         launch_stage(send_p, elems0);
-        dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, elems0);
+        naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, elems0);
         launch_stage(send_p + static_cast<size_t>(M0) * H, elems1);
-        dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, elems1);
-        dgx_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
+        naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, elems1);
+        naizi_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
             res_p, my_p, my_p,
             reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
             ctrl_dev, post_mix, comb_mix, out_p, M0, H, 1u);
-        dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+        naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
         const __nv_bfloat16* my_p1 = my_p + static_cast<size_t>(M0) * H;
-        dgx_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
+        naizi_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
             res_p + static_cast<size_t>(M0) * 4u * H, my_p1, my_p1,
             reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
             ctrl_dev, post_mix + static_cast<size_t>(M0) * 4u, comb_mix + static_cast<size_t>(M0) * 16u,
@@ -4474,10 +4482,10 @@ int dgx_rdma_reduce_scatter_mhc_post(
     const uint32_t ne = static_cast<uint32_t>(M_half * H);
     uint32_t b = (((ne + 7u) >> 3) + 255u) / 256u;
     if (b > 192u) b = 192u;
-    dgx_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
+    naizi_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
         send_p, reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, ne);
-    dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, ne);
-    dgx_rdma_mhc_post_combine_multi_sm_kernel<<<b, 256, 0, stream>>>(
+    naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, ne);
+    naizi_rdma_mhc_post_combine_multi_sm_kernel<<<b, 256, 0, stream>>>(
         res_p, my_p, my_p,
         reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
         ctrl_dev, post_mix, comb_mix, out_p, M_half, H, 0u);
@@ -4486,7 +4494,7 @@ int dgx_rdma_reduce_scatter_mhc_post(
 
 //Pipelined Block-32 MXFP8 Wire-Compressed ReduceScatter + mHC Post + NEXT Pre-RMSNorm!
 //Cuts wire, stage, mHC Post, mHC Sinkhorn-20, Pre-RMSNorm, and h4 DRAM traffic strictly in HALF (2.0x)!
-int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
+int naizi_rdma_reduce_scatter_mhc_post_and_next_pre(
     const void* send_local_in_bf16,
     const void* my_local_in_bf16,
     const void* residual_h4_bf16,
@@ -4496,7 +4504,7 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -4545,7 +4553,7 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
             uint32_t blks = static_cast<uint32_t>(rows * nb);
             uint32_t g = (blks + 31u) >> 5;
             if (g > 192u) g = 192u;
-            dgx_rdma_stage_mxfp8_kernel<<<g, 256, 0, stream>>>(
+            naizi_rdma_stage_mxfp8_kernel<<<g, 256, 0, stream>>>(
                 send_p + static_cast<size_t>(row_off) * H,
                 reinterpret_cast<uint8_t*>(tx_buf0_dev),
                 reinterpret_cast<uint8_t*>(tx_buf1_dev),
@@ -4554,7 +4562,7 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
         };
         auto launch_compute_fp8 = [&](int row_off, int rows, uint32_t slot_xor) {
             uint32_t g = static_cast<uint32_t>((rows + 15) / 16);
-            dgx_rdma_mhc_post_and_next_pre_mxfp8_kernel<<<g, 256, 0, stream>>>(
+            naizi_rdma_mhc_post_and_next_pre_mxfp8_kernel<<<g, 256, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16) + static_cast<size_t>(row_off) * 4u * H,
                 my_p + static_cast<size_t>(row_off) * H,
                 reinterpret_cast<const uint8_t*>(rx_buf0_dev),
@@ -4576,20 +4584,20 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
 
         if (kQ == 1) {
             launch_stage_fp8(0, M_half);
-            dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(M_half) * row_bf16_units);
+            naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(M_half) * row_bf16_units);
             launch_compute_fp8(0, M_half, 0u);
             return static_cast<int>(cudaGetLastError());
         }
         launch_stage_fp8(q_off[0], q_off[1] - q_off[0]);
-        dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(q_off[1] - q_off[0]) * row_bf16_units);
+        naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(q_off[1] - q_off[0]) * row_bf16_units);
         for (int q = 0; q < kQ - 1; ++q) {
             const int r_cur = q_off[q + 1] - q_off[q];
             const int r_nxt = q_off[q + 2] - q_off[q + 1];
             launch_stage_fp8(q_off[q + 1], r_nxt);
-            dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt) * row_bf16_units);
+            naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt) * row_bf16_units);
             launch_compute_fp8(q_off[q], r_cur, 1u);
         }
-        dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+        naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
         launch_compute_fp8(q_off[kQ - 1], q_off[kQ] - q_off[kQ - 1], 0u);
         return static_cast<int>(cudaGetLastError());
     }
@@ -4626,7 +4634,7 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
             uint32_t ne = static_cast<uint32_t>(rows * H);
             uint32_t b = (((ne + 7u) >> 3) + 255u) / 256u;
             if (b > 192u) b = 192u;
-            dgx_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
+            naizi_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
                 send_p + static_cast<size_t>(row_off) * H,
                 reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev),
                 reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev),
@@ -4636,7 +4644,7 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
         auto launch_compute_bf16 = [&](int row_off, int rows, uint32_t slot_xor) {
             uint32_t g = static_cast<uint32_t>((rows + 15) / 16);
             const __nv_bfloat16* mp = my_p + static_cast<size_t>(row_off) * H;
-            dgx_rdma_mhc_post_and_next_pre_kernel<false><<<g, 256, 0, stream>>>(
+            naizi_rdma_mhc_post_and_next_pre_kernel<false><<<g, 256, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16) + static_cast<size_t>(row_off) * 4u * H,
                 mp, mp,
                 reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev),
@@ -4656,15 +4664,15 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
             );
         };
         launch_stage_bf16(q_off[0], q_off[1] - q_off[0]);
-        dgx_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>((q_off[1] - q_off[0]) * H));
+        naizi_rdma_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>((q_off[1] - q_off[0]) * H));
         for (int q = 0; q < kQ - 1; ++q) {
             const int r_cur = q_off[q + 1] - q_off[q];
             const int r_nxt = q_off[q + 2] - q_off[q + 1];
             launch_stage_bf16(q_off[q + 1], r_nxt);
-            dgx_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt * H));
+            naizi_rdma_wait_and_signal_next_kernel<<<1, 1, 0, stream>>>(ctrl_dev, static_cast<uint32_t>(r_nxt * H));
             launch_compute_bf16(q_off[q], r_cur, 1u);
         }
-        dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+        naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
         launch_compute_bf16(q_off[kQ - 1], q_off[kQ] - q_off[kQ - 1], 0u);
         return static_cast<int>(cudaGetLastError());
     }
@@ -4672,12 +4680,12 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
     const uint32_t ne = static_cast<uint32_t>(M_half * H);
     uint32_t b = (((ne + 7u) >> 3) + 255u) / 256u;
     if (b > 192u) b = 192u;
-    dgx_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
+    naizi_rdma_stage_large_ex_kernel<false><<<b, 256, 0, stream>>>(
         send_p, reinterpret_cast<__nv_bfloat16*>(tx_buf0_dev), reinterpret_cast<__nv_bfloat16*>(tx_buf1_dev), ctrl_dev, ne);
-    dgx_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, ne);
+    naizi_rdma_signal_and_wait_kernel<<<1, 1, 0, stream>>>(ctrl_dev, ne);
     uint32_t g = static_cast<uint32_t>((M_half + 15) / 16);
     if (g > 144u) g = 144u;
-    dgx_rdma_mhc_post_and_next_pre_kernel<false><<<g, 256, 0, stream>>>(
+    naizi_rdma_mhc_post_and_next_pre_kernel<false><<<g, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
         my_p, my_p,
         reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev), reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
@@ -4692,18 +4700,18 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_rdma_kick_zerocopy(
-    dgx_rdma_ctrl_t* ctrl_dev,
+int naizi_rdma_kick_zerocopy(
+    naizi_rdma_ctrl_t* ctrl_dev,
     uint64_t tx_off_bytes,
     uint32_t num_elems,
     cudaStream_t stream
 ) {
     if (num_elems == 0u) return 0;
-    dgx_rdma_signal_only_zc_kernel<<<1, 1, 0, stream>>>(ctrl_dev, tx_off_bytes, num_elems);
+    naizi_rdma_signal_only_zc_kernel<<<1, 1, 0, stream>>>(ctrl_dev, tx_off_bytes, num_elems);
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
+int naizi_rdma_finish_reduce_scatter_mhc_post_zerocopy(
     uint64_t send_tx_off_bytes,
     int first_slice_rows,
     const void* my_local_in_bf16,
@@ -4712,7 +4720,7 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
     const float* comb_mix,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     int M_half, int H,
     cudaStream_t stream
@@ -4746,7 +4754,7 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
         } else {
             q_off[0] = 0; q_off[1] = M_half; kQ = 1;
         }
-        dgx_rdma_signal_only_zc_kernel<<<1, 1, 0, stream>>>(
+        naizi_rdma_signal_only_zc_kernel<<<1, 1, 0, stream>>>(
             ctrl_dev, send_tx_off_bytes, static_cast<uint32_t>(q_off[1] * H));
     }
 
@@ -4754,10 +4762,10 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
         const int r_cur = q_off[q + 1] - q_off[q];
         const int r_nxt = q_off[q + 2] - q_off[q + 1];
         const uint64_t nxt_off = send_tx_off_bytes + static_cast<uint64_t>(q_off[q + 1]) * static_cast<uint64_t>(H) * 2ull;
-        dgx_rdma_wait_and_signal_next_zc_kernel<<<1, 1, 0, stream>>>(
+        naizi_rdma_wait_and_signal_next_zc_kernel<<<1, 1, 0, stream>>>(
             ctrl_dev, nxt_off, static_cast<uint32_t>(r_nxt * H));
         const __nv_bfloat16* mp = my_p + static_cast<size_t>(q_off[q]) * H;
-        dgx_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
+        naizi_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
             res_p + static_cast<size_t>(q_off[q]) * 4u * H, mp, mp,
             reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev),
             reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
@@ -4767,12 +4775,12 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
             out_p + static_cast<size_t>(q_off[q]) * 4u * H,
             r_cur, H, 1u);
     }
-    dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+    naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
     {
         const int r0 = q_off[kQ - 1];
         const int r_last = q_off[kQ] - r0;
         const __nv_bfloat16* mp = my_p + static_cast<size_t>(r0) * H;
-        dgx_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
+        naizi_rdma_mhc_post_combine_multi_sm_kernel<<<192, 256, 0, stream>>>(
             res_p + static_cast<size_t>(r0) * 4u * H, mp, mp,
             reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev),
             reinterpret_cast<const __nv_bfloat16*>(rx_buf1_dev),
@@ -4785,7 +4793,7 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
+int naizi_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
     uint64_t send_tx_off_bytes,
     int first_slice_rows,
     const void* my_local_in_bf16,
@@ -4794,7 +4802,7 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
     const float* comb_mix,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -4816,7 +4824,7 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
     auto launch_compute_bf16 = [&](int row_off, int rows, uint32_t slot_xor) {
         uint32_t g = static_cast<uint32_t>((rows + 15) / 16);
         const __nv_bfloat16* mp = my_p + static_cast<size_t>(row_off) * H;
-        dgx_rdma_mhc_post_and_next_pre_kernel<false><<<g, 256, 0, stream>>>(
+        naizi_rdma_mhc_post_and_next_pre_kernel<false><<<g, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16) + static_cast<size_t>(row_off) * 4u * H,
             mp, mp,
             reinterpret_cast<const __nv_bfloat16*>(rx_buf0_dev),
@@ -4867,7 +4875,7 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
         } else {
             q_off[0] = 0; q_off[1] = M_half; kQ = 1;
         }
-        dgx_rdma_signal_only_zc_kernel<<<1, 1, 0, stream>>>(
+        naizi_rdma_signal_only_zc_kernel<<<1, 1, 0, stream>>>(
             ctrl_dev, send_tx_off_bytes, static_cast<uint32_t>(q_off[1] * H));
     }
 
@@ -4875,16 +4883,16 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
         const int r_cur = q_off[q + 1] - q_off[q];
         const int r_nxt = q_off[q + 2] - q_off[q + 1];
         const uint64_t nxt_off = send_tx_off_bytes + static_cast<uint64_t>(q_off[q + 1]) * static_cast<uint64_t>(H) * 2ull;
-        dgx_rdma_wait_and_signal_next_zc_kernel<<<1, 1, 0, stream>>>(
+        naizi_rdma_wait_and_signal_next_zc_kernel<<<1, 1, 0, stream>>>(
             ctrl_dev, nxt_off, static_cast<uint32_t>(r_nxt * H));
         launch_compute_bf16(q_off[q], r_cur, 1u);
     }
-    dgx_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
+    naizi_rdma_wait_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev);
     launch_compute_bf16(q_off[kQ - 1], q_off[kQ] - q_off[kQ - 1], 0u);
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_local_mhc_post_and_next_pre(
+int naizi_local_mhc_post_and_next_pre(
     const void* part_a_bf16,
     const void* part_b_bf16,
     const void* residual_h4_bf16,
@@ -4909,7 +4917,7 @@ int dgx_local_mhc_post_and_next_pre(
     const __nv_bfloat16* pa = reinterpret_cast<const __nv_bfloat16*>(part_a_bf16);
     const __nv_bfloat16* pb = reinterpret_cast<const __nv_bfloat16*>(part_b_bf16);
     uint32_t g = static_cast<uint32_t>((M_half + 15) / 16);
-    dgx_rdma_mhc_post_and_next_pre_kernel<true><<<g, 256, 0, stream>>>(
+    naizi_rdma_mhc_post_and_next_pre_kernel<true><<<g, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
         pa, pa, pb, pb,
         nullptr, post_mix, comb_mix,
@@ -4923,19 +4931,19 @@ int dgx_local_mhc_post_and_next_pre(
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_rdma_argmax_2rank(
+int naizi_rdma_argmax_2rank(
     const void* local_pairs,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int32_t* out_global_ids,
     int M,
     cudaStream_t stream
 ) {
     int threads = (M <= 32) ? 32 : ((M + 31) & ~31);
-    dgx_rdma_argmax_2rank_kernel<<<1, threads, 0, stream>>>(
+    naizi_rdma_argmax_2rank_kernel<<<1, threads, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(local_pairs),
         tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
         ctrl_dev, out_global_ids, M
@@ -4943,7 +4951,7 @@ int dgx_rdma_argmax_2rank(
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_rdma_dspark_markov_step_2rank(
+int naizi_rdma_dspark_markov_step_2rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
     const void* markov_embed_bf16,
@@ -4953,8 +4961,8 @@ int dgx_rdma_dspark_markov_step_2rank(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
-    const dgx_dspark_sample_params_t* sample_params_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
+    const naizi_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     void* out_top32_dev,
     int B, int blk_stride, int K, int step_j,
@@ -4965,14 +4973,14 @@ int dgx_rdma_dspark_markov_step_2rank(
     const PackedMarkovFp4* fp4_mh = get_packed_markov_head_fp4(markov_head_bf16, vocab_local, markov_rank, stream);
     if (fp4_mh != nullptr && B == 1 && sample_params_dev != nullptr) {
         // Exact Top-32 Nucleus EMC / Coupled Gumbel-Max (works for BOTH T=0 greedy & T>0 stochastic Chain-2!)
-        dgx_markov_stage1_fp4_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+        naizi_markov_stage1_fp4_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
             base_logits_local, prev_toks, draft_out_ids,
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
             fp4_mh->q, fp4_mh->sf,
             reinterpret_cast<RdmaValIdPair*>(part_buf),
             step_j, vocab_local, vocab_start
         );
-        dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
+        naizi_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
             reinterpret_cast<const RdmaValIdPair*>(part_buf),
             tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
             ctrl_dev, sample_params_dev, draft_out_ids, nullptr,
@@ -4983,14 +4991,14 @@ int dgx_rdma_dspark_markov_step_2rank(
     }
     if (fp4_mh != nullptr && B >= 2 && B <= 16 && sample_params_dev != nullptr) {
         // Batched B=2..16 Exact Top-32 Nucleus EMC (1 pass over FP4 markov_head + 1 RDMA exchange for ALL B slots!)
-        dgx_markov_stage1_fp4_batched_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+        naizi_markov_stage1_fp4_batched_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
             base_logits_local, prev_toks, draft_out_ids,
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
             fp4_mh->q, fp4_mh->sf,
             reinterpret_cast<RdmaValIdPair*>(part_buf),
             B, blk_stride, K, step_j, vocab_local, vocab_start
         );
-        dgx_markov_stage2_batched_top32_rdma_kernel<<<1, 32, 0, stream>>>(
+        naizi_markov_stage2_batched_top32_rdma_kernel<<<1, 32, 0, stream>>>(
             reinterpret_cast<const RdmaValIdPair*>(part_buf),
             tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
             ctrl_dev, sample_params_dev, draft_out_ids,
@@ -5001,7 +5009,7 @@ int dgx_rdma_dspark_markov_step_2rank(
     }
     if (fp4_mh != nullptr) {
         if (B >= 2 && B <= 16) {
-            dgx_markov_stage1_fp4_batched_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+            naizi_markov_stage1_fp4_batched_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
                 base_logits_local, prev_toks, draft_out_ids,
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
                 fp4_mh->q, fp4_mh->sf,
@@ -5009,7 +5017,7 @@ int dgx_rdma_dspark_markov_step_2rank(
                 B, blk_stride, K, step_j, vocab_local, vocab_start
             );
         } else {
-            dgx_markov_stage1_fp4_kernel<<<g1, 256, 0, stream>>>(
+            naizi_markov_stage1_fp4_kernel<<<g1, 256, 0, stream>>>(
                 base_logits_local, prev_toks, draft_out_ids,
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
                 fp4_mh->q, fp4_mh->sf,
@@ -5018,7 +5026,7 @@ int dgx_rdma_dspark_markov_step_2rank(
             );
         }
     } else {
-        dgx_markov_stage1_kernel<<<g1, 256, 0, stream>>>(
+        naizi_markov_stage1_kernel<<<g1, 256, 0, stream>>>(
             base_logits_local, prev_toks, draft_out_ids,
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
             reinterpret_cast<const __nv_bfloat16*>(markov_head_bf16),
@@ -5027,7 +5035,7 @@ int dgx_rdma_dspark_markov_step_2rank(
         );
     }
     int threads = (B <= 32) ? 32 : ((B + 31) & ~31);
-    dgx_markov_stage2_rdma_kernel<<<1, threads, 0, stream>>>(
+    naizi_markov_stage2_rdma_kernel<<<1, threads, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(part_buf),
         tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
         ctrl_dev, draft_out_ids, B, K, step_j
@@ -5035,7 +5043,7 @@ int dgx_rdma_dspark_markov_step_2rank(
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_dspark_markov_step_1rank(
+int naizi_dspark_markov_step_1rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
     const void* markov_embed_bf16,
@@ -5050,7 +5058,7 @@ int dgx_dspark_markov_step_1rank(
     const PackedMarkovFp4* fp4_mh = get_packed_markov_head_fp4(markov_head_bf16, vocab_local, markov_rank, stream);
     if (fp4_mh != nullptr) {
         if (B >= 2 && B <= 16) {
-            dgx_markov_stage1_fp4_batched_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+            naizi_markov_stage1_fp4_batched_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
                 base_logits_local, prev_toks, draft_out_ids,
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
                 fp4_mh->q, fp4_mh->sf,
@@ -5058,7 +5066,7 @@ int dgx_dspark_markov_step_1rank(
                 B, blk_stride, K, step_j, vocab_local, vocab_start
             );
         } else {
-            dgx_markov_stage1_fp4_kernel<<<g1, 256, 0, stream>>>(
+            naizi_markov_stage1_fp4_kernel<<<g1, 256, 0, stream>>>(
                 base_logits_local, prev_toks, draft_out_ids,
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
                 fp4_mh->q, fp4_mh->sf,
@@ -5067,7 +5075,7 @@ int dgx_dspark_markov_step_1rank(
             );
         }
     } else {
-        dgx_markov_stage1_kernel<<<g1, 256, 0, stream>>>(
+        naizi_markov_stage1_kernel<<<g1, 256, 0, stream>>>(
             base_logits_local, prev_toks, draft_out_ids,
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
             reinterpret_cast<const __nv_bfloat16*>(markov_head_bf16),
@@ -5076,7 +5084,7 @@ int dgx_dspark_markov_step_1rank(
         );
     }
     int threads = (B <= 32) ? 32 : ((B + 31) & ~31);
-    dgx_markov_stage2_local_kernel<<<1, threads, 0, stream>>>(
+    naizi_markov_stage2_local_kernel<<<1, threads, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(part_buf),
         draft_out_ids, B, K, step_j
     );
@@ -5085,7 +5093,7 @@ int dgx_dspark_markov_step_1rank(
 
 //Fused DSpark Confidence Head (mtp.2.confidence_head.proj.weight [1, 5376])
 //Computes per-step acceptance probability c[b, j] = sigmoid(<h[b,j], w_h> + <emb[tok_in], w_m>) in < 6 us!
-__global__ void dgx_dspark_confidence_head_kernel(
+__global__ void naizi_dspark_confidence_head_kernel(
     const __nv_bfloat16* __restrict__ draft_hidden,
     const int32_t* __restrict__ prev_toks,
     const int32_t* __restrict__ draft_ids,
@@ -5140,7 +5148,7 @@ __global__ void dgx_dspark_confidence_head_kernel(
     }
 }
 
-int dgx_rdma_dspark_markov_tree_2rank(
+int naizi_rdma_dspark_markov_tree_2rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
     const void* markov_embed_bf16,
@@ -5150,8 +5158,8 @@ int dgx_rdma_dspark_markov_tree_2rank(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
-    const dgx_dspark_sample_params_t* sample_params_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
+    const naizi_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     float* out_conf_f32,
     void* out_top32_dev,
@@ -5164,58 +5172,58 @@ int dgx_rdma_dspark_markov_tree_2rank(
     }
     RdmaValIdPair* top32_p = reinterpret_cast<RdmaValIdPair*>(out_top32_dev);
     // Step 0: Exact Top-32 Nucleus EMC / Gumbel -> (a0, b0, d0) + gap_b0 -> conf[5], gap_d0 -> conf[10], q -> slot 0
-    dgx_markov_stage1_fp4_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+    naizi_markov_stage1_fp4_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
         base_logits_local, prev_toks, draft_out_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
         fp4_mh->q, fp4_mh->sf,
         reinterpret_cast<RdmaValIdPair*>(part_buf),
         0, vocab_local, vocab_start
     );
-    dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
+    naizi_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(part_buf),
         tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
         ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
         1, 0, 0
     );
     // Step 1: Single-Pass Dual-Branch -> (a1, c1) + gap_c1 -> out_conf_f32[8] AND b1, q -> slots 1 & 5
-    dgx_markov_stage1_fp4_tree2_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+    naizi_markov_stage1_fp4_tree2_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
         base_logits_local, draft_out_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
         fp4_mh->q, fp4_mh->sf,
         reinterpret_cast<RdmaValIdPair*>(part_buf),
         1, vocab_local, vocab_start
     );
-    dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
+    naizi_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(part_buf),
         tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
         ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
         2, 1, 1
     );
     // Step 2: Single-Pass Triple-Branch -> (a2, b2, c2), q -> slots 2, 6, 7
-    dgx_markov_stage1_fp4_tree3_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+    naizi_markov_stage1_fp4_tree3_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
         base_logits_local, draft_out_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
         fp4_mh->q, fp4_mh->sf,
         reinterpret_cast<RdmaValIdPair*>(part_buf),
         vocab_local, vocab_start
     );
-    dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
+    naizi_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(part_buf),
         tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
         ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
         3, 2, 2
     );
-    // Optional Steps 3 & 4: Branch A tail (a3, a4) — skipped when max_steps==3 (-0.9ms/step on Prose!)
-    const int lim_steps = (max_steps <= 3) ? 3 : ((max_steps >= 5) ? 5 : max_steps);
+    // Optional Steps 3..7: Branch A tail (a3..a7) — single-pass K=3..8!
+    const int lim_steps = (max_steps <= 3) ? 3 : ((max_steps >= 8) ? 8 : max_steps);
     for (int step_j = 3; step_j < lim_steps; ++step_j) {
-        dgx_markov_stage1_fp4_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
+        naizi_markov_stage1_fp4_top8_kernel<<<kDgxMarkovParts, 256, 0, stream>>>(
             base_logits_local, prev_toks, draft_out_ids,
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
             fp4_mh->q, fp4_mh->sf,
             reinterpret_cast<RdmaValIdPair*>(part_buf),
             step_j, vocab_local, vocab_start
         );
-        dgx_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
+        naizi_markov_stage2_multi_top32_rdma_kernel<<<1, 32, 0, stream>>>(
             reinterpret_cast<const RdmaValIdPair*>(part_buf),
             tx_buf0_dev, tx_buf1_dev, rx_buf0_dev, rx_buf1_dev,
             ctrl_dev, sample_params_dev, draft_out_ids, out_conf_f32, top32_p,
@@ -5225,25 +5233,36 @@ int dgx_rdma_dspark_markov_tree_2rank(
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void dgx_dspark_confidence_head_tree_kernel(
+__global__ void naizi_dspark_confidence_head_tree_kernel(
     const __nv_bfloat16* __restrict__ draft_hidden,
     const int32_t* __restrict__ prev_toks,
     const int32_t* __restrict__ draft_ids,
     const __nv_bfloat16* __restrict__ markov_embed,
     const float* __restrict__ conf_proj,
     float* __restrict__ out_conf,
-    int H, int markov_rank
+    int H, int markov_rank, int k_tree
 ) {
-    // 8 CTAs: 0..4 -> Branch A (out_conf[0..4]), 5 -> b1 (out_conf[6]), 6 -> b2 (out_conf[7]), 7 -> c2 (out_conf[9])
-    // out_conf[5] holds gap_b0, out_conf[8] holds gap_c1!
+    // CTAs 0..4 -> a0..a4 (out_conf[0..4]), 5 -> b1 (6), 6 -> b2 (7), 7 -> c2 (9),
+    // CTAs 8..10 -> a5..a7 (out_conf[11..13]) when k_tree > 5!
+    // out_conf[5] holds gap_b0, out_conf[8] holds gap_c1, out_conf[10] holds gap_d0!
     const int idx = blockIdx.x;
-    if (idx >= 8) return;
-    const int h_row = (idx < 5) ? idx : (idx == 5 ? 1 : 2); // 5->1, 6->2, 7->2
+    const int extra_a = (k_tree > 5) ? ((k_tree > 8 ? 8 : k_tree) - 5) : 0;
+    if (idx >= 8 + extra_a) return;
+    const int h_row = (idx < 5) ? idx
+                    : (idx == 5) ? 1
+                    : (idx < 8) ? 2
+                    : (5 + idx - 8);
     const int tok_in = (idx == 0) ? prev_toks[0]
                      : (idx < 5)  ? draft_ids[idx - 1]
                      : (idx < 7)  ? draft_ids[idx]      // idx==5 -> b0 (5), idx==6 -> b1 (6)
-                     :              ((draft_ids[8] >= 0) ? draft_ids[8] : draft_ids[1]); // idx==7 -> c1 (8)
-    const int out_idx = (idx < 5) ? idx : (idx < 7 ? (idx + 1) : 9); // 5->6, 6->7, 7->9
+                     : (idx == 7) ? ((draft_ids[8] >= 0) ? draft_ids[8] : draft_ids[1]) // c1 (8)
+                     : (idx == 8) ? draft_ids[4]        // a4 -> a5
+                     :              draft_ids[11 + idx - 9]; // a5->a6 (11), a6->a7 (12)
+    const int out_idx = (idx < 5) ? idx
+                      : (idx < 7) ? (idx + 1)
+                      : (idx == 7) ? 9
+                      : (11 + idx - 8);
+    if (tok_in < 0) return;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
@@ -5281,26 +5300,27 @@ __global__ void dgx_dspark_confidence_head_tree_kernel(
     }
 }
 
-int dgx_dspark_confidence_head_tree(
+int naizi_dspark_confidence_head_tree(
     const void* draft_hidden_bf16,
     const int32_t* prev_toks,
     const int32_t* draft_ids,
     const void* markov_embed_bf16,
     const float* conf_proj_f32,
     float* out_conf_f32,
-    int H, int markov_rank,
+    int H, int markov_rank, int k_tree,
     cudaStream_t stream
 ) {
-    dgx_dspark_confidence_head_tree_kernel<<<8, 256, 0, stream>>>(
+    const int n_ctas = 8 + ((k_tree > 5) ? ((k_tree > 8 ? 8 : k_tree) - 5) : 0);
+    naizi_dspark_confidence_head_tree_kernel<<<n_ctas, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(draft_hidden_bf16),
         prev_toks, draft_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
-        conf_proj_f32, out_conf_f32, H, markov_rank
+        conf_proj_f32, out_conf_f32, H, markov_rank, k_tree
     );
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_dspark_confidence_head(
+int naizi_dspark_confidence_head(
     const void* draft_hidden_bf16,
     const int32_t* prev_toks,
     const int32_t* draft_ids,
@@ -5311,7 +5331,7 @@ int dgx_dspark_confidence_head(
     cudaStream_t stream
 ) {
     if (B <= 0 || K <= 0) return 0;
-    dgx_dspark_confidence_head_kernel<<<B * K, 256, 0, stream>>>(
+    naizi_dspark_confidence_head_kernel<<<B * K, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(draft_hidden_bf16),
         prev_toks, draft_ids,
         reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
@@ -5321,21 +5341,21 @@ int dgx_dspark_confidence_head(
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_argmax_extract_ids_1rank(
+int naizi_argmax_extract_ids_1rank(
     const void* local_pairs,
     int32_t* out_global_ids,
     int M,
     cudaStream_t stream
 ) {
     int threads = (M <= 32) ? 32 : ((M + 31) & ~31);
-    dgx_argmax_extract_ids_kernel<<<1, threads, 0, stream>>>(
+    naizi_argmax_extract_ids_kernel<<<1, threads, 0, stream>>>(
         reinterpret_cast<const RdmaValIdPair*>(local_pairs),
         out_global_ids, M
     );
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void dgx_flush_l2_readonly_kernel(const float4* __restrict__ src, size_t n4) {
+__global__ void naizi_flush_l2_readonly_kernel(const float4* __restrict__ src, size_t n4) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     float acc = 0.0f;
@@ -5348,17 +5368,17 @@ __global__ void dgx_flush_l2_readonly_kernel(const float4* __restrict__ src, siz
     }
 }
 
-int dgx_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cudaStream_t stream) {
+int naizi_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cudaStream_t stream) {
     uint32_t threads = 256;
     uint32_t blocks = (num_elems + threads - 1) / threads;
-    dgx_fill_bf16_pattern_kernel<<<blocks, threads, 0, stream>>>(
+    naizi_fill_bf16_pattern_kernel<<<blocks, threads, 0, stream>>>(
         reinterpret_cast<__nv_bfloat16*>(dst_bf16), num_elems, base_val
     );
     return static_cast<int>(cudaGetLastError());
 }
 
-int dgx_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream) {
-    dgx_flush_l2_readonly_kernel<<<192, 256, 0, stream>>>(
+int naizi_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream) {
+    naizi_flush_l2_readonly_kernel<<<192, 256, 0, stream>>>(
         reinterpret_cast<const float4*>(buf), bytes >> 4
     );
     return static_cast<int>(cudaGetLastError());
@@ -5366,7 +5386,7 @@ int dgx_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream) {
 
 //Non-blocking hardware L2 cache line prefetch (runs on aux_stream during CX-7 RDMA flight!)
 __global__ __launch_bounds__(256)
-void dgx_l2_prefetch_3ptrs_kernel(
+void naizi_l2_prefetch_3ptrs_kernel(
     const uint8_t* __restrict__ p0, size_t b0,
     const uint8_t* __restrict__ p1, size_t b1,
     const uint8_t* __restrict__ p2, size_t b2
@@ -5390,13 +5410,13 @@ void dgx_l2_prefetch_3ptrs_kernel(
     }
 }
 
-int dgx_l2_prefetch_3ptrs(
+int naizi_l2_prefetch_3ptrs(
     const void* p0, size_t b0,
     const void* p1, size_t b1,
     const void* p2, size_t b2,
     cudaStream_t stream
 ) {
-    dgx_l2_prefetch_3ptrs_kernel<<<4, 256, 0, stream>>>(
+    naizi_l2_prefetch_3ptrs_kernel<<<4, 256, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(p0), b0,
         reinterpret_cast<const uint8_t*>(p1), b1,
         reinterpret_cast<const uint8_t*>(p2), b2

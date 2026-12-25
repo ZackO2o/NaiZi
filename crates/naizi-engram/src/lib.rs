@@ -7,7 +7,7 @@
 //!   scratch buffers (0 bytes of Linux Page Cache, 16x less NVMe I/O), backed by a bounded in-RAM
 //!   hot n-gram cache (~512 MiB) and exact SHA-256 verified DeepSeek-V4.1-Flash-1214 hashing.
 
-use naizi_ffi::{dgx_uring_close, dgx_uring_open, dgx_uring_pread_batch, dgx_uring_pread_batch_multifd, DgxUringCtx};
+use naizi_ffi::{naizi_uring_close, naizi_uring_open, naizi_uring_pread_batch, naizi_uring_pread_batch_multifd, NaiZiUringCtx};
 use anyhow::{bail, Result};
 use libc::c_void;
 use std::collections::HashMap;
@@ -84,9 +84,9 @@ impl ParallelUringPool {
             let (req_tx, req_rx) = std::sync::mpsc::channel::<ParallelUringJob>();
             let (resp_tx, resp_rx) = std::sync::mpsc::channel::<Result<Vec<(usize, [u16; 256])>>>();
             // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
-            let uring = unsafe { dgx_uring_open(512) };
+            let uring = unsafe { naizi_uring_open(512) };
             if uring.is_null() {
-                bail!("ParallelUringPool worker {} dgx_uring_open failed", wi);
+                bail!("ParallelUringPool worker {} naizi_uring_open failed", wi);
             }
             let uring_addr = uring as usize;
             let pool = AlignedDirectPool::new(1024, 8192)?;
@@ -102,7 +102,7 @@ impl ParallelUringPool {
                         libc::CPU_SET(3 + (wi % 4), &mut set);
                         let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
                     }
-                    let uring_ptr = uring_addr as *mut DgxUringCtx;
+                    let uring_ptr = uring_addr as *mut NaiZiUringCtx;
                     const HD: usize = 256;
                     const SC: usize = 8;
                     const BLK: usize = 32;
@@ -197,7 +197,7 @@ impl ParallelUringPool {
 
                             // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
                             let rc = unsafe {
-                                dgx_uring_pread_batch_multifd(
+                                naizi_uring_pread_batch_multifd(
                                     uring_ptr,
                                     fds.as_ptr(),
                                     offsets.as_ptr(),
@@ -247,7 +247,7 @@ impl ParallelUringPool {
                         }
                     }
                     // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
-                    unsafe { dgx_uring_close(uring_ptr) };
+                    unsafe { naizi_uring_close(uring_ptr) };
                 })
                 .map_err(|e| anyhow::anyhow!("Failed spawning parallel engram io_uring worker: {}", e))?;
             req_txs.push(req_tx);
@@ -725,7 +725,7 @@ impl EngramClockCache {
 }
 
 pub struct UringEngramReader {
-    uring: *mut DgxUringCtx,
+    uring: *mut NaiZiUringCtx,
     pool: AlignedDirectPool,
     par_pool: ParallelUringPool,
     fp8_lut: [f32; 256],
@@ -773,9 +773,9 @@ fn build_ue8m0_lut() -> [f32; 256] {
 impl UringEngramReader {
     pub fn new(queue_depth: u32, cache_mib: usize) -> Result<Self> {
         // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
-        let uring = unsafe { dgx_uring_open(queue_depth) };
+        let uring = unsafe { naizi_uring_open(queue_depth) };
         if uring.is_null() {
-            bail!("dgx_uring_open failed");
+            bail!("naizi_uring_open failed");
         }
         //Up to 1024 concurrent O_DIRECT reads (covers full M=6 DSpark 288 rows * 2 = 576 SQEs in ONE round!)
         let pool = AlignedDirectPool::new(1024, 8192)?;
@@ -873,7 +873,7 @@ impl UringEngramReader {
 
             // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
             let rc = unsafe {
-                dgx_uring_pread_batch(
+                naizi_uring_pread_batch(
                     self.uring,
                     table.fd,
                     offsets.as_ptr(),
@@ -883,7 +883,7 @@ impl UringEngramReader {
                 )
             };
             if rc != 0 {
-                bail!("dgx_uring_pread_batch failed with code {}", rc);
+                bail!("naizi_uring_pread_batch failed with code {}", rc);
             }
 
             for (k, &(out_idx, r)) in chunk.iter().enumerate() {
@@ -1067,7 +1067,7 @@ impl UringEngramReader {
 
                 // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
                 let rc = unsafe {
-                    dgx_uring_pread_batch_multifd(
+                    naizi_uring_pread_batch_multifd(
                         self.uring,
                         fds.as_ptr(),
                         offsets.as_ptr(),
@@ -1077,7 +1077,7 @@ impl UringEngramReader {
                     )
                 };
                 if rc != 0 {
-                    bail!("dgx_uring_pread_batch_multifd failed with code {}", rc);
+                    bail!("naizi_uring_pread_batch_multifd failed with code {}", rc);
                 }
 
                 for (k, &u_idx) in chunk.iter().enumerate() {
@@ -1268,7 +1268,7 @@ impl UringEngramReader {
 impl Drop for UringEngramReader {
     fn drop(&mut self) {
         // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
-        unsafe { dgx_uring_close(self.uring) };
+        unsafe { naizi_uring_close(self.uring) };
     }
 }
 

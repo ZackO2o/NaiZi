@@ -19,11 +19,11 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t _pad1[15];
     uint32_t gpu_seq_counter;          //GPU-local monotonic counter (CUDA Graph safe!)
     uint32_t _pad2[15];
-} dgx_rdma_ctrl_t;
+} naizi_rdma_ctrl_t;
 
 //Allocate pinned coherent UMA buffer mapped into both host/NIC and GPU VA space.
-int dgx_uma_alloc_mapped(size_t bytes, void** out_host_ptr, void** out_dev_ptr);
-int dgx_uma_free_mapped(void* host_ptr);
+int naizi_uma_alloc_mapped(size_t bytes, void** out_host_ptr, void** out_dev_ptr);
+int naizi_uma_free_mapped(void* host_ptr);
 
 //Zero-copy Dual-Rail RDMA AllReduce (BF16) on GB10 UMA.
 //- Small/medium payloads (num_elems <= 40960, i.e., M <= 8 @ H=5120):
@@ -31,19 +31,19 @@ int dgx_uma_free_mapped(void* host_ptr);
 //  100% CUDA Graph captureable, single kernel launch!
 //- Large payloads (num_elems > 40960, Prefill):
 //  Multi-block Stage -> 1-thread Signal+Wait -> Multi-block BF162 Add (saturates 273 GB/s).
-int dgx_rdma_allreduce_bf16(
+int naizi_rdma_allreduce_bf16(
     const void* local_in_bf16,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_bf16,
     uint32_t num_elems,
     cudaStream_t stream
 );
 
-int dgx_rdma_allreduce_mhc_post(
+int naizi_rdma_allreduce_mhc_post(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -53,7 +53,7 @@ int dgx_rdma_allreduce_mhc_post(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     void* tmp_sub_bf16,
     int M, int H,
@@ -62,7 +62,7 @@ int dgx_rdma_allreduce_mhc_post(
 
 //Fused RDMA AllReduce + mHC Post-Combine + NEXT Sub-Layer mHC Sinkhorn-20 + Pre-Collapse RMSNorm!
 //Eliminates writing & immediately re-reading 335 MB h4_nxt across 75/80 sub-layers (-25.1 GB DRAM/chunk)!
-int dgx_rdma_allreduce_mhc_post_and_next_pre(
+int naizi_rdma_allreduce_mhc_post_and_next_pre(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -72,7 +72,7 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -90,7 +90,7 @@ int dgx_rdma_allreduce_mhc_post_and_next_pre(
 
 //Fused Ping-Pong Pipelined CX-7 RDMA AllReduce + Engram GateAdd (L1 & L14)!
 //Eliminates 1.68 GB DRAM roundtrip of d_engram_kv[M, 25600] & hides 87% of CX-7 wire time!
-int dgx_rdma_allreduce_engram_gate_add(
+int naizi_rdma_allreduce_engram_gate_add(
     void* h4_bf16,
     const void* local_kv_25600_bf16,
     const void* q_weight_bf16,
@@ -99,76 +99,76 @@ int dgx_rdma_allreduce_engram_gate_add(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int M, int H, float eps,
     cudaStream_t stream
 );
 
-int dgx_rdma_allgather_i32(
+int naizi_rdma_allgather_i32(
     const int32_t* local_in,
     int32_t* peer_out,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     uint32_t count_i32,
     cudaStream_t stream
 );
 
 //Row-Sharded Prefill Primitives (2.0x faster mHC, Engram, wq_a/wkv, Router, 2x less h4 DRAM!)
-int dgx_rdma_allgather_bf16(
+int naizi_rdma_allgather_bf16(
     const void* local_in_bf16,
     void* peer_out_bf16,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     uint32_t num_elems,
     cudaStream_t stream
 );
 
-int dgx_rdma_prepack_hc_fn_bf16(const float* hc_fn, int H, cudaStream_t stream);
-int dgx_rdma_prepack_markov_head_fp4(const void* m_head_bf16, int vocab_local, int markov_rank, cudaStream_t stream);
+int naizi_rdma_prepack_hc_fn_bf16(const float* hc_fn, int H, cudaStream_t stream);
+int naizi_rdma_prepack_markov_head_fp4(const void* m_head_bf16, int vocab_local, int markov_rank, cudaStream_t stream);
 
-int dgx_rdma_allgather_bf16_mxfp8(
+int naizi_rdma_allgather_bf16_mxfp8(
     const void* local_in_bf16,
     void* peer_out_bf16,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int rows, int cols,
     cudaStream_t stream
 );
 
-int dgx_rdma_allgather_mxfp8_plus_raw_begin(
+int naizi_rdma_allgather_mxfp8_plus_raw_begin(
     const void* local_in_bf16,
     int rows, int cols,
     const void* raw1_src, uint32_t raw1_bytes,
     const void* raw2_src, uint32_t raw2_bytes,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     cudaStream_t stream
 );
 
-int dgx_rdma_allgather_mxfp8_plus_raw_finish(
+int naizi_rdma_allgather_mxfp8_plus_raw_finish(
     void* peer_out_bf16,
     int rows, int cols,
     void* raw1_dst, uint32_t raw1_bytes,
     void* raw2_dst, uint32_t raw2_bytes,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     cudaStream_t stream
 );
 
 //Fused Decode (M <= 8) RoCE AllReduce + mHC Post-Combine + Current Pre-Collapse RMSNorm!
 //Single-CTA kernel: 0 h4_nxt DRAM re-read, 0 hc_fn read (hc_fn runs concurrently on aux_stream!), polite nanosleep!
-int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
+int naizi_rdma_allreduce_mhc_post_and_pre_norm_small(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -180,14 +180,14 @@ int dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     void* out_x_norm_bf16,
     int M, int H, float rms_eps,
     cudaStream_t stream
 );
 
-int dgx_rdma_reduce_scatter_mhc_post(
+int naizi_rdma_reduce_scatter_mhc_post(
     const void* send_local_in_bf16,
     const void* my_local_in_bf16,
     const void* residual_h4_bf16,
@@ -197,13 +197,13 @@ int dgx_rdma_reduce_scatter_mhc_post(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     int M_half, int H,
     cudaStream_t stream
 );
 
-int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
+int naizi_rdma_reduce_scatter_mhc_post_and_next_pre(
     const void* send_local_in_bf16,
     const void* my_local_in_bf16,
     const void* residual_h4_bf16,
@@ -213,7 +213,7 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -230,14 +230,14 @@ int dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
 );
 
 //Zero-Copy Direct-from-UMA-Slab RDMA ReduceScatter (0 stage copy, overlaps wo_b/MoE my_half behind wire!)
-int dgx_rdma_kick_zerocopy(
-    dgx_rdma_ctrl_t* ctrl_dev,
+int naizi_rdma_kick_zerocopy(
+    naizi_rdma_ctrl_t* ctrl_dev,
     uint64_t tx_off_bytes,
     uint32_t num_elems,
     cudaStream_t stream
 );
 
-int dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
+int naizi_rdma_finish_reduce_scatter_mhc_post_zerocopy(
     uint64_t send_tx_off_bytes,
     int first_slice_rows,
     const void* my_local_in_bf16,
@@ -246,13 +246,13 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
     const float* comb_mix,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     int M_half, int H,
     cudaStream_t stream
 );
 
-int dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
+int naizi_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
     uint64_t send_tx_off_bytes,
     int first_slice_rows,
     const void* my_local_in_bf16,
@@ -261,7 +261,7 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
     const float* comb_mix,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -278,7 +278,7 @@ int dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
 );
 
 //SP=2 Local Fused (part_a + part_b) + mHC Post-Combine + NEXT Sub-Layer Sinkhorn-20 + Pre-RMSNorm (ZERO RDMA!)
-int dgx_local_mhc_post_and_next_pre(
+int naizi_local_mhc_post_and_next_pre(
     const void* part_a_bf16,
     const void* part_b_bf16,
     const void* residual_h4_bf16,
@@ -299,13 +299,13 @@ int dgx_local_mhc_post_and_next_pre(
     cudaStream_t stream
 );
 
-int dgx_rdma_argmax_2rank(
+int naizi_rdma_argmax_2rank(
     const void* local_pairs,
     void* tx_buf0_dev,
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int32_t* out_global_ids,
     int M,
     cudaStream_t stream
@@ -320,9 +320,9 @@ typedef struct {
     int32_t  top_k;
     float    q_scale;    // Optional proposal temperature scaling for EMC (<=0 => 1.0f; 0% bias!)
     int32_t  emc_mode;   // 0 = Coupled Gumbel-Max, 1 = Exact Maximal Coupling (writes normalized q top32)
-} dgx_dspark_sample_params_t;
+} naizi_dspark_sample_params_t;
 
-int dgx_rdma_dspark_markov_step_2rank(
+int naizi_rdma_dspark_markov_step_2rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
     const void* markov_embed_bf16,
@@ -332,8 +332,8 @@ int dgx_rdma_dspark_markov_step_2rank(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
-    const dgx_dspark_sample_params_t* sample_params_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
+    const naizi_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     void* out_top32_dev,
     int B, int blk_stride, int K, int step_j,
@@ -341,7 +341,7 @@ int dgx_rdma_dspark_markov_step_2rank(
     cudaStream_t stream
 );
 
-int dgx_dspark_markov_step_1rank(
+int naizi_dspark_markov_step_1rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
     const void* markov_embed_bf16,
@@ -353,7 +353,7 @@ int dgx_dspark_markov_step_1rank(
     cudaStream_t stream
 );
 
-int dgx_rdma_dspark_markov_tree_2rank(
+int naizi_rdma_dspark_markov_tree_2rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
     const void* markov_embed_bf16,
@@ -363,8 +363,8 @@ int dgx_rdma_dspark_markov_tree_2rank(
     void* tx_buf1_dev,
     const void* rx_buf0_dev,
     const void* rx_buf1_dev,
-    dgx_rdma_ctrl_t* ctrl_dev,
-    const dgx_dspark_sample_params_t* sample_params_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
+    const naizi_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     float* out_conf_f32,
     void* out_top32_dev,
@@ -372,18 +372,18 @@ int dgx_rdma_dspark_markov_tree_2rank(
     cudaStream_t stream
 );
 
-int dgx_dspark_confidence_head_tree(
+int naizi_dspark_confidence_head_tree(
     const void* draft_hidden_bf16,
     const int32_t* prev_toks,
     const int32_t* draft_ids,
     const void* markov_embed_bf16,
     const float* conf_proj_f32,
     float* out_conf_f32,
-    int H, int markov_rank,
+    int H, int markov_rank, int k_tree,
     cudaStream_t stream
 );
 
-int dgx_dspark_confidence_head(
+int naizi_dspark_confidence_head(
     const void* draft_hidden_bf16,
     const int32_t* prev_toks,
     const int32_t* draft_ids,
@@ -394,7 +394,7 @@ int dgx_dspark_confidence_head(
     cudaStream_t stream
 );
 
-int dgx_argmax_extract_ids_1rank(
+int naizi_argmax_extract_ids_1rank(
     const void* local_pairs,
     int32_t* out_global_ids,
     int M,
@@ -402,9 +402,9 @@ int dgx_argmax_extract_ids_1rank(
 );
 
 //Helper kernel to fill BF16 test tensor on GPU for microbenchmark verification
-int dgx_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cudaStream_t stream);
-int dgx_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream);
-int dgx_l2_prefetch_3ptrs(
+int naizi_fill_bf16_pattern(void* dst_bf16, uint32_t num_elems, float base_val, cudaStream_t stream);
+int naizi_flush_l2_readonly(const void* buf, size_t bytes, cudaStream_t stream);
+int naizi_l2_prefetch_3ptrs(
     const void* p0, size_t b0,
     const void* p1, size_t b1,
     const void* p2, size_t b2,
@@ -414,26 +414,26 @@ int dgx_l2_prefetch_3ptrs(
 // ---- 4-Node Switchless 800GbE Bidirectional Ring GPU-Driven Collectives (TP4/EP4) ----
 // Bit 31 of ctrl->gpu_req_elems selects Large Dual-Dir Ring AllReduce (in-place into tx[slot])
 // vs 0 = 2-Hop All-to-All Exchange (leaves tx[slot], rx_prev[slot], rx_next[slot], rx_opp[slot]).
-#define DGX_RING4_OP_LARGE_AR 0x80000000u
-#define DGX_RING4_OP_RS_2HOP  0x40000000u
+#define NAIZI_RING4_OP_LARGE_AR 0x80000000u
+#define NAIZI_RING4_OP_RS_2HOP  0x40000000u
 
-int dgx_ring4_prepack_hc_fn_bf16(const float* hc_fn, int H, cudaStream_t stream);
-int dgx_ring4_prepack_markov_head_fp4(const void* m_head_bf16, int vocab_local, int markov_rank, cudaStream_t stream);
+int naizi_ring4_prepack_hc_fn_bf16(const float* hc_fn, int H, cudaStream_t stream);
+int naizi_ring4_prepack_markov_head_fp4(const void* m_head_bf16, int vocab_local, int markov_rank, cudaStream_t stream);
 
-int dgx_ring4_allreduce_bf16(
+int naizi_ring4_allreduce_bf16(
     const void* local_in_bf16,
     void* tx0, void* tx1,
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_bf16,
     uint32_t num_elems,
     uint32_t max_payload_elems,
     cudaStream_t stream
 );
 
-int dgx_ring4_allreduce_mhc_post_and_pre_norm_small(
+int naizi_ring4_allreduce_mhc_post_and_pre_norm_small(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -445,14 +445,14 @@ int dgx_ring4_allreduce_mhc_post_and_pre_norm_small(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     void* out_x_norm_bf16,
     int M, int H, float rms_eps,
     cudaStream_t stream
 );
 
-int dgx_ring4_allreduce_mhc_post(
+int naizi_ring4_allreduce_mhc_post(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -462,14 +462,14 @@ int dgx_ring4_allreduce_mhc_post(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     int M, int H,
     uint32_t max_payload_elems,
     cudaStream_t stream
 );
 
-int dgx_ring4_allreduce_mhc_post_and_next_pre(
+int naizi_ring4_allreduce_mhc_post_and_next_pre(
     const void* local_in,
     int input_is_f32,
     const void* residual_h4_bf16,
@@ -479,7 +479,7 @@ int dgx_ring4_allreduce_mhc_post_and_next_pre(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -496,26 +496,26 @@ int dgx_ring4_allreduce_mhc_post_and_next_pre(
     cudaStream_t stream
 );
 
-int dgx_ring4_allgather_bf16(
+int naizi_ring4_allgather_bf16(
     const void* local_in_bf16,
     void* out_all_bf16, // [4 * chunk_elems] ordered by global rank 0..3
     void* tx0, void* tx1,
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int rank,
     uint32_t chunk_elems,
     cudaStream_t stream
 );
 
-int dgx_ring4_allgather_qkv_unpack_norm_rope_bf16(
+int naizi_ring4_allgather_qkv_unpack_norm_rope_bf16(
     const void* local_in_bf16,
     void* tx0, void* tx1,
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     const void* q_norm_bf16, const void* kv_norm_bf16,
     const int32_t* positions, const float* freqs32,
     void* qr_out_bf16, void* kv_out_bf16,
@@ -524,17 +524,17 @@ int dgx_ring4_allgather_qkv_unpack_norm_rope_bf16(
 );
 
 // SP4 1-Shot 4-Buffer Packed 800GbE 2-Hop AllGather (x_q4 + x_sf + topk_ids + topk_wts in ONE RDMA sync!)
-int dgx_ring4_allgather_4buf_begin(
+int naizi_ring4_allgather_4buf_begin(
     const void* in0, uint32_t b0,
     const void* in1, uint32_t b1,
     const void* in2, uint32_t b2,
     const void* in3, uint32_t b3,
     void* tx0, void* tx1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     cudaStream_t stream
 );
 
-int dgx_ring4_allgather_4buf_finish(
+int naizi_ring4_allgather_4buf_finish(
     const void* in0, uint32_t b0, void* out0,
     const void* in1, uint32_t b1, void* out1,
     const void* in2, uint32_t b2, void* out2,
@@ -542,12 +542,12 @@ int dgx_ring4_allgather_4buf_finish(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int rank,
     cudaStream_t stream
 );
 
-int dgx_ring4_allgather_4buf(
+int naizi_ring4_allgather_4buf(
     const void* in0, uint32_t b0, void* out0,
     const void* in1, uint32_t b1, void* out1,
     const void* in2, uint32_t b2, void* out2,
@@ -556,13 +556,13 @@ int dgx_ring4_allgather_4buf(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int rank,
     cudaStream_t stream
 );
 
 // SP4 Zero-RDMA Local mHC Post + Next-Layer Sinkhorn-20 + Pre-RMSNorm + Direct AG TX Mirror
-int dgx_ring4_local_mhc_post_and_next_pre_mxfp4_tx(
+int naizi_ring4_local_mhc_post_and_next_pre_mxfp4_tx(
     const void* local_in_bf16,
     const void* residual_h4_bf16,
     const float* post_mix,
@@ -581,7 +581,7 @@ int dgx_ring4_local_mhc_post_and_next_pre_mxfp4_tx(
     uint8_t* out_x_sf,
     void* ag_tx0,
     void* ag_tx1,
-    const dgx_rdma_ctrl_t* ag_ctrl,
+    const naizi_rdma_ctrl_t* ag_ctrl,
     uint8_t* out_x_fp8,
     uint8_t* out_x_fp8_sf,
     int M, int H,
@@ -589,7 +589,7 @@ int dgx_ring4_local_mhc_post_and_next_pre_mxfp4_tx(
     cudaStream_t stream
 );
 
-int dgx_ring4_local_mhc_post_and_next_pre(
+int naizi_ring4_local_mhc_post_and_next_pre(
     const void* local_in_bf16,
     const void* residual_h4_bf16,
     const float* post_mix,
@@ -610,18 +610,18 @@ int dgx_ring4_local_mhc_post_and_next_pre(
 );
 
 // SP4 2-Half Overlapped Zero-Stage MXFP8 Reduce-Scatter Primitives!
-int dgx_ring4_rs_mxfp8_signal_only(
-    dgx_rdma_ctrl_t* ctrl_dev,
+int naizi_ring4_rs_mxfp8_signal_only(
+    naizi_rdma_ctrl_t* ctrl_dev,
     int rows, int H,
     cudaStream_t stream
 );
 
-int dgx_ring4_rs_mxfp8_wait_only(
-    const dgx_rdma_ctrl_t* ctrl_dev,
+int naizi_ring4_rs_mxfp8_wait_only(
+    const naizi_rdma_ctrl_t* ctrl_dev,
     cudaStream_t stream
 );
 
-int dgx_ring4_rs_mxfp8_mhc_post_slice(
+int naizi_ring4_rs_mxfp8_mhc_post_slice(
     const void* my_local_bf16,
     const void* shared_my_bf16,
     const void* residual_h4_bf16,
@@ -630,7 +630,7 @@ int dgx_ring4_rs_mxfp8_mhc_post_slice(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    const dgx_rdma_ctrl_t* ctrl_dev,
+    const naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -652,7 +652,7 @@ int dgx_ring4_rs_mxfp8_mhc_post_slice(
 );
 
 // SP4 800GbE Direct-Target 2-Hop Reduce-Scatter + Shared-Add + mHC Post + Next-Layer Sinkhorn-20 + Pre-RMSNorm!
-int dgx_ring4_reduce_scatter_mhc_post_and_next_pre(
+int naizi_ring4_reduce_scatter_mhc_post_and_next_pre(
     const void* local_all_bf16, // [4 * M_q, H] BF16 (4 rank slices of M_q rows)
     const void* shared_my_bf16, // [M_q, H] BF16 (nullable; added directly in GPU registers!)
     const void* residual_h4_bf16,
@@ -662,7 +662,7 @@ int dgx_ring4_reduce_scatter_mhc_post_and_next_pre(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     void* out_h4_bf16,
     const float* next_hc_fn,
     const float* next_hc_scale,
@@ -680,19 +680,19 @@ int dgx_ring4_reduce_scatter_mhc_post_and_next_pre(
     cudaStream_t stream
 );
 
-int dgx_ring4_argmax_4rank(
+int naizi_ring4_argmax_4rank(
     const void* local_pairs,
     void* tx0, void* tx1,
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
     int32_t* out_global_ids,
     int M,
     cudaStream_t stream
 );
 
-int dgx_ring4_dspark_markov_step_4rank(
+int naizi_ring4_dspark_markov_step_4rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
     const void* markov_embed_bf16,
@@ -702,8 +702,8 @@ int dgx_ring4_dspark_markov_step_4rank(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
-    const dgx_dspark_sample_params_t* sample_params_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
+    const naizi_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     void* out_top32_dev,
     int B, int blk_stride, int K, int step_j,
@@ -711,7 +711,7 @@ int dgx_ring4_dspark_markov_step_4rank(
     cudaStream_t stream
 );
 
-int dgx_ring4_dspark_markov_tree_4rank(
+int naizi_ring4_dspark_markov_tree_4rank(
     const float* base_logits_local,
     const int32_t* prev_toks,
     const void* markov_embed_bf16,
@@ -721,8 +721,8 @@ int dgx_ring4_dspark_markov_tree_4rank(
     const void* rx_p0, const void* rx_p1,
     const void* rx_n0, const void* rx_n1,
     const void* rx_o0, const void* rx_o1,
-    dgx_rdma_ctrl_t* ctrl_dev,
-    const dgx_dspark_sample_params_t* sample_params_dev,
+    naizi_rdma_ctrl_t* ctrl_dev,
+    const naizi_dspark_sample_params_t* sample_params_dev,
     int32_t* draft_out_ids,
     float* out_conf_f32,
     void* out_top32_dev,

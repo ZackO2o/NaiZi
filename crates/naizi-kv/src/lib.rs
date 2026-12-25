@@ -242,7 +242,7 @@ pub struct KvRdmaTransport {
     pub rank: usize,
     pub slab: AlignedUmaSlab,
     pub l2_pages: usize,
-    rdma_ctx: *mut DgxRdmaCtx,
+    rdma_ctx: *mut NaiZiRdmaCtx,
 }
 
 // SAFETY: Handle owns exclusive CUDA/RDMA/UMA resources moved between threads under engine synchronization.
@@ -273,11 +273,11 @@ impl KvRdmaTransport {
             vec![-1i32; num_rails]
         };
 
-        let mut local_eps = vec![DgxRailEndpoint::default(); num_rails];
+        let mut local_eps = vec![NaiZiRailEndpoint::default(); num_rails];
         //rx0_offset = 0 so remote_rx_addr[0] points directly to the base of peer's KV slab!
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
         let rdma_ctx = unsafe {
-            dgx_rdma_open(
+            naizi_rdma_open(
                 num_rails as i32,
                 c_ptrs.as_ptr(),
                 gids.as_ptr(),
@@ -289,15 +289,15 @@ impl KvRdmaTransport {
             )
         };
         if rdma_ctx.is_null() {
-            bail!("dgx_rdma_open failed for KV RDMA pool");
+            bail!("naizi_rdma_open failed for KV RDMA pool");
         }
 
         let remote_eps = exchange_endpoints_tcp_pub(rank, master_addr, &local_eps)?;
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-        let rc = unsafe { dgx_rdma_connect(rdma_ctx, remote_eps.as_ptr()) };
+        let rc = unsafe { naizi_rdma_connect(rdma_ctx, remote_eps.as_ptr()) };
         if rc != 0 {
-            unsafe { dgx_rdma_close(rdma_ctx) };
-            bail!("dgx_rdma_connect failed for KV RDMA pool: {}", rc);
+            unsafe { naizi_rdma_close(rdma_ctx) };
+            bail!("naizi_rdma_connect failed for KV RDMA pool: {}", rc);
         }
 
         eprintln!(
@@ -334,9 +334,9 @@ impl KvRdmaTransport {
     ///One-sided Dual-Rail RDMA_WRITE from Rank 0 local offset -> Rank 1 remote offset (0% Rank 1 CPU!)
     pub fn write_to_remote(&self, local_off: usize, remote_off: usize, bytes: usize) -> Result<()> {
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-        let rc = unsafe { dgx_rdma_onesided_write(self.rdma_ctx, local_off, remote_off, bytes) };
+        let rc = unsafe { naizi_rdma_onesided_write(self.rdma_ctx, local_off, remote_off, bytes) };
         if rc != 0 {
-            bail!("dgx_rdma_onesided_write failed (rc={})", rc);
+            bail!("naizi_rdma_onesided_write failed (rc={})", rc);
         }
         Ok(())
     }
@@ -344,9 +344,9 @@ impl KvRdmaTransport {
     ///One-sided Dual-Rail RDMA_READ from Rank 1 remote offset -> Rank 0 local offset (0% Rank 1 CPU!)
     pub fn read_from_remote(&self, local_off: usize, remote_off: usize, bytes: usize) -> Result<()> {
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-        let rc = unsafe { dgx_rdma_onesided_read(self.rdma_ctx, local_off, remote_off, bytes) };
+        let rc = unsafe { naizi_rdma_onesided_read(self.rdma_ctx, local_off, remote_off, bytes) };
         if rc != 0 {
-            bail!("dgx_rdma_onesided_read failed (rc={})", rc);
+            bail!("naizi_rdma_onesided_read failed (rc={})", rc);
         }
         Ok(())
     }
@@ -428,7 +428,7 @@ impl Drop for KvRdmaTransport {
     fn drop(&mut self) {
         if !self.rdma_ctx.is_null() {
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-            unsafe { dgx_rdma_close(self.rdma_ctx) };
+            unsafe { naizi_rdma_close(self.rdma_ctx) };
             self.rdma_ctx = std::ptr::null_mut();
         }
     }

@@ -1,7 +1,7 @@
 //! Generic N-Rank TCP Rendezvous for 2-Node P2P and N-Node Ring/Mesh (`TP=2/4/8`) RDMA Bootstrap.
 
 use anyhow::{bail, Context, Result};
-use naizi_ffi::DgxRailEndpoint;
+use naizi_ffi::NaiZiRailEndpoint;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -15,7 +15,7 @@ pub fn add_port_offset(addr: &str, delta: u16) -> Result<String> {
     Ok(format!("{}:{}", host, port.wrapping_add(delta)))
 }
 
-fn encode_eps(eps: &[DgxRailEndpoint]) -> Vec<u8> {
+fn encode_eps(eps: &[NaiZiRailEndpoint]) -> Vec<u8> {
     let nbytes = std::mem::size_of_val(eps);
     let mut raw = vec![0u8; nbytes];
     if nbytes > 0 {
@@ -27,12 +27,12 @@ fn encode_eps(eps: &[DgxRailEndpoint]) -> Vec<u8> {
     raw
 }
 
-fn decode_eps(raw: &[u8], count: usize) -> Result<Vec<DgxRailEndpoint>> {
-    let expected = std::mem::size_of::<DgxRailEndpoint>() * count;
+fn decode_eps(raw: &[u8], count: usize) -> Result<Vec<NaiZiRailEndpoint>> {
+    let expected = std::mem::size_of::<NaiZiRailEndpoint>() * count;
     if raw.len() != expected {
         bail!("RDMA endpoint byte length mismatch ({} vs {})", raw.len(), expected);
     }
-    let mut out = vec![DgxRailEndpoint::default(); count];
+    let mut out = vec![NaiZiRailEndpoint::default(); count];
     if expected > 0 {
         // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
         unsafe {
@@ -59,8 +59,8 @@ fn connect_with_retry(master_addr: &str, rank: usize) -> Result<TcpStream> {
 pub fn exchange_endpoints_tcp_pub(
     rank: usize,
     master_addr: &str,
-    local_eps: &[DgxRailEndpoint],
-) -> Result<Vec<DgxRailEndpoint>> {
+    local_eps: &[NaiZiRailEndpoint],
+) -> Result<Vec<NaiZiRailEndpoint>> {
     let tx_raw = encode_eps(local_eps);
     let mut rx_raw = vec![0u8; tx_raw.len()];
 
@@ -105,8 +105,8 @@ pub fn rendezvous_ring_endpoints_tcp(
     world_size: usize,
     num_rails: usize,
     master_addr: &str,
-    local_neighbor_eps: &[DgxRailEndpoint],
-) -> Result<Vec<DgxRailEndpoint>> {
+    local_neighbor_eps: &[NaiZiRailEndpoint],
+) -> Result<Vec<NaiZiRailEndpoint>> {
     if world_size < 2 || rank >= world_size {
         bail!("Invalid ring rendezvous rank={} world_size={}", rank, world_size);
     }
@@ -125,11 +125,11 @@ pub fn rendezvous_ring_endpoints_tcp(
         return exchange_endpoints_tcp_pub(rank, master_addr, local_neighbor_eps);
     }
 
-    let ep_bytes = std::mem::size_of::<DgxRailEndpoint>() * expected_cnt;
+    let ep_bytes = std::mem::size_of::<NaiZiRailEndpoint>() * expected_cnt;
     if rank == 0 {
         let listener = TcpListener::bind(master_addr)
             .with_context(|| format!("Rank 0 failed to bind ring rendezvous {}", master_addr))?;
-        let mut all_eps: Vec<Option<Vec<DgxRailEndpoint>>> = vec![None; world_size];
+        let mut all_eps: Vec<Option<Vec<NaiZiRailEndpoint>>> = vec![None; world_size];
         all_eps[0] = Some(local_neighbor_eps.to_vec());
         let mut streams: Vec<Option<TcpStream>> = (0..world_size).map(|_| None).collect();
 
@@ -148,7 +148,7 @@ pub fn rendezvous_ring_endpoints_tcp(
             streams[r] = Some(s);
         }
 
-        let build_remote_for = |r: usize| -> Result<Vec<DgxRailEndpoint>> {
+        let build_remote_for = |r: usize| -> Result<Vec<NaiZiRailEndpoint>> {
             let next_r = (r + 1) % world_size;
             let prev_r = (r + world_size - 1) % world_size;
             let next_eps = all_eps[next_r]
@@ -224,7 +224,7 @@ mod tests {
                 let mut local = Vec::new();
                 for slot in 0..2u32 {
                     for rail in 0..num_rails as u32 {
-                        let mut ep = DgxRailEndpoint::default();
+                        let mut ep = NaiZiRailEndpoint::default();
                         ep.qpn = (rank as u32) * 100 + slot * 10 + rail;
                         local.push(ep);
                     }

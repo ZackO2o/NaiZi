@@ -15,18 +15,18 @@
 #include <arm_neon.h>
 #endif
 
-#define DGX_RDMA_TIMEOUT_NS (15ULL * 1000000000ULL) // 15s watchdog timeout (checked every 4096 polls -> 0ns hot overhead)
+#define NAIZI_RDMA_TIMEOUT_NS (15ULL * 1000000000ULL) // 15s watchdog timeout (checked every 4096 polls -> 0ns hot overhead)
 
-static inline uint64_t dgx_monotonic_ns(void) {
+static inline uint64_t naizi_monotonic_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-#define DGX_RX_RING_DEPTH 128
-#define DGX_RX_REPLENISH  32
-#define DGX_CQ_DEPTH      256
-#define DGX_MAX_INLINE    512
+#define NAIZI_RX_RING_DEPTH 128
+#define NAIZI_RX_REPLENISH  32
+#define NAIZI_CQ_DEPTH      256
+#define NAIZI_MAX_INLINE    512
 
 typedef struct {
     struct ibv_context* ctx;
@@ -39,24 +39,25 @@ typedef struct {
     struct ibv_qp*      qp;
     struct ibv_qp_ex*   qpx;
     int                 gid_index;
+    enum ibv_mtu        active_mtu;
     uint32_t            max_inline;
     uint32_t            remote_rkey;
     uint64_t            remote_rx_addr[2];
     uint32_t            tx_unsignaled;
     uint32_t            tx_signaled_inflight;
     uint32_t            rx_consumed;
-    uint64_t            rx_wr_ids[DGX_RX_REPLENISH];
-} dgx_rail_t;
+    uint64_t            rx_wr_ids[NAIZI_RX_REPLENISH];
+} naizi_rail_t;
 
-struct dgx_rdma_ctx {
+struct naizi_rdma_ctx {
     int        num_rails;
     uint32_t   dual_min_bytes;
     void*      uma_base;
     size_t     uma_bytes;
-    dgx_rail_t rails[DGX_MAX_RAILS];
+    naizi_rail_t rails[NAIZI_MAX_RAILS];
 };
 
-static int post_one_recv(dgx_rail_t* r, uint64_t wr_id) {
+static int post_one_recv(naizi_rail_t* r, uint64_t wr_id) {
     struct ibv_recv_wr wr;
     struct ibv_recv_wr* bad_wr = NULL;
     memset(&wr, 0, sizeof(wr));
@@ -65,10 +66,10 @@ static int post_one_recv(dgx_rail_t* r, uint64_t wr_id) {
     return ibv_post_recv(r->qp, &wr, &bad_wr);
 }
 
-static int flush_recv_replenish(dgx_rail_t* r) {
+static int flush_recv_replenish(naizi_rail_t* r) {
     uint32_t cnt = r->rx_consumed;
     if (cnt == 0) return 0;
-    struct ibv_recv_wr wrs[DGX_RX_REPLENISH];
+    struct ibv_recv_wr wrs[NAIZI_RX_REPLENISH];
     struct ibv_recv_wr* bad_wr = NULL;
     for (uint32_t i = 0; i < cnt; ++i) {
         memset(&wrs[i], 0, sizeof(wrs[i]));
@@ -80,7 +81,7 @@ static int flush_recv_replenish(dgx_rail_t* r) {
     return ibv_post_recv(r->qp, &wrs[0], &bad_wr);
 }
 
-static int drain_tx_cq_one(dgx_rail_t* rail, int rail_id) {
+static int drain_tx_cq_one(naizi_rail_t* rail, int rail_id) {
     struct ibv_wc wc;
     uint32_t polls = 0;
     uint64_t t0 = 0;
@@ -98,9 +99,9 @@ static int drain_tx_cq_one(dgx_rail_t* rail, int rail_id) {
             return -5;
         }
         if ((++polls & 4095u) == 0u) {
-            uint64_t now = dgx_monotonic_ns();
+            uint64_t now = naizi_monotonic_ns();
             if (t0 == 0) t0 = now;
-            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) {
+            else if (now - t0 > NAIZI_RDMA_TIMEOUT_NS) {
                 fprintf(stderr, "[NaiZi RDMA] TX CQ timeout (>15s) on rail %d\n", rail_id);
                 return -7;
             }
@@ -137,7 +138,7 @@ static int find_rocev2_ipv4_gid(struct ibv_context* ctx, int port_num, int prefe
     return 3; //Safe fallback on Ubuntu 24.04 Mellanox ConnectX-7
 }
 
-dgx_rdma_ctx_t* dgx_rdma_open(
+naizi_rdma_ctx_t* naizi_rdma_open(
     int num_rails,
     const char** dev_names,
     const int* gid_indices,
@@ -145,9 +146,9 @@ dgx_rdma_ctx_t* dgx_rdma_open(
     size_t uma_bytes,
     size_t rx0_offset,
     size_t rx1_offset,
-    dgx_rail_endpoint_t* out_local_eps
+    naizi_rail_endpoint_t* out_local_eps
 ) {
-    if (num_rails < 1 || num_rails > DGX_MAX_RAILS) return NULL;
+    if (num_rails < 1 || num_rails > NAIZI_MAX_RAILS) return NULL;
     int num_devs = 0;
     struct ibv_device** dev_list = ibv_get_device_list(&num_devs);
     if (!dev_list) {
@@ -155,7 +156,7 @@ dgx_rdma_ctx_t* dgx_rdma_open(
         return NULL;
     }
 
-    dgx_rdma_ctx_t* out = (dgx_rdma_ctx_t*)calloc(1, sizeof(dgx_rdma_ctx_t));
+    naizi_rdma_ctx_t* out = (naizi_rdma_ctx_t*)calloc(1, sizeof(naizi_rdma_ctx_t));
     out->num_rails = num_rails;
     out->dual_min_bytes = 16384; //single-rail for <=16KB (M=1 = 10KB!) halves WQE/CQ overhead!
     const char* dual_env = getenv("NAIZI_RDMA_DUAL_MIN_BYTES");
@@ -177,11 +178,11 @@ dgx_rdma_ctx_t* dgx_rdma_open(
         if (!found) {
             fprintf(stderr, "[NaiZi RDMA] Device not found: %s\n", dev_names[r]);
             ibv_free_device_list(dev_list);
-            dgx_rdma_close(out);
+            naizi_rdma_close(out);
             return NULL;
         }
 
-        dgx_rail_t* rail = &out->rails[r];
+        naizi_rail_t* rail = &out->rails[r];
         rail->ctx = ibv_open_device(found);
         if (!rail->ctx) { perror("ibv_open_device"); goto fail; }
 
@@ -208,12 +209,12 @@ dgx_rdma_ctx_t* dgx_rdma_open(
         rail->mr = ibv_reg_mr(rail->pd, uma_host_ptr, uma_bytes, access);
         if (!rail->mr) { perror("ibv_reg_mr (UMA pinned)"); goto fail; }
 
-        rail->cq_tx = ibv_create_cq(rail->ctx, DGX_CQ_DEPTH, NULL, NULL, 0);
-        rail->cq_rx = ibv_create_cq(rail->ctx, DGX_CQ_DEPTH, NULL, NULL, 0);
+        rail->cq_tx = ibv_create_cq(rail->ctx, NAIZI_CQ_DEPTH, NULL, NULL, 0);
+        rail->cq_rx = ibv_create_cq(rail->ctx, NAIZI_CQ_DEPTH, NULL, NULL, 0);
         if (!rail->cq_tx || !rail->cq_rx) { perror("ibv_create_cq"); goto fail; }
 
         //Extended QP (ibv_create_qp_ex + ibv_wr_*) for zero-lock direct BlueFlame WQE building!
-        uint32_t try_inline[3] = { 924, DGX_MAX_INLINE, 256 };
+        uint32_t try_inline[3] = { 924, NAIZI_MAX_INLINE, 256 };
         rail->qp = NULL;
         rail->qpx = NULL;
         rail->max_inline = 256;
@@ -223,8 +224,8 @@ dgx_rdma_ctx_t* dgx_rdma_open(
             qpx_attr.send_cq = rail->cq_tx;
             qpx_attr.recv_cq = rail->cq_rx;
             qpx_attr.qp_type = IBV_QPT_RC;
-            qpx_attr.cap.max_send_wr  = DGX_CQ_DEPTH;
-            qpx_attr.cap.max_recv_wr  = DGX_RX_RING_DEPTH;
+            qpx_attr.cap.max_send_wr  = NAIZI_CQ_DEPTH;
+            qpx_attr.cap.max_recv_wr  = NAIZI_RX_RING_DEPTH;
             qpx_attr.cap.max_send_sge = 1;
             qpx_attr.cap.max_recv_sge = 1;
             qpx_attr.cap.max_inline_data = try_inline[ti];
@@ -246,8 +247,8 @@ dgx_rdma_ctx_t* dgx_rdma_open(
             qp_attr.send_cq = rail->cq_tx;
             qp_attr.recv_cq = rail->cq_rx;
             qp_attr.qp_type = IBV_QPT_RC;
-            qp_attr.cap.max_send_wr  = DGX_CQ_DEPTH;
-            qp_attr.cap.max_recv_wr  = DGX_RX_RING_DEPTH;
+            qp_attr.cap.max_send_wr  = NAIZI_CQ_DEPTH;
+            qp_attr.cap.max_recv_wr  = NAIZI_RX_RING_DEPTH;
             qp_attr.cap.max_send_sge = 1;
             qp_attr.cap.max_recv_sge = 1;
             qp_attr.cap.max_inline_data = 256;
@@ -270,6 +271,7 @@ dgx_rdma_ctx_t* dgx_rdma_open(
 
         struct ibv_port_attr port_attr;
         if (ibv_query_port(rail->ctx, 1, &port_attr) != 0) { perror("ibv_query_port"); goto fail; }
+        rail->active_mtu = port_attr.active_mtu ? port_attr.active_mtu : IBV_MTU_4096;
 
         rail->gid_index = find_rocev2_ipv4_gid(rail->ctx, 1, gid_indices ? gid_indices[r] : -1);
         union ibv_gid local_gid;
@@ -284,7 +286,7 @@ dgx_rdma_ctx_t* dgx_rdma_open(
                 rail->qpx ? "yes" : "no",
                 rail->max_inline, out->dual_min_bytes);
 
-        dgx_rail_endpoint_t* ep = &out_local_eps[r];
+        naizi_rail_endpoint_t* ep = &out_local_eps[r];
         memset(ep, 0, sizeof(*ep));
         ep->qpn      = rail->qp->qp_num;
         ep->psn      = 0x12340 + (uint32_t)r;
@@ -300,45 +302,72 @@ dgx_rdma_ctx_t* dgx_rdma_open(
 
 fail:
     ibv_free_device_list(dev_list);
-    dgx_rdma_close(out);
+    naizi_rdma_close(out);
     return NULL;
 }
 
-int dgx_rdma_connect(
-    dgx_rdma_ctx_t* ctx,
-    const dgx_rail_endpoint_t* remote_eps
+int naizi_rdma_connect(
+    naizi_rdma_ctx_t* ctx,
+    const naizi_rail_endpoint_t* remote_eps
 ) {
     for (int r = 0; r < ctx->num_rails; ++r) {
-        dgx_rail_t* rail = &ctx->rails[r];
-        const dgx_rail_endpoint_t* rem = &remote_eps[r];
+        naizi_rail_t* rail = &ctx->rails[r];
+        const naizi_rail_endpoint_t* rem = &remote_eps[r];
         rail->remote_rkey       = rem->rkey;
         rail->remote_rx_addr[0] = rem->rx0_addr;
         rail->remote_rx_addr[1] = rem->rx1_addr;
 
         //Pre-post recv ring BEFORE RTR
-        for (int i = 0; i < DGX_RX_RING_DEPTH; ++i) {
+        for (int i = 0; i < NAIZI_RX_RING_DEPTH; ++i) {
             if (post_one_recv(rail, (uint64_t)i) != 0) {
                 perror("ibv_post_recv(init)");
                 return -1;
             }
         }
 
+        // Support switched & routed RoCEv2 fabrics: query active port MTU (optional NAIZI_ROCE_MTU clamp)
+        // and configurable TC/SL/hop_limit/timeout/retry_cnt (default hop_limit=64 works on L2 switchless & L3 routed).
+        enum ibv_mtu eff_mtu = rail->active_mtu ? rail->active_mtu : IBV_MTU_4096;
+        const char* env_mtu = getenv("NAIZI_ROCE_MTU");
+        if (env_mtu && env_mtu[0]) {
+            int m = atoi(env_mtu);
+            enum ibv_mtu req_mtu = (m <= 256) ? IBV_MTU_256 : (m <= 512) ? IBV_MTU_512
+                                 : (m <= 1024) ? IBV_MTU_1024 : (m <= 2048) ? IBV_MTU_2048 : IBV_MTU_4096;
+            if (req_mtu < eff_mtu) eff_mtu = req_mtu;
+        }
+        const char* env_tc = getenv("NAIZI_ROCE_TC");
+        uint8_t eff_tc = (env_tc && env_tc[0]) ? (uint8_t)(atoi(env_tc) & 0xFF) : 0;
+        const char* env_sl = getenv("NAIZI_ROCE_SL");
+        uint8_t eff_sl = (env_sl && env_sl[0]) ? (uint8_t)(atoi(env_sl) & 0x7) : 0;
+        const char* env_hop = getenv("NAIZI_ROCE_HOP_LIMIT");
+        int hop_v = (env_hop && env_hop[0]) ? atoi(env_hop) : 64;
+        if (hop_v < 1) hop_v = 1;
+        if (hop_v > 255) hop_v = 255;
+        const char* env_to = getenv("NAIZI_ROCE_TIMEOUT");
+        int to_v = (env_to && env_to[0]) ? atoi(env_to) : 14;
+        if (to_v < 1) to_v = 1;
+        if (to_v > 31) to_v = 31;
+        const char* env_rc = getenv("NAIZI_ROCE_RETRY_CNT");
+        int rc_v = (env_rc && env_rc[0]) ? atoi(env_rc) : 7;
+        if (rc_v < 0) rc_v = 0;
+        if (rc_v > 7) rc_v = 7;
+
         struct ibv_qp_attr rtr;
         memset(&rtr, 0, sizeof(rtr));
         rtr.qp_state              = IBV_QPS_RTR;
-        rtr.path_mtu              = IBV_MTU_4096;
+        rtr.path_mtu              = eff_mtu;
         rtr.dest_qp_num           = rem->qpn;
         rtr.rq_psn                = rem->psn;
         rtr.max_dest_rd_atomic    = 16;
         rtr.min_rnr_timer         = 12;
         rtr.ah_attr.is_global     = 1;
         rtr.ah_attr.dlid          = rem->lid;
-        rtr.ah_attr.sl            = 0;
+        rtr.ah_attr.sl            = eff_sl;
         rtr.ah_attr.src_path_bits = 0;
         rtr.ah_attr.port_num      = 1;
         rtr.ah_attr.grh.sgid_index = (uint8_t)rail->gid_index;
-        rtr.ah_attr.grh.hop_limit  = 1;
-        rtr.ah_attr.grh.traffic_class = 0;
+        rtr.ah_attr.grh.hop_limit  = (uint8_t)hop_v;
+        rtr.ah_attr.grh.traffic_class = eff_tc;
         memcpy(rtr.ah_attr.grh.dgid.raw, rem->gid, 16);
 
         if (ibv_modify_qp(rail->qp, &rtr,
@@ -352,8 +381,8 @@ int dgx_rdma_connect(
         struct ibv_qp_attr rts;
         memset(&rts, 0, sizeof(rts));
         rts.qp_state      = IBV_QPS_RTS;
-        rts.timeout       = 14;
-        rts.retry_cnt     = 7;
+        rts.timeout       = (uint8_t)to_v;
+        rts.retry_cnt     = (uint8_t)rc_v;
         rts.rnr_retry     = 7;
         rts.sq_psn        = 0x12340 + (uint32_t)r;
         rts.max_rd_atomic = 16;
@@ -368,8 +397,8 @@ int dgx_rdma_connect(
     return 0;
 }
 
-int dgx_rdma_exchange(
-    dgx_rdma_ctx_t* ctx,
+int naizi_rdma_exchange(
+    naizi_rdma_ctx_t* ctx,
     size_t local_tx_offset,
     uint32_t slot,
     uint32_t bytes,
@@ -395,7 +424,7 @@ int dgx_rdma_exchange(
     //1. Fire RDMA_WRITE_WITH_IMM on active rails (lock-free ibv_wr_* + unsignaled 31/32 WRs!)
     for (int k = 0; k < active_rails; ++k) {
         const int rid = rail_idx[k];
-        dgx_rail_t* rail = &ctx->rails[rid];
+        naizi_rail_t* rail = &ctx->rails[rid];
         while (rail->tx_signaled_inflight >= 2) {
             int rc = drain_tx_cq_one(rail, rid);
             if (rc != 0) return rc;
@@ -460,7 +489,7 @@ int dgx_rdma_exchange(
         for (int k = 0; k < active_rails; ++k) {
             if (rx_done[k]) continue;
             const int rid = rail_idx[k];
-            dgx_rail_t* rail = &ctx->rails[rid];
+            naizi_rail_t* rail = &ctx->rails[rid];
             int n = ibv_poll_cq(rail->cq_rx, 1, &wc);
             if (n > 0) {
                 if (wc.status != IBV_WC_SUCCESS) {
@@ -470,7 +499,7 @@ int dgx_rdma_exchange(
                 }
                 //Batch-replenish 32 recv WRs at once (-97% RQ doorbell MMIO!)
                 rail->rx_wr_ids[rail->rx_consumed++] = wc.wr_id;
-                if (rail->rx_consumed >= DGX_RX_REPLENISH) {
+                if (rail->rx_consumed >= NAIZI_RX_REPLENISH) {
                     if (flush_recv_replenish(rail) != 0) {
                         perror("ibv_post_recv(batch)");
                         return -6;
@@ -483,9 +512,9 @@ int dgx_rdma_exchange(
             }
         }
         if (total_rx < active_rails && ((++polls & 4095u) == 0u)) {
-            uint64_t now = dgx_monotonic_ns();
+            uint64_t now = naizi_monotonic_ns();
             if (t0 == 0) t0 = now;
-            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) {
+            else if (now - t0 > NAIZI_RDMA_TIMEOUT_NS) {
                 fprintf(stderr, "[NaiZi RDMA] RX exchange timeout (>15s) seq=%u bytes=%u\n", seq, bytes);
                 return -7;
             }
@@ -494,8 +523,8 @@ int dgx_rdma_exchange(
     return 0;
 }
 
-static int dgx_rdma_onesided_op(
-    dgx_rdma_ctx_t* ctx,
+static int naizi_rdma_onesided_op(
+    naizi_rdma_ctx_t* ctx,
     enum ibv_wr_opcode opcode,
     size_t local_offset,
     size_t remote_offset,
@@ -526,7 +555,7 @@ static int dgx_rdma_onesided_op(
         int posted = 0;
 
         for (int k = 0; k < active; ++k) {
-            dgx_rail_t* rail = &ctx->rails[k];
+            naizi_rail_t* rail = &ctx->rails[k];
             while (rail->tx_signaled_inflight > 0) {
                 int rc = drain_tx_cq_one(rail, k);
                 if (rc != 0) return rc;
@@ -598,28 +627,28 @@ static int dgx_rdma_onesided_op(
     return 0;
 }
 
-int dgx_rdma_onesided_write(
-    dgx_rdma_ctx_t* ctx,
+int naizi_rdma_onesided_write(
+    naizi_rdma_ctx_t* ctx,
     size_t local_offset,
     size_t remote_offset,
     size_t bytes
 ) {
-    return dgx_rdma_onesided_op(ctx, IBV_WR_RDMA_WRITE, local_offset, remote_offset, bytes);
+    return naizi_rdma_onesided_op(ctx, IBV_WR_RDMA_WRITE, local_offset, remote_offset, bytes);
 }
 
-int dgx_rdma_onesided_read(
-    dgx_rdma_ctx_t* ctx,
+int naizi_rdma_onesided_read(
+    naizi_rdma_ctx_t* ctx,
     size_t local_offset,
     size_t remote_offset,
     size_t bytes
 ) {
-    return dgx_rdma_onesided_op(ctx, IBV_WR_RDMA_READ, local_offset, remote_offset, bytes);
+    return naizi_rdma_onesided_op(ctx, IBV_WR_RDMA_READ, local_offset, remote_offset, bytes);
 }
 
-void dgx_rdma_close(dgx_rdma_ctx_t* ctx) {
+void naizi_rdma_close(naizi_rdma_ctx_t* ctx) {
     if (!ctx) return;
     for (int r = 0; r < ctx->num_rails; ++r) {
-        dgx_rail_t* rail = &ctx->rails[r];
+        naizi_rail_t* rail = &ctx->rails[r];
         if (rail->qp)        ibv_destroy_qp(rail->qp);
         if (rail->cq_tx)     ibv_destroy_cq(rail->cq_tx);
         if (rail->cq_rx)     ibv_destroy_cq(rail->cq_rx);
@@ -635,15 +664,15 @@ void dgx_rdma_close(dgx_rdma_ctx_t* ctx) {
 //============================================================================
 //Generic Multi-Peer N-Rank Ring/Mesh Dual-Rail RoCEv2 Transport (TP=2/4/8)
 //============================================================================
-struct dgx_rdma_mesh_ctx {
+struct naizi_rdma_mesh_ctx {
     int rank;
     int world_size;
     int num_rails;
     int num_neighbors; // 1 for world_size==2 (P2P); 2 for world_size>=3 (next=0, prev=1)
-    dgx_rdma_ctx_t* neighbors[2];
+    naizi_rdma_ctx_t* neighbors[2];
 };
 
-dgx_rdma_mesh_ctx_t* dgx_rdma_mesh_open(
+naizi_rdma_mesh_ctx_t* naizi_rdma_mesh_open(
     int rank,
     int world_size,
     int num_rails,
@@ -653,38 +682,38 @@ dgx_rdma_mesh_ctx_t* dgx_rdma_mesh_open(
     size_t uma_bytes,
     size_t rx0_offset,
     size_t rx1_offset,
-    dgx_rail_endpoint_t* out_neighbor_eps
+    naizi_rail_endpoint_t* out_neighbor_eps
 ) {
-    if (world_size < 2 || world_size > DGX_MAX_PEERS || rank < 0 || rank >= world_size) {
+    if (world_size < 2 || world_size > NAIZI_MAX_PEERS || rank < 0 || rank >= world_size) {
         return NULL;
     }
-    dgx_rdma_mesh_ctx_t* m = (dgx_rdma_mesh_ctx_t*)calloc(1, sizeof(dgx_rdma_mesh_ctx_t));
+    naizi_rdma_mesh_ctx_t* m = (naizi_rdma_mesh_ctx_t*)calloc(1, sizeof(naizi_rdma_mesh_ctx_t));
     if (!m) return NULL;
     m->rank = rank;
     m->world_size = world_size;
     m->num_rails = num_rails;
     m->num_neighbors = (world_size == 2) ? 1 : 2;
     for (int n = 0; n < m->num_neighbors; ++n) {
-        m->neighbors[n] = dgx_rdma_open(
+        m->neighbors[n] = naizi_rdma_open(
             num_rails, dev_names, gid_indices,
             uma_host_ptr, uma_bytes, rx0_offset, rx1_offset,
             out_neighbor_eps + (size_t)n * (size_t)num_rails
         );
         if (!m->neighbors[n]) {
-            dgx_rdma_mesh_close(m);
+            naizi_rdma_mesh_close(m);
             return NULL;
         }
     }
     return m;
 }
 
-int dgx_rdma_mesh_connect(
-    dgx_rdma_mesh_ctx_t* mesh,
-    const dgx_rail_endpoint_t* remote_neighbor_eps
+int naizi_rdma_mesh_connect(
+    naizi_rdma_mesh_ctx_t* mesh,
+    const naizi_rail_endpoint_t* remote_neighbor_eps
 ) {
     if (!mesh) return -1;
     for (int n = 0; n < mesh->num_neighbors; ++n) {
-        int rc = dgx_rdma_connect(
+        int rc = naizi_rdma_connect(
             mesh->neighbors[n],
             remote_neighbor_eps + (size_t)n * (size_t)mesh->num_rails
         );
@@ -693,8 +722,8 @@ int dgx_rdma_mesh_connect(
     return 0;
 }
 
-int dgx_rdma_mesh_ring_step(
-    dgx_rdma_mesh_ctx_t* mesh,
+int naizi_rdma_mesh_ring_step(
+    naizi_rdma_mesh_ctx_t* mesh,
     size_t local_tx_offset,
     uint32_t recv_slot,
     uint32_t bytes,
@@ -703,11 +732,11 @@ int dgx_rdma_mesh_ring_step(
     if (!mesh) return -1;
     if (mesh->num_neighbors == 1) {
         //TP=2: direct 1-hop zero-copy fast path
-        return dgx_rdma_exchange(mesh->neighbors[0], local_tx_offset, recv_slot, bytes, seq);
+        return naizi_rdma_exchange(mesh->neighbors[0], local_tx_offset, recv_slot, bytes, seq);
     }
     //TP=4/8 Ring step: post RDMA_WRITE_WITH_IMM to ring_next (neighbors[0]), poll RX from ring_prev (neighbors[1])
-    dgx_rdma_ctx_t* tx_ctx = mesh->neighbors[0];
-    dgx_rdma_ctx_t* rx_ctx = mesh->neighbors[1];
+    naizi_rdma_ctx_t* tx_ctx = mesh->neighbors[0];
+    naizi_rdma_ctx_t* rx_ctx = mesh->neighbors[1];
     const int nr = tx_ctx->num_rails;
     const uintptr_t local_base = (uintptr_t)tx_ctx->uma_base + local_tx_offset;
     int active_rails = (nr == 2 && bytes > tx_ctx->dual_min_bytes) ? 2 : 1;
@@ -721,7 +750,7 @@ int dgx_rdma_mesh_ring_step(
 
     for (int k = 0; k < active_rails; ++k) {
         const int rid = rail_idx[k];
-        dgx_rail_t* rail = &tx_ctx->rails[rid];
+        naizi_rail_t* rail = &tx_ctx->rails[rid];
         while (rail->tx_signaled_inflight >= 2) {
             int rc = drain_tx_cq_one(rail, rid);
             if (rc != 0) return rc;
@@ -762,12 +791,12 @@ int dgx_rdma_mesh_ring_step(
         for (int k = 0; k < active_rails; ++k) {
             if (rx_done[k]) continue;
             const int rid = rail_idx[k];
-            dgx_rail_t* rail = &rx_ctx->rails[rid];
+            naizi_rail_t* rail = &rx_ctx->rails[rid];
             int n = ibv_poll_cq(rail->cq_rx, 1, &wc);
             if (n > 0) {
                 if (wc.status != IBV_WC_SUCCESS) return -2;
                 rail->rx_wr_ids[rail->rx_consumed++] = wc.wr_id;
-                if (rail->rx_consumed >= DGX_RX_REPLENISH && flush_recv_replenish(rail) != 0) return -6;
+                if (rail->rx_consumed >= NAIZI_RX_REPLENISH && flush_recv_replenish(rail) != 0) return -6;
                 rx_done[k] = 1;
                 total_rx++;
             } else if (n < 0) {
@@ -775,9 +804,9 @@ int dgx_rdma_mesh_ring_step(
             }
         }
         if (total_rx < active_rails && ((++polls & 4095u) == 0u)) {
-            uint64_t now = dgx_monotonic_ns();
+            uint64_t now = naizi_monotonic_ns();
             if (t0 == 0) t0 = now;
-            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) return -7;
+            else if (now - t0 > NAIZI_RDMA_TIMEOUT_NS) return -7;
         }
     }
     return 0;
@@ -817,8 +846,8 @@ static void bf16_add_inplace_c(uint16_t* dst, const uint16_t* src, uint32_t n) {
     }
 }
 
-int dgx_rdma_mesh_allreduce_bf16(
-    dgx_rdma_mesh_ctx_t* mesh,
+int naizi_rdma_mesh_allreduce_bf16(
+    naizi_rdma_mesh_ctx_t* mesh,
     size_t data_offset,
     size_t rx0_offset,
     size_t rx1_offset,
@@ -835,7 +864,7 @@ int dgx_rdma_mesh_allreduce_bf16(
     if (ws == 2) {
         uint32_t bytes = num_elems * 2u;
         uint32_t slot = base_seq & 1u;
-        int rc = dgx_rdma_mesh_ring_step(mesh, data_offset, slot, bytes, base_seq);
+        int rc = naizi_rdma_mesh_ring_step(mesh, data_offset, slot, bytes, base_seq);
         if (rc != 0) return rc;
         bf16_add_inplace_c((uint16_t*)(base + data_offset), (const uint16_t*)(base + rx_offs[slot]), num_elems);
         return 0;
@@ -854,7 +883,7 @@ int dgx_rdma_mesh_allreduce_bf16(
         uint32_t xfer_bytes = (s_cnt > r_cnt ? s_cnt : r_cnt) * 2u;
         if (xfer_bytes == 0) xfer_bytes = 64u;
         uint32_t slot = seq & 1u;
-        int rc = dgx_rdma_mesh_ring_step(mesh, data_offset + (size_t)s_lo * 2u, slot, xfer_bytes, seq);
+        int rc = naizi_rdma_mesh_ring_step(mesh, data_offset + (size_t)s_lo * 2u, slot, xfer_bytes, seq);
         if (rc != 0) return rc;
         if (r_cnt > 0) {
             bf16_add_inplace_c(
@@ -875,7 +904,7 @@ int dgx_rdma_mesh_allreduce_bf16(
         uint32_t xfer_bytes = (s_cnt > r_cnt ? s_cnt : r_cnt) * 2u;
         if (xfer_bytes == 0) xfer_bytes = 64u;
         uint32_t slot = seq & 1u;
-        int rc = dgx_rdma_mesh_ring_step(mesh, data_offset + (size_t)s_lo * 2u, slot, xfer_bytes, seq);
+        int rc = naizi_rdma_mesh_ring_step(mesh, data_offset + (size_t)s_lo * 2u, slot, xfer_bytes, seq);
         if (rc != 0) return rc;
         if (r_cnt > 0) {
             memcpy(base + data_offset + (size_t)r_lo * 2u, base + rx_offs[slot], (size_t)r_cnt * 2u);
@@ -885,8 +914,8 @@ int dgx_rdma_mesh_allreduce_bf16(
     return 0;
 }
 
-int dgx_rdma_mesh_allgather(
-    dgx_rdma_mesh_ctx_t* mesh,
+int naizi_rdma_mesh_allgather(
+    naizi_rdma_mesh_ctx_t* mesh,
     size_t base_offset,
     size_t rx0_offset,
     size_t rx1_offset,
@@ -903,7 +932,7 @@ int dgx_rdma_mesh_allgather(
         int send_chunk = (rank - step + ws) % ws;
         int recv_chunk = (rank - step - 1 + ws) % ws;
         uint32_t slot = seq & 1u;
-        int rc = dgx_rdma_mesh_ring_step(
+        int rc = naizi_rdma_mesh_ring_step(
             mesh,
             base_offset + (size_t)send_chunk * chunk_bytes,
             slot,
@@ -917,7 +946,7 @@ int dgx_rdma_mesh_allgather(
     return 0;
 }
 
-int dgx_rdma_probe_devices(void) {
+int naizi_rdma_probe_devices(void) {
     int num_devs = 0;
     struct ibv_device** dev_list = ibv_get_device_list(&num_devs);
     if (!dev_list || num_devs <= 0) {
@@ -954,10 +983,10 @@ int dgx_rdma_probe_devices(void) {
     return active_count;
 }
 
-void dgx_rdma_mesh_close(dgx_rdma_mesh_ctx_t* mesh) {
+void naizi_rdma_mesh_close(naizi_rdma_mesh_ctx_t* mesh) {
     if (!mesh) return;
     for (int n = 0; n < mesh->num_neighbors; ++n) {
-        dgx_rdma_close(mesh->neighbors[n]);
+        naizi_rdma_close(mesh->neighbors[n]);
     }
     free(mesh);
 }
@@ -965,13 +994,13 @@ void dgx_rdma_mesh_close(dgx_rdma_mesh_ctx_t* mesh) {
 //============================================================================
 //io_uring O_DIRECT Batched Async Reader (Zero Linux 7.0 64K Page Cache Bloat)
 //============================================================================
-struct dgx_uring_ctx {
+struct naizi_uring_ctx {
     struct io_uring ring;
     uint32_t depth;
 };
 
-dgx_uring_ctx_t* dgx_uring_open(uint32_t queue_depth) {
-    dgx_uring_ctx_t* c = (dgx_uring_ctx_t*)calloc(1, sizeof(dgx_uring_ctx_t));
+naizi_uring_ctx_t* naizi_uring_open(uint32_t queue_depth) {
+    naizi_uring_ctx_t* c = (naizi_uring_ctx_t*)calloc(1, sizeof(naizi_uring_ctx_t));
     if (!c) return NULL;
     int ret = io_uring_queue_init(queue_depth, &c->ring, 0);
     if (ret < 0) {
@@ -984,8 +1013,8 @@ dgx_uring_ctx_t* dgx_uring_open(uint32_t queue_depth) {
 }
 
 //Continuous Sliding-Window io_uring Pipeline (keeps NVMe QD saturated without draining to 0!)
-int dgx_uring_pread_batch(
-    dgx_uring_ctx_t* ctx,
+int naizi_uring_pread_batch(
+    naizi_uring_ctx_t* ctx,
     int fd,
     const uint64_t* offsets,
     const uint32_t* lengths,
@@ -1036,8 +1065,8 @@ int dgx_uring_pread_batch(
     return 0;
 }
 
-int dgx_uring_pread_batch_multifd(
-    dgx_uring_ctx_t* ctx,
+int naizi_uring_pread_batch_multifd(
+    naizi_uring_ctx_t* ctx,
     const int* fds,
     const uint64_t* offsets,
     const uint32_t* lengths,
@@ -1085,7 +1114,7 @@ int dgx_uring_pread_batch_multifd(
     return 0;
 }
 
-void dgx_uring_close(dgx_uring_ctx_t* ctx) {
+void naizi_uring_close(naizi_uring_ctx_t* ctx) {
     if (!ctx) return;
     io_uring_queue_exit(&ctx->ring);
     free(ctx);
@@ -1107,7 +1136,7 @@ typedef struct {
     uint32_t n_b;
 } ring4_job_t;
 
-struct dgx_ring4_ctx {
+struct naizi_ring4_ctx {
     int rank;
     int num_rails;
     void* uma_base;
@@ -1121,8 +1150,8 @@ struct dgx_ring4_ctx {
     int64_t opp_delta_prev[2];   // remote_rx_opp[slot] - remote_rx_next[slot] (for ctx->prev)
     int64_t relay_prev_delta[2]; // remote_relay_prev[slot] - remote_rx_prev[slot] (for ctx->next)
     int64_t relay_next_delta[2]; // remote_relay_next[slot] - remote_rx_next[slot] (for ctx->prev)
-    dgx_rdma_ctx_t* prev;        // 2 rails to (rank + 3) % 4
-    dgx_rdma_ctx_t* next; // 2 rails to (rank + 1) % 4
+    naizi_rdma_ctx_t* prev;        // 2 rails to (rank + 3) % 4
+    naizi_rdma_ctx_t* next; // 2 rails to (rank + 1) % 4
 
     // Early-arrival CQE stash per link (0=prev, 1=next) & rail (0..1) so pipelined back-to-back seqs never drop CQEs!
     uint32_t early_imm[2][2][16];
@@ -1192,14 +1221,14 @@ static void ring4_exec_slice(const ring4_job_t* j, int tid, int nthreads) {
 }
 
 typedef struct {
-    dgx_ring4_ctx_t* ctx;
+    naizi_ring4_ctx_t* ctx;
     int tid;
 } ring4_worker_arg_t;
 
 static void* ring4_neon_worker_fn(void* arg) {
     ring4_worker_arg_t wa = *(ring4_worker_arg_t*)arg;
     free(arg);
-    dgx_ring4_ctx_t* c = wa.ctx;
+    naizi_ring4_ctx_t* c = wa.ctx;
     const int tid = wa.tid;
     const int nthreads = RING4_NUM_WORKERS + 1;
     unsigned int seen = 0;
@@ -1224,7 +1253,7 @@ static void* ring4_neon_worker_fn(void* arg) {
 }
 
 static void ring4_parallel_pair_op(
-    dgx_ring4_ctx_t* c, int op,
+    naizi_ring4_ctx_t* c, int op,
     uint16_t* dst_a, const uint16_t* src_a, uint32_t n_a,
     uint16_t* dst_b, const uint16_t* src_b, uint32_t n_b
 ) {
@@ -1247,7 +1276,7 @@ static void ring4_parallel_pair_op(
 }
 
 static inline int ring4_post_write_imm(
-    dgx_rdma_ctx_t* link,
+    naizi_rdma_ctx_t* link,
     size_t local_off,
     uint64_t remote_base_addr,
     uint32_t bytes,
@@ -1269,7 +1298,7 @@ static inline int ring4_post_write_imm(
 
     for (int k = 0; k < active; ++k) {
         const int rid = ridx[k];
-        dgx_rail_t* rail = &link->rails[rid];
+        naizi_rail_t* rail = &link->rails[rid];
         while (rail->tx_signaled_inflight >= 2) {
             int rc = drain_tx_cq_one(rail, rid);
             if (rc != 0) return rc;
@@ -1304,7 +1333,7 @@ static inline int ring4_post_write_imm(
     return active;
 }
 
-static inline void ring4_stash_early(dgx_ring4_ctx_t* ctx, int dir, int rid, uint32_t imm) {
+static inline void ring4_stash_early(naizi_ring4_ctx_t* ctx, int dir, int rid, uint32_t imm) {
     int cnt = ctx->early_cnt[dir][rid];
     if (cnt < 16) {
         ctx->early_imm[dir][rid][cnt] = imm;
@@ -1314,7 +1343,7 @@ static inline void ring4_stash_early(dgx_ring4_ctx_t* ctx, int dir, int rid, uin
     }
 }
 
-static inline int ring4_take_early(dgx_ring4_ctx_t* ctx, int dir, int rid, uint32_t expect_imm) {
+static inline int ring4_take_early(naizi_ring4_ctx_t* ctx, int dir, int rid, uint32_t expect_imm) {
     int cnt = ctx->early_cnt[dir][rid];
     for (int i = 0; i < cnt; ++i) {
         if (ctx->early_imm[dir][rid][i] == expect_imm) {
@@ -1327,9 +1356,9 @@ static inline int ring4_take_early(dgx_ring4_ctx_t* ctx, int dir, int rid, uint3
 }
 
 static inline int ring4_poll_rx_link(
-    dgx_ring4_ctx_t* ctx,
+    naizi_ring4_ctx_t* ctx,
     int dir,
-    dgx_rdma_ctx_t* link,
+    naizi_rdma_ctx_t* link,
     int active,
     const int ridx[2],
     uint32_t expect_imm1,
@@ -1343,7 +1372,7 @@ static inline int ring4_poll_rx_link(
         if (!done1[k] && ring4_take_early(ctx, dir, rid, expect_imm1)) done1[k] = 1;
         if (expect_imm2 != 0u && !done2[k] && ring4_take_early(ctx, dir, rid, expect_imm2)) done2[k] = 1;
         if (done1[k] && (expect_imm2 == 0u || done2[k])) continue;
-        dgx_rail_t* rail = &link->rails[rid];
+        naizi_rail_t* rail = &link->rails[rid];
         int n = ibv_poll_cq(rail->cq_rx, 1, &wc);
         if (n > 0) {
             if (wc.status != IBV_WC_SUCCESS) {
@@ -1351,7 +1380,7 @@ static inline int ring4_poll_rx_link(
                 return -6;
             }
             rail->rx_wr_ids[rail->rx_consumed++] = wc.wr_id;
-            if (rail->rx_consumed >= DGX_RX_REPLENISH) {
+            if (rail->rx_consumed >= NAIZI_RX_REPLENISH) {
                 if (flush_recv_replenish(rail) != 0) return -8;
             }
             if (wc.imm_data == expect_imm1) done1[k] = 1;
@@ -1364,7 +1393,7 @@ static inline int ring4_poll_rx_link(
     return 0;
 }
 
-dgx_ring4_ctx_t* dgx_ring4_open(
+naizi_ring4_ctx_t* naizi_ring4_open(
     int rank,
     int num_rails,
     const char** prev_devs,
@@ -1379,10 +1408,10 @@ dgx_ring4_ctx_t* dgx_ring4_open(
     size_t rx_next1_off,
     size_t rx_opp0_off,
     size_t rx_opp1_off,
-    dgx_rail_endpoint_t* out_prev_eps,
-    dgx_rail_endpoint_t* out_next_eps
+    naizi_rail_endpoint_t* out_prev_eps,
+    naizi_rail_endpoint_t* out_next_eps
 ) {
-    dgx_ring4_ctx_t* c = (dgx_ring4_ctx_t*)calloc(1, sizeof(dgx_ring4_ctx_t));
+    naizi_ring4_ctx_t* c = (naizi_ring4_ctx_t*)calloc(1, sizeof(naizi_ring4_ctx_t));
     if (!c) return NULL;
     c->rank = rank;
     c->num_rails = num_rails;
@@ -1411,11 +1440,11 @@ dgx_ring4_ctx_t* dgx_ring4_open(
     }
 
     // prev link's local RX buffers are rx_prev[0/1] (written by prev's next link!)
-    c->prev = dgx_rdma_open(num_rails, prev_devs, prev_gids, uma_host_ptr, uma_bytes, rx_prev0_off, rx_prev1_off, out_prev_eps);
+    c->prev = naizi_rdma_open(num_rails, prev_devs, prev_gids, uma_host_ptr, uma_bytes, rx_prev0_off, rx_prev1_off, out_prev_eps);
     if (!c->prev) { free(c); return NULL; }
     // next link's local RX buffers are rx_next[0/1] (written by next's prev link!)
-    c->next = dgx_rdma_open(num_rails, next_devs, next_gids, uma_host_ptr, uma_bytes, rx_next0_off, rx_next1_off, out_next_eps);
-    if (!c->next) { dgx_rdma_close(c->prev); free(c); return NULL; }
+    c->next = naizi_rdma_open(num_rails, next_devs, next_gids, uma_host_ptr, uma_bytes, rx_next0_off, rx_next1_off, out_next_eps);
+    if (!c->next) { naizi_rdma_close(c->prev); free(c); return NULL; }
 
     atomic_init(&c->job_epoch, 0u);
     atomic_init(&c->stop_pool, 0);
@@ -1438,19 +1467,19 @@ dgx_ring4_ctx_t* dgx_ring4_open(
     return c;
 }
 
-int dgx_ring4_connect(
-    dgx_ring4_ctx_t* ctx,
-    const dgx_rail_endpoint_t* remote_prev_eps,
-    const dgx_rail_endpoint_t* remote_next_eps
+int naizi_ring4_connect(
+    naizi_ring4_ctx_t* ctx,
+    const naizi_rail_endpoint_t* remote_prev_eps,
+    const naizi_rail_endpoint_t* remote_next_eps
 ) {
     if (!ctx) return -1;
-    int rc = dgx_rdma_connect(ctx->prev, remote_prev_eps);
+    int rc = naizi_rdma_connect(ctx->prev, remote_prev_eps);
     if (rc != 0) return rc;
-    return dgx_rdma_connect(ctx->next, remote_next_eps);
+    return naizi_rdma_connect(ctx->next, remote_next_eps);
 }
 
-int dgx_ring4_exchange_2hop(
-    dgx_ring4_ctx_t* ctx,
+int naizi_ring4_exchange_2hop(
+    naizi_ring4_ctx_t* ctx,
     size_t tx_offset,
     size_t rx_prev_offset,
     uint32_t slot,
@@ -1509,9 +1538,9 @@ int dgx_ring4_exchange_2hop(
         if (hop2_cw_sent && hop2_ccw_sent && prev_h2_done && next_h2_done && next_h1_done) break;
 
         if ((++polls & 4095u) == 0u) {
-            uint64_t now = dgx_monotonic_ns();
+            uint64_t now = naizi_monotonic_ns();
             if (t0 == 0) t0 = now;
-            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) {
+            else if (now - t0 > NAIZI_RDMA_TIMEOUT_NS) {
                 fprintf(stderr, "[NaiZi Ring4] 2-hop exchange timeout (>15s) seq=%u split=%d cw=%d ccw=%d p1=%d,%d p2=%d,%d n1=%d,%d n2=%d,%d\n",
                         seq, split_h2, hop2_cw_sent, hop2_ccw_sent, p_h1[0], p_h1[1], p_h2[0], p_h2[1], n_h1[0], n_h1[1], n_h2[0], n_h2[1]);
                 return -7;
@@ -1522,7 +1551,7 @@ int dgx_ring4_exchange_2hop(
 }
 
 static int ring4_send_recv_pair(
-    dgx_ring4_ctx_t* ctx,
+    naizi_ring4_ctx_t* ctx,
     size_t cw_tx_off, uint32_t cw_bytes,
     size_t ccw_tx_off, uint32_t ccw_bytes,
     uint32_t slot,
@@ -1543,16 +1572,16 @@ static int ring4_send_recv_pair(
         if (act_n > 0) { int rc = ring4_poll_rx_link(ctx, 0, ctx->prev, act_n, ridx_p, imm, 0u, dp, dum); if (rc != 0) return rc; }
         if (act_p > 0) { int rc = ring4_poll_rx_link(ctx, 1, ctx->next, act_p, ridx_n, imm, 0u, dn, dum); if (rc != 0) return rc; }
         if ((++polls & 4095u) == 0u) {
-            uint64_t now = dgx_monotonic_ns();
+            uint64_t now = naizi_monotonic_ns();
             if (t0 == 0) t0 = now;
-            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) return -7;
+            else if (now - t0 > NAIZI_RDMA_TIMEOUT_NS) return -7;
         }
     }
     return 0;
 }
 
-int dgx_ring4_allreduce_large_bf16(
-    dgx_ring4_ctx_t* ctx,
+int naizi_ring4_allreduce_large_bf16(
+    naizi_ring4_ctx_t* ctx,
     size_t data_offset,
     size_t rx_prev_offset,
     size_t rx_next_offset,
@@ -1573,7 +1602,7 @@ int dgx_ring4_allreduce_large_bf16(
 
     uint16_t* data = (uint16_t*)((uint8_t*)ctx->uma_base + data_offset);
 
-    // Phase 1: Reduce-Scatter (3 steps, ping-ponging rx[0/1])
+    // Reduce-Scatter (3 steps, ping-ponging rx[0/1])
     for (int step = 0; step < 3; ++step) {
         const uint32_t s = (uint32_t)step & 1u;
         int cw_send_c  = (rank - step + 4) & 3;
@@ -1605,7 +1634,7 @@ int dgx_ring4_allreduce_large_bf16(
         ring4_parallel_pair_op(ctx, 0, data + cw_r0, rx_p, cw_rn, data + half_el + ccw_r0, rx_n, ccw_rn);
     }
 
-    // Phase 2: AllGather (3 steps, ping-ponging rx[0/1])
+    // AllGather (3 steps, ping-ponging rx[0/1])
     for (int step = 0; step < 3; ++step) {
         const uint32_t s = (uint32_t)(step + 3) & 1u;
         int cw_send_c  = (rank + 1 - step + 4) & 3;
@@ -1639,8 +1668,8 @@ int dgx_ring4_allreduce_large_bf16(
     return 0;
 }
 
-int dgx_ring4_allgather_2hop(
-    dgx_ring4_ctx_t* ctx,
+int naizi_ring4_allgather_2hop(
+    naizi_ring4_ctx_t* ctx,
     size_t base_offset,
     uint32_t chunk_bytes,
     uint32_t base_seq
@@ -1660,8 +1689,8 @@ int dgx_ring4_allgather_2hop(
     return 0;
 }
 
-int dgx_ring4_reduce_scatter_2hop(
-    dgx_ring4_ctx_t* ctx,
+int naizi_ring4_reduce_scatter_2hop(
+    naizi_ring4_ctx_t* ctx,
     size_t rs_tx_prev_off,
     size_t rs_tx_next_off,
     size_t rs_tx_opp_off,
@@ -1726,12 +1755,12 @@ int dgx_ring4_reduce_scatter_2hop(
         struct ibv_wc wc;
         for (int k = 0; k < nr; ++k) {
             // Poll ctx->prev RX (receives from prev's next link: imm_dir, imm_opp1, imm_opp2)
-            dgx_rail_t* rp = &ctx->prev->rails[k];
+            naizi_rail_t* rp = &ctx->prev->rails[k];
             int n = ibv_poll_cq(rp->cq_rx, 1, &wc);
             if (n > 0) {
                 if (wc.status != IBV_WC_SUCCESS) return -6;
                 rp->rx_wr_ids[rp->rx_consumed++] = wc.wr_id;
-                if (rp->rx_consumed >= DGX_RX_REPLENISH && flush_recv_replenish(rp) != 0) return -8;
+                if (rp->rx_consumed >= NAIZI_RX_REPLENISH && flush_recv_replenish(rp) != 0) return -8;
                 int slot_d = (act_d_next == 1 && k == ridx_d[0]) ? 0 : k;
                 int slot_o = (act_o_cw == 1 && k == ridx_o[0]) ? 0 : k;
                 if (wc.imm_data == imm_dir)       p_dir[slot_d] = 1;
@@ -1741,12 +1770,12 @@ int dgx_ring4_reduce_scatter_2hop(
             } else if (n < 0) return -5;
 
             // Poll ctx->next RX (receives from next's prev link: imm_dir, imm_opp1, imm_opp2)
-            dgx_rail_t* rn = &ctx->next->rails[k];
+            naizi_rail_t* rn = &ctx->next->rails[k];
             n = ibv_poll_cq(rn->cq_rx, 1, &wc);
             if (n > 0) {
                 if (wc.status != IBV_WC_SUCCESS) return -6;
                 rn->rx_wr_ids[rn->rx_consumed++] = wc.wr_id;
-                if (rn->rx_consumed >= DGX_RX_REPLENISH && flush_recv_replenish(rn) != 0) return -8;
+                if (rn->rx_consumed >= NAIZI_RX_REPLENISH && flush_recv_replenish(rn) != 0) return -8;
                 int slot_d = (act_d_prev == 1 && k == ridx_d[0]) ? 0 : k;
                 int slot_o = (act_o_ccw == 1 && k == ridx_o[0]) ? 0 : k;
                 if (wc.imm_data == imm_dir)       n_dir[slot_d] = 1;
@@ -1773,9 +1802,9 @@ int dgx_ring4_reduce_scatter_2hop(
             break;
         }
         if ((++polls & 4095u) == 0u) {
-            uint64_t now = dgx_monotonic_ns();
+            uint64_t now = naizi_monotonic_ns();
             if (t0 == 0) t0 = now;
-            else if (now - t0 > DGX_RDMA_TIMEOUT_NS) {
+            else if (now - t0 > NAIZI_RDMA_TIMEOUT_NS) {
                 fprintf(stderr, "[NaiZi Ring4] RS 2-hop timeout (>15s) seq=%u bytes=%u fwd=%d,%d dir=%d,%d/%d,%d o1=%d,%d/%d,%d o2=%d,%d/%d,%d\n",
                         seq, slice_bytes, fwd_cw, fwd_ccw, p_dir[0], p_dir[1], n_dir[0], n_dir[1],
                         p_o1[0], p_o1[1], n_o1[0], n_o1[1], p_o2[0], p_o2[1], n_o2[0], n_o2[1]);
@@ -1786,7 +1815,7 @@ int dgx_ring4_reduce_scatter_2hop(
     return 0;
 }
 
-void dgx_ring4_close(dgx_ring4_ctx_t* ctx) {
+void naizi_ring4_close(naizi_ring4_ctx_t* ctx) {
     if (!ctx) return;
     if (ctx->num_workers_spawned > 0) {
         atomic_store_explicit(&ctx->stop_pool, 1, memory_order_release);
@@ -1796,7 +1825,7 @@ void dgx_ring4_close(dgx_ring4_ctx_t* ctx) {
         ctx->num_workers_spawned = 0;
         ctx->pool_active = 0;
     }
-    dgx_rdma_close(ctx->prev);
-    dgx_rdma_close(ctx->next);
+    naizi_rdma_close(ctx->prev);
+    naizi_rdma_close(ctx->next);
     free(ctx);
 }

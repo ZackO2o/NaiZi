@@ -110,7 +110,7 @@ impl AsyncEngramWorker {
     }
 
     pub(crate) fn recycle(&self, bufs: [Vec<u16>; 2]) {
-        if bufs[0].capacity() >= 6144 * 64 {
+        if bufs[0].capacity() >= 6144 * 4 {
             let _ = self.recycle_tx.send(bufs);
         }
     }

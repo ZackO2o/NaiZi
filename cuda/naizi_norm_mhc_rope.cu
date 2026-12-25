@@ -13,7 +13,7 @@ using namespace naizi;
 static constexpr int kHcMult = 4;
 
 //GB10 24 MiB L2 Protection & Blackwell PDL (sm_121a)
-__device__ __forceinline__ uint64_t mz_l2_evict_first_policy() {
+__device__ __forceinline__ uint64_t naizi_l2_evict_first_policy() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint64_t pol;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
@@ -23,7 +23,7 @@ __device__ __forceinline__ uint64_t mz_l2_evict_first_policy() {
 #endif
 }
 
-__device__ __forceinline__ uint4 mz_ld_evict_first_u4(const void* ptr, uint64_t pol) {
+__device__ __forceinline__ uint4 naizi_ld_evict_first_u4(const void* ptr, uint64_t pol) {
     uint4 v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile(
@@ -38,25 +38,25 @@ __device__ __forceinline__ uint4 mz_ld_evict_first_u4(const void* ptr, uint64_t 
     return v;
 }
 
-__device__ __forceinline__ float4 mz_ld_evict_first_f4(const void* ptr, uint64_t pol) {
-    uint4 u = mz_ld_evict_first_u4(ptr, pol);
+__device__ __forceinline__ float4 naizi_ld_evict_first_f4(const void* ptr, uint64_t pol) {
+    uint4 u = naizi_ld_evict_first_u4(ptr, pol);
     return *reinterpret_cast<const float4*>(&u);
 }
 
-__device__ __forceinline__ void mz_pdl_launch_dependents() {
+__device__ __forceinline__ void naizi_pdl_launch_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
 }
 
-__device__ __forceinline__ void mz_pdl_wait() {
+__device__ __forceinline__ void naizi_pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;");
 #endif
 }
 
 template <typename KernelFn, typename... Args>
-static inline void mz_launch_pdl(
+static inline void naizi_launch_pdl(
     dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
     KernelFn kernel, Args... args
 ) {
@@ -74,7 +74,7 @@ static inline void mz_launch_pdl(
 }
 
 //One-time flat BF16 cache of hc_fn [24, H4] -> cuts Decode LPDDR5X traffic 157 MB -> 78.6 MB/step!
-__global__ void mz_pack_flat_hc_fn_bf16_kernel(
+__global__ void naizi_pack_flat_hc_fn_bf16_kernel(
     const float* __restrict__ src_f32,
     __nv_bfloat16* __restrict__ dst_bf16,
     int total_elems
@@ -105,7 +105,7 @@ static const __nv_bfloat16* get_flat_hc_fn_bf16(const float* hc_fn, int H4, cuda
     const int total = 24 * H4;
     __nv_bfloat16* dev_buf = nullptr;
     if (cudaMalloc(&dev_buf, static_cast<size_t>(total) * sizeof(__nv_bfloat16)) != cudaSuccess) return nullptr;
-    mz_pack_flat_hc_fn_bf16_kernel<<<192, 256, 0, stream>>>(hc_fn, dev_buf, total);
+    naizi_pack_flat_hc_fn_bf16_kernel<<<192, 256, 0, stream>>>(hc_fn, dev_buf, total);
     std::lock_guard<std::mutex> lk(g_mu);
     auto ins = g_cache.emplace(hc_fn, dev_buf);
     if (!ins.second) {
@@ -137,7 +137,7 @@ void mhc_proj_splitk_v2_bf16_kernel(
 
     const uint4* fn_row = reinterpret_cast<const uint4*>(hc_fn + static_cast<size_t>(row) * H4);
     const bool do_sq = (row == 0);
-    const uint64_t l2_pol = mz_l2_evict_first_policy();
+    const uint64_t l2_pol = naizi_l2_evict_first_policy();
 
     float dot[MAX_M];
     float sq[MAX_M];
@@ -145,7 +145,7 @@ void mhc_proj_splitk_v2_bf16_kernel(
     for (int c = 0; c < MAX_M; ++c) { dot[c] = 0.0f; sq[c] = 0.0f; }
 
     for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
-        const uint4 wv = mz_ld_evict_first_u4(fn_row + i, l2_pol);
+        const uint4 wv = naizi_ld_evict_first_u4(fn_row + i, l2_pol);
         const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
         const float2 wf0 = __bfloat1622float2(wp[0]);
         const float2 wf1 = __bfloat1622float2(wp[1]);
@@ -202,7 +202,7 @@ void mhc_proj_splitk_v2_bf16_kernel(
         scratch_partials[base + row] = tot_d;
         if (do_sq) scratch_partials[base + 24u] = tot_s;
     }
-    mz_pdl_launch_dependents();
+    naizi_pdl_launch_dependents();
 }
 
 //============================================================================
@@ -337,7 +337,7 @@ void mhc_proj_splitk_v2_kernel(
         scratch_partials[base + row] = td;
         if (do_sq) scratch_partials[base + 24] = ts;
     }
-    mz_pdl_launch_dependents();
+    naizi_pdl_launch_dependents();
 }
 
 __global__ void mhc_sinkhorn20_finish_v2_kernel(
@@ -352,7 +352,7 @@ __global__ void mhc_sinkhorn20_finish_v2_kernel(
     const int m = blockIdx.x;
     if (m >= M) return;
     const int lane = threadIdx.x; //0..31
-    mz_pdl_wait();
+    naizi_pdl_wait();
 
     //Parallel warp reduction across k_splits for all 25 entries!
     float val = 0.0f;
@@ -599,12 +599,12 @@ void mhc_proj_sinkhorn20_bm16_kernel(
 }
 
 //============================================================================
-//2b2. Phase 7Q: 16-Token-Per-CTA 1-Pass BF16-Weight mHC Sinkhorn-20 (M=1..192)
+//2b2. 16-Token-Per-CTA 1-Pass BF16-Weight mHC Sinkhorn-20 (M=1..192)
 //     Reads h4[M, 20480] ONCE (24x less DRAM traffic than splitk_v2 at M=192:
 //     0.63 GB vs 15.1 GB across 80 calls!), uses cached BF16 hc_fn (2x smaller),
 //     fuses proj + Sinkhorn-20 finish into 1 launch, and is 100.000% 0-ULP across M=1..192!
 //============================================================================
-// Phase 7T: 200-TFLOPS Blackwell m16n8k16 Tensor Core Split-K=4 1-Pass mHC Projection!
+// 200-TFLOPS Blackwell m16n8k16 Tensor Core Split-K=4 1-Pass mHC Projection!
 // Reads h4 ONCE (24x less DRAM than scalar split-K), 12.1 KB SMEM, 12 acc regs (0 spills!),
 // 48 CTAs @ M=192 (exact 100% of GB10 SMs), 100.000% 0-ULP BINV=1 across M=1..192!
 __global__ __launch_bounds__(256, 3)
@@ -726,10 +726,10 @@ void mhc_proj_tc_splitk_bf16_kernel(
         scratch_partials[(static_cast<size_t>(sp) * M + (m_base + r)) * 25 + c] = val;
     }
     __syncthreads();
-    mz_pdl_launch_dependents();
+    naizi_pdl_launch_dependents();
 }
 
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 2)
 void mhc_proj_sinkhorn20_bm16_bf16_kernel(
     const __nv_bfloat16* __restrict__ h4,       //[M, H4]
     const __nv_bfloat16* __restrict__ hc_fn_b,  //[24, H4] BF16
@@ -1659,7 +1659,7 @@ void moe_gate_gemv_bf162_v2_kernel(
     const int stride_in_exp = WARPS_PER_EXP * 32; //128 or 256
     const float4* wr = reinterpret_cast<const float4*>(gate_w + static_cast<size_t>(e) * H);
     const bool reuse_l2 = (gridDim.y > 1);
-    const uint64_t l2_pol = mz_l2_evict_first_policy();
+    const uint64_t l2_pol = naizi_l2_evict_first_policy();
 
     float acc[MAX_M];
     #pragma unroll
@@ -1667,7 +1667,7 @@ void moe_gate_gemv_bf162_v2_kernel(
 
     #pragma unroll 1
     for (int i = tid_in_exp; i < h8; i += stride_in_exp) {
-        float4 wv = reuse_l2 ? __ldg(wr + i) : mz_ld_evict_first_f4(wr + i, l2_pol);
+        float4 wv = reuse_l2 ? __ldg(wr + i) : naizi_ld_evict_first_f4(wr + i, l2_pol);
         const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
@@ -1700,7 +1700,7 @@ void moe_gate_gemv_bf162_v2_kernel(
         for (int w = 0; w < WARPS_PER_EXP; ++w) tot += sm[local_e][m][w];
         out_logits[static_cast<size_t>(m_base + m) * E + e] = tot;
     }
-    mz_pdl_launch_dependents();
+    naizi_pdl_launch_dependents();
 }
 
 //8-Tokens/CTA Zero-Spill (STACK:0) Warp-Parallel MoE Router Top-6 (E == 384 -> 12 experts/lane!)
@@ -1841,7 +1841,7 @@ void moe_router_topk_warp8_e384_kernel(
     }
 }
 
-// Phase 7Z: BCEP-POOL (Hard-Capped Batch-Cooperative Constrained-Pool Routing)!
+// BCEP-POOL (Hard-Capped Batch-Cooperative Constrained-Pool Routing)!
 //   - strict_det (T=0 Prefill / SpecMem / C=32 Swarm / Math / Code): BCEP skipped -> 100% 0-ULP token-local Top-P!
 //   - M = 2..16 (C=1 T>0): Free-Rider S_top1 + strong secondary -> 83+ Prose, 145+ Code!
 //   - M = 17..48 (C=8 Diverse): Uncapped Free-Rider S_top1 -> 470+ C=8 Diverse Code!
@@ -2099,7 +2099,7 @@ void moe_router_topk_finish_v2_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    mz_pdl_wait();
+    naizi_pdl_wait();
 
     __shared__ float s_raw[384];
     __shared__ float s_biased[384];
@@ -2274,7 +2274,7 @@ __global__ void expand_embed_mhc4_kernel(
 
 extern "C" {
 
-int mz_rmsnorm_bf16(const void* x_bf16, const void* w_bf16, void* y_bf16, int M, int D, float eps, cudaStream_t stream) {
+int naizi_rmsnorm_bf16(const void* x_bf16, const void* w_bf16, void* y_bf16, int M, int D, float eps, cudaStream_t stream) {
     if (M <= 0) return 0;
     rmsnorm_bf16_kernel<<<M, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
@@ -2285,13 +2285,13 @@ int mz_rmsnorm_bf16(const void* x_bf16, const void* w_bf16, void* y_bf16, int M,
     return (int)cudaGetLastError();
 }
 
-int mz_prepack_hc_fn_bf16(const float* hc_fn_f32, int H, cudaStream_t stream) {
+int naizi_prepack_hc_fn_bf16(const float* hc_fn_f32, int H, cudaStream_t stream) {
     if (!hc_fn_f32 || H <= 0) return 0;
     (void)get_flat_hc_fn_bf16(hc_fn_f32, kHcMult * H, stream);
     return (int)cudaGetLastError();
 }
 
-int mz_mhc_sinkhorn20_bf16(
+int naizi_mhc_sinkhorn20_bf16(
     cublasHandle_t cublas,
     const void* h4_bf16, const float* hc_fn_f32, const float* hc_scale_f32, const float* hc_base_f32,
     float* scratch_mix_25,
@@ -2316,13 +2316,13 @@ int mz_mhc_sinkhorn20_bf16(
         return (v && v[0] == '0') ? 0 : 1;
     }();
     if (mhc_tc_on && hc_fn_bf16 != nullptr && (H4 & 511) == 0) {
-        // Phase 7T: Unified 0-ULP m16n8k16 Tensor Core Split-K=4 across ALL M=1..192!
+        // Unified 0-ULP m16n8k16 Tensor Core Split-K=4 across ALL M=1..192!
         // 48 CTAs @ M=192, 1x h4 DRAM read (0.63 GB/step -> 2.8 ms total across 80L on aux_stream = 0 ms stall!)
         constexpr int k_tc_splits = 4;
         dim3 grid(k_tc_splits, (M + 15) / 16);
-        mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_tc_splitk_bf16_kernel,
+        naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_tc_splitk_bf16_kernel,
             h4, hc_fn_bf16, scratch_mix_25, M, H4, k_tc_splits);
-        mz_launch_pdl(
+        naizi_launch_pdl(
             dim3(M), dim3(32), 0, stream,
             mhc_sinkhorn20_finish_v2_kernel,
             scratch_mix_25, hc_scale_f32, hc_base_f32,
@@ -2330,7 +2330,7 @@ int mz_mhc_sinkhorn20_bf16(
         );
         return (int)cudaGetLastError();
     }
-    // Phase 7K fallback: Fixed k_splits=1 across ALL M=1..192 -> 100% 0-ULP BINV=1!
+    // fallback: Fixed k_splits=1 across ALL M=1..192 -> 100% 0-ULP BINV=1!
     static const int mhc_ksplits_binv = []() {
         const char* v = getenv("NAIZI_MHC_KSPLITS");
         if (v && v[0] >= '1' && v[0] <= '8') return atoi(v);
@@ -2340,48 +2340,48 @@ int mz_mhc_sinkhorn20_bf16(
     if (M == 1) {
         dim3 grid(k_splits, 24, 1);
         if (hc_fn_bf16) {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<1>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<1>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
         } else {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<1>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<1>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
         }
     } else if (M == 2) {
         dim3 grid(k_splits, 24, 1);
         if (hc_fn_bf16) {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<2>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<2>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
         } else {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<2>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<2>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
         }
     } else if (M <= 4) {
         dim3 grid(k_splits, 24, 1);
         if (hc_fn_bf16) {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<4>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<4>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
         } else {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<4>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<4>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
         }
     } else if (M <= 6) {
         dim3 grid(k_splits, 24, 1);
         if (hc_fn_bf16) {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<6>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<6>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
         } else {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<6>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<6>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
         }
     } else if (M <= 8) {
         dim3 grid(k_splits, 24, 1);
         if (hc_fn_bf16) {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<8>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<8>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
         } else {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<8>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<8>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
         }
     } else {
         const int m_tiles = (M + 15) / 16;
         dim3 grid(k_splits, 24, m_tiles);
         if (hc_fn_bf16) {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<16>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<16>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
         } else {
-            mz_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<16>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
+            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<16>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
         }
     }
-    mz_launch_pdl(
+    naizi_launch_pdl(
         dim3(M), dim3(32), 0, stream,
         mhc_sinkhorn20_finish_v2_kernel,
         scratch_mix_25, hc_scale_f32, hc_base_f32,
@@ -2390,7 +2390,7 @@ int mz_mhc_sinkhorn20_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_mhc_pre_collapse_rmsnorm_bf16(
+int naizi_mhc_pre_collapse_rmsnorm_bf16(
     const void* h4_bf16, const float* pre_mix, const void* norm_w_bf16, void* out_bf16,
     int M, int H, float eps, cudaStream_t stream
 ) {
@@ -2405,7 +2405,7 @@ int mz_mhc_pre_collapse_rmsnorm_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_mhc_sinkhorn20_pre_rmsnorm_bf16(
+int naizi_mhc_sinkhorn20_pre_rmsnorm_bf16(
     cublasHandle_t cublas,
     const void* h4_bf16,
     const float* hc_fn_f32, const float* hc_scale_f32, const float* hc_base_f32,
@@ -2426,16 +2426,16 @@ int mz_mhc_sinkhorn20_pre_rmsnorm_bf16(
         );
         return (int)cudaGetLastError();
     }
-    int rc = mz_mhc_sinkhorn20_bf16(
+    int rc = naizi_mhc_sinkhorn20_bf16(
         cublas, h4_bf16, hc_fn_f32, hc_scale_f32, hc_base_f32,
         scratch_mix_25, out_pre_next, out_post, out_comb,
         M, H, rms_eps, hc_eps, iters, stream
     );
     if (rc != 0) return rc;
-    return mz_mhc_pre_collapse_rmsnorm_bf16(h4_bf16, in_pre_cur, norm_w_bf16, out_x_norm_bf16, M, H, rms_eps, stream);
+    return naizi_mhc_pre_collapse_rmsnorm_bf16(h4_bf16, in_pre_cur, norm_w_bf16, out_x_norm_bf16, M, H, rms_eps, stream);
 }
 
-int mz_mhc_post_combine_bf16(
+int naizi_mhc_post_combine_bf16(
     const void* residual_h4, const void* sub_out_bf16, const float* post_mix, const float* comb_mix,
     void* out_h4, int M, int H, cudaStream_t stream
 ) {
@@ -2453,7 +2453,7 @@ int mz_mhc_post_combine_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_engram_gate_add_split_bf16(
+int naizi_engram_gate_add_split_bf16(
     void* h4_bf16, const void* kv_lo_bf16, const void* kv_hi_bf16,
     const void* q_weight_bf16, const void* k_weight_bf16,
     int M, int H, float eps, cudaStream_t stream
@@ -2470,7 +2470,7 @@ int mz_engram_gate_add_split_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_engram_gate_add_split4_bf16(
+int naizi_engram_gate_add_split4_bf16(
     void* h4_bf16, const void* kv_all_bf16,
     const void* q_weight_bf16, const void* k_weight_bf16,
     int M, int H, float eps, cudaStream_t stream
@@ -2486,7 +2486,7 @@ int mz_engram_gate_add_split4_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_engram_gate_add_bf16(
+int naizi_engram_gate_add_bf16(
     void* h4_bf16, const void* kv_25600_bf16, const void* q_weight_bf16, const void* k_weight_bf16,
     int M, int H, float eps, cudaStream_t stream
 ) {
@@ -2501,7 +2501,7 @@ int mz_engram_gate_add_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_apply_rope_yarn_bf16(
+int naizi_apply_rope_yarn_bf16(
     void* x_bf16, const int32_t* positions, const float* inv_freqs,
     int M, int num_heads, int head_dim, int rope_dim, int inverse, cudaStream_t stream
 ) {
@@ -2523,7 +2523,7 @@ int mz_apply_rope_yarn_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_apply_rope_cpos_bf16(
+int naizi_apply_rope_cpos_bf16(
     void* x_bf16, const int32_t* emit_cpos, const float* inv_freqs,
     int M, int head_dim, int rope_dim, int ratio, cudaStream_t stream
 ) {
@@ -2535,7 +2535,7 @@ int mz_apply_rope_cpos_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_moe_router_sqrtsoftplus_topk6_vl(
+int naizi_moe_router_sqrtsoftplus_topk6_vl(
     cublasHandle_t cublas,
     const void* x_bf16, const void* gate_w_bf16, const float* gate_bias,
     const float* gate_bias_vl, const uint8_t* image_mask,
@@ -2548,26 +2548,26 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
     const bool strict_det = (allow_prune & 32) != 0;
     const bool is_prefill_mode = (allow_prune & 64) != 0;
     allow_prune &= 15;
-    if (M <= 192 && (H & 31) == 0) {
-        // Phase 7K: Unified 0-ULP BF16 Tensor Core Router across ALL M=1..192 (eliminates +8.6ms M=192 GEMV regression!)
-        dgx_bf16_mma_binv_linear(x_bf16, gate_w_bf16, scratch_logits_f32, M, num_experts, H, 0, stream);
+    if (M > 8 && M <= 192 && (H & 31) == 0) {
+        // Unified 0-ULP BF16 Tensor Core Router for M=9..192; M=1..8 uses high-BW GEMV (222 GB/s vs 188 GB/s)!
+        naizi_bf16_mma_binv_linear(x_bf16, gate_w_bf16, scratch_logits_f32, M, num_experts, H, 0, stream);
     } else if (M <= 16) {
         const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
         const __nv_bfloat16* gw = reinterpret_cast<const __nv_bfloat16*>(gate_w_bf16);
         if (num_experts >= 192) {
             const int gx = (num_experts + 1) / 2;
-            if (M == 1)      mz_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<1, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
-            else if (M <= 4) mz_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<4, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
-            else if (M == 5) mz_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<5, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
-            else if (M == 6) mz_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<6, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
-            else             mz_launch_pdl(dim3(gx, (M + 7) / 8), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<8, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
+            if (M == 1)      naizi_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<1, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
+            else if (M <= 4) naizi_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<4, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
+            else if (M == 5) naizi_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<5, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
+            else if (M == 6) naizi_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<6, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
+            else             naizi_launch_pdl(dim3(gx, (M + 7) / 8), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<8, 2>, x, gw, scratch_logits_f32, M, num_experts, H);
         } else {
             const int gx = num_experts;
-            if (M == 1)      mz_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<1, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
-            else if (M <= 4) mz_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<4, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
-            else if (M == 5) mz_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<5, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
-            else if (M == 6) mz_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<6, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
-            else             mz_launch_pdl(dim3(gx, (M + 7) / 8), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<8, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
+            if (M == 1)      naizi_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<1, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
+            else if (M <= 4) naizi_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<4, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
+            else if (M == 5) naizi_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<5, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
+            else if (M == 6) naizi_launch_pdl(dim3(gx, 1), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<6, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
+            else             naizi_launch_pdl(dim3(gx, (M + 7) / 8), dim3(256), 0, stream, moe_gate_gemv_bf162_v2_kernel<8, 1>, x, gw, scratch_logits_f32, M, num_experts, H);
         }
     } else {
         cublasSetStream(cublas, stream);
@@ -2581,242 +2581,58 @@ int mz_moe_router_sqrtsoftplus_topk6_vl(
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
         );
     }
-    static bool cfg_init = false;
-    static float g_expert_topp_dec = 0.65f;
-    static float g_expert_topp_pre = 1.0f;
-    static float g_expert_topp_batch = -1.0f;
-    static int   g_expert_min_k = 2;
-    static int   g_expert_min_k_batch = -1;
-    static int   g_protect_anchor = 0;
-    static int   g_energy_mode = 1; //default: Energy-proportional raw^2 = softplus(z)!
-    static int   g_layer_protect = 2; //KV-Source default: Protect L0,L1,L14,L38,L39 (tier 0) + L19->L20 full-res KV/Candidate feeder on prefill (tier 2)!
-    static float g_entropy_boost = 0.25f;
-    static float g_entropy_thresh = 0.960f;
-    static int   g_entropy_decode = 1; // Entropy-adaptive needle/abstention protection on low-concurrency decode (M<=16)!
-    static float g_dspark_topp = 1.0f; // Optional drafter-only Top-P override via NAIZI_DSPARK_TOPP
-    if (!cfg_init) {
-        cfg_init = true;
-        const char* ep = getenv("NAIZI_EXPERT_TOPP");
-        if (ep && ep[0] != '\0') {
-            float v = strtof(ep, nullptr);
-            if (v >= 0.30f && v <= 1.0f) { g_expert_topp_dec = v; g_expert_topp_pre = v; }
-        }
-        const char* epp = getenv("NAIZI_EXPERT_TOPP_PREFILL");
-        if (epp && epp[0] != '\0') {
-            float v = strtof(epp, nullptr);
-            if (v >= 0.30f && v <= 1.0f) g_expert_topp_pre = v;
-        }
-        const char* mk = getenv("NAIZI_EXPERT_TOPP_MIN_K");
-        if (mk && mk[0] != '\0') {
-            int v = atoi(mk);
-            if (v >= 1 && v <= 6) g_expert_min_k = v;
-        }
-        const char* pa = getenv("NAIZI_EXPERT_TOPP_ANCHOR");
-        if (pa && pa[0] != '\0') {
-            g_protect_anchor = (atoi(pa) != 0) ? 1 : 0;
-        }
-        const char* md = getenv("NAIZI_EXPERT_TOPP_MODE");
-        if (md && md[0] != '\0') {
-            g_energy_mode = (md[0] == 'l' || md[0] == 'L' || md[0] == '0') ? 0 : 1;
-        }
-        const char* lp = getenv("NAIZI_EXPERT_TOPP_LAYER_PROTECT");
-        if (lp && lp[0] != '\0') {
-            int v = atoi(lp);
-            if (v >= 0 && v <= 3) g_layer_protect = v;
-        }
-        const char* sb = getenv("NAIZI_ENTROPY_TOPP_BOOST");
-        if (sb && sb[0] != '\0') {
-            float v = strtof(sb, nullptr);
-            if (v >= 0.0f && v <= 0.6f) g_entropy_boost = v;
-        }
-        const char* st = getenv("NAIZI_ENTROPY_TOPP_THRESH");
-        if (st && st[0] != '\0') {
-            float v = strtof(st, nullptr);
-            if (v >= 0.50f && v <= 0.99f) g_entropy_thresh = v;
-        }
-        const char* ed = getenv("NAIZI_ENTROPY_TOPP_DECODE");
-        if (ed && ed[0] != '\0') {
-            g_entropy_decode = (atoi(ed) != 0) ? 1 : 0;
-        }
-        const char* dt = getenv("NAIZI_DSPARK_TOPP");
-        if (dt && dt[0] != '\0') {
-            float v = strtof(dt, nullptr);
-            if (v >= 0.30f && v <= 1.0f) g_dspark_topp = v;
-        }
-        const char* eb = getenv("NAIZI_EXPERT_TOPP_BATCH");
-        if (eb && eb[0] != '\0') {
-            float v = strtof(eb, nullptr);
-            if (v >= 0.30f && v <= 1.0f) g_expert_topp_batch = v;
-        }
-        const char* mb = getenv("NAIZI_EXPERT_TOPP_BATCH_MIN_K");
-        if (mb && mb[0] != '\0') {
-            int v = atoi(mb);
-            if (v >= 1 && v <= 6) g_expert_min_k_batch = v;
-        }
-        if (g_expert_topp_dec < 0.9999f || g_expert_topp_pre < 0.9999f || (g_expert_topp_batch > 0.0f && g_expert_topp_batch < 0.9999f)) {
-            fprintf(stderr, "[NaiZi] KV-Source + Entropy-Adaptive Expert Top-P ENABLED: dec=%.3f batch=%.3f prefill=%.3f dspark=%.3f min_k=%d(b=%d) mode=%s layer_protect=%d entropy=(boost=%.2f,thresh=%.2f,dec=%d) anchor=%d\n",
-                    g_expert_topp_dec, (g_expert_topp_batch > 0.0f) ? g_expert_topp_batch : g_expert_topp_dec,
-                    g_expert_topp_pre, g_dspark_topp, g_expert_min_k,
-                    (g_expert_min_k_batch > 0) ? g_expert_min_k_batch : g_expert_min_k,
-                    g_energy_mode ? "energy(raw^2)" : "linear(sqrt)", g_layer_protect,
-                    g_entropy_boost, g_entropy_thresh, g_entropy_decode, g_protect_anchor);
-        }
-    }
-    static int g_expert_batch_min_m = 49; // Phase 7T: protect C=8 (M<=48) high-acceptance; prune C=32 diverse (M>=49)
-    static bool g_batch_min_m_init = false;
-    if (!g_batch_min_m_init) {
-        g_batch_min_m_init = true;
-        const char* bm = getenv("NAIZI_EXPERT_TOPP_BATCH_MIN_M");
-        if (bm && bm[0] != '\0') {
-            int v = atoi(bm);
-            if (v >= 8 && v <= 256) g_expert_batch_min_m = v;
-        }
-    }
-    static float g_expert_topp_det = 0.65f;
-    static float g_dspark_batch_topp = 1.0f;
-    static bool g_det_topp_init = false;
-    if (!g_det_topp_init) {
-        g_det_topp_init = true;
-        if (const char* v = getenv("NAIZI_EXPERT_TOPP_DET")) {
-            float fv = strtof(v, nullptr);
-            if (fv >= 0.30f && fv <= 1.0f) g_expert_topp_det = fv;
-        }
-        if (const char* v = getenv("NAIZI_DSPARK_BATCH_TOPP")) {
-            float fv = strtof(v, nullptr);
-            if (fv >= 0.30f && fv <= 1.0f) g_dspark_batch_topp = fv;
-        }
-    }
-    //Keep C=1..32 DSpark verify (M<=192) on unified finish_v2 kernel -> 100% 0-ULP + uniq=1/32 on C=32 Swarm!
-    const bool is_batch_dec = (M >= g_expert_batch_min_m && M < 256);
-    const bool is_dspark_batch = (allow_prune == 4 && M >= 80 && g_dspark_batch_topp < 0.9999f);
-    float eff_topp = (allow_prune == 4) ? (is_dspark_batch ? g_dspark_batch_topp : g_dspark_topp)
-                   : ((M >= 256 || is_prefill_mode) ? g_expert_topp_pre
-                   : (strict_det ? g_expert_topp_det
-                   : ((is_batch_dec && g_expert_topp_batch > 0.0f) ? g_expert_topp_batch : g_expert_topp_dec)));
-    const int eff_min_k = (allow_prune == 4) ? 2 : ((is_batch_dec && g_expert_min_k_batch > 0) ? g_expert_min_k_batch : g_expert_min_k);
-    if (allow_prune != 4) {
-        if (g_layer_protect >= 1 && allow_prune == 0) eff_topp = 1.0f;
-        if (M >= 256 && ((g_layer_protect >= 2 && allow_prune == 2) || (g_layer_protect >= 3 && allow_prune == 3))) eff_topp = 1.0f;
-    }
-    const float eff_entropy_boost = (allow_prune == 4) ? 0.0f : ((M >= 256 || (g_entropy_decode != 0 && M <= 16)) ? g_entropy_boost : 0.0f);
+    // Zero-Loss Exact Full Top-K Routing (100% active experts, zero pruning)
+    (void)allow_prune;
+    (void)is_multi_slot;
+    (void)strict_det;
+    (void)is_prefill_mode;
     if (M > 192 && num_experts == 384 && topk <= 8) {
         moe_router_topk_warp8_e384_kernel<<<(M + 7) / 8, 256, 0, stream>>>(
             scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,
             M, topk, route_scale,
-            eff_topp, eff_min_k, (M <= 16) ? g_protect_anchor : 0, g_energy_mode,
-            eff_entropy_boost, g_entropy_thresh
+            1.0f, topk, 0, 1,
+            0.0f, 1.0f
         );
         return (int)cudaGetLastError();
     }
-    static int g_bcep_on = -1;
-    static int g_bcep_min_m = 2;
-    static int g_bcep_cnt_s = 3;
-    static int g_bcep_cnt_m = 3;
-    static int g_bcep_cnt_l = 4;
-    static float g_bcep_strong = 0.85f;
-    static int g_bcep_cap = 18;
-    static int g_bcep_prot_cap = 24;
-    static int g_bcep_cap_min_m = 49;
-    static int g_bcep_uniq_thresh = 16;
-    static int g_dspark_bcep_cap = 8;
-    if (g_bcep_on < 0) {
-        const char* bo = getenv("NAIZI_BCEP");
-        g_bcep_on = (bo && bo[0] == '0') ? 0 : 1;
-        if (const char* v = getenv("NAIZI_BCEP_MIN_M"))      { int iv = atoi(v); if (iv >= 2 && iv <= 256) g_bcep_min_m = iv; }
-        if (const char* v = getenv("NAIZI_BCEP_CNT_S"))      { int iv = atoi(v); if (iv >= 2 && iv <= 16) g_bcep_cnt_s = iv; }
-        if (const char* v = getenv("NAIZI_BCEP_CNT_M"))      { int iv = atoi(v); if (iv >= 2 && iv <= 32) g_bcep_cnt_m = iv; }
-        if (const char* v = getenv("NAIZI_BCEP_CNT_L"))      { int iv = atoi(v); if (iv >= 2 && iv <= 64) g_bcep_cnt_l = iv; }
-        if (const char* v = getenv("NAIZI_BCEP_STRONG"))     { float fv = strtof(v, nullptr); if (fv >= 0.30f && fv <= 1.0f) g_bcep_strong = fv; }
-        if (const char* v = getenv("NAIZI_BCEP_MAX_EXP"))    { int iv = atoi(v); if (iv >= 0 && iv <= 64) g_bcep_cap = iv; }
-        if (const char* v = getenv("NAIZI_BCEP_PROT_CAP"))   { int iv = atoi(v); if (iv >= 0 && iv <= 64) g_bcep_prot_cap = iv; }
-        if (const char* v = getenv("NAIZI_BCEP_CAP_MIN_M"))  { int iv = atoi(v); if (iv >= 17 && iv <= 192) g_bcep_cap_min_m = iv; }
-        if (const char* v = getenv("NAIZI_BCEP_UNIQ_THRESH")){ int iv = atoi(v); if (iv >= 4 && iv <= 64) g_bcep_uniq_thresh = iv; }
-        if (const char* v = getenv("NAIZI_DSPARK_BCEP_CAP")) { int iv = atoi(v); if (iv >= 0 && iv <= 64) g_dspark_bcep_cap = iv; }
-        if (g_bcep_on) {
-            fprintf(stderr, "[NaiZi] BCEP-POOL-7AC Hard-Cap Constrained-Pool ENABLED: min_m=%d cnt=(%d,%d,%d) strong=%.2f cap=%d(prot=%d, M>=%d, uniq>%d) dspark_cap=%d\n",
-                    g_bcep_min_m, g_bcep_cnt_s, g_bcep_cnt_m, g_bcep_cnt_l, g_bcep_strong, g_bcep_cap, g_bcep_prot_cap, g_bcep_cap_min_m, g_bcep_uniq_thresh, g_dspark_bcep_cap);
-        }
-    }
-    const bool use_dspark_bcep = (g_bcep_on != 0) && !strict_det && (g_dspark_bcep_cap > 0) && (allow_prune == 4)
-                              && (M >= 48 && M <= 192) && (num_experts == 128 && topk == 3);
-    if (use_dspark_bcep) {
-        // 100%-Lossless Drafter-Only BCEP-POOL: cuts C=32 Diverse D-Spark MoE from 128 -> 16 experts (-5 ms/step),
-        // while leaving C=32 Swarm (uniq_top1 <= 16), C=8, and C=1 100% untouched!
-        mz_launch_pdl(
-            dim3(M), dim3(256), 0, stream,
-            moe_router_topk_finish_v2_kernel,
-            scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,
-            M, num_experts, topk, route_scale,
-            0.999f, 3, 0, g_energy_mode, 0.0f, g_entropy_thresh
-        );
-        moe_router_bcep_kernel<<<1, 256, 0, stream>>>(
-            scratch_logits_f32, gate_bias,
-            out_ids, out_weights, M, num_experts, topk, route_scale, 2, 1.0f, g_dspark_bcep_cap, 48, 16
-        );
-        return (int)cudaGetLastError();
-    }
-    const bool is_prot = (g_layer_protect >= 1 && allow_prune == 0);
-    // Strict deterministic T=0 (Prefill / SpecMem / Swarm / Math / Code) skips cross-token BCEP for 100% 0-ULP!
-    // Protected layers (L1/L14/L38/L39) stay 100% full Top-6 for C=1 & C=8; on C=32 T>0 (M>=17) use generous prot_cap!
-    const bool prot_allow_pool = is_prot && is_multi_slot && (g_bcep_prot_cap > 0) && (M >= 17);
-    const bool m_ok_bcep = (M >= g_bcep_min_m && M <= 16) || (is_multi_slot && M >= 17 && M <= 192);
-    const bool use_bcep = (g_bcep_on != 0) && !strict_det && !is_prefill_mode && (allow_prune != 4) && (!is_prot || prot_allow_pool) && m_ok_bcep
-                       && (num_experts == 384 && topk == 6);
-    if (use_bcep) {
-        // Emit all 6 sorted candidates (eff_topp=0.999, min_k=6), then run 3us parallel BCEP-POOL-7AC filter!
-        mz_launch_pdl(
-            dim3(M), dim3(256), 0, stream,
-            moe_router_topk_finish_v2_kernel,
-            scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,
-            M, num_experts, topk, route_scale,
-            0.999f, 6, 0, g_energy_mode, 0.0f, g_entropy_thresh
-        );
-        const int min_cnt = (M <= 16) ? g_bcep_cnt_s : ((M <= 48) ? g_bcep_cnt_m : g_bcep_cnt_l);
-        const int eff_cap = is_prot ? g_bcep_prot_cap : g_bcep_cap;
-        moe_router_bcep_kernel<<<1, 256, 0, stream>>>(
-            scratch_logits_f32, gate_bias,
-            out_ids, out_weights, M, num_experts, topk, route_scale, min_cnt, g_bcep_strong, eff_cap, g_bcep_cap_min_m, g_bcep_uniq_thresh
-        );
-        return (int)cudaGetLastError();
-    }
-    mz_launch_pdl(
+    naizi_launch_pdl(
         dim3(M), dim3(256), 0, stream,
         moe_router_topk_finish_v2_kernel,
         scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,
         M, num_experts, topk, route_scale,
-        eff_topp, eff_min_k, (M <= 16) ? g_protect_anchor : 0, g_energy_mode,
-        eff_entropy_boost, g_entropy_thresh
+        1.0f, topk, 0, 1,
+        0.0f, 1.0f
     );
     return (int)cudaGetLastError();
 }
 
-int mz_moe_router_sqrtsoftplus_topk6_ex(
+int naizi_moe_router_sqrtsoftplus_topk6_ex(
     cublasHandle_t cublas,
     const void* x_bf16, const void* gate_w_bf16, const float* gate_bias,
     float* scratch_logits_f32,
     int32_t* out_ids, float* out_weights,
     int M, int H, int num_experts, int topk, float route_scale, int allow_prune, cudaStream_t stream
 ) {
-    return mz_moe_router_sqrtsoftplus_topk6_vl(
+    return naizi_moe_router_sqrtsoftplus_topk6_vl(
         cublas, x_bf16, gate_w_bf16, gate_bias, nullptr, nullptr, scratch_logits_f32,
         out_ids, out_weights, M, H, num_experts, topk, route_scale, allow_prune, stream
     );
 }
 
-int mz_moe_router_sqrtsoftplus_topk6(
+int naizi_moe_router_sqrtsoftplus_topk6(
     cublasHandle_t cublas,
     const void* x_bf16, const void* gate_w_bf16, const float* gate_bias,
     float* scratch_logits_f32,
     int32_t* out_ids, float* out_weights,
     int M, int H, int num_experts, int topk, float route_scale, cudaStream_t stream
 ) {
-    return mz_moe_router_sqrtsoftplus_topk6_ex(
+    return naizi_moe_router_sqrtsoftplus_topk6_ex(
         cublas, x_bf16, gate_w_bf16, gate_bias, scratch_logits_f32,
         out_ids, out_weights, M, H, num_experts, topk, route_scale, 1, stream
     );
 }
 
-int mz_clamped_swiglu_bf16(
+int naizi_clamped_swiglu_bf16(
     const void* gate_bf16, const void* up_bf16, void* out_bf16,
     int num_elems, float limit, cudaStream_t stream
 ) {
@@ -2963,7 +2779,7 @@ void top64_rows_f32_kernel(
     }
 }
 
-int mz_top64_rows_f32(
+int naizi_top64_rows_f32(
     const float* logits_f32, void* out_pairs_8b,
     int M, int V_local, int vocab_off, cudaStream_t stream
 ) {
@@ -2994,7 +2810,7 @@ void compact_blk_rows_bf16_kernel(
     d4[col8] = __ldg(s4 + col8);
 }
 
-int mz_compact_blk_rows_bf16(
+int naizi_compact_blk_rows_bf16(
     const void* src_bf16, void* dst_bf16,
     int B, int blk, int K, int row_elems, cudaStream_t stream
 ) {
@@ -3009,7 +2825,7 @@ int mz_compact_blk_rows_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_expand_embed_mhc4_bf16(
+int naizi_expand_embed_mhc4_bf16(
     const void* emb_bf16, void* out_h4_bf16, float* out_pre_mix,
     int M, int H, cudaStream_t stream
 ) {

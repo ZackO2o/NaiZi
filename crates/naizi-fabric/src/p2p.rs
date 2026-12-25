@@ -54,9 +54,9 @@ pub struct DualRailRdmaAllReduce {
     zc_sub_out_dev: *mut u16,
     zc_sub_out_off: u64,
     zc_sub_out_bytes: usize,
-    ctrl_dev: *mut DgxRdmaCtrl,
-    rdma_ctx: *mut DgxRdmaCtx,
-    ring4_ctx: *mut DgxRing4Ctx,
+    ctrl_dev: *mut NaiZiRdmaCtrl,
+    rdma_ctx: *mut NaiZiRdmaCtx,
+    ring4_ctx: *mut NaiZiRing4Ctx,
     stop_flag: Arc<AtomicBool>,
     faulted: Arc<AtomicBool>,
     watchdog: Option<Arc<FatalWatchdog>>,
@@ -108,8 +108,8 @@ impl DualRailRdmaAllReduce {
         let mut uma_dev: *mut c_void = std::ptr::null_mut();
         cuda_check(
             // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
-            unsafe { dgx_uma_alloc_mapped(total_bytes, &mut uma_host, &mut uma_dev) },
-            "dgx_uma_alloc_mapped",
+            unsafe { naizi_uma_alloc_mapped(total_bytes, &mut uma_host, &mut uma_dev) },
+            "naizi_uma_alloc_mapped",
         )?;
         // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
         unsafe {
@@ -133,10 +133,10 @@ impl DualRailRdmaAllReduce {
             vec![-1i32; num_rails]
         };
 
-        let mut local_eps = vec![DgxRailEndpoint::default(); num_rails];
+        let mut local_eps = vec![NaiZiRailEndpoint::default(); num_rails];
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
         let rdma_ctx = unsafe {
-            dgx_rdma_open(
+            naizi_rdma_open(
                 num_rails as i32,
                 c_ptrs.as_ptr(),
                 gids.as_ptr(),
@@ -149,19 +149,19 @@ impl DualRailRdmaAllReduce {
         };
         if rdma_ctx.is_null() {
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-            unsafe { dgx_uma_free_mapped(uma_host) };
-            bail!("dgx_rdma_open failed for rails {:?}", rail_devs);
+            unsafe { naizi_uma_free_mapped(uma_host) };
+            bail!("naizi_rdma_open failed for rails {:?}", rail_devs);
         }
 
         let remote_eps = exchange_endpoints_tcp_pub(rank, master_addr, &local_eps)?;
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-        let rc = unsafe { dgx_rdma_connect(rdma_ctx, remote_eps.as_ptr()) };
+        let rc = unsafe { naizi_rdma_connect(rdma_ctx, remote_eps.as_ptr()) };
         if rc != 0 {
             unsafe {
-                dgx_rdma_close(rdma_ctx);
-                dgx_uma_free_mapped(uma_host);
+                naizi_rdma_close(rdma_ctx);
+                naizi_uma_free_mapped(uma_host);
             }
-            bail!("dgx_rdma_connect failed with code {}", rc);
+            bail!("naizi_rdma_connect failed with code {}", rc);
         }
 
         //Second tiny TCP sync ensures both QPs are in RTS before any RDMA_WRITE fires
@@ -172,8 +172,8 @@ impl DualRailRdmaAllReduce {
         )?;
 
         // SAFETY: Pointer and FFI invariants are upheld by the owning struct's lifecycle and bounds checks.
-        let ctrl_host = unsafe { (uma_host as *mut u8).add(ctrl_off) as *mut DgxRdmaCtrl };
-        let ctrl_dev = unsafe { (uma_dev as *mut u8).add(ctrl_off) as *mut DgxRdmaCtrl };
+        let ctrl_host = unsafe { (uma_host as *mut u8).add(ctrl_off) as *mut NaiZiRdmaCtrl };
+        let ctrl_dev = unsafe { (uma_dev as *mut u8).add(ctrl_off) as *mut NaiZiRdmaCtrl };
         unsafe {
             (*ctrl_host).gpu_req_tx_off.store(u64::MAX, Ordering::Relaxed);
         }
@@ -224,7 +224,7 @@ impl DualRailRdmaAllReduce {
                             tx0_off
                         };
                         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-                        let ret = unsafe { dgx_rdma_exchange(ctx, tx_off, slot, bytes, next_seq) };
+                        let ret = unsafe { naizi_rdma_exchange(ctx, tx_off, slot, bytes, next_seq) };
                         if ret != 0 {
                             faulted_clone.store(true, Ordering::Release);
                             // Wake waiting GPU kernel so CUDA stream cannot spin forever before watchdog exits
@@ -345,8 +345,8 @@ impl DualRailRdmaAllReduce {
         let mut uma_dev: *mut c_void = std::ptr::null_mut();
         cuda_check(
             // SAFETY: Allocates coherent mapped UMA slab for GPU + ConnectX-7 NICs.
-            unsafe { dgx_uma_alloc_mapped(total_bytes, &mut uma_host, &mut uma_dev) },
-            "dgx_uma_alloc_mapped (ring4)",
+            unsafe { naizi_uma_alloc_mapped(total_bytes, &mut uma_host, &mut uma_dev) },
+            "naizi_uma_alloc_mapped (ring4)",
         )?;
         // SAFETY: Newly allocated slab of `total_bytes` is owned exclusively here.
         unsafe {
@@ -362,11 +362,11 @@ impl DualRailRdmaAllReduce {
         let p_gids: Vec<i32> = if prev_gids.len() == num_rails { prev_gids.to_vec() } else { vec![-1i32; num_rails] };
         let n_gids: Vec<i32> = if next_gids.len() == num_rails { next_gids.to_vec() } else { vec![-1i32; num_rails] };
 
-        let mut out_prev_eps = vec![DgxRailEndpoint::default(); num_rails];
-        let mut out_next_eps = vec![DgxRailEndpoint::default(); num_rails];
+        let mut out_prev_eps = vec![NaiZiRailEndpoint::default(); num_rails];
+        let mut out_next_eps = vec![NaiZiRailEndpoint::default(); num_rails];
         // SAFETY: All pointers and offsets are valid inside the mapped UMA slab.
         let ring4_ctx = unsafe {
-            dgx_ring4_open(
+            naizi_ring4_open(
                 rank as i32,
                 num_rails as i32,
                 p_ptrs.as_ptr(),
@@ -387,8 +387,8 @@ impl DualRailRdmaAllReduce {
         };
         if ring4_ctx.is_null() {
             // SAFETY: Free mapped slab on open failure.
-            unsafe { dgx_uma_free_mapped(uma_host) };
-            bail!("dgx_ring4_open failed for prev={:?} next={:?}", prev_devs, next_devs);
+            unsafe { naizi_uma_free_mapped(uma_host) };
+            bail!("naizi_ring4_open failed for prev={:?} next={:?}", prev_devs, next_devs);
         }
 
         // rendezvous_ring_endpoints_tcp layout: slot 0 = to_next, slot 1 = to_prev
@@ -400,14 +400,14 @@ impl DualRailRdmaAllReduce {
         let remote_prev_eps = &remote_pair[num_rails..2 * num_rails];
 
         // SAFETY: Connects both prev and next Dual-Rail QPs to matched ring neighbors.
-        let rc = unsafe { dgx_ring4_connect(ring4_ctx, remote_prev_eps.as_ptr(), remote_next_eps.as_ptr()) };
+        let rc = unsafe { naizi_ring4_connect(ring4_ctx, remote_prev_eps.as_ptr(), remote_next_eps.as_ptr()) };
         if rc != 0 {
             // SAFETY: Clean up handles on connect failure.
             unsafe {
-                dgx_ring4_close(ring4_ctx);
-                dgx_uma_free_mapped(uma_host);
+                naizi_ring4_close(ring4_ctx);
+                naizi_uma_free_mapped(uma_host);
             }
-            bail!("dgx_ring4_connect failed with code {}", rc);
+            bail!("naizi_ring4_connect failed with code {}", rc);
         }
 
         // Synchronized 4-rank RTS barrier before any RDMA_WRITE fires
@@ -420,8 +420,8 @@ impl DualRailRdmaAllReduce {
         )?;
 
         // SAFETY: Offsets lie strictly within `total_bytes`.
-        let ctrl_host = unsafe { (uma_host as *mut u8).add(ctrl_off) as *mut DgxRdmaCtrl };
-        let ctrl_dev = unsafe { (uma_dev as *mut u8).add(ctrl_off) as *mut DgxRdmaCtrl };
+        let ctrl_host = unsafe { (uma_host as *mut u8).add(ctrl_off) as *mut NaiZiRdmaCtrl };
+        let ctrl_dev = unsafe { (uma_dev as *mut u8).add(ctrl_off) as *mut NaiZiRdmaCtrl };
         unsafe {
             (*ctrl_host).gpu_req_tx_off.store(u64::MAX, Ordering::Relaxed);
         }
@@ -466,10 +466,10 @@ impl DualRailRdmaAllReduce {
                     if req >= next_seq {
                         idle_spins = 0;
                         let req_raw = ctrl.gpu_req_elems.load(Ordering::Relaxed);
-                        let is_large = (req_raw & DGX_RING4_OP_LARGE_AR) != 0;
-                        let is_rs2hop = (req_raw & DGX_RING4_OP_RS_2HOP) != 0;
-                        let is_rs_dblbuf = (req_raw & DGX_RING4_OP_RS_DBLBUF) != 0;
-                        let elems = req_raw & !(DGX_RING4_OP_LARGE_AR | DGX_RING4_OP_RS_2HOP | DGX_RING4_OP_RS_DBLBUF);
+                        let is_large = (req_raw & NAIZI_RING4_OP_LARGE_AR) != 0;
+                        let is_rs2hop = (req_raw & NAIZI_RING4_OP_RS_2HOP) != 0;
+                        let is_rs_dblbuf = (req_raw & NAIZI_RING4_OP_RS_DBLBUF) != 0;
+                        let elems = req_raw & !(NAIZI_RING4_OP_LARGE_AR | NAIZI_RING4_OP_RS_2HOP | NAIZI_RING4_OP_RS_DBLBUF);
                         let slot = next_seq & 1;
                         let tx_off = if slot != 0 { tx1_off } else { tx0_off };
                         let rx_p_off = if slot != 0 { rx_prev1_off } else { rx_prev0_off };
@@ -478,7 +478,7 @@ impl DualRailRdmaAllReduce {
                         let ret = unsafe {
                             if is_rs2hop {
                                 let rs_half_off = if is_rs_dblbuf && slot != 0 { buf_sz / 2 } else { 0 };
-                                dgx_ring4_reduce_scatter_2hop(
+                                naizi_ring4_reduce_scatter_2hop(
                                     ctx,
                                     rs_tx_prev_off + rs_half_off,
                                     rs_tx_next_off + rs_half_off,
@@ -488,11 +488,11 @@ impl DualRailRdmaAllReduce {
                                     seq_tag,
                                 )
                             } else if is_large {
-                                dgx_ring4_allreduce_large_bf16(
+                                naizi_ring4_allreduce_large_bf16(
                                     ctx, tx_off, rx_prev0_off, rx_next0_off, elems, seq_tag,
                                 )
                             } else {
-                                dgx_ring4_exchange_2hop(ctx, tx_off, rx_p_off, slot, elems * 2, seq_tag)
+                                naizi_ring4_exchange_2hop(ctx, tx_off, rx_p_off, slot, elems * 2, seq_tag)
                             }
                         };
                         if ret != 0 {
@@ -591,7 +591,7 @@ impl DualRailRdmaAllReduce {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
                 unsafe {
-                    dgx_ring4_allreduce_bf16(
+                    naizi_ring4_allreduce_bf16(
                         local_in_dev,
                         self.tx0_dev,
                         self.tx1_dev,
@@ -608,7 +608,7 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_ring4_allreduce_bf16",
+                "naizi_ring4_allreduce_bf16",
             );
         }
         let total = num_elems as usize;
@@ -618,7 +618,7 @@ impl DualRailRdmaAllReduce {
             cuda_check(
                 // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
                 unsafe {
-                    dgx_rdma_allreduce_bf16(
+                    naizi_rdma_allreduce_bf16(
                         (local_in_dev as *const u16).add(off) as *const c_void,
                         self.tx0_dev,
                         self.tx1_dev,
@@ -630,7 +630,7 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_rdma_allreduce_bf16",
+                "naizi_rdma_allreduce_bf16",
             )?;
             off += chunk;
         }
@@ -648,7 +648,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: Ring4 UMA slab and output buffer [4 * chunk_elems] are live.
             unsafe {
-                dgx_ring4_allgather_bf16(
+                naizi_ring4_allgather_bf16(
                     local_in_bf16,
                     out_all_bf16,
                     self.tx0_dev,
@@ -665,7 +665,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_ring4_allgather_bf16",
+            "naizi_ring4_allgather_bf16",
         )
     }
 
@@ -687,7 +687,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: Ring4 UMA slabs and Q/KV buffers are live for the active CUDA stream.
             unsafe {
-                dgx_ring4_allgather_qkv_unpack_norm_rope_bf16(
+                naizi_ring4_allgather_qkv_unpack_norm_rope_bf16(
                     local_in_bf16,
                     self.tx0_dev,
                     self.tx1_dev,
@@ -711,7 +711,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_ring4_allgather_qkv_unpack_norm_rope_bf16",
+            "naizi_ring4_allgather_qkv_unpack_norm_rope_bf16",
         )
     }
 
@@ -727,7 +727,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_allgather_bf16_mxfp8(
+                naizi_rdma_allgather_bf16_mxfp8(
                     local_in_bf16,
                     peer_out_bf16,
                     self.tx0_dev,
@@ -740,7 +740,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_allgather_bf16_mxfp8",
+            "naizi_rdma_allgather_bf16_mxfp8",
         )
     }
 
@@ -759,7 +759,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_allgather_mxfp8_plus_raw_begin(
+                naizi_rdma_allgather_mxfp8_plus_raw_begin(
                     local_in_bf16,
                     rows,
                     cols,
@@ -773,7 +773,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_allgather_mxfp8_plus_raw_begin",
+            "naizi_rdma_allgather_mxfp8_plus_raw_begin",
         )
     }
 
@@ -792,7 +792,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_allgather_mxfp8_plus_raw_finish(
+                naizi_rdma_allgather_mxfp8_plus_raw_finish(
                     peer_out_bf16,
                     rows,
                     cols,
@@ -806,7 +806,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_allgather_mxfp8_plus_raw_finish",
+            "naizi_rdma_allgather_mxfp8_plus_raw_finish",
         )
     }
 
@@ -831,7 +831,7 @@ impl DualRailRdmaAllReduce {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
                 unsafe {
-                    dgx_ring4_allreduce_mhc_post_and_pre_norm_small(
+                    naizi_ring4_allreduce_mhc_post_and_pre_norm_small(
                         local_in,
                         if input_is_f32 { 1 } else { 0 },
                         residual_h4,
@@ -856,13 +856,13 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_ring4_allreduce_mhc_post_and_pre_norm_small",
+                "naizi_ring4_allreduce_mhc_post_and_pre_norm_small",
             );
         }
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_allreduce_mhc_post_and_pre_norm_small(
+                naizi_rdma_allreduce_mhc_post_and_pre_norm_small(
                     local_in,
                     if input_is_f32 { 1 } else { 0 },
                     residual_h4,
@@ -883,7 +883,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_allreduce_mhc_post_and_pre_norm_small",
+            "naizi_rdma_allreduce_mhc_post_and_pre_norm_small",
         )
     }
 
@@ -906,7 +906,7 @@ impl DualRailRdmaAllReduce {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
                 unsafe {
-                    dgx_ring4_allreduce_mhc_post(
+                    naizi_ring4_allreduce_mhc_post(
                         local_in,
                         if input_is_f32 { 1 } else { 0 },
                         residual_h4,
@@ -928,13 +928,13 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_ring4_allreduce_mhc_post",
+                "naizi_ring4_allreduce_mhc_post",
             );
         }
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_allreduce_mhc_post(
+                naizi_rdma_allreduce_mhc_post(
                     local_in,
                     if input_is_f32 { 1 } else { 0 },
                     residual_h4,
@@ -952,7 +952,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_allreduce_mhc_post",
+            "naizi_rdma_allreduce_mhc_post",
         )
     }
 
@@ -986,7 +986,7 @@ impl DualRailRdmaAllReduce {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
                 unsafe {
-                    dgx_ring4_allreduce_mhc_post_and_next_pre(
+                    naizi_ring4_allreduce_mhc_post_and_next_pre(
                         local_in,
                         if input_is_f32 { 1 } else { 0 },
                         residual_h4,
@@ -1020,13 +1020,13 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_ring4_allreduce_mhc_post_and_next_pre",
+                "naizi_ring4_allreduce_mhc_post_and_next_pre",
             );
         }
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_allreduce_mhc_post_and_next_pre(
+                naizi_rdma_allreduce_mhc_post_and_next_pre(
                     local_in,
                     if input_is_f32 { 1 } else { 0 },
                     residual_h4,
@@ -1055,7 +1055,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_allreduce_mhc_post_and_next_pre",
+            "naizi_rdma_allreduce_mhc_post_and_next_pre",
         )
     }
 
@@ -1074,7 +1074,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_allreduce_engram_gate_add(
+                naizi_rdma_allreduce_engram_gate_add(
                     h4_bf16,
                     local_kv_25600,
                     q_weight,
@@ -1090,7 +1090,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_allreduce_engram_gate_add",
+            "naizi_rdma_allreduce_engram_gate_add",
         )
     }
 
@@ -1105,7 +1105,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_allgather_i32(
+                naizi_rdma_allgather_i32(
                     local_in,
                     peer_out,
                     self.tx0_dev,
@@ -1117,7 +1117,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_allgather_i32",
+            "naizi_rdma_allgather_i32",
         )
     }
 
@@ -1137,7 +1137,7 @@ impl DualRailRdmaAllReduce {
             cuda_check(
                 // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
                 unsafe {
-                    dgx_rdma_allgather_bf16(
+                    naizi_rdma_allgather_bf16(
                         (local_in_bf16 as *const u16).add(off) as *const c_void,
                         (peer_out_bf16 as *mut u16).add(off) as *mut c_void,
                         self.tx0_dev,
@@ -1149,7 +1149,7 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_rdma_allgather_bf16",
+                "naizi_rdma_allgather_bf16",
             )?;
             off += chunk;
         }
@@ -1172,7 +1172,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_reduce_scatter_mhc_post(
+                naizi_rdma_reduce_scatter_mhc_post(
                     send_local_in_bf16,
                     my_local_in_bf16,
                     residual_h4,
@@ -1189,7 +1189,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_reduce_scatter_mhc_post",
+            "naizi_rdma_reduce_scatter_mhc_post",
         )
     }
 
@@ -1221,7 +1221,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_reduce_scatter_mhc_post_and_next_pre(
+                naizi_rdma_reduce_scatter_mhc_post_and_next_pre(
                     send_local_in_bf16,
                     my_local_in_bf16,
                     residual_h4,
@@ -1250,7 +1250,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_reduce_scatter_mhc_post_and_next_pre",
+            "naizi_rdma_reduce_scatter_mhc_post_and_next_pre",
         )
     }
 
@@ -1273,8 +1273,8 @@ impl DualRailRdmaAllReduce {
     pub fn kick_zerocopy(&self, tx_off_bytes: u64, num_elems: u32, stream: CudaStream) -> Result<()> {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-            unsafe { dgx_rdma_kick_zerocopy(self.ctrl_dev, tx_off_bytes, num_elems, stream) },
-            "dgx_rdma_kick_zerocopy",
+            unsafe { naizi_rdma_kick_zerocopy(self.ctrl_dev, tx_off_bytes, num_elems, stream) },
+            "naizi_rdma_kick_zerocopy",
         )
     }
 
@@ -1295,7 +1295,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy(
+                naizi_rdma_finish_reduce_scatter_mhc_post_zerocopy(
                     send_tx_off_bytes,
                     first_slice_rows,
                     my_local_in_bf16,
@@ -1311,7 +1311,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_finish_reduce_scatter_mhc_post_zerocopy",
+            "naizi_rdma_finish_reduce_scatter_mhc_post_zerocopy",
         )
     }
 
@@ -1344,7 +1344,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
+                naizi_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy(
                     send_tx_off_bytes,
                     first_slice_rows,
                     my_local_in_bf16,
@@ -1372,7 +1372,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy",
+            "naizi_rdma_finish_reduce_scatter_mhc_post_and_next_pre_zerocopy",
         )
     }
 
@@ -1388,12 +1388,12 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: Ring4 UMA slab and 4 input device buffers are live and 16B-aligned.
             unsafe {
-                dgx_ring4_allgather_4buf_begin(
+                naizi_ring4_allgather_4buf_begin(
                     in0, b0, in1, b1, in2, b2, in3, b3,
                     self.tx0_dev, self.tx1_dev, self.ctrl_dev, stream,
                 )
             },
-            "dgx_ring4_allgather_4buf_begin",
+            "naizi_ring4_allgather_4buf_begin",
         )
     }
 
@@ -1409,7 +1409,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: Ring4 UMA slab and 4 input/output device buffers are live and 16B-aligned.
             unsafe {
-                dgx_ring4_allgather_4buf_finish(
+                naizi_ring4_allgather_4buf_finish(
                     in0, b0, out0, in1, b1, out1, in2, b2, out2, in3, b3, out3,
                     self.rx0_dev, self.rx1_dev,
                     self.rx_next0_dev, self.rx_next1_dev,
@@ -1417,7 +1417,7 @@ impl DualRailRdmaAllReduce {
                     self.ctrl_dev, self.rank as i32, stream,
                 )
             },
-            "dgx_ring4_allgather_4buf_finish",
+            "naizi_ring4_allgather_4buf_finish",
         )
     }
 
@@ -1433,7 +1433,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: Ring4 UMA slab and 4 input/output device buffers are live and 16B-aligned.
             unsafe {
-                dgx_ring4_allgather_4buf(
+                naizi_ring4_allgather_4buf(
                     in0, b0, out0, in1, b1, out1, in2, b2, out2, in3, b3, out3,
                     self.tx0_dev, self.tx1_dev,
                     self.rx0_dev, self.rx1_dev,
@@ -1442,13 +1442,28 @@ impl DualRailRdmaAllReduce {
                     self.ctrl_dev, self.rank as i32, stream,
                 )
             },
-            "dgx_ring4_allgather_4buf",
+            "naizi_ring4_allgather_4buf",
         )
     }
 
     #[inline]
-    pub fn ag_tx_ptrs_and_ctrl(&self) -> (*mut c_void, *mut c_void, *const DgxRdmaCtrl) {
-        (self.tx0_dev, self.tx1_dev, self.ctrl_dev as *const DgxRdmaCtrl)
+    pub fn ag_tx_ptrs_and_ctrl(&self) -> (*mut c_void, *mut c_void, *const NaiZiRdmaCtrl) {
+        (self.tx0_dev, self.tx1_dev, self.ctrl_dev as *const NaiZiRdmaCtrl)
+    }
+
+    #[inline]
+    pub fn ag_rx_ptrs_and_ctrl(
+        &self,
+    ) -> (*const c_void, *const c_void, *const c_void, *const c_void, *const c_void, *const c_void, *const c_void) {
+        (
+            self.rx0_dev as *const c_void,
+            self.rx1_dev as *const c_void,
+            self.rx_next0_dev as *const c_void,
+            self.rx_next1_dev as *const c_void,
+            self.rx_opp0_dev as *const c_void,
+            self.rx_opp1_dev as *const c_void,
+            self.ctrl_dev as *const c_void,
+        )
     }
 
     #[inline]
@@ -1466,8 +1481,8 @@ impl DualRailRdmaAllReduce {
     pub fn rs_mxfp8_signal_only(&self, rows: i32, h: i32, stream: CudaStream) -> Result<()> {
         cuda_check(
             // SAFETY: Ring4 UMA ctrl block is live for this call.
-            unsafe { dgx_ring4_rs_mxfp8_signal_only(self.ctrl_dev, rows, h, stream) },
-            "dgx_ring4_rs_mxfp8_signal_only",
+            unsafe { naizi_ring4_rs_mxfp8_signal_only(self.ctrl_dev, rows, h, stream) },
+            "naizi_ring4_rs_mxfp8_signal_only",
         )
     }
 
@@ -1475,8 +1490,8 @@ impl DualRailRdmaAllReduce {
     pub fn rs_mxfp8_wait_only(&self, stream: CudaStream) -> Result<()> {
         cuda_check(
             // SAFETY: Ring4 UMA ctrl block is live for this call.
-            unsafe { dgx_ring4_rs_mxfp8_wait_only(self.ctrl_dev, stream) },
-            "dgx_ring4_rs_mxfp8_wait_only",
+            unsafe { naizi_ring4_rs_mxfp8_wait_only(self.ctrl_dev, stream) },
+            "naizi_ring4_rs_mxfp8_wait_only",
         )
     }
 
@@ -1513,7 +1528,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: Ring4 UMA slab and device pointers are live for this call.
             unsafe {
-                dgx_ring4_rs_mxfp8_mhc_post_slice(
+                naizi_ring4_rs_mxfp8_mhc_post_slice(
                     my_local_bf16, shared_my_bf16, residual_h4, post_mix, comb_mix,
                     self.rx0_dev, self.rx1_dev,
                     self.rx_next0_dev, self.rx_next1_dev,
@@ -1526,7 +1541,7 @@ impl DualRailRdmaAllReduce {
                     rows, h, rms_eps, hc_eps, iters, slot_xor, stream,
                 )
             },
-            "dgx_ring4_rs_mxfp8_mhc_post_slice",
+            "naizi_ring4_rs_mxfp8_mhc_post_slice",
         )
     }
 
@@ -1559,7 +1574,7 @@ impl DualRailRdmaAllReduce {
         cuda_check(
             // SAFETY: Ring4 UMA slab and device pointers are live for this SP4 Reduce-Scatter call.
             unsafe {
-                dgx_ring4_reduce_scatter_mhc_post_and_next_pre(
+                naizi_ring4_reduce_scatter_mhc_post_and_next_pre(
                     local_all_bf16, shared_my_bf16, residual_h4, post_mix, comb_mix,
                     self.rs_tx_prev_dev, self.rs_tx_next_dev, self.rs_tx_opp_dev,
                     self.rx0_dev, self.rx1_dev,
@@ -1572,7 +1587,7 @@ impl DualRailRdmaAllReduce {
                     self.rank as i32, m_q, h, rms_eps, hc_eps, iters, max_elems, stream,
                 )
             },
-            "dgx_ring4_reduce_scatter_mhc_post_and_next_pre",
+            "naizi_ring4_reduce_scatter_mhc_post_and_next_pre",
         )
     }
 
@@ -1588,7 +1603,7 @@ impl DualRailRdmaAllReduce {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
                 unsafe {
-                    dgx_ring4_argmax_4rank(
+                    naizi_ring4_argmax_4rank(
                         local_pairs,
                         self.tx0_dev,
                         self.tx1_dev,
@@ -1604,13 +1619,13 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_ring4_argmax_4rank",
+                "naizi_ring4_argmax_4rank",
             );
         }
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_argmax_2rank(
+                naizi_rdma_argmax_2rank(
                     local_pairs,
                     self.tx0_dev,
                     self.tx1_dev,
@@ -1622,7 +1637,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_argmax_2rank",
+            "naizi_rdma_argmax_2rank",
         )
     }
 
@@ -1650,7 +1665,7 @@ impl DualRailRdmaAllReduce {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
                 unsafe {
-                    dgx_ring4_dspark_markov_step_4rank(
+                    naizi_ring4_dspark_markov_step_4rank(
                         base_logits_local,
                         prev_toks,
                         markov_embed_bf16,
@@ -1678,13 +1693,13 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_ring4_dspark_markov_step_4rank",
+                "naizi_ring4_dspark_markov_step_4rank",
             );
         }
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_dspark_markov_step_2rank(
+                naizi_rdma_dspark_markov_step_2rank(
                     base_logits_local,
                     prev_toks,
                     markov_embed_bf16,
@@ -1708,7 +1723,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_dspark_markov_step_2rank",
+            "naizi_rdma_dspark_markov_step_2rank",
         )
     }
 
@@ -1734,7 +1749,7 @@ impl DualRailRdmaAllReduce {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
                 unsafe {
-                    dgx_ring4_dspark_markov_tree_4rank(
+                    naizi_ring4_dspark_markov_tree_4rank(
                         base_logits_local,
                         prev_toks,
                         markov_embed_bf16,
@@ -1760,13 +1775,13 @@ impl DualRailRdmaAllReduce {
                         stream,
                     )
                 },
-                "dgx_ring4_dspark_markov_tree_4rank",
+                "naizi_ring4_dspark_markov_tree_4rank",
             );
         }
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
-                dgx_rdma_dspark_markov_tree_2rank(
+                naizi_rdma_dspark_markov_tree_2rank(
                     base_logits_local,
                     prev_toks,
                     markov_embed_bf16,
@@ -1788,7 +1803,7 @@ impl DualRailRdmaAllReduce {
                     stream,
                 )
             },
-            "dgx_rdma_dspark_markov_tree_2rank",
+            "naizi_rdma_dspark_markov_tree_2rank",
         )
     }
 }
@@ -1802,13 +1817,13 @@ impl Drop for DualRailRdmaAllReduce {
         // SAFETY: RDMA/UMA handles are initialized and live until drop.
         unsafe {
             if !self.ring4_ctx.is_null() {
-                dgx_ring4_close(self.ring4_ctx);
+                naizi_ring4_close(self.ring4_ctx);
             }
             if !self.rdma_ctx.is_null() {
-                dgx_rdma_close(self.rdma_ctx);
+                naizi_rdma_close(self.rdma_ctx);
             }
             if !self.uma_host.is_null() {
-                dgx_uma_free_mapped(self.uma_host);
+                naizi_uma_free_mapped(self.uma_host);
             }
         }
     }

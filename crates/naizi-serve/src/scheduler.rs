@@ -12,12 +12,13 @@
 
 use crate::sampling::{common_prefix_len, est_kv_pages_for_tokens, ActiveSlot};
 use crate::spec_mem::SpecMem;
-use crate::types::{GenParams, PendingRequest, TokenEvent, TOK_EOT, TOK_THINK_END};
+use crate::types::{GenParams, LoraCmd, PendingRequest, TokenEvent, TOK_EOT, TOK_THINK_END};
+use serde_json::json;
 use naizi_core::{FatalWatchdog, ParallelMode};
 use naizi_engine::{DsparkSampleParams, NaiZiEngine, ValIdPair};
 use naizi_guard::{read_uma_mem_available_mib, uma_guard_min_mib};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -88,6 +89,7 @@ struct SpeculativeBatch {
     v_toks: Vec<i32>,
     v_pos: Vec<i32>,
     v_ctx4: Vec<[i32; 4]>,
+    v_lora_rows: Vec<u8>,
     v_offs: Vec<usize>,
     tree_b_toks: [i32; 3],
     tree_b_confs: [f32; 3],
@@ -130,17 +132,26 @@ struct TreeHorizonInput<'a> {
     eos: i32,
 }
 
+#[inline]
+fn dspark_conf_pow() -> f32 {
+    static POW: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *POW.get_or_init(|| {
+        std::env::var("NAIZI_CONF_POW")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.25 && *v <= 2.0)
+            .unwrap_or(0.55f32)
+    })
+}
+
 fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_cost_ms: F) -> (usize, usize, usize, usize, f32) {
     let lim_a = inp.lim_a.min(10);
     let mut gain_a = [0.0f32; 11];
     let mut surv_a = 1.0f32;
+    let cpow = dspark_conf_pow();
     for j in 0..lim_a {
         let base = inp.slot_confs[j].clamp(0.0, 1.0);
-        let shaped = if inp.is_greedy {
-            base.powf(0.75f32)
-        } else {
-            base.powf(0.55f32)
-        };
+        let shaped = base.powf(cpow);
         surv_a *= (shaped * inp.calib).min(0.995f32);
         gain_a[j + 1] = gain_a[j] + surv_a;
     }
@@ -167,23 +178,30 @@ fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_
         gain_c[1] = surv_c1;
         gain_c[2] = surv_c1 + surv_c1 * inp.tree_c_confs[1];
     }
+    // Let calibrated Dinkelbach renewal maximization pick optimal ka in 1..=lim_a without forcing
+    // low-confidence greedy prose/thinking steps over the M=4->M=6 cliff!
+    let _ = inp.is_greedy;
+    let ka_floor = 1usize;
     let mut best = (0usize, 0usize, 0usize, 0usize, 0.0f32);
     let mut best_u = 1.0f32 / step_cost_ms(1);
-    for ka in 1..=lim_a {
-        // Tree forks (B/C/D) apply only to the base 5-step DSpark block; Chain-2 (ka=6..10) competes cleanly as a pure linear chain!
-        let max_kb = if ka <= 5 && inp.tree_has_b && inp.tree_b_confs[0] >= 0.08f32 { max_b_len.min(7usize.saturating_sub(ka)) } else { 0 };
+    for ka in ka_floor..=lim_a {
+        // Tree forks (B/C/D) compete cleanly with single-pass K=3..8 Branch A (total q <= 10); Chain-2 (ka=9..10) runs linearly!
+        let max_kb = if ka <= 8 && inp.tree_has_b && inp.tree_b_confs[0] >= 0.08f32 {
+            max_b_len.min(9usize.saturating_sub(ka))
+        } else {
+            0
+        };
         for kb in 0..=max_kb {
-            let max_kc = if ka <= 5 && inp.tree_has_c && ka >= 1 && inp.tree_c_confs[0] >= 0.07f32 { 2usize.min(7usize.saturating_sub(ka + kb)) } else { 0 };
+            let max_kc = if ka <= 8 && inp.tree_has_c && ka >= 1 && inp.tree_c_confs[0] >= 0.08f32 {
+                2usize.min(9usize.saturating_sub(ka + kb))
+            } else {
+                0
+            };
             for kc in 0..=max_kc {
-                let max_kd = if ka <= 5 && inp.tree_has_d && kb >= 1 && (ka + kb + kc) < 7 { 1 } else { 0 };
+                let max_kd = if ka <= 8 && inp.tree_has_d && kb >= 1 && (ka + kb + kc) < 9 { 1 } else { 0 };
                 for kd in 0..=max_kd {
                     let q = 1 + ka + kb + kc + kd;
-                    let alt_cnt = kb + kc + kd;
-                    let eff_cost = if alt_cnt > 0 {
-                        (step_cost_ms(q) - 0.45f32 * (alt_cnt.min(4) as f32)).max(step_cost_ms(1))
-                    } else {
-                        step_cost_ms(q)
-                    };
+                    let eff_cost = step_cost_ms(q);
                     let g = gain_a[ka] + gain_b[kb] + gain_c[kc] + if kd == 1 { inp.tree_d_conf } else { 0.0f32 };
                     let u = (1.0f32 + g) / eff_cost;
                     if u > best_u {
@@ -329,6 +347,8 @@ fn verify_slot_emc(
 struct SchedulerLoop {
     engine: NaiZiEngine,
     req_rx: mpsc::UnboundedReceiver<PendingRequest>,
+    lora_cmd_rx: mpsc::UnboundedReceiver<LoraCmd>,
+    lora_epoch: Arc<AtomicU64>,
     engram_warm_flag: Arc<AtomicBool>,
     active_count: Arc<AtomicU64>,
     waiting_count: Arc<AtomicU64>,
@@ -339,6 +359,8 @@ struct SchedulerLoop {
     cow_fork_hits: Arc<AtomicU64>,
     cow_pages_shared: Arc<AtomicU64>,
     kv_pool_used_pages: Arc<AtomicU64>,
+    generation_tokens_total: Arc<AtomicU64>,
+    tokenizing_inflight: Arc<AtomicUsize>,
     max_ctx: usize,
     pad: i32,
     eos: i32,
@@ -350,6 +372,8 @@ struct SchedulerLoop {
     tokenizer: Arc<tokenizers::Tokenizer>,
     free_slots: VecDeque<i32>,
     slot_cache: Vec<Vec<i32>>,
+    slot_cache_salt: Vec<Option<String>>,
+    slot_cached_first_tok: Vec<Option<i32>>,
     slot_dspark_valid: Vec<bool>,
     waiting: VecDeque<PendingRequest>,
     active: Vec<ActiveSlot>,
@@ -383,6 +407,8 @@ impl SchedulerLoop {
         for dead in self.active.drain(..) {
             let sid = dead.slot_id as usize;
             self.slot_cache[sid].clear();
+            self.slot_cache_salt[sid] = None;
+            self.slot_cached_first_tok[sid] = None;
             self.slot_dspark_valid[sid] = false;
             self.engine.reset_slot(dead.slot_id);
             self.free_slots.push_back(dead.slot_id);
@@ -391,12 +417,202 @@ impl SchedulerLoop {
         self.kv_pool_used_pages.store(self.engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
     }
 
+    /// Chunked exact teacher-forced prompt logprobs (`echo=true, logprobs=1` on `/v1/completions`).
+    fn run_prompt_echo_logprobs(&mut self, req: PendingRequest) {
+        let Some(sid) = self.free_slots.pop_front() else {
+            let _ = req.tx.send(TokenEvent::Done {
+                finish_reason: "error".to_string(),
+                prompt_tokens: req.prompt_tokens.len(),
+                completion_tokens: 0,
+                cached_tokens: 0,
+            });
+            return;
+        };
+        let sidx = sid as usize;
+        self.slot_cache[sidx].clear();
+        self.slot_cache_salt[sidx] = None;
+        self.slot_cached_first_tok[sidx] = None;
+        self.slot_dspark_valid[sidx] = false;
+        self.engine.reset_slot(sid);
+
+        let n = req.prompt_tokens.len();
+        let v_full = self.engine.cfg.text_config.vocab_size;
+        let pad = self.pad;
+        let mut token_logprobs: Vec<Option<f32>> = vec![None; n];
+        let mut ok = true;
+        let mut start = 0usize;
+        while start < n {
+            if req.tx.is_closed() {
+                ok = false;
+                break;
+            }
+            let end = (start + 192).min(n);
+            let m = end - start;
+            let slot_ids = vec![sid; m];
+            let positions: Vec<i32> = (start..end).map(|p| p as i32).collect();
+            let mut ctx4 = Vec::with_capacity(m);
+            for p in start..end {
+                ctx4.push([
+                    req.prompt_tokens[p],
+                    if p >= 1 { req.prompt_tokens[p - 1] } else { pad },
+                    if p >= 2 { req.prompt_tokens[p - 2] } else { pad },
+                    if p >= 3 { req.prompt_tokens[p - 3] } else { pad },
+                ]);
+            }
+            let lora_rows = vec![req.params.lora_scale_q8; m];
+            let _ = self.engine.set_lora_rows(&lora_rows);
+            match self.engine.forward_all_rows_logits(&slot_ids, &req.prompt_tokens[start..end], &positions, &ctx4) {
+                Ok((logits, _, _)) => {
+                    for r in 0..m {
+                        let abs_pos = start + r;
+                        if abs_pos + 1 >= n {
+                            break;
+                        }
+                        let next_tok = req.prompt_tokens[abs_pos + 1] as usize;
+                        let row = &logits[r * v_full..(r + 1) * v_full];
+                        if next_tok < row.len() {
+                            let mut max_v = f32::NEG_INFINITY;
+                            for &v in row {
+                                if v > max_v {
+                                    max_v = v;
+                                }
+                            }
+                            let mut sum_exp = 0.0f64;
+                            for &v in row {
+                                sum_exp += ((v - max_v) as f64).exp();
+                            }
+                            let lp = (row[next_tok] - max_v) as f64 - sum_exp.ln();
+                            token_logprobs[abs_pos + 1] = Some(lp as f32);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[NaiZi Fidelity] forward_all_rows_logits failed: {}", e);
+                    ok = false;
+                    break;
+                }
+            }
+            start = end;
+        }
+        self.engine.reset_slot(sid);
+        self.free_slots.push_back(sid);
+        if ok {
+            let _ = req.tx.send(TokenEvent::PromptLogprobs { token_logprobs });
+        }
+        let _ = req.tx.send(TokenEvent::Done {
+            finish_reason: if ok { "length".to_string() } else { "error".to_string() },
+            prompt_tokens: n,
+            completion_tokens: 0,
+            cached_tokens: 0,
+        });
+    }
+
+    /// Fork a zero-copy CoW exact-prompt checkpoint into an idle slot for instant warm replay.
+    fn cache_exact_prompt_checkpoint(
+        &mut self,
+        src_sid: i32,
+        prompt_tokens: &[i32],
+        cache_salt: &Option<String>,
+        first_tok: i32,
+        dspark_valid: bool,
+    ) {
+        if prompt_tokens.len() < 1024 || self.free_slots.len() < 4 {
+            return;
+        }
+        if !matches!(self.engine.parallel_mode, ParallelMode::Tp2 | ParallelMode::Tp4) {
+            return;
+        }
+        let pick_idx = self.free_slots
+            .iter()
+            .position(|&sid| self.slot_cache[sid as usize].is_empty())
+            .unwrap_or(0);
+        let Some(cache_sid) = self.free_slots.remove(pick_idx) else { return; };
+        let cidx = cache_sid as usize;
+        if !self.slot_cache[cidx].is_empty() {
+            self.slot_cache[cidx].clear();
+            self.slot_cache_salt[cidx] = None;
+            self.slot_cached_first_tok[cidx] = None;
+            self.slot_dspark_valid[cidx] = false;
+        }
+        if self.engine.fork_slot_kv(src_sid, cache_sid, prompt_tokens.len()).is_some() {
+            self.slot_cache[cidx] = prompt_tokens.to_vec();
+            self.slot_cache_salt[cidx] = cache_salt.clone();
+            self.slot_cached_first_tok[cidx] = Some(first_tok);
+            self.slot_dspark_valid[cidx] = dspark_valid;
+        } else {
+            self.engine.reset_slot(cache_sid);
+        }
+        self.free_slots.push_back(cache_sid);
+    }
+
+    fn drain_lora_cmds(&mut self) {
+        while let Ok(cmd) = self.lora_cmd_rx.try_recv() {
+            match cmd {
+                LoraCmd::List(tx) => {
+                    let epoch = self.lora_epoch.load(Ordering::Relaxed);
+                    let active = self.engine.active_lora_info().map(|(name, path, r, alpha, tensors, bytes)| {
+                        json!({
+                            "name": name,
+                            "path": path,
+                            "r": r,
+                            "alpha": alpha,
+                            "num_tensors": tensors,
+                            "vram_kib_per_rank": (bytes as f64) / 1024.0,
+                        })
+                    });
+                    let _ = tx.send(json!({
+                        "active": active,
+                        "epoch": epoch,
+                        "models": [naizi_guard::MODEL_OFFICIAL_ID, naizi_guard::MODEL_UNCENSORED_ID],
+                    }));
+                }
+                LoraCmd::Load(path, tx) => {
+                    match self.engine.swap_lora(Some(std::path::Path::new(&path))) {
+                        Ok(Some((name, r, alpha, tensors, bytes))) => {
+                            let epoch = self.lora_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = tx.send(Ok(json!({
+                                "status": "loaded",
+                                "name": name,
+                                "path": path,
+                                "r": r,
+                                "alpha": alpha,
+                                "num_tensors": tensors,
+                                "vram_kib_per_rank": (bytes as f64) / 1024.0,
+                                "epoch": epoch,
+                            })));
+                        }
+                        Ok(None) => {
+                            let _ = tx.send(Err("No LoRA adapter loaded".to_string()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("{:#}", e)));
+                        }
+                    }
+                }
+                LoraCmd::Unload(tx) => {
+                    match self.engine.swap_lora(None) {
+                        Ok(_) => {
+                            let epoch = self.lora_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = tx.send(Ok(json!({"status": "unloaded", "epoch": epoch})));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("{:#}", e)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn sweep_and_drain(&mut self) -> bool {
+        self.drain_lora_cmds();
         let engram_warm_flag = &self.engram_warm_flag;
         let engine = &mut self.engine;
         let active = &mut self.active;
         let waiting = &mut self.waiting;
         let slot_cache = &mut self.slot_cache;
+        let slot_cache_salt = &mut self.slot_cache_salt;
+        let slot_cached_first_tok = &mut self.slot_cached_first_tok;
         let slot_dspark_valid = &mut self.slot_dspark_valid;
         let free_slots = &mut self.free_slots;
         let active_count = &self.active_count;
@@ -413,6 +629,8 @@ impl SchedulerLoop {
                         let dead = active.remove(i);
                         let sid = dead.slot_id as usize;
                         slot_cache[sid].clear();
+                        slot_cache_salt[sid] = None;
+                        slot_cached_first_tok[sid] = None;
                         slot_dspark_valid[sid] = false;
                         engine.reset_slot(dead.slot_id);
                         free_slots.push_back(dead.slot_id);
@@ -423,12 +641,61 @@ impl SchedulerLoop {
                 waiting_count.store(waiting.len() as u64, Ordering::Relaxed);
                 kv_pool_used_pages.store(engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
 
-                //1. Drain newly arrived requests (+ 4ms burst coalescing when >=2 concurrent requests arrive into an idle cluster -> 0.00ms C=1 overhead, 100% aligned C=32 Swarm!)
+                //1. Drain newly arrived requests (+ instant LoRA hot-swap polling when idle!)
                 let woke_idle = active.is_empty() && waiting.is_empty();
                 if woke_idle {
-                    match req_rx.blocking_recv() {
-                        Some(req) => waiting.push_back(req),
-                        None => return false,
+                    let mut idle_polls: u32 = 0;
+                    loop {
+                        match req_rx.try_recv() {
+                            Ok(req) => {
+                                waiting.push_back(req);
+                                break;
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return false,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                if let Ok(cmd) = self.lora_cmd_rx.try_recv() {
+                                    idle_polls = 0;
+                                    match cmd {
+                                        LoraCmd::List(tx) => {
+                                            let epoch = self.lora_epoch.load(Ordering::Relaxed);
+                                            let active_info = engine.active_lora_info().map(|(name, path, r, alpha, tensors, bytes)| {
+                                                json!({"name": name, "path": path, "r": r, "alpha": alpha, "num_tensors": tensors, "vram_kib_per_rank": (bytes as f64) / 1024.0})
+                                            });
+                                            let _ = tx.send(json!({"active": active_info, "epoch": epoch, "models": [naizi_guard::MODEL_OFFICIAL_ID, naizi_guard::MODEL_UNCENSORED_ID]}));
+                                        }
+                                        LoraCmd::Load(path, tx) => {
+                                            match engine.swap_lora(Some(std::path::Path::new(&path))) {
+                                                Ok(Some((name, r, alpha, tensors, bytes))) => {
+                                                    let epoch = self.lora_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                                                    let _ = tx.send(Ok(json!({"status": "loaded", "name": name, "path": path, "r": r, "alpha": alpha, "num_tensors": tensors, "vram_kib_per_rank": (bytes as f64) / 1024.0, "epoch": epoch})));
+                                                }
+                                                Ok(None) => { let _ = tx.send(Err("No LoRA adapter loaded".to_string())); }
+                                                Err(e) => { let _ = tx.send(Err(format!("{:#}", e))); }
+                                            }
+                                        }
+                                        LoraCmd::Unload(tx) => {
+                                            match engine.swap_lora(None) {
+                                                Ok(_) => {
+                                                    let epoch = self.lora_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                                                    let _ = tx.send(Ok(json!({"status": "unloaded", "epoch": epoch})));
+                                                }
+                                                Err(e) => { let _ = tx.send(Err(format!("{:#}", e))); }
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                idle_polls = idle_polls.saturating_add(1);
+                                let sleep_dur = if idle_polls <= 50 {
+                                    std::time::Duration::from_micros(200)
+                                } else if idle_polls <= 200 {
+                                    std::time::Duration::from_millis(2)
+                                } else {
+                                    std::time::Duration::from_millis(10)
+                                };
+                                std::thread::sleep(sleep_dur);
+                            }
+                        }
                     }
                 }
                 while let Ok(req) = req_rx.try_recv() {
@@ -437,21 +704,25 @@ impl SchedulerLoop {
                     }
                 }
                 if woke_idle && waiting.len() == 1 && free_slots.len() >= 2 {
-                    std::thread::sleep(std::time::Duration::from_micros(1500));
+                    std::thread::sleep(std::time::Duration::from_micros(400));
                     while let Ok(req) = req_rx.try_recv() {
                         if !req.tx.is_closed() {
                             waiting.push_back(req);
                         }
                     }
                 }
-                if woke_idle && waiting.len() >= 2 && waiting.len() < free_slots.len() {
+                if woke_idle
+                    && (waiting.len() >= 2 || self.tokenizing_inflight.load(Ordering::Acquire) > 0)
+                    && waiting.len() < free_slots.len()
+                {
                     let burst_start = std::time::Instant::now();
                     let mut last_new = burst_start;
                     while waiting.len() < free_slots.len()
-                        && burst_start.elapsed() < std::time::Duration::from_millis(25)
-                        && last_new.elapsed() < std::time::Duration::from_millis(6)
+                        && burst_start.elapsed() < std::time::Duration::from_millis(12)
+                        && (last_new.elapsed() < std::time::Duration::from_millis(3)
+                            || self.tokenizing_inflight.load(Ordering::Acquire) > 0)
                     {
-                        std::thread::sleep(std::time::Duration::from_micros(300));
+                        std::thread::sleep(std::time::Duration::from_micros(250));
                         let mut got_any = false;
                         while let Ok(req) = req_rx.try_recv() {
                             if !req.tx.is_closed() {
@@ -468,10 +739,20 @@ impl SchedulerLoop {
     }
 
     fn admit_waiting_requests(&mut self) {
+        if self.active.is_empty() {
+            if let Some(pos) = self.waiting.iter().position(|r| r.params.prompt_echo_logprobs) {
+                if let Some(req) = self.waiting.remove(pos) {
+                    self.run_prompt_echo_logprobs(req);
+                    return;
+                }
+            }
+        }
         let engine = &mut self.engine;
         let active = &mut self.active;
         let waiting = &mut self.waiting;
         let slot_cache = &mut self.slot_cache;
+        let slot_cache_salt = &mut self.slot_cache_salt;
+        let slot_cached_first_tok = &mut self.slot_cached_first_tok;
         let slot_dspark_valid = &mut self.slot_dspark_valid;
         let free_slots = &mut self.free_slots;
         let active_count = &self.active_count;
@@ -483,6 +764,10 @@ impl SchedulerLoop {
         let kv_pool_used_pages = &self.kv_pool_used_pages;
         let swa = self.swa;
         let use_dspark = self.use_dspark;
+        let eos = self.eos;
+        let max_ctx = self.max_ctx;
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let loop_breaks = Arc::clone(&self.loop_breaks);
         let _watchdog = Arc::clone(&self.watchdog);
                 //2. Zero-Copy CoW Shared-Prefix Admission:
                 //   - Dynamic Leader-Follower Coalescing: if an active prefilling leader shares >= 512 tokens
@@ -496,24 +781,49 @@ impl SchedulerLoop {
                     if req.tx.is_closed() {
                         continue;
                     }
+                    if req.params.prompt_echo_logprobs {
+                        deferred.push(req);
+                        continue;
+                    }
                     //Search free L1 GPU slots (0.00 ms) AND Hash-Sharded-Style 3-Tier L2/L3 KV Store (< 1 ms CX-7 RDMA!)
                     //Multimodal prompts skip token-ID prefix cache & CoW coalescing (different images share image_token_id!).
                     let req_has_images = !req.images.is_empty();
+                    let can_exact_replay = !req_has_images
+                        && req.params.temperature <= 0.01
+                        && !req.params.logprobs
+                        && req.params.json_mode.is_none();
                     let mut best_pos: Option<usize> = None;
                     let mut best_hit_len: usize = 0;
+                    let mut exact_replay_tok: Option<i32> = None;
                     if !req_has_images {
                         for (fi, &sid) in free_slots.iter().enumerate() {
+                            if slot_cache_salt[sid as usize] != req.cache_salt {
+                                continue;
+                            }
                             let c = &slot_cache[sid as usize];
-                            if !c.is_empty() && req.prompt_tokens.len() > c.len() && req.prompt_tokens.starts_with(c) {
+                            if c.is_empty() {
+                                continue;
+                            }
+                            if req.prompt_tokens.len() > c.len() && req.prompt_tokens.starts_with(c) {
                                 if c.len() > best_hit_len {
                                     best_hit_len = c.len();
                                     best_pos = Some(fi);
+                                    exact_replay_tok = None;
                                 }
+                            } else if can_exact_replay
+                                && req.prompt_tokens.len() == c.len()
+                                && req.prompt_tokens == *c
+                                && slot_cached_first_tok[sid as usize].is_some()
+                                && c.len() > best_hit_len
+                            {
+                                best_hit_len = c.len();
+                                best_pos = Some(fi);
+                                exact_replay_tok = slot_cached_first_tok[sid as usize];
                             }
                         }
                     }
 
-                    let l23_match = if req_has_images {
+                    let l23_match = if req_has_images || req.cache_salt.is_some() {
                         None
                     } else {
                         engine.kv_store_find_longest(&req.prompt_tokens)
@@ -525,7 +835,7 @@ impl SchedulerLoop {
                     if !req_has_images && matches!(engine.parallel_mode, ParallelMode::Tp2 | ParallelMode::Tp4) {
                         let mut best_leader: Option<(usize, usize)> = None;
                         for (ai, act) in active.iter().enumerate() {
-                            if !act.is_prefilling() || act.tx.is_closed() || act.has_images {
+                            if !act.is_prefilling() || act.tx.is_closed() || act.has_images || act.cache_salt != req.cache_salt {
                                 continue;
                             }
                             let lcp = common_prefix_len(&req.prompt_tokens, &act.all_tokens);
@@ -592,6 +902,8 @@ impl SchedulerLoop {
                                 if !slot_cache[idle_sid as usize].is_empty() {
                                     engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
                                     slot_cache[idle_sid as usize].clear();
+                                    slot_cache_salt[idle_sid as usize] = None;
+                                    slot_cached_first_tok[idle_sid as usize] = None;
                                     slot_dspark_valid[idle_sid as usize] = false;
                                     engine.reset_slot(idle_sid);
                                 }
@@ -631,6 +943,8 @@ impl SchedulerLoop {
                                         slot_dspark_valid[dst_sid as usize],
                                     );
                                     slot_cache[dst_sid as usize].clear();
+                                    slot_cache_salt[dst_sid as usize] = None;
+                                    slot_cached_first_tok[dst_sid as usize] = None;
                                     slot_dspark_valid[dst_sid as usize] = false;
                                 }
                                 if let Some(shared_pgs) = engine.fork_slot_kv(warm_sid, dst_sid, best_hit_len) {
@@ -673,6 +987,8 @@ impl SchedulerLoop {
                         if !slot_cache[sid as usize].is_empty() {
                             engine.kv_store_save_slot(sid, &slot_cache[sid as usize], slot_dspark_valid[sid as usize]);
                             slot_cache[sid as usize].clear();
+                            slot_cache_salt[sid as usize] = None;
+                            slot_cached_first_tok[sid as usize] = None;
                             slot_dspark_valid[sid as usize] = false;
                         }
                         if use_l23 {
@@ -730,6 +1046,7 @@ impl SchedulerLoop {
                                 finish_reason: "error".to_string(),
                                 prompt_tokens: req.prompt_tokens.len(),
                                 completion_tokens: 0,
+                                cached_tokens: prefill_start,
                             });
                             continue;
                         }
@@ -747,10 +1064,12 @@ impl SchedulerLoop {
                     } else {
                         None
                     };
-                    active.push(ActiveSlot {
+                    let mut new_slot = ActiveSlot {
                         slot_id,
                         all_tokens: req.prompt_tokens,
                         prompt_len,
+                        cached_tokens: prefill_start,
+                        cache_salt: req.cache_salt,
                         prompt_sig,
                         shared_prefix_len: if req_has_images { None } else { req.shared_prefix_len },
                         image_spans: encoded_spans,
@@ -776,7 +1095,17 @@ impl SchedulerLoop {
                         accept_ema: 2.8f32,
                         json_grammar: req.params.json_mode.map(naizi_guard::JsonGrammarState::new),
                         tx: req.tx,
-                    });
+                    };
+                    if let Some(ftok) = exact_replay_tok {
+                        let done_first = new_slot.emit_token_with_logprob(ftok, eos, max_ctx, &tokenizer, &loop_breaks, None);
+                        if done_first {
+                            engine.reset_slot(slot_id);
+                            free_slots.push_back(slot_id);
+                            continue;
+                        }
+                        new_slot.root_tok = ftok;
+                    }
+                    active.push(new_slot);
 
                     //L2-Restore-Once + Instant L0 CoW Fan-Out!
                     //Instead of unpacking the same 46K L2 snapshot 16 times (16x physical FP4 pages + 16x L2 unpack),
@@ -805,6 +1134,8 @@ impl SchedulerLoop {
                                         slot_dspark_valid[dst_sid as usize],
                                     );
                                     slot_cache[dst_sid as usize].clear();
+                                    slot_cache_salt[dst_sid as usize] = None;
+                                    slot_cached_first_tok[dst_sid as usize] = None;
                                     slot_dspark_valid[dst_sid as usize] = false;
                                 }
                                 if let Some(shared_pgs) = engine.fork_slot_kv(slot_id, dst_sid, plen) {
@@ -820,6 +1151,8 @@ impl SchedulerLoop {
                                         slot_id: dst_sid,
                                         all_tokens: wreq.prompt_tokens,
                                         prompt_len: w_plen,
+                                        cached_tokens: plen,
+                                        cache_salt: wreq.cache_salt,
                                         prompt_sig: w_psig,
                                         shared_prefix_len: wreq.shared_prefix_len,
                                         image_spans: Vec::new(),
@@ -879,16 +1212,19 @@ impl SchedulerLoop {
                             let mut b_toks: Vec<i32> = Vec::new();
                             let mut b_pos: Vec<i32> = Vec::new();
                             let mut b_ctx4: Vec<[i32; 4]> = Vec::new();
+                            let mut b_lora_rows: Vec<u8> = Vec::new();
                             let mut b_ranges: Vec<(usize, usize, usize)> = Vec::new(); //(active_idx, start_row, body_len)
                             for &idx in packed_slots {
                                 let sl = &self.active[idx];
                                 let st = sl.prefill_pos;
                                 let en = sl.prompt_len.saturating_sub(1);
                                 let r0 = b_toks.len();
+                                let lq = sl.params.lora_scale_q8;
                                 for p in st..en {
                                     b_sids.push(sl.slot_id);
                                     b_toks.push(sl.all_tokens[p]);
                                     b_pos.push(p as i32);
+                                    b_lora_rows.push(lq);
                                     b_ctx4.push([
                                         sl.all_tokens[p],
                                         if p >= 1 { sl.all_tokens[p - 1] } else { pad },
@@ -899,21 +1235,41 @@ impl SchedulerLoop {
                                 b_ranges.push((idx, r0, en.saturating_sub(st)));
                             }
                             if !b_toks.is_empty() {
+                                if self.engine.parallel_mode == ParallelMode::Tp4 && b_toks.len() >= 2048 && b_toks.len() <= 16384 {
+                                    let pad_n = (128 - (b_toks.len() % 128)) % 128;
+                                    for _ in 0..pad_n {
+                                        b_sids.push(-1);
+                                        b_toks.push(pad);
+                                        b_pos.push(0);
+                                        b_lora_rows.push(0);
+                                        b_ctx4.push([pad, pad, pad, pad]);
+                                    }
+                                }
+                                try_step!(self, true, self.engine.set_lora_rows(&b_lora_rows), "packed_short_prefill_lora");
                                 let _ = try_step!(self, true, self.engine.forward_prefill_chunk(
                                     &b_sids, &b_toks, &b_pos, &b_ctx4, false, None,
                                 ), "packed_short_prefill");
-                                if use_dspark {
+                                if use_dspark && b_toks.len() < 2048 {
+                                    let mut seed_sids: Vec<i32> = Vec::new();
+                                    let mut seed_poss: Vec<i32> = Vec::new();
+                                    let mut seed_rows: Vec<i32> = Vec::new();
                                     for &(idx, r0, blen) in &b_ranges {
-                                        if blen == 0 { continue; }
+                                        if blen == 0 || self.active[idx].params.max_tokens <= 8 { continue; }
                                         let sl = &self.active[idx];
                                         let st = sl.prefill_pos;
                                         let en = st + blen;
                                         let seed_min = sl.prompt_len.saturating_sub(swa);
                                         if en > seed_min {
                                             let sp = st.max(seed_min);
-                                            let seed_pos: Vec<i32> = (sp..en).map(|p| p as i32).collect();
-                                            self.engine.seed_dspark_from_last_batch(sl.slot_id, r0 + (sp - st), &seed_pos);
+                                            for p in sp..en {
+                                                seed_sids.push(sl.slot_id);
+                                                seed_poss.push(p as i32);
+                                                seed_rows.push((r0 + (p - st)) as i32);
+                                            }
                                         }
+                                    }
+                                    if !seed_sids.is_empty() {
+                                        self.engine.seed_dspark_explicit_rows(&seed_sids, &seed_poss, &seed_rows);
                                     }
                                 }
                             }
@@ -923,12 +1279,14 @@ impl SchedulerLoop {
                             let mut f_toks = Vec::with_capacity(k_cnt);
                             let mut f_pos = Vec::with_capacity(k_cnt);
                             let mut f_ctx4 = Vec::with_capacity(k_cnt);
+                            let mut f_lora_rows = Vec::with_capacity(k_cnt);
                             for &idx in packed_slots {
                                 let sl = &self.active[idx];
                                 let p = sl.prompt_len - 1;
                                 f_sids.push(sl.slot_id);
                                 f_toks.push(sl.all_tokens[p]);
                                 f_pos.push(p as i32);
+                                f_lora_rows.push(sl.params.lora_scale_q8);
                                 f_ctx4.push([
                                     sl.all_tokens[p],
                                     if p >= 1 { sl.all_tokens[p - 1] } else { pad },
@@ -936,6 +1294,7 @@ impl SchedulerLoop {
                                     if p >= 3 { sl.all_tokens[p - 3] } else { pad },
                                 ]);
                             }
+                            try_step!(self, true, self.engine.set_lora_rows(&f_lora_rows), "packed_final_lora");
                             let all_packed_greedy = packed_slots.iter().all(|&idx| {
                                 let sl = &self.active[idx];
                                 sl.params.temperature <= 0.01
@@ -950,6 +1309,9 @@ impl SchedulerLoop {
                                 (None, Some(top64_rows))
                             };
                             let mut done_indices: Vec<usize> = Vec::new();
+                            let mut final_seed_sids: Vec<i32> = Vec::new();
+                            let mut final_seed_poss: Vec<i32> = Vec::new();
+                            let mut final_seed_rows: Vec<i32> = Vec::new();
                             for (j, &idx) in packed_slots.iter().enumerate() {
                                 let sl = &mut self.active[idx];
                                 sl.prefill_pos = sl.prompt_len;
@@ -969,26 +1331,32 @@ impl SchedulerLoop {
                                 let fin = sl.emit_token(first_tok, eos, max_ctx, &tokenizer, &loop_breaks);
                                 if !fin {
                                     sl.root_tok = first_tok;
+                                    if use_dspark && sl.params.max_tokens > 8 {
+                                        final_seed_sids.push(sl.slot_id);
+                                        final_seed_poss.push((sl.prompt_len - 1) as i32);
+                                        final_seed_rows.push(j as i32);
+                                    }
                                 } else {
                                     done_indices.push(idx);
-                                }
-                                if use_dspark {
-                                    let p = (sl.prompt_len - 1) as i32;
-                                    self.engine.seed_dspark_from_last_batch(sl.slot_id, j, &[p]);
                                 }
                                 if sl.prompt_len >= 256 && !self.engine.kv_store_has_l2(&sl.all_tokens[..sl.prompt_len]) {
                                     self.engine.kv_store_save_slot(sl.slot_id, &sl.all_tokens[..sl.prompt_len], sl.dspark_seeded);
                                 }
+                            }
+                            if !final_seed_sids.is_empty() {
+                                self.engine.seed_dspark_explicit_rows(&final_seed_sids, &final_seed_poss, &final_seed_rows);
                             }
                             done_indices.sort_unstable_by(|a, b| b.cmp(a));
                             for idx in done_indices {
                                 let finished = self.active.remove(idx);
                                 let sid = finished.slot_id as usize;
                                 self.slot_cache[sid] = finished.all_tokens[..finished.prompt_len].to_vec();
+                                self.slot_cache_salt[sid] = finished.cache_salt;
+                                self.slot_cached_first_tok[sid] = None;
                                 self.slot_dspark_valid[sid] = finished.dspark_seeded;
                                 self.free_slots.push_back(finished.slot_id);
                             }
-                            let more_short = self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 256);
+                            let more_short = self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 1024);
                             if !has_decoders || more_short {
                                 return true;
                             }
@@ -1010,13 +1378,27 @@ impl SchedulerLoop {
                             let dead = self.active.remove(p_idx);
                             let sid = dead.slot_id as usize;
                             self.slot_cache[sid].clear();
+                            self.slot_cache_salt[sid] = None;
+                            self.slot_cached_first_tok[sid] = None;
                             self.slot_dspark_valid[sid] = false;
                             self.engine.reset_slot(dead.slot_id);
                             self.free_slots.push_back(dead.slot_id);
                             return true;
                         }
                         let chunk_cap = if has_decoders {
-                            self.engine.max_m.min(512)
+                            if self.engine.parallel_mode == ParallelMode::Tp4 {
+                                static INTERLEAVE_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                                let cap = *INTERLEAVE_CHUNK.get_or_init(|| {
+                                    std::env::var("NAIZI_INTERLEAVE_CHUNK")
+                                        .ok()
+                                        .and_then(|v| v.parse::<usize>().ok())
+                                        .unwrap_or(24576)
+                                        .clamp(1024, 32768)
+                                });
+                                self.engine.max_m.min(cap)
+                            } else {
+                                self.engine.max_m.min(2048)
+                            }
                         } else if s.has_images {
                             self.engine.max_m.min(8192)
                         } else if self.engine.parallel_mode == ParallelMode::Pp2 {
@@ -1025,9 +1407,19 @@ impl SchedulerLoop {
                             self.engine.max_m
                         };
                         let yoco_cfg_keep = naizi_engine::yoco_keep_tokens();
+                        let allow_prefix_align = self.engine.parallel_mode == ParallelMode::Tp4
+                            && !s.has_images
+                            && yoco_cfg_keep > 0
+                            && s.shared_prefix_len.is_none();
                         let calc_chunk_end = |st: usize, prompt_len: usize| -> usize {
+                            // Prefix-Aligned YOCO Chunking for TP4: emit the unaligned `prompt_len % 128` prefix
+                            // FIRST with `yoco_keep=0` (L0..L19 only, ~15-28ms!), leaving ALL subsequent chunks
+                            // 100% 128-aligned SP4 with ZERO 40-layer residual tail chunk (-100..130ms per prompt)!
+                            if allow_prefix_align && st == 0 && prompt_len >= 4096 && (prompt_len & 127) != 0 {
+                                return prompt_len & 127;
+                            }
                             let mut en = (st + chunk_cap).min(prompt_len);
-                            if !has_decoders && en == prompt_len && (en - st) > 1024 {
+                            if en == prompt_len && (en - st) > 1024 {
                                 //Align In-Chunk YOCO to 128 tokens (m % 128 == 0 && m_half % 64 == 0)!
                                 //Guarantees M_eff == M across all Blackwell cuBLASLt NVFP4/MXFP8 linears
                                 //(eliminates 34.6 GB / +110 ms wasted D2D memcpy cliff on non-128-aligned prompts!)
@@ -1113,6 +1505,8 @@ impl SchedulerLoop {
                             ]);
                         }
                         let is_final_chunk = end >= s.prompt_len;
+                        let chunk_lora_rows = vec![s.params.lora_scale_q8; end - start];
+                        try_step!(self, true, self.engine.set_lora_rows(&chunk_lora_rows), "prefill_chunk_lora");
                         let (logits_opt, _, _) = try_step!(self, true, if s.has_images {
                             self.engine.forward_prefill_chunk_multimodal(
                                 &slot_ids,
@@ -1193,7 +1587,12 @@ impl SchedulerLoop {
                                 first_tok = TOK_THINK_END;
                                 thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
                             }
-                            finished_on_first = s.emit_token(first_tok, eos, max_ctx, &tokenizer, &loop_breaks);
+                            let first_lp = if s.params.logprobs {
+                                Some(ActiveSlot::compute_token_logprob(&logits, first_tok, s.params.top_logprobs))
+                            } else {
+                                None
+                            };
+                            finished_on_first = s.emit_token_with_logprob(first_tok, eos, max_ctx, &tokenizer, &loop_breaks, first_lp);
                             if !finished_on_first {
                                 s.root_tok = first_tok;
                             }
@@ -1251,6 +1650,8 @@ impl SchedulerLoop {
                                                     self.slot_dspark_valid[dst_sid as usize],
                                                 );
                                                 self.slot_cache[dst_sid as usize].clear();
+                                                self.slot_cache_salt[dst_sid as usize] = None;
+                                                self.slot_cached_first_tok[dst_sid as usize] = None;
                                                 self.slot_dspark_valid[dst_sid as usize] = false;
                                             }
                                             if let Some(shared_pgs) = self.engine.fork_slot_kv(leader_sid, dst_sid, end) {
@@ -1266,6 +1667,8 @@ impl SchedulerLoop {
                                                     slot_id: dst_sid,
                                                     all_tokens: wreq.prompt_tokens,
                                                     prompt_len,
+                                                    cached_tokens: end,
+                                                    cache_salt: wreq.cache_salt,
                                                     prompt_sig,
                                                     shared_prefix_len: None,
                                                     image_spans: Vec::new(),
@@ -1307,18 +1710,31 @@ impl SchedulerLoop {
                         if !s.is_prefilling() {
                             s.image_spans.clear();
                             //Save full prompt prefix into L2 if >= 256 toks (text-only; never cache image placeholders!)
-                            if !s.has_images && s.prompt_len >= 256 && !self.engine.kv_store_has_l2(&s.all_tokens[..s.prompt_len]) {
+                            if !s.has_images && s.cache_salt.is_none() && s.prompt_len >= 256 && !self.engine.kv_store_has_l2(&s.all_tokens[..s.prompt_len]) {
                                 self.engine.kv_store_save_slot(s.slot_id, &s.all_tokens[..s.prompt_len], s.dspark_seeded);
+                            }
+                            if !finished_on_first && !s.has_images && s.params.temperature <= 0.01 && s.prompt_len >= 1024 && s.root_tok >= 0 {
+                                let src_sid = s.slot_id;
+                                let p_toks = s.all_tokens[..s.prompt_len].to_vec();
+                                let c_salt = s.cache_salt.clone();
+                                let f_tok = s.root_tok;
+                                let ds_v = s.dspark_seeded;
+                                self.cache_exact_prompt_checkpoint(src_sid, &p_toks, &c_salt, f_tok, ds_v);
                             }
                             if finished_on_first {
                                 let finished = self.active.remove(p_idx);
+                                self.generation_tokens_total.fetch_add(finished.generated_ids.len().max(1) as u64, Ordering::Relaxed);
                                 let sid = finished.slot_id as usize;
                                 if finished.has_images {
                                     self.slot_cache[sid].clear();
+                                    self.slot_cache_salt[sid] = None;
+                                    self.slot_cached_first_tok[sid] = None;
                                     self.slot_dspark_valid[sid] = false;
                                     self.engine.reset_slot(finished.slot_id);
                                 } else {
                                     self.slot_cache[sid] = finished.all_tokens[..finished.prompt_len].to_vec();
+                                    self.slot_cache_salt[sid] = finished.cache_salt;
+                                    self.slot_cached_first_tok[sid] = None;
                                     self.slot_dspark_valid[sid] = finished.dspark_seeded;
                                 }
                                 self.free_slots.push_back(finished.slot_id);
@@ -1330,10 +1746,10 @@ impl SchedulerLoop {
                             self.waiting_count.store(self.waiting.len() as u64, Ordering::Relaxed);
                             self.kv_pool_used_pages.store(self.engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
                         }
-                        //If NO other slots are decoding yet, OR another short prompt (<=256 toks) is self.waiting
-                        //to enter decode together, finish draining short prefills immediately (cuts C=16 TTFT 4.6s -> 0.35s!)
-                        let more_short_prefills = rem_tokens <= 256
-                            && self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 256);
+                        //If NO other slots are decoding yet, OR another short prompt (<=1024 toks) is waiting
+                        //to enter decode together, finish draining short prefills immediately!
+                        let more_short_prefills = rem_tokens <= 1024
+                            && self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 1024);
                         if !has_decoders || more_short_prefills {
                             return true;
                         }
@@ -1343,11 +1759,22 @@ impl SchedulerLoop {
     fn run_prefill_phase(&mut self) -> bool {
         let has_decoders = self.active.iter().any(|s| !s.is_prefilling());
         let prefill_pick = if has_decoders {
+            // Never preempt an already-started prefill; otherwise prefer short prompts (<=1024) then strict FIFO!
             self.active
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| s.is_prefilling())
-                .min_by_key(|(_, s)| s.prompt_len.saturating_sub(s.prefill_pos))
+                .min_by_key(|&(idx, s)| {
+                    let rem = s.prompt_len.saturating_sub(s.prefill_pos);
+                    let tier: u8 = if s.prefill_pos > s.cached_tokens {
+                        0
+                    } else if rem <= 1024 {
+                        1
+                    } else {
+                        2
+                    };
+                    (tier, idx)
+                })
                 .map(|(idx, _)| idx)
         } else {
             self.active.iter().position(|s| s.is_prefilling())
@@ -1360,25 +1787,24 @@ impl SchedulerLoop {
                 self.interleave_decode_budget -= 1;
                 false
             } else {
-                self.interleave_decode_budget = 5;
+                self.interleave_decode_budget = if self.engine.parallel_mode == ParallelMode::Tp4 { 1 } else { 3 };
                 true
             };
             if run_prefill_now {
                 let mut packed_slots: Vec<usize> = Vec::new();
-                if matches!(self.engine.parallel_mode, ParallelMode::Tp2 | ParallelMode::Tp4) && rem_tokens <= 256 {
+                if matches!(self.engine.parallel_mode, ParallelMode::Tp2 | ParallelMode::Tp4) && rem_tokens <= 1024 {
                     let mut body_sum = 0usize;
                     let pack_cap = if self.engine.parallel_mode == ParallelMode::Tp4 { 32 } else { 16 };
+                    let pack_tok_cap = if self.engine.parallel_mode == ParallelMode::Tp4 { 16256 } else { 512 };
                     for (idx, sl) in self.active.iter().enumerate() {
                         if !sl.is_prefilling() || sl.tx.is_closed() {
                             continue;
                         }
                         let rem = sl.prompt_len.saturating_sub(sl.prefill_pos);
-                        if rem == 0 || rem > 256 || sl.shared_prefix_len.is_some() || sl.has_images || (sl.params.repetition_penalty - 1.0).abs() > 1e-3 {
+                        if rem == 0 || rem > 1024 || sl.shared_prefix_len.is_some() || sl.has_images || sl.params.logprobs || (sl.params.repetition_penalty - 1.0).abs() > 1e-3 {
                             continue;
                         }
                         let b_len = rem.saturating_sub(1);
-                        let all_greedy_pre = self.active[p_idx].params.temperature <= 0.01;
-                        let pack_tok_cap = if !all_greedy_pre && self.engine.parallel_mode == ParallelMode::Tp4 { 1024 } else { 192 };
                         if !packed_slots.is_empty() && (body_sum + b_len > pack_tok_cap || packed_slots.len() >= pack_cap) {
                             break;
                         }
@@ -1412,56 +1838,8 @@ impl SchedulerLoop {
                     let all_greedy = dec_indices.iter().all(|&idx| self.active[idx].params.temperature <= 0.01);
 
                     //4a. O(1) 2-Tier Lookup/SpecMem (K<=15 on B=1 greedy/prompt-copy, K<=5 on B=2..32 -> M<=192 CUDA Graph!) + Tree-DSpark!
-                    let max_lk = if b == 1 { 15 } else if b <= 32 { 5 } else { 3 };
-                    let mut lk_drafts: Vec<(Vec<i32>, bool)> = Vec::with_capacity(b);
-                    let mut sm_hint_b0: Option<Vec<i32>> = None;
-                    let mut all_lookup_hit = lookup_on;
-                    for (bi, &idx) in dec_indices.iter().enumerate() {
-                        if lookup_on {
-                            let (mut lk, mut is4) = self.active[idx].lookup_draft(max_lk, eos);
-                            if (lk.len() < 3 || (!is4 && lk.len() < 4))
-                                && self.spec_mem.is_enabled()
-                            {
-                                let n_tok = self.active[idx].all_tokens.len();
-                                if n_tok >= 4 {
-                                    let tail4 = [
-                                        self.active[idx].all_tokens[n_tok - 4],
-                                        self.active[idx].all_tokens[n_tok - 3],
-                                        self.active[idx].all_tokens[n_tok - 2],
-                                        self.active[idx].all_tokens[n_tok - 1],
-                                    ];
-                                    let slot_greedy = self.active[idx].params.temperature <= 0.01;
-                                    let psig = self.active[idx].prompt_sig;
-                                    let sm_req_max = if b == 1 && !slot_greedy { 5 } else { max_lk };
-                                    let (mut sm_lk, sm_hits, sm_ord, same_prompt) =
-                                        self.spec_mem.lookup_tiered_scoped(tail4, psig, sm_req_max, eos);
-                                    // Prompt-scoped Warm SpecMem / Swarm hits immediately on replay #1 (K<=15!);
-                                    // cross-prompt entries require >=3 verified hits and cap to K<=5 to avoid M=16 cold misses!
-                                    let hit_ok = if same_prompt && slot_greedy {
-                                        sm_ord == 4 && sm_lk.len() >= 3
-                                    } else if slot_greedy && sm_ord == 4 && sm_hits >= 3 && sm_lk.len() >= 3 {
-                                        sm_lk.truncate(5);
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    if hit_ok {
-                                        is4 = true;
-                                        lk = sm_lk;
-                                    } else if bi == 0 && same_prompt && sm_lk.len() >= 2 {
-                                        sm_hint_b0 = Some(sm_lk);
-                                    }
-                                }
-                            }
-                            if lk.len() < 3 || (!is4 && lk.len() < 4) {
-                                all_lookup_hit = false;
-                            }
-                            lk_drafts.push((lk, is4));
-                        } else {
-                            all_lookup_hit = false;
-                            lk_drafts.push((Vec::new(), false));
-                        }
-                    }
+                    let max_lk = if b == 1 { 15 } else if b <= 4 { 7 } else if b <= 8 { 6 } else if b <= 32 { 5 } else { 3 };
+                    let (lk_drafts, sm_hint_b0, all_lookup_hit) = self.collect_lookup_drafts(dec_indices, max_lk, eos, lookup_on);
 
                     let mut slot_drafts: Vec<Vec<i32>> = vec![Vec::new(); b];
                     let mut slot_confs: Vec<Vec<f32>> = vec![Vec::new(); b];
@@ -1481,12 +1859,18 @@ impl SchedulerLoop {
                     let mut t_draft_est_ms: f32 = 0.0;
 
                     if all_lookup_hit {
-                        //0.0 ms Draft Cost! True 4-gram gets K<=15 (M<=16 fused fast path!); 3-gram capped at K<=4!
+                        //0.0 ms Draft Cost! Prompt-scoped SpecMem gets K<=15; 8+-tok suffix gets K<=12; 6..7-tok gets K<=7!
                         for bi in 0..b {
-                            let (ref lk, is4) = lk_drafts[bi];
-                            let lk_cap = if is4 { lk.len().min(max_lk) } else { lk.len().min(4) };
+                            let (ref lk, is4, is_same_sm, mlen) = lk_drafts[bi];
+                            let lk_cap = if b == 1 && !is_same_sm {
+                                lk.len().min(if mlen >= 8 { 10 } else { 7 })
+                            } else if is4 {
+                                lk.len().min(max_lk)
+                            } else {
+                                lk.len().min(4)
+                            };
                             slot_drafts[bi] = lk[..lk_cap].to_vec();
-                            let p_step = if is4 { 0.94f32 } else { 0.86f32 };
+                            let p_step = if is_same_sm || mlen >= 8 { 0.94f32 } else if is4 { 0.90f32 } else { 0.86f32 };
                             slot_confs[bi] = vec![p_step; lk_cap];
                             is_lookup_slot[bi] = true;
                         }
@@ -1513,10 +1897,29 @@ impl SchedulerLoop {
                         && k_spec == 5
                         && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4)
                     {
+                        static MAX_K_TREE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                        let max_k_tree = *MAX_K_TREE.get_or_init(|| {
+                            std::env::var("NAIZI_DSPARK_MAX_K")
+                                .ok()
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(8)
+                                .clamp(5, 8)
+                        });
                         let idx0 = dec_indices[0];
                         let is_emc0 = self.active[idx0].params.temperature > 0.01 && DsparkSampleParams::emc_enabled_for(b);
-                        let k_tree_thresh = if is_emc0 { 0.90f32 } else { 1.35f32 };
-                        let k_tree: usize = if self.active[idx0].accept_ema < k_tree_thresh { 3 } else { 5 };
+                        let k_tree_thresh = if is_emc0 { 0.45f32 } else { 0.40f32 };
+                        let ema0 = self.active[idx0].accept_ema;
+                        let k_tree: usize = if ema0 < k_tree_thresh {
+                            3
+                        } else if ema0 < 2.1f32 {
+                            5
+                        } else if chain2_on && ema0 >= 4.2f32 {
+                            5
+                        } else if ema0 < 3.6f32 {
+                            7usize.min(max_k_tree)
+                        } else {
+                            max_k_tree
+                        };
                         let sp0 = {
                             let s0 = &self.active[idx0];
                             DsparkSampleParams::coupled_for(
@@ -1540,40 +1943,55 @@ impl SchedulerLoop {
                             self.draft_ms_ema[1] = 0.78f32 * self.draft_ms_ema[1] + 0.22f32 * d_ms;
                         }
                         t_draft_est_ms = self.draft_ms_ema[1];
-                        let (ref lk, is4) = lk_drafts[0];
-                        if lookup_on && is4 && lk.len() >= 4 {
-                            let cap = lk.len().min(max_lk);
+                        let (ref lk, is4, is_same_sm, _) = lk_drafts[0];
+                        // Only promote single-slot lookup over D-Spark when D-Spark agrees on token 0 (eliminates 58ms match=0 disasters!)
+                        let lk_agrees = is4 && lk.len() >= 4 && (is_same_sm || lk[0] == td[0]);
+                        if lookup_on && lk_agrees {
+                            let cap = lk.len().min(if is_same_sm { max_lk } else { 10 });
                             slot_drafts[0] = lk[..cap].to_vec();
                             slot_confs[0] = vec![0.94f32; cap];
                             is_lookup_slot[0] = true;
                         } else {
-                            slot_drafts[0].extend_from_slice(&td[0..k_tree]);
-                            slot_confs[0].extend_from_slice(&tc[0..k_tree]);
+                            let base_a = k_tree.min(5);
+                            slot_drafts[0].extend_from_slice(&td[0..base_a]);
+                            slot_confs[0].extend_from_slice(&tc[0..base_a]);
+                            if k_tree > 5 {
+                                let ext = k_tree - 5;
+                                slot_drafts[0].extend_from_slice(&td[11..11 + ext]);
+                                slot_confs[0].extend_from_slice(&tc[11..11 + ext]);
+                            }
                             if !td_top32.is_empty() {
-                                for j in 0..k_tree {
+                                for j in 0..base_a {
                                     slot_draft_q[0].push(extract_q_slice(&td_top32, j));
+                                }
+                                if k_tree > 5 {
+                                    for j in 0..(k_tree - 5) {
+                                        slot_draft_q[0].push(extract_q_slice(&td_top32, 8 + j));
+                                    }
                                 }
                                 tree_b_q[0] = extract_q_slice(&td_top32, 5);
                                 tree_b_q[1] = extract_q_slice(&td_top32, 6);
                                 tree_c_q = extract_q_slice(&td_top32, 7);
                             }
                             let calib = self.active[idx0].conf_calib;
-                            let is_greedy0 = self.active[idx0].params.temperature <= 0.01;
+                            let cpow = dspark_conf_pow();
                             let map_c = |cf: f32| -> f32 {
                                 let base = cf.clamp(0.0, 1.0);
-                                let shaped = if is_greedy0 {
-                                    base.powf(0.75f32)
-                                } else {
-                                    base.powf(0.55f32)
-                                };
+                                let shaped = base.powf(cpow);
                                 (shaped * calib).min(0.995f32)
                             };
                             let mut surv = 1.0f32;
-                            for &cf in &tc[0..k_tree] {
+                            for &cf in &slot_confs[0] {
                                 surv *= map_c(cf);
                             }
-                            let last_tok = td[k_tree - 1];
-                            let c2_thresh = if self.active[idx0].params.temperature <= 0.35 { 0.30f32 } else { 0.46f32 };
+                            let last_tok = *slot_drafts[0].last().unwrap_or(&-1);
+                            let c2_thresh = if self.active[idx0].params.temperature <= 0.01 {
+                                if self.active[idx0].accept_ema >= 2.8f32 { 0.22f32 } else { 0.30f32 }
+                            } else if self.active[idx0].params.temperature <= 0.35 {
+                                0.58f32
+                            } else {
+                                0.72f32
+                            };
                             if chain2_on && k_tree == 5 && last_tok != eos && last_tok != TOK_EOT && surv >= c2_thresh {
                                 let c2_items = vec![(
                                     self.active[idx0].slot_id,
@@ -1680,20 +2098,40 @@ impl SchedulerLoop {
                         } else {
                             k_spec
                         };
-                        // Phase 7G: Full K=5 horizon on B=2..8 and K=3..5 on B=17..32 (M<=192 CUDA Graph!)
+                        // Single-pass K=6..7 horizon on B=2..8 (stays inside Tier-1 MoE M<=144!) and K=3..5 on B=9..32!
                         if b >= 2 {
+                            static BATCH_MAX_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                            let batch_max_k = *BATCH_MAX_K.get_or_init(|| {
+                                std::env::var("NAIZI_DSPARK_BATCH_MAX_K")
+                                    .ok()
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(7)
+                                    .clamp(5, 8)
+                            });
                             let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
-                            let cap_k = if b == 2 {
-                                5usize
-                            } else if b <= 4 {
-                                if mean_ema < 1.8f32 { 4usize } else { 5usize }
+                            if b <= 4 {
+                                k_draft = if mean_ema >= 3.2f32 {
+                                    6usize.min(batch_max_k)
+                                } else if mean_ema >= 2.0f32 {
+                                    5usize
+                                } else {
+                                    4usize
+                                };
                             } else if b <= 8 {
-                                if mean_ema < 1.85f32 { 4usize } else { 5usize }
+                                // Blackwell TC dec16_kw2_e4m3 MoE (M=24: 40ms, M=40: 51ms) -> unlock K=3..5 on C8!
+                                k_draft = if mean_ema >= 2.6f32 {
+                                    5usize
+                                } else if mean_ema >= 1.7f32 {
+                                    4usize
+                                } else {
+                                    3usize
+                                };
                             } else if b <= 16 {
-                                if mean_ema < 1.45f32 { 3usize } else if mean_ema < 2.2f32 { 4usize } else { 5usize }
+                                let cap_k = if mean_ema < 1.45f32 { 3usize } else if mean_ema < 2.2f32 { 4usize } else { 5usize };
+                                k_draft = k_draft.min(cap_k);
                             } else {
-                                // B=17..32 (TP4 C=32): full K=5 on greedy Swarm from step 0; K=2 on Prose (saves -3.2ms/step DSpark!), K=3..5 on Code!
-                                if all_greedy {
+                                // B=17..32 (TP4 C=32): full K=5 on greedy Swarm from step 0; K=2 on Prose, K=3..5 on Code!
+                                let cap_k = if all_greedy {
                                     5usize
                                 } else if mean_ema < 1.75f32 {
                                     2usize
@@ -1703,9 +2141,9 @@ impl SchedulerLoop {
                                     4usize
                                 } else {
                                     5usize
-                                }
-                            };
-                            k_draft = k_draft.min(cap_k);
+                                };
+                                k_draft = k_draft.min(cap_k);
+                            }
                         }
                         let sp_vec: Vec<DsparkSampleParams> = dec_indices
                             .iter()
@@ -1731,14 +2169,15 @@ impl SchedulerLoop {
 
                         let mut want_chain2 = false;
                         for (bi, &idx) in dec_indices.iter().enumerate() {
-                            let (ref lk, is4) = lk_drafts[bi];
-                            if lookup_on && is4 && lk.len() >= 4 {
+                            let (ref lk, is4, is_same_sm, _) = lk_drafts[bi];
+                            let d1 = &r1_drafts[bi * k_draft..(bi + 1) * k_draft];
+                            let c1 = &r1_confs[bi * k_draft..(bi + 1) * k_draft];
+                            let lk_agrees = is4 && lk.len() >= 3 && (is_same_sm || (!d1.is_empty() && lk[0] == d1[0]));
+                            if lookup_on && lk_agrees {
                                 slot_drafts[bi] = lk.clone();
                                 slot_confs[bi] = vec![0.94f32; lk.len()];
                                 is_lookup_slot[bi] = true;
                             } else {
-                                let d1 = &r1_drafts[bi * k_draft..(bi + 1) * k_draft];
-                                let c1 = &r1_confs[bi * k_draft..(bi + 1) * k_draft];
                                 slot_drafts[bi].extend_from_slice(d1);
                                 slot_confs[bi].extend_from_slice(c1);
                                 if !r1_top32.is_empty() {
@@ -1807,6 +2246,10 @@ impl SchedulerLoop {
                     //4a2. Online Confidence Calibration + Spike-Immune EMA AdaptiveDraftHorizon (+ 2-Level Tree A/B/C Selector for B==1!)
                     let max_d_per_slot = if b == 1 {
                         if all_lookup_hit { 15usize } else { 10usize }
+                    } else if b <= 4 {
+                        6usize
+                    } else if b <= 8 {
+                        5usize
                     } else {
                         5usize
                     };
@@ -1829,7 +2272,8 @@ impl SchedulerLoop {
                             } else {
                                 self.ver_ms_ema[192] + 0.45f32 * ((q - 192) as f32)
                             };
-                            t_draft_est_ms + t_ver
+                            let fixed_post_ms = if b == 1 { 1.15f32 } else { 0.85f32 };
+                            t_draft_est_ms + fixed_post_ms + t_ver
                         };
                         if (tree_has_b || tree_has_c || tree_has_d) && b == 1 && !is_lookup_slot[0] {
                             let idx0 = dec_indices[0];
@@ -1855,38 +2299,63 @@ impl SchedulerLoop {
                             k_d_use = best_kd;
                             pred_gain_vec[0] = best_gain;
                         } else {
-                            let total_cands: usize = slot_drafts.iter().map(|v| v.len().min(max_d_per_slot)).sum();
+                            // Apply confidence-gated per-slot floor (k>=2) BEFORE graph bucketing so total_m_ver stays
+                            // strictly aligned to 4-row (16<q<=32) / 8-row (32<q<=64) / 16-row (q>64) CUDA Graph buckets!
+                            let mut floor_vec = vec![0usize; b];
+                            let mut base_q = b;
+                            let mut base_gain = b as f32;
+                            if all_greedy && b >= 2 && b <= 8 {
+                                for bi in 0..b {
+                                    let lim = slot_drafts[bi].len().min(max_d_per_slot);
+                                    if lim >= 2 && slot_confs[bi].first().copied().unwrap_or(0.0) >= 0.55f32 {
+                                        floor_vec[bi] = 2;
+                                        base_q += 2;
+                                    }
+                                }
+                            }
+                            let total_cands: usize = slot_drafts.iter().enumerate().map(|(bi, v)| v.len().min(max_d_per_slot).saturating_sub(floor_vec[bi])).sum();
                             let mut cands: Vec<(f32, usize)> = Vec::with_capacity(total_cands);
+                            let cpow = dspark_conf_pow();
                             for (bi, &idx) in dec_indices.iter().enumerate() {
                                 let calib = if is_lookup_slot[bi] { 1.0f32 } else { self.active[idx].conf_calib };
-                                let is_greedy_i = !is_lookup_slot[bi] && self.active[idx].params.temperature <= 0.01;
                                 let mut surv = 1.0f32;
                                 let lim = slot_drafts[bi].len().min(max_d_per_slot);
                                 for j in 0..lim {
                                     let base = slot_confs[bi][j].clamp(0.0, 1.0);
-                                    let shaped = if is_greedy_i {
-                                        base.powf(0.75f32)
-                                    } else {
-                                        base.powf(0.55f32)
-                                    };
+                                    let shaped = base.powf(cpow);
                                     surv *= (shaped * calib).min(0.995f32);
-                                    cands.push((surv, bi));
+                                    if j < floor_vec[bi] {
+                                        base_gain += surv;
+                                        pred_gain_vec[bi] += surv;
+                                    } else {
+                                        cands.push((surv, bi));
+                                    }
                                 }
                             }
                             cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                             let mut best_r = 0usize;
-                            let mut best_u = (b as f32) / step_cost_ms(b);
-                            let mut acc_gain = b as f32;
+                            let base_aligned = base_q <= 16
+                                || (base_q <= 32 && (base_q & 3) == 0)
+                                || (base_q <= 64 && (base_q & 7) == 0)
+                                || (base_q & 15) == 0;
+                            let mut best_u = if base_aligned {
+                                base_gain / step_cost_ms(base_q)
+                            } else {
+                                -1.0f32
+                            };
+                            let mut acc_gain = base_gain;
                             for (r_idx, &(p_surv, _)) in cands.iter().enumerate() {
                                 acc_gain += p_surv;
-                                let q = b + r_idx + 1;
+                                let q = base_q + r_idx + 1;
                                 if q > 192 {
                                     break;
                                 }
-                                // Strict 8-row (q>16) / 16-row (q>64) CUDA Graph bucketing eliminates cold graph capture thrash!
+                                // 4-row (16<q<=32), 8-row (32<q<=64), and 16-row (q>64) CUDA Graph bucketing!
                                 if q > 64 && (q & 15) != 0 {
                                     continue;
-                                } else if q > 16 && (q & 7) != 0 {
+                                } else if q > 32 && (q & 7) != 0 {
+                                    continue;
+                                } else if q > 16 && (q & 3) != 0 {
                                     continue;
                                 }
                                 let u = acc_gain / step_cost_ms(q);
@@ -1895,7 +2364,7 @@ impl SchedulerLoop {
                                     best_r = r_idx + 1;
                                 }
                             }
-                            k_use_vec.fill(0);
+                            k_use_vec.copy_from_slice(&floor_vec);
                             for &(p_surv, bi) in cands.iter().take(best_r) {
                                 k_use_vec[bi] += 1;
                                 pred_gain_vec[bi] += p_surv;
@@ -1903,92 +2372,21 @@ impl SchedulerLoop {
                         }
                     }
 
-                    //4b. Snapshot main-model SWA-128 ring for ALL B decoding slots in ONE GPU batch!
-                    let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
-                    let snap_items: Vec<(i32, i32, i32)> = dec_indices
-                        .iter()
-                        .enumerate()
-                        .map(|(bi, &idx)| {
-                            let s = &self.active[idx];
-                            let span = if bi == 0 && tree_active {
-                                let max_depth = k_use_vec[0].max(k_b_use).max(if k_c_use > 0 { 1 + k_c_use } else { 0 }).max(k_d_use);
-                                1 + max_depth
-                            } else {
-                                k_use_vec[bi] + 1
-                            };
-                            (s.slot_id, s.apos + 1, span as i32)
-                        })
-                        .collect();
-                    self.engine.snapshot_kv_batch(snap_items);
-
-                    //4c. Build variable-length concatenated M_tot = sum(1 + k_use[bi]) + k_b_use + k_c_use + k_d_use verify batch (100% CUDA Graph!)
-                    let total_m_ver: usize = k_use_vec.iter().map(|&ku| ku + 1).sum::<usize>() + k_b_use + k_c_use + k_d_use;
-                    let mut v_slots = Vec::with_capacity(total_m_ver);
-                    let mut v_toks = Vec::with_capacity(total_m_ver);
-                    let mut v_pos = Vec::with_capacity(total_m_ver);
-                    let mut v_ctx4 = Vec::with_capacity(total_m_ver);
-                    let mut v_offs = Vec::with_capacity(b);
-                    let mut tree_mask_16 = [0xFFFFFFFFu32; 16];
-                    let mut tree_bidx_16 = [-1i32; 16];
-
-                    for (bi, &idx) in dec_indices.iter().enumerate() {
-                        v_offs.push(v_slots.len());
-                        let m_ver_i = k_use_vec[bi] + 1;
-                        let s = &self.active[idx];
-                        let base_pos = s.apos + 1;
-                        let d_slice = &slot_drafts[bi];
-                        let mut s_vtoks = [0i32; 32];
-                        s_vtoks[0] = s.root_tok;
-                        for j in 0..k_use_vec[bi] {
-                            s_vtoks[1 + j] = d_slice[j];
-                        }
-                        let base_len = s.all_tokens.len() - 1;
-                        for j in 0..m_ver_i {
-                            v_slots.push(s.slot_id);
-                            v_toks.push(s_vtoks[j]);
-                            v_pos.push(base_pos + j as i32);
-                            let p_abs = (base_len + j) as isize;
-                            let get_t = |i: isize| -> i32 {
-                                if i < 0 {
-                                    pad
-                                } else if (i as usize) < base_len {
-                                    let t = s.all_tokens[i as usize];
-                                    if s.has_images && t == img_tok { pad } else { t }
-                                } else {
-                                    s_vtoks[(i as usize) - base_len]
-                                }
-                            };
-                            v_ctx4.push([get_t(p_abs), get_t(p_abs - 1), get_t(p_abs - 2), get_t(p_abs - 3)]);
-                            if bi == 0 && tree_active {
-                                tree_mask_16[j] = (1u32 << (j + 1)) - 1u32;
-                                tree_bidx_16[j] = -1;
-                            }
-                        }
-                        if bi == 0 && tree_active {
-                            self.append_tree_spec_branches(
-                                idx,
-                                base_len,
-                                base_pos,
-                                pad,
-                                img_tok,
-                                m_ver_i,
-                                d_slice,
-                                &tree_b_toks,
-                                k_b_use,
-                                &tree_c_toks,
-                                k_c_use,
-                                tree_d_tok,
-                                k_d_use,
-                                k_use_vec[0] as i32,
-                                &mut v_slots,
-                                &mut v_toks,
-                                &mut v_pos,
-                                &mut v_ctx4,
-                                &mut tree_mask_16,
-                                &mut tree_bidx_16,
-                            );
-                        }
-                    }
+                    //4b & 4c. Snapshot main-model SWA-128 ring + build variable-length verify batch (100% CUDA Graph!)
+                    let (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16) =
+                        self.build_spec_verify_inputs(
+                            dec_indices,
+                            &k_use_vec,
+                            &slot_drafts,
+                            &tree_b_toks,
+                            k_b_use,
+                            &tree_c_toks,
+                            k_c_use,
+                            tree_d_tok,
+                            k_d_use,
+                            pad,
+                            img_tok,
+                        );
         Some(SpeculativeBatch {
             all_greedy,
             all_lookup_hit,
@@ -2004,6 +2402,7 @@ impl SchedulerLoop {
             v_toks,
             v_pos,
             v_ctx4,
+            v_lora_rows,
             v_offs,
             tree_b_toks,
             tree_b_confs,
@@ -2018,6 +2417,186 @@ impl SchedulerLoop {
             tree_mask_16,
             tree_bidx_16,
         })
+    }
+
+    fn collect_lookup_drafts(
+        &mut self,
+        dec_indices: &[usize],
+        max_lk: usize,
+        eos: i32,
+        lookup_on: bool,
+    ) -> (Vec<(Vec<i32>, bool, bool, usize)>, Option<Vec<i32>>, bool) {
+        static PLD_MIN_MATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let pld_min_match = *PLD_MIN_MATCH.get_or_init(|| {
+            std::env::var("NAIZI_PLD_BYPASS_MIN_MATCH")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(5)
+        });
+        let b = dec_indices.len();
+        let mut lk_drafts: Vec<(Vec<i32>, bool, bool, usize)> = Vec::with_capacity(b);
+        let mut sm_hint_b0: Option<Vec<i32>> = None;
+        let mut all_lookup_hit = lookup_on;
+        for (bi, &idx) in dec_indices.iter().enumerate() {
+            if lookup_on {
+                let (mut lk, mut is4, mut mlen) = self.active[idx].lookup_draft(max_lk, eos);
+                let mut is_same_prompt_sm = false;
+                if (!is4 || lk.len() < 4) && self.spec_mem.is_enabled() {
+                    let n_tok = self.active[idx].all_tokens.len();
+                    if n_tok >= 4 {
+                        let tail4 = [
+                            self.active[idx].all_tokens[n_tok - 4],
+                            self.active[idx].all_tokens[n_tok - 3],
+                            self.active[idx].all_tokens[n_tok - 2],
+                            self.active[idx].all_tokens[n_tok - 1],
+                        ];
+                        let slot_greedy = self.active[idx].params.temperature <= 0.01;
+                        let psig = self.active[idx].prompt_sig;
+                        let sm_req_max = if b == 1 && !slot_greedy { 5 } else { max_lk };
+                        let (mut sm_lk, sm_hits, sm_ord, same_prompt) =
+                            self.spec_mem.lookup_tiered_scoped(tail4, psig, sm_req_max, eos);
+                        let hit_ok = if same_prompt && slot_greedy {
+                            sm_ord == 4 && sm_lk.len() >= 3
+                        } else if slot_greedy && sm_ord == 4 && sm_hits >= 3 && sm_lk.len() >= 3 {
+                            sm_lk.truncate(5);
+                            true
+                        } else {
+                            false
+                        };
+                        if hit_ok {
+                            is4 = true;
+                            lk = sm_lk;
+                            mlen = 4;
+                            is_same_prompt_sm = same_prompt;
+                        } else if bi == 0 && same_prompt && sm_lk.len() >= 2 {
+                            sm_hint_b0 = Some(sm_lk);
+                        }
+                    }
+                }
+                let bypass_ok = if b == 1 {
+                    (is_same_prompt_sm && is4 && lk.len() >= 3)
+                        || (pld_min_match > 0 && mlen >= pld_min_match && lk.len() >= 4)
+                } else {
+                    is4 && lk.len() >= 3
+                };
+                if !bypass_ok {
+                    all_lookup_hit = false;
+                }
+                lk_drafts.push((lk, is4, is_same_prompt_sm, mlen));
+            } else {
+                all_lookup_hit = false;
+                lk_drafts.push((Vec::new(), false, false, 0));
+            }
+        }
+        (lk_drafts, sm_hint_b0, all_lookup_hit)
+    }
+
+    fn build_spec_verify_inputs(
+        &mut self,
+        dec_indices: &[usize],
+        k_use_vec: &[usize],
+        slot_drafts: &[Vec<i32>],
+        tree_b_toks: &[i32; 3],
+        k_b_use: usize,
+        tree_c_toks: &[i32; 2],
+        k_c_use: usize,
+        tree_d_tok: i32,
+        k_d_use: usize,
+        pad: i32,
+        img_tok: i32,
+    ) -> (usize, Vec<i32>, Vec<i32>, Vec<i32>, Vec<[i32; 4]>, Vec<u8>, Vec<usize>, [u32; 16], [i32; 16]) {
+        let b = dec_indices.len();
+        let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
+        let snap_items: Vec<(i32, i32, i32)> = dec_indices
+            .iter()
+            .enumerate()
+            .map(|(bi, &idx)| {
+                let s = &self.active[idx];
+                let span = if bi == 0 && tree_active {
+                    let max_depth = k_use_vec[0].max(k_b_use).max(if k_c_use > 0 { 1 + k_c_use } else { 0 }).max(k_d_use);
+                    1 + max_depth
+                } else {
+                    k_use_vec[bi] + 1
+                };
+                (s.slot_id, s.apos + 1, span as i32)
+            })
+            .collect();
+        self.engine.snapshot_kv_batch(snap_items);
+
+        let total_m_ver: usize = k_use_vec.iter().map(|&ku| ku + 1).sum::<usize>() + k_b_use + k_c_use + k_d_use;
+        let mut v_slots = Vec::with_capacity(total_m_ver);
+        let mut v_toks = Vec::with_capacity(total_m_ver);
+        let mut v_pos = Vec::with_capacity(total_m_ver);
+        let mut v_ctx4 = Vec::with_capacity(total_m_ver);
+        let mut v_lora_rows = Vec::with_capacity(total_m_ver);
+        let mut v_offs = Vec::with_capacity(b);
+        let mut tree_mask_16 = [0xFFFFFFFFu32; 16];
+        let mut tree_bidx_16 = [-1i32; 16];
+
+        for (bi, &idx) in dec_indices.iter().enumerate() {
+            v_offs.push(v_slots.len());
+            let m_ver_i = k_use_vec[bi] + 1;
+            let s = &self.active[idx];
+            let base_pos = s.apos + 1;
+            let d_slice = &slot_drafts[bi];
+            let mut s_vtoks = [0i32; 32];
+            s_vtoks[0] = s.root_tok;
+            for j in 0..k_use_vec[bi] {
+                s_vtoks[1 + j] = d_slice[j];
+            }
+            let base_len = s.all_tokens.len() - 1;
+            for j in 0..m_ver_i {
+                v_slots.push(s.slot_id);
+                v_toks.push(s_vtoks[j]);
+                v_pos.push(base_pos + j as i32);
+                let p_abs = (base_len + j) as isize;
+                let get_t = |i: isize| -> i32 {
+                    if i < 0 {
+                        pad
+                    } else if (i as usize) < base_len {
+                        let t = s.all_tokens[i as usize];
+                        if s.has_images && t == img_tok { pad } else { t }
+                    } else {
+                        s_vtoks[(i as usize) - base_len]
+                    }
+                };
+                v_ctx4.push([get_t(p_abs), get_t(p_abs - 1), get_t(p_abs - 2), get_t(p_abs - 3)]);
+                if bi == 0 && tree_active {
+                    tree_mask_16[j] = (1u32 << (j + 1)) - 1u32;
+                    tree_bidx_16[j] = -1;
+                }
+            }
+            if bi == 0 && tree_active {
+                self.append_tree_spec_branches(
+                    idx,
+                    base_len,
+                    base_pos,
+                    pad,
+                    img_tok,
+                    m_ver_i,
+                    d_slice,
+                    tree_b_toks,
+                    k_b_use,
+                    tree_c_toks,
+                    k_c_use,
+                    tree_d_tok,
+                    k_d_use,
+                    k_use_vec[0] as i32,
+                    &mut v_slots,
+                    &mut v_toks,
+                    &mut v_pos,
+                    &mut v_ctx4,
+                    &mut tree_mask_16,
+                    &mut tree_bidx_16,
+                );
+            }
+            let lq = self.active[idx].params.lora_scale_q8;
+            let target_rows = v_slots.len();
+            while v_lora_rows.len() < target_rows {
+                v_lora_rows.push(lq);
+            }
+        }
+        (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16)
     }
 
     fn append_tree_spec_branches(
@@ -2124,6 +2703,7 @@ impl SchedulerLoop {
             v_toks,
             v_pos,
             v_ctx4,
+            v_lora_rows,
             v_offs,
             tree_b_toks,
             tree_b_confs,
@@ -2150,6 +2730,7 @@ impl SchedulerLoop {
         let use_emc = !all_greedy && DsparkSampleParams::emc_enabled_for(b);
 
                     //4d. ONE 40-layer Main Model Verify CUDA Graph (Greedy Argmax or Exact Top-64 for EMC / Gumbel-Max!)
+                    try_step!(self, (), self.engine.set_lora_rows(&v_lora_rows), "spec_verify_lora");
                     let (target_toks, all_top64_opt, ver_ms): (Vec<i32>, Option<Vec<Vec<(i32, f32)>>>, f64) = if all_greedy {
                         let (toks, _, vms) = try_step!(self, (), self.engine.forward_all_rows_argmax(
                             &v_slots,
@@ -2205,9 +2786,9 @@ impl SchedulerLoop {
                         self.tree_steps_cnt += 1;
                     }
                     let vms = ver_ms as f32;
-                    if b == 1 && !all_greedy {
+                    if b == 1 {
                         if total_m_ver < self.ver_ms_ema_b1.len() {
-                            let max_ok = (self.ver_ms_ema_b1[total_m_ver] * 2.20f32).min(95.0f32);
+                            let max_ok = (self.ver_ms_ema_b1[total_m_ver] * 1.85f32).min(95.0f32);
                             if vms > 1.0f32 && vms < max_ok {
                                 self.ver_ms_ema_b1[total_m_ver] = 0.78f32 * self.ver_ms_ema_b1[total_m_ver] + 0.22f32 * vms;
                             }
@@ -2228,7 +2809,7 @@ impl SchedulerLoop {
                             eprintln!(
                                 "[DEC-TRACE step={} B={} M={} k_use={:?} kb={} kc={} kd={}] ver_ms={:.2} ema={:.2} draft_est={:.2} lk={} wins=(b={},c={},d={})/{}",
                                 self.trace_step_cnt, b, total_m_ver, &k_use_vec, k_b_use, k_c_use, k_d_use, ver_ms,
-                                if b == 1 && total_m_ver < self.ver_ms_ema_b1.len() { self.ver_ms_ema_b1[total_m_ver] } else { self.ver_ms_ema[total_m_ver.min(192)] },
+                                if b == 1 && total_m_ver < self.ver_ms_ema_b1.len() { self.ver_ms_ema_b1[total_m_ver] } else if all_greedy && b >= 8 { self.ver_ms_ema_greedy[total_m_ver.min(192)] } else { self.ver_ms_ema[total_m_ver.min(192)] },
                                 t_draft_est_ms, all_lookup_hit,
                                 self.tree_b_wins_cnt, self.tree_c_wins_cnt, self.tree_d_wins_cnt, self.tree_steps_cnt
                             );
@@ -2407,7 +2988,7 @@ impl SchedulerLoop {
                             eprintln!(
                                 "[DEC-MATCH step={} M={} ka={} kb={} kc={} kd={} match={} br={}] ver_ms={:.2} ema={:.2} calib={:.2} a_ema={:.2} c0={:.2} pb0={:.2} pc1={:.2}",
                                 self.trace_step_cnt, total_m_ver, k_use_i, k_b_use, k_c_use, k_d_use, k_match, won_branch, ver_ms,
-                                if b == 1 && total_m_ver < self.ver_ms_ema_b1.len() { self.ver_ms_ema_b1[total_m_ver] } else { self.ver_ms_ema[total_m_ver.min(192)] }, s.conf_calib, s.accept_ema,
+                                if b == 1 && total_m_ver < self.ver_ms_ema_b1.len() { self.ver_ms_ema_b1[total_m_ver] } else if all_greedy && b >= 8 { self.ver_ms_ema_greedy[total_m_ver.min(192)] } else { self.ver_ms_ema[total_m_ver.min(192)] }, s.conf_calib, s.accept_ema,
                                 slot_confs[0].first().copied().unwrap_or(0.0), tree_b_confs[0], tree_c_confs[0]
                             );
                         }
@@ -2492,16 +3073,21 @@ impl SchedulerLoop {
                     finished_active_indices.sort_unstable_by_key(|x| x.0);
                     for &(fi, committed) in finished_active_indices.iter().rev() {
                         let finished = self.active.remove(fi);
+                        self.generation_tokens_total.fetch_add(finished.generated_ids.len() as u64, Ordering::Relaxed);
                         let sid = finished.slot_id as usize;
                         if !finished.has_images && committed > 0 && committed <= finished.all_tokens.len() && !finished.tx.is_closed() {
                             self.spec_mem.record_window_scoped(&finished.all_tokens[..committed], finished.prompt_sig, eos);
                             self.slot_cache[sid] = finished.all_tokens[..committed].to_vec();
+                            self.slot_cache_salt[sid] = finished.cache_salt;
+                            self.slot_cached_first_tok[sid] = None;
                             self.slot_dspark_valid[sid] = finished.dspark_seeded;
-                            if committed >= 256 {
+                            if committed >= 256 && self.slot_cache_salt[sid].is_none() {
                                 self.engine.kv_store_save_slot(finished.slot_id, &self.slot_cache[sid], finished.dspark_seeded);
                             }
                         } else {
                             self.slot_cache[sid].clear();
+                            self.slot_cache_salt[sid] = None;
+                            self.slot_cached_first_tok[sid] = None;
                             self.slot_dspark_valid[sid] = false;
                             self.engine.reset_slot(finished.slot_id);
                         }
@@ -2530,6 +3116,7 @@ impl SchedulerLoop {
                 let mut tok_ids = Vec::with_capacity(b);
                 let mut positions = Vec::with_capacity(b);
                 let mut ctx4 = Vec::with_capacity(b);
+                let mut lora_rows = Vec::with_capacity(b);
 
                 for &idx in dec_indices {
                     let s = &self.active[idx];
@@ -2537,6 +3124,7 @@ impl SchedulerLoop {
                     slot_ids.push(s.slot_id);
                     tok_ids.push(s.root_tok);
                     positions.push(p as i32);
+                    lora_rows.push(s.params.lora_scale_q8);
                     let tp = |idx: usize| -> i32 {
                         let t = s.all_tokens[idx];
                         if s.has_images && t == img_tok { pad } else { t }
@@ -2549,27 +3137,38 @@ impl SchedulerLoop {
                     ]);
                 }
 
+                try_step!(self, (), self.engine.set_lora_rows(&lora_rows), "decode_lora");
                 let all_no_rep = dec_indices.iter().all(|&idx| (self.active[idx].params.repetition_penalty - 1.0).abs() <= 1e-3);
-                let (mut next_toks, step_ver_ms): (Vec<i32>, f64) = if all_greedy {
+                let any_logprobs = dec_indices.iter().any(|&idx| self.active[idx].params.logprobs);
+                let (mut next_toks, mut next_lps, step_ver_ms): (Vec<i32>, Vec<Option<crate::types::TokenLogprob>>, f64) = if all_greedy && !any_logprobs {
                     let (ids, _, vms) = try_step!(self, (), self.engine.forward_all_rows_argmax(&slot_ids, &tok_ids, &positions, &ctx4), "decode_argmax");
-                    (ids, vms)
-                } else if all_no_rep {
+                    (ids, vec![None; b], vms)
+                } else if all_no_rep && !any_logprobs {
                     let (all_top64, _, vms) = try_step!(self, (), self.engine.forward_all_rows_top64(&slot_ids, &tok_ids, &positions, &ctx4), "decode_top64");
                     let mut out = Vec::with_capacity(b);
                     for (bi, &idx) in dec_indices.iter().enumerate() {
                         let target_pos = (positions[bi] + 1) as usize;
                         out.push(self.active[idx].sample_from_top64_constrained(&all_top64[bi], target_pos, eos, &tokenizer));
                     }
-                    (out, vms)
+                    (out, vec![None; b], vms)
                 } else {
                     let (all_logits, _, vms) = try_step!(self, (), self.engine.forward_all_rows_logits(&slot_ids, &tok_ids, &positions, &ctx4), "decode_logits");
                     let vs = self.engine.cfg.text_config.vocab_size;
                     let mut out = Vec::with_capacity(b);
+                    let mut lps = Vec::with_capacity(b);
                     for (bi, &idx) in dec_indices.iter().enumerate() {
                         let target_pos = (positions[bi] + 1) as usize;
-                        out.push(self.active[idx].sample_from_logits(&all_logits[bi * vs..(bi + 1) * vs], target_pos));
+                        let row_logits = &all_logits[bi * vs..(bi + 1) * vs];
+                        let tok = self.active[idx].sample_from_logits(row_logits, target_pos);
+                        let lp = if self.active[idx].params.logprobs {
+                            Some(ActiveSlot::compute_token_logprob(row_logits, tok, self.active[idx].params.top_logprobs))
+                        } else {
+                            None
+                        };
+                        out.push(tok);
+                        lps.push(lp);
                     }
-                    (out, vms)
+                    (out, lps, vms)
                 };
                 if step_ver_ms > 1.0 && step_ver_ms < 200.0 && b < self.nospec_ms_ema.len() {
                     let b_tier = if b <= 3 { 2 } else if b <= 7 { 4 } else if b <= 15 { 8 } else if b <= 23 { 16 } else { 32 };
@@ -2614,7 +3213,7 @@ impl SchedulerLoop {
                     }
                     let tok = next_toks[bi];
                     let pos_i = positions[bi];
-                    let done = s.emit_token(tok, eos, max_ctx, &tokenizer, &loop_breaks);
+                    let done = s.emit_token_with_logprob(tok, eos, max_ctx, &tokenizer, &loop_breaks, next_lps[bi].take());
                     if done {
                         finished_active_indices.push((idx, (pos_i + 1) as usize));
                     } else {
@@ -2625,12 +3224,17 @@ impl SchedulerLoop {
                 finished_active_indices.sort_unstable_by_key(|x| x.0);
                 for &(fi, committed) in finished_active_indices.iter().rev() {
                     let finished = self.active.remove(fi);
+                    self.generation_tokens_total.fetch_add(finished.generated_ids.len() as u64, Ordering::Relaxed);
                     let sid = finished.slot_id as usize;
                     if !finished.has_images && committed > 0 && committed <= finished.all_tokens.len() && !finished.tx.is_closed() {
                         self.slot_cache[sid] = finished.all_tokens[..committed].to_vec();
+                        self.slot_cache_salt[sid] = finished.cache_salt;
+                        self.slot_cached_first_tok[sid] = None;
                         self.slot_dspark_valid[sid] = finished.dspark_seeded;
                     } else {
                         self.slot_cache[sid].clear();
+                        self.slot_cache_salt[sid] = None;
+                        self.slot_cached_first_tok[sid] = None;
                         self.slot_dspark_valid[sid] = false;
                         if finished.has_images {
                             self.engine.reset_slot(finished.slot_id);
@@ -2667,6 +3271,8 @@ impl SchedulerLoop {
                 && dec_indices.iter().all(|&idx| {
                     let s = &self.active[idx];
                     s.dspark_seeded
+                        && !s.params.logprobs
+                        && s.params.max_tokens > 8
                         && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
                         && s.json_grammar.is_none()
                 })
@@ -2689,7 +3295,7 @@ impl SchedulerLoop {
                     let has_free_lk = self.lookup_on && {
                         let (lk0_hit, tail4_opt) = {
                             let s0 = &mut self.active[dec_indices[0]];
-                            let (lk0, is4_0) = s0.lookup_draft(4, self.eos);
+                            let (lk0, is4_0, _) = s0.lookup_draft(4, self.eos);
                             if is4_0 && lk0.len() >= 3 {
                                 (true, None)
                             } else if s0.all_tokens.len() >= 4 {
@@ -2733,6 +3339,8 @@ impl SchedulerLoop {
 pub(crate) fn spawn_scheduler_thread(
     engine: NaiZiEngine,
     req_rx: mpsc::UnboundedReceiver<PendingRequest>,
+    lora_cmd_rx: mpsc::UnboundedReceiver<LoraCmd>,
+    lora_epoch: Arc<AtomicU64>,
     engram_warm_flag: Arc<AtomicBool>,
     active_count: Arc<AtomicU64>,
     waiting_count: Arc<AtomicU64>,
@@ -2743,6 +3351,8 @@ pub(crate) fn spawn_scheduler_thread(
     cow_fork_hits: Arc<AtomicU64>,
     cow_pages_shared: Arc<AtomicU64>,
     kv_pool_used_pages: Arc<AtomicU64>,
+    generation_tokens_total: Arc<AtomicU64>,
+    tokenizing_inflight: Arc<AtomicUsize>,
     max_ctx: usize,
     enable_dspark: bool,
 ) {
@@ -2758,6 +3368,8 @@ pub(crate) fn spawn_scheduler_thread(
     let sched = SchedulerLoop {
         engine,
         req_rx,
+        lora_cmd_rx,
+        lora_epoch,
         engram_warm_flag,
         active_count,
         waiting_count,
@@ -2768,6 +3380,8 @@ pub(crate) fn spawn_scheduler_thread(
         cow_fork_hits,
         cow_pages_shared,
         kv_pool_used_pages,
+        generation_tokens_total,
+        tokenizing_inflight,
         max_ctx,
         pad,
         eos,
@@ -2779,39 +3393,50 @@ pub(crate) fn spawn_scheduler_thread(
         tokenizer,
         free_slots: (0..max_slots as i32).collect(),
         slot_cache: vec![Vec::new(); max_slots],
+        slot_cache_salt: vec![None; max_slots],
+        slot_cached_first_tok: vec![None; max_slots],
         slot_dspark_valid: vec![false; max_slots],
         waiting: VecDeque::new(),
         active: Vec::with_capacity(max_slots),
         ver_ms_ema: std::array::from_fn(|q| {
+            // Calibrated to real Wave-18 4x GB10 silicon (128B-Coalesced SMEM W2 + 4w W13 + Fused BF16-in MXFP8)
             if q <= 1 {
-                18.0f32
+                19.5f32
             } else if q <= 8 {
-                18.0f32 + 2.40f32 * ((q - 1) as f32)
+                19.5f32 + 2.05f32 * ((q - 1) as f32)
+            } else if q <= 16 {
+                33.85f32 + 1.65f32 * ((q - 8) as f32)
             } else if q <= 48 {
-                34.8f32 + 1.15f32 * ((q - 8) as f32)
+                47.05f32 + 1.18f32 * ((q - 16) as f32)
             } else if q <= 192 {
-                // Phase 7AS: Calibrated to real 7AR silicon (M=64: 44.5ms, M=80: 47.0ms, M=96: 49.5ms -> unlock full K=2 M=96!)
-                42.0f32 + 0.16f32 * ((q - 48) as f32)
+                84.81f32 + 0.72f32 * ((q - 48) as f32)
             } else {
-                123.1f32 + 0.30f32 * ((q - 128) as f32)
+                188.49f32 + 0.55f32 * ((q - 192) as f32)
             }
         }),
         ver_ms_ema_greedy: std::array::from_fn(|q| {
-            if q <= 32 {
-                26.0f32 + 0.25f32 * (q as f32)
+            if q <= 1 {
+                19.5f32
+            } else if q <= 8 {
+                19.5f32 + 2.05f32 * ((q - 1) as f32)
+            } else if q <= 16 {
+                33.85f32 + 1.65f32 * ((q - 8) as f32)
+            } else if q <= 48 {
+                47.05f32 + 1.18f32 * ((q - 16) as f32)
             } else {
-                // Phase 7AS: Calibrated to real 7AR/7AP Swarm silicon (M=96: 42.5ms, M=128: 50.0ms, M=160: 57.5ms, M=192: 65.0ms!)
-                34.0f32 + 0.20f32 * ((q - 32) as f32)
+                84.81f32 + 0.72f32 * ((q - 48) as f32)
             }
         }),
         ver_ms_ema_b1: std::array::from_fn(|q| {
-            if q <= 1 {
-                18.0f32
-            } else if q <= 8 {
-                18.0f32 + 1.65f32 * ((q - 1) as f32)
+            // Calibrated to real Wave-18 4x GB10 silicon
+            if q <= 2 {
+                21.5f32
+            } else if q <= 4 {
+                21.5f32 + 2.05f32 * ((q - 2) as f32)
+            } else if q <= 6 {
+                25.6f32 + 2.05f32 * ((q - 4) as f32)
             } else {
-                // Phase 7AV: Calibrated to real Tier-1 (M<=8) + dec16 (M=9..16) silicon -> unlock profitable chain2 M=9..11!
-                31.0f32 + 0.35f32 * ((q - 9) as f32)
+                29.7f32 + 2.05f32 * ((q - 6) as f32)
             }
         }),
         nospec_ms_ema: std::array::from_fn(|b| {

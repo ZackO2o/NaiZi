@@ -237,7 +237,8 @@ pub(crate) fn map_reasoning_effort_budget(effort: Option<&Value>) -> u8 {
         Some(Value::Number(n)) => n.as_u64().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "minimal" | "low" => 50,
-            "medium" | "high" | "xhigh" | "none" => 75,
+            "medium" | "none" | "" => 75,
+            "high" | "xhigh" => 85,
             "max" => 100,
             other => other.parse::<u64>().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
         },
@@ -324,7 +325,7 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                     }
                 }
                 sys_parts.push(format!(
-                    "You have access to the following tools:{}\nTo call a tool, respond immediately with one or more `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>` blocks (output multiple blocks to call tools in parallel, with no extra text before the tags). When `<tool_response>` results are provided, use them to answer the user directly in plain text without calling the same tools again.\nTools:\n{}",
+                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using `<｜DSML｜function_calls><｜DSML｜invoke name=\"DECLARED_TOOL_NAME\"><｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>` (or `<tool_call>{{\"name\": \"DECLARED_TOOL_NAME\", \"arguments\": {{...}}}}</tool_call>`). When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
                     tc_note,
                     serde_json::to_string(ts).unwrap_or_default()
                 ));
@@ -494,7 +495,9 @@ mod tests {
         assert_eq!(map_reasoning_effort_budget(Some(&json!("low"))), 50);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("minimal"))), 50);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("medium"))), 75);
-        assert_eq!(map_reasoning_effort_budget(Some(&json!("high"))), 75);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("high"))), 85);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("xhigh"))), 85);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!(""))), 75);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("max"))), 100);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(25))), 25);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(999))), 100);

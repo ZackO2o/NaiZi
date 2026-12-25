@@ -42,7 +42,7 @@ typedef struct {
 //Full lossless BF16 ViT + 3x3 Aligner forward pass on Node 0 GPU.
 //  patches_bf16_host: [n_vit_h * n_vit_w, 3 * patch_size * patch_size] host BF16
 //  out_aligner_bf16_host: [n_llm_h * n_llm_w, out_dim] host BF16
-int mz_vision_encode_image_bf16(
+int naizi_vision_encode_image_bf16(
     cublasHandle_t cublas,
     const VisionWeightsC* w,
     const void* patches_bf16_host,

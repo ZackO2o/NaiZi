@@ -1,6 +1,6 @@
 //! Per-slot generation state, unified top-k/top-p/Gumbel-Max sampling, and N-gram lookup.
 
-use crate::types::{GenParams, TokenEvent, TOK_EOT, TOK_THINK_END, TOK_THINK_START};
+use crate::types::{GenParams, TokenEvent, TokenLogprob, TOK_EOT, TOK_THINK_END, TOK_THINK_START};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
@@ -8,6 +8,8 @@ pub(crate) struct ActiveSlot {
     pub(crate) slot_id: i32,
     pub(crate) all_tokens: Vec<i32>,
     pub(crate) prompt_len: usize,
+    pub(crate) cached_tokens: usize,
+    pub(crate) cache_salt: Option<String>,
     pub(crate) prompt_sig: u64,
     pub(crate) shared_prefix_len: Option<usize>,
     pub(crate) image_spans: Vec<(usize, Vec<u16>)>,
@@ -57,10 +59,11 @@ impl ActiveSlot {
     }
 
     ///O(1) incremental prompt+output n-gram index update + exact lossless continuation lookup!
-    pub(crate) fn lookup_draft(&mut self, max_len: usize, eos: i32) -> (Vec<i32>, bool) {
+    ///Returns `(continuation_tokens, high_conf_flag, matched_prefix_len)`.
+    pub(crate) fn lookup_draft(&mut self, max_len: usize, eos: i32) -> (Vec<i32>, bool, usize) {
         let n = self.all_tokens.len();
         if n < 5 || max_len == 0 {
-            return (Vec::new(), false);
+            return (Vec::new(), false, 0);
         }
         //Index all positions up to n - 2 so a match p_hit strictly precedes the current tip (n - 1)!
         let target_end = n - 1;
@@ -89,7 +92,7 @@ impl ActiveSlot {
         let t2 = self.all_tokens[n - 2];
         let t3 = self.all_tokens[n - 1];
 
-        let mut hit_pos: Option<(usize, bool)> = None;
+        let mut hit_pos: Option<(usize, bool, usize)> = None;
         let k4 = Self::hash_ngram4(t0, t1, t2, t3);
         if let Some(&p) = self.ngram4.get(&k4) {
             if p >= 3 && p + 1 < n - 1
@@ -98,7 +101,12 @@ impl ActiveSlot {
                 && self.all_tokens[p - 1] == t2
                 && self.all_tokens[p] == t3
             {
-                hit_pos = Some((p, true));
+                // Walk backwards to measure exact suffix match length (up to 16 tokens)
+                let mut mlen = 4usize;
+                while mlen < 16 && p >= mlen && n >= mlen + 1 && self.all_tokens[p - mlen] == self.all_tokens[n - 1 - mlen] {
+                    mlen += 1;
+                }
+                hit_pos = Some((p, true, mlen));
             }
         }
         if hit_pos.is_none() {
@@ -109,13 +117,14 @@ impl ActiveSlot {
                     && self.all_tokens[p - 1] == t2
                     && self.all_tokens[p] == t3
                 {
-                    hit_pos = Some((p, false));
+                    hit_pos = Some((p, false, 3));
                 }
             }
         }
-        if let Some((p, is_4gram)) = hit_pos {
-            let mut out = Vec::with_capacity(max_len);
-            let lim = (p + 1 + max_len).min(n - 1);
+        if let Some((p, is_4gram, mlen)) = hit_pos {
+            let cap = if is_4gram { max_len } else { max_len.min(6) };
+            let mut out = Vec::with_capacity(cap);
+            let lim = (p + 1 + cap).min(n - 1);
             for j in (p + 1)..lim {
                 let tok = self.all_tokens[j];
                 if tok == eos || tok == TOK_EOT {
@@ -123,9 +132,11 @@ impl ActiveSlot {
                 }
                 out.push(tok);
             }
-            return (out, is_4gram);
+            // High-confidence PLD: any 4-gram hit (>=3 toks) OR self-generated 3-gram structural repeat (>=5 toks)
+            let high_conf = is_4gram || (p >= self.prompt_len && out.len() >= 5);
+            return (out, high_conf, mlen);
         }
-        (Vec::new(), false)
+        (Vec::new(), false, 0)
     }
 
     #[inline]
@@ -590,6 +601,59 @@ impl ActiveSlot {
         }
     }
 
+/// Exact full-vocabulary FP64 log-softmax for OpenAI `logprobs` + `top_logprobs` auditing (exact ΔNLL / KL!).
+pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize) -> TokenLogprob {
+    if logits.is_empty() {
+        return TokenLogprob { logprob: 0.0, top_logprobs: Vec::new() };
+    }
+    let mut max_z = f32::NEG_INFINITY;
+    for &z in logits {
+        if z.is_finite() && z > max_z {
+            max_z = z;
+        }
+    }
+    if !max_z.is_finite() {
+        return TokenLogprob { logprob: 0.0, top_logprobs: Vec::new() };
+    }
+    let max_z64 = max_z as f64;
+    let mut sum_exp = 0.0f64;
+    for &z in logits {
+        if z.is_finite() {
+            sum_exp += ((z as f64) - max_z64).exp();
+        }
+    }
+    let lse = max_z64 + sum_exp.max(1e-300).ln();
+    let chosen_z = logits.get(chosen_id as usize).copied().unwrap_or(f32::NEG_INFINITY);
+    let chosen_lp = if chosen_z.is_finite() { ((chosen_z as f64) - lse) as f32 } else { -100.0f32 };
+    let k = top_k.min(20);
+    let mut top: Vec<(i32, f32)> = Vec::with_capacity(k);
+    if k > 0 {
+        for (i, &z) in logits.iter().enumerate() {
+            if !z.is_finite() {
+                continue;
+            }
+            if top.len() < k {
+                top.push((i as i32, z));
+                if top.len() == k {
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                }
+            } else if z > top[k - 1].1 {
+                top[k - 1] = (i as i32, z);
+                let mut pos = k - 1;
+                while pos > 0 && top[pos].1 > top[pos - 1].1 {
+                    top.swap(pos, pos - 1);
+                    pos -= 1;
+                }
+            }
+        }
+        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for pair in &mut top {
+            pair.1 = ((pair.1 as f64) - lse) as f32;
+        }
+    }
+    TokenLogprob { logprob: chosen_lp, top_logprobs: top }
+}
+
     ///Emit a newly accepted token, returning true if the sequence finished (EOS/max_tokens/stop/loop/disconnected).
     pub(crate) fn emit_token(
         &mut self,
@@ -599,10 +663,22 @@ impl ActiveSlot {
         tokenizer: &tokenizers::Tokenizer,
         loop_breaks: &AtomicU64,
     ) -> bool {
+        self.emit_token_with_logprob(tok, eos, max_ctx, tokenizer, loop_breaks, None)
+    }
+
+    pub(crate) fn emit_token_with_logprob(
+        &mut self,
+        tok: i32,
+        eos: i32,
+        max_ctx: usize,
+        tokenizer: &tokenizers::Tokenizer,
+        loop_breaks: &AtomicU64,
+        mut logprob: Option<TokenLogprob>,
+    ) -> bool {
         if self.tx.is_closed() {
             return true;
         }
-        if tok == eos || tok == TOK_EOT {
+        if !self.params.ignore_eos && (tok == eos || tok == TOK_EOT) {
             //Flush any pending clean UTF-8 suffix before Done (never emit U+FFFD!)
             let (tail_text, prefix_bytes) = self.decode_incremental_tail(tokenizer);
             let start = prefix_bytes + self.decoded_len;
@@ -613,6 +689,7 @@ impl ActiveSlot {
                         _token_id: tok,
                         text_delta: tail,
                         is_reasoning: self.in_thinking,
+                        logprob: logprob.take(),
                     });
                 }
                 self.decoded_len = tail_text.len().saturating_sub(prefix_bytes);
@@ -621,6 +698,7 @@ impl ActiveSlot {
                 finish_reason: "stop".to_string(),
                 prompt_tokens: self.prompt_len,
                 completion_tokens: self.generated_ids.len(),
+                cached_tokens: self.cached_tokens,
             });
             return true;
         }
@@ -645,6 +723,7 @@ impl ActiveSlot {
                         _token_id: tok,
                         text_delta: tail,
                         is_reasoning: true,
+                        logprob: logprob.take(),
                     });
                 }
             }
@@ -692,6 +771,7 @@ impl ActiveSlot {
                                 _token_id: tok,
                                 text_delta: pre,
                                 is_reasoning: self.in_thinking,
+                                logprob: logprob.take(),
                             });
                         }
                     }
@@ -701,6 +781,7 @@ impl ActiveSlot {
                         finish_reason: "stop".to_string(),
                         prompt_tokens: self.prompt_len,
                         completion_tokens: self.generated_ids.len(),
+                        cached_tokens: self.cached_tokens,
                     });
                     return true;
                 }
@@ -759,6 +840,7 @@ impl ActiveSlot {
                 _token_id: tok,
                 text_delta: delta,
                 is_reasoning: self.in_thinking,
+                logprob: logprob.take(),
             });
         }
 
@@ -774,6 +856,7 @@ impl ActiveSlot {
                         finish_reason: "stop".to_string(),
                         prompt_tokens: self.prompt_len,
                         completion_tokens: self.generated_ids.len(),
+                        cached_tokens: self.cached_tokens,
                     });
                     return true;
                 }
@@ -792,6 +875,7 @@ impl ActiveSlot {
                         _token_id: tok,
                         text_delta: tail,
                         is_reasoning: self.in_thinking,
+                        logprob: logprob.take(),
                     });
                 }
                 self.decode_tok_anchor = self.generated_ids.len();
@@ -801,6 +885,7 @@ impl ActiveSlot {
                 finish_reason: "length".to_string(),
                 prompt_tokens: self.prompt_len,
                 completion_tokens: self.generated_ids.len(),
+                cached_tokens: self.cached_tokens,
             });
             return true;
         }
@@ -864,6 +949,8 @@ mod tests {
             slot_id: 0,
             all_tokens: vec![10, 20, 30, 40, 50, 60, 70, 10, 20, 30, 40],
             prompt_len: 11,
+            cached_tokens: 0,
+            cache_salt: None,
             prompt_sig: 1,
             shared_prefix_len: None,
             image_spans: Vec::new(),
@@ -892,6 +979,11 @@ mod tests {
                 explicit_seed: true,
                 start_in_thinking: false,
                 json_mode: None,
+                logprobs: false,
+                top_logprobs: 0,
+                ignore_eos: false,
+                prompt_echo_logprobs: false,
+                lora_scale_q8: 0,
             },
             rng_state: 7,
             conf_calib: 0.0,
@@ -920,9 +1012,23 @@ mod tests {
     #[test]
     fn ngram4_lookup_proposes_exact_continuation_from_prompt() {
         let mut s = make_test_slot(0.0, 1.0);
-        let (draft, is_4gram) = s.lookup_draft(3, 1);
+        let (draft, is_4gram, mlen) = s.lookup_draft(3, 1);
         assert!(is_4gram);
+        assert!(mlen >= 4);
         assert_eq!(draft, vec![50, 60, 70]);
+    }
+
+    #[test]
+    fn longest_suffix_lookup_measures_6plus_token_repeat() {
+        let mut s = make_test_slot(0.0, 1.0);
+        s.all_tokens = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 99, 10, 20, 30, 40, 50, 60];
+        s.ngram4.clear();
+        s.ngram3.clear();
+        s.ngram_indexed_len = 0;
+        let (draft, is_4gram, mlen) = s.lookup_draft(5, 1);
+        assert!(is_4gram);
+        assert_eq!(mlen, 6);
+        assert_eq!(draft, vec![70, 80, 90, 99, 10]);
     }
 
     fn tiny_json_tokenizer() -> tokenizers::Tokenizer {
@@ -1085,5 +1191,19 @@ mod tests {
             "EMC acceptance {:.4} vs theoretical supremum {:.4}",
             emp_acc, theory_acc
         );
+    }
+
+    #[test]
+    fn compute_token_logprob_is_exact_normalized_log_softmax() {
+        let logits = vec![1.0f32, 3.0, 2.0, -5.0];
+        let lp = ActiveSlot::compute_token_logprob(&logits, 1, 3);
+        let sum_e = (1.0f64).exp() + (3.0f64).exp() + (2.0f64).exp() + (-5.0f64).exp();
+        let expected_1 = (3.0f64 - sum_e.ln()) as f32;
+        assert!((lp.logprob - expected_1).abs() < 1e-6);
+        assert_eq!(lp.top_logprobs.len(), 3);
+        assert_eq!(lp.top_logprobs[0].0, 1);
+        assert_eq!(lp.top_logprobs[1].0, 2);
+        assert_eq!(lp.top_logprobs[2].0, 0);
+        assert!((lp.top_logprobs[0].1 - expected_1).abs() < 1e-6);
     }
 }

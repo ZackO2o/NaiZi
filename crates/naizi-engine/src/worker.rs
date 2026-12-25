@@ -1,8 +1,7 @@
 //! Generic N-Rank Worker Daemon (`run_worker` + `run_rank1_worker` compatibility alias).
 
 use crate::engram_worker::AsyncEngramWorker;
-use crate::loader::recv_full_model_rank1;
-use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local};
+use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local, load_native_mxfp_range};
 use crate::rpc::*;
 use crate::runner::LocalGpuRunner;
 use crate::scratch::{rdma_poller_core, will_sp4_prefill, HeadMode, MAX_HEAD_ROWS, PP2_ACT_BUF_STRIDE};
@@ -87,12 +86,29 @@ pub fn run_rank1_worker(
     rdma_master_addr: &str,
     rail_devs: &[String],
     gid_indices: &[i32],
+    model_dir: Option<&Path>,
+    engram_dir: Option<&Path>,
     max_m: usize,
     max_slots: usize,
     max_comp_len: usize,
-    has_fp8_overlay: bool,
 ) -> Result<()> {
-    run_worker(1, 2, ctrl_master_addr, rdma_master_addr, rail_devs, gid_indices, max_m, max_slots, max_comp_len, has_fp8_overlay)
+    run_worker_with_options(
+        1,
+        2,
+        ctrl_master_addr,
+        rdma_master_addr,
+        rail_devs,
+        gid_indices,
+        None,
+        model_dir,
+        engram_dir,
+        512,
+        true,
+        false,
+        max_m,
+        max_slots,
+        max_comp_len,
+    )
 }
 
 /// Generic N-rank worker daemon (`rank in 1..world_size`).
@@ -103,10 +119,11 @@ pub fn run_worker(
     rdma_master_addr: &str,
     rail_devs: &[String],
     gid_indices: &[i32],
+    model_dir: Option<&Path>,
+    engram_dir: Option<&Path>,
     max_m: usize,
     max_slots: usize,
     max_comp_len: usize,
-    has_fp8_overlay: bool,
 ) -> Result<()> {
     run_worker_with_options(
         rank,
@@ -116,14 +133,14 @@ pub fn run_worker(
         rail_devs,
         gid_indices,
         None,
-        None,
-        None,
+        model_dir,
+        engram_dir,
         512,
         true,
+        false,
         max_m,
         max_slots,
         max_comp_len,
-        has_fp8_overlay,
     )
 }
 
@@ -140,10 +157,10 @@ pub fn run_worker_with_options(
     engram_dir: Option<&Path>,
     engram_cache_mib: usize,
     load_dspark: bool,
+    is_pp2_stage1: bool,
     max_m: usize,
     max_slots: usize,
     max_comp_len: usize,
-    has_fp8_overlay: bool,
 ) -> Result<()> {
     if rank == 0 || rank >= world_size {
         anyhow::bail!("Worker rank {} invalid for world_size {}", rank, world_size);
@@ -168,19 +185,19 @@ pub fn run_worker_with_options(
         s
     };
 
-    let (cfg, weights, local_embed_host, mut local_engram) = if world_size == 4 {
-        let mdir = model_dir.ok_or_else(|| {
-            anyhow::anyhow!("TP4 worker rank {} requires --model-dir with local official weights", rank)
-        })?;
-        if !is_native_mxfp_model_dir(mdir) {
-            bail!("TP4 worker rank {} requires official MXFP8+MXFP4+BF16 weights in {}", rank, mdir.display());
-        }
-        eprintln!(
-            "[NaiZi Rank {}/4] Connected to Rank 0 at {}! Loading native lossless weights from {}...",
-            rank, ctrl_master_addr, mdir.display()
-        );
-        let cfg = ModelConfig::load(mdir)?;
-        let local_eng = if let Some(edir) = engram_dir {
+    let mdir = model_dir.ok_or_else(|| {
+        anyhow::anyhow!("Worker rank {} requires --model-dir with official safetensors weights", rank)
+    })?;
+    if !is_native_mxfp_model_dir(mdir) {
+        bail!("Worker rank {} requires official MXFP8+MXFP4+BF16 weights in {}", rank, mdir.display());
+    }
+    eprintln!(
+        "[NaiZi Rank {}/{}] Connected to Rank 0 at {}! Loading native lossless weights from {}...",
+        rank, world_size, ctrl_master_addr, mdir.display()
+    );
+    let cfg = ModelConfig::load(mdir)?;
+    let mut local_engram = if !is_pp2_stage1 {
+        if let Some(edir) = engram_dir {
             let tok = Tokenizer::from_file(mdir.join("tokenizer.json"))
                 .map_err(|e| anyhow::anyhow!("Worker rank {} failed loading tokenizer.json: {}", rank, e))?;
             Some(AsyncEngramWorker::spawn(UringEngramEngine::load(
@@ -192,14 +209,16 @@ pub fn run_worker_with_options(
             )?)?)
         } else {
             None
-        };
-        let (weights, embed_host) = load_native_mxfp_local(mdir, &cfg, rank, world_size, load_dspark)?;
-        (cfg, weights, Some(embed_host), local_eng)
+        }
     } else {
-        eprintln!("[NaiZi Rank 1] Connected to Rank 0 at {}! Receiving arenas over 200GbE...", ctrl_master_addr);
-        let (cfg, weights) = recv_full_model_rank1(&mut rpc)?;
-        (cfg, weights, None, None)
+        None
     };
+    let (weights, embed_host) = if is_pp2_stage1 {
+        load_native_mxfp_range(mdir, &cfg, 0, 1, 20, cfg.text_config.num_hidden_layers, true, load_dspark)?
+    } else {
+        load_native_mxfp_local(mdir, &cfg, rank, world_size, load_dspark)?
+    };
+    let local_embed_host = Some(embed_host);
     let is_pp2 = weights.layer_start > 0;
     let h = cfg.text_config.hidden_size;
     let v_local = weights.vocab_local;
@@ -211,7 +230,7 @@ pub fn run_worker_with_options(
 
     let (mut runner, kv_rdma, pp2_pipe, mut pp2_kv) = if is_pp2 {
         let pipe = KvRdmaTransport::init(1, rdma_master_addr, rail_devs, gid_indices, 200)?;
-        let runner = LocalGpuRunner::new(cfg, weights, None, max_m, max_slots, max_comp_len, has_fp8_overlay)?;
+        let runner = LocalGpuRunner::new(cfg, weights, None, max_m, max_slots, max_comp_len)?;
         let pk = if kv_pool_enabled {
             let l2_mib: usize = std::env::var("NAIZI_PP2_KV_MIB")
                 .ok()
@@ -243,9 +262,9 @@ pub fn run_worker_with_options(
             poller_core,
             Some(wd),
         )?;
-        let runner = LocalGpuRunner::new(cfg, weights, Some(rdma), max_m, max_slots, max_comp_len, false)?;
+        let runner = LocalGpuRunner::new(cfg, weights, Some(rdma), max_m, max_slots, max_comp_len)?;
         eprintln!(
-            "[NaiZi Rank {}/4] READY & SERVING (Native Lossless TP4 Ring-4 800GbE, Local-Engram={}, A725 core {})!",
+            "[NaiZi Rank {}/4] READY & SERVING (Native Lossless TP4 Ring-4 800GbE, Local-Engram={}, poller core {})!",
             rank,
             local_engram.is_some(),
             poller_core
@@ -256,7 +275,7 @@ pub fn run_worker_with_options(
         let poller_core = rdma_poller_core();
         let wd = FatalWatchdog::new(true);
         let rdma = DualRailRdmaAllReduce::init_with_watchdog(rank, rdma_master_addr, rail_devs, gid_indices, max_payload, poller_core, Some(wd))?;
-        let runner = LocalGpuRunner::new(cfg, weights, Some(rdma), max_m, max_slots, max_comp_len, has_fp8_overlay)?;
+        let runner = LocalGpuRunner::new(cfg, weights, Some(rdma), max_m, max_slots, max_comp_len)?;
 
         //Register Rank 1 Remote L2 KV Slab Arena on BOTH 200GbE CX-7 HCAs (0% Rank 1 CPU on RDMA put/get!)
         let kv_rdma = if kv_pool_enabled {
@@ -270,7 +289,7 @@ pub fn run_worker_with_options(
             None
         };
 
-        eprintln!("[NaiZi Rank 1] READY & SERVING (Dual-Rail RoCE + Zero-Copy Binary RPC + A725 core {}, KV-Pool={})!", poller_core, kv_rdma.is_some());
+        eprintln!("[NaiZi Rank 1] READY & SERVING (Dual-Rail RoCE + Zero-Copy Binary RPC + poller core {}, KV-Pool={})!", poller_core, kv_rdma.is_some());
         (runner, kv_rdma, None, None)
     };
 
@@ -638,6 +657,35 @@ pub fn run_worker_with_options(
                 }
                 runner.exec_set_tree_spec(active, slot_id, base_pos, k_a, k_b, &mask_16, &b_idx_16)?;
             }
+            RPC_TAG_SET_LORA_MASK => {
+                let active = read_u8(&mut rpc)? != 0;
+                if active {
+                    let n = read_u32(&mut rpc)? as usize;
+                    let mut rows = vec![0u8; n];
+                    rpc.read_exact(&mut rows)?;
+                    runner.exec_set_lora_rows(&rows)?;
+                } else {
+                    runner.exec_set_lora_rows(&[])?;
+                }
+            }
+            RPC_TAG_SWAP_LORA => {
+                let n = read_u32(&mut rpc)? as usize;
+                let res = if n > 0 {
+                    let mut buf = vec![0u8; n];
+                    rpc.read_exact(&mut buf)?;
+                    let p = String::from_utf8(buf)?;
+                    runner.exec_swap_lora(Some(std::path::Path::new(&p)))
+                } else {
+                    runner.exec_swap_lora(None)
+                };
+                match res {
+                    Ok(_) => rpc.write_all(&[0u8])?,
+                    Err(e) => {
+                        eprintln!("[NaiZi Worker Rank {}] swap_lora error: {:#}", rank, e);
+                        rpc.write_all(&[1u8])?;
+                    }
+                }
+            }
             RPC_TAG_COMMIT_TREE_B => {
                 let slot_id = read_i32(&mut rpc)?;
                 let base_pos = read_i32(&mut rpc)?;
@@ -698,41 +746,16 @@ pub fn run_worker_with_options(
             }
             RPC_TAG_STEP_TOKENS => {
                 handle_worker_step_tokens(
-                    rank,
-                    h,
-                    v_local,
-                    vmax,
-                    &mut rpc,
-                    &mut runner,
-                    local_embed_host.as_deref(),
-                    &mut local_engram,
-                    &mut slot_ids,
-                    &mut positions,
-                    &mut token_ids_rx,
-                    &mut ctx4_flat_rx,
-                    &mut next_ctx4_flat_rx,
-                    &mut embed_bf16,
-                    &engram_bf16,
-                    &mut logits_buf,
+                    rank, h, v_local, vmax, &mut rpc, &mut runner, local_embed_host.as_deref(),
+                    &mut local_engram, &mut slot_ids, &mut positions, &mut token_ids_rx,
+                    &mut ctx4_flat_rx, &mut next_ctx4_flat_rx, &mut embed_bf16, &engram_bf16, &mut logits_buf,
                 )?;
             }
             RPC_TAG_STEP_TOKENS_COMPACT => {
                 handle_worker_step_tokens_compact(
-                    rank,
-                    h,
-                    v_local,
-                    vmax,
-                    &mut rpc,
-                    &mut runner,
-                    local_embed_host.as_deref(),
-                    &mut local_engram,
-                    &mut slot_ids,
-                    &mut positions,
-                    &mut token_ids_rx,
-                    &mut next_ctx4_flat_rx,
-                    &mut embed_bf16,
-                    &engram_bf16,
-                    &mut logits_buf,
+                    rank, h, v_local, vmax, &mut rpc, &mut runner, local_embed_host.as_deref(),
+                    &mut local_engram, &mut slot_ids, &mut positions, &mut token_ids_rx,
+                    &mut next_ctx4_flat_rx, &mut embed_bf16, &engram_bf16, &mut logits_buf,
                 )?;
             }
             RPC_TAG_DRAFT_DSPARK_LOCAL => {
@@ -858,6 +881,7 @@ fn handle_worker_step_tokens(
         m as i32,
         yoco_keep,
         single_slot,
+        head_mode == HeadMode::PrefillOnly,
     );
     let (r_start, stage_rows) = if sp4_staged {
         let m_q = m / 4;

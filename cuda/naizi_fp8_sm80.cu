@@ -728,7 +728,7 @@ __global__ void fp8_fused_qkv_gemv_kernel(
 
 extern "C" {
 
-int mz_fp8_fused_qkv_bf16(
+int naizi_fp8_fused_qkv_bf16(
     cublasHandle_t cublas,
     const void* x_bf16,
     const uint8_t* wq_fp8, const uint8_t* sq, int nq,
@@ -751,12 +751,12 @@ int mz_fp8_fused_qkv_bf16(
         else             fp8_fused_qkv_gemv_kernel<8><<<(nq + nkv + 3) / 4, block, 0, stream>>>(x, wq_fp8, sq, nq, wkv_fp8, skv, nkv, yq, ykv, M, K);
         return (int)cudaGetLastError();
     }
-    int rc = mz_fp8_linear_bf16(cublas, x_bf16, wq_fp8, sq, yq_bf16, scratch_bf16, M, nq, K, 0, 0, stream);
+    int rc = naizi_fp8_linear_bf16(cublas, x_bf16, wq_fp8, sq, yq_bf16, scratch_bf16, M, nq, K, 0, 0, stream);
     if (rc != 0) return rc;
-    return mz_fp8_linear_bf16(cublas, x_bf16, wkv_fp8, skv, ykv_bf16, scratch_bf16, M, nkv, K, 0, 0, stream);
+    return naizi_fp8_linear_bf16(cublas, x_bf16, wkv_fp8, skv, ykv_bf16, scratch_bf16, M, nkv, K, 0, 0, stream);
 }
 
-int mz_fp8_shared_w1w3_swiglu_bf16(
+int naizi_fp8_shared_w1w3_swiglu_bf16(
     cublasHandle_t cublas,
     const void* x_bf16,
     const uint8_t* w1_fp8, const uint8_t* s1,
@@ -779,14 +779,14 @@ int mz_fp8_shared_w1w3_swiglu_bf16(
         else             fp8_shared_w1w3_swiglu_gemv_kernel<8><<<grid, block, 0, stream>>>(x, w1_fp8, s1, w3_fp8, s3, y, M, N, K, swiglu_limit);
         return (int)cudaGetLastError();
     }
-    int rc = mz_fp8_linear_bf16(cublas, x_bf16, w1_fp8, s1, gate_tmp, scratch_bf16, M, N, K, 0, 0, stream);
+    int rc = naizi_fp8_linear_bf16(cublas, x_bf16, w1_fp8, s1, gate_tmp, scratch_bf16, M, N, K, 0, 0, stream);
     if (rc != 0) return rc;
-    rc = mz_fp8_linear_bf16(cublas, x_bf16, w3_fp8, s3, up_tmp, scratch_bf16, M, N, K, 0, 0, stream);
+    rc = naizi_fp8_linear_bf16(cublas, x_bf16, w3_fp8, s3, up_tmp, scratch_bf16, M, N, K, 0, 0, stream);
     if (rc != 0) return rc;
-    return mz_clamped_swiglu_bf16(gate_tmp, up_tmp, out_bf16, M * N, swiglu_limit, stream);
+    return naizi_clamped_swiglu_bf16(gate_tmp, up_tmp, out_bf16, M * N, swiglu_limit, stream);
 }
 
-int mz_fp8_linear_bf16(
+int naizi_fp8_linear_bf16(
     cublasHandle_t cublas,
     const void* x_bf16,
     const uint8_t* w_fp8,
@@ -947,7 +947,7 @@ int mz_fp8_linear_bf16(
     return 0;
 }
 
-int mz_fp8_grouped_wo_a_bf16(
+int naizi_fp8_grouped_wo_a_bf16(
     cublasHandle_t cublas,
     const void* x_bf16,
     const uint8_t* w_fp8,
@@ -1001,7 +1001,7 @@ int mz_fp8_grouped_wo_a_bf16(
     return 0;
 }
 
-int mz_bf16_linear(
+int naizi_bf16_linear(
     cublasHandle_t cublas,
     const void* x_bf16,
     const void* w_bf16,
@@ -1012,8 +1012,8 @@ int mz_bf16_linear(
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (M <= 192 && (K & 31) == 0) {
-        // Phase 7K: Unified 0-ULP BF16 Tensor Core Linear across ALL M=1..192 (zero cublasGemmEx drift on comp/idx!)
-        return dgx_bf16_mma_binv_linear(x_bf16, w_bf16, y_out, M, N, K, out_f32 ? 0 : 1, stream);
+        // Unified 0-ULP BF16 Tensor Core Linear across ALL M=1..192 (zero cublasGemmEx drift on comp/idx!)
+        return naizi_bf16_mma_binv_linear(x_bf16, w_bf16, y_out, M, N, K, out_f32 ? 0 : 1, stream);
     }
     if (M <= 8 && (K % 8 == 0)) {
         dim3 block(256);
@@ -1051,7 +1051,7 @@ int mz_bf16_linear(
     return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (int)st;
 }
 
-int mz_act_quant_dequant_fp8_bf16(void* x_bf16, int M, int K, cudaStream_t stream) {
+int naizi_act_quant_dequant_fp8_bf16(void* x_bf16, int M, int K, cudaStream_t stream) {
     if (M <= 0 || K <= 0) return 0;
     const int total_blks = M * (K >> 5);
     const int warps_per_block = 4;
@@ -1063,7 +1063,7 @@ int mz_act_quant_dequant_fp8_bf16(void* x_bf16, int M, int K, cudaStream_t strea
     return (int)cudaGetLastError();
 }
 
-int mz_act_quant_dequant_fp4_bf16(void* x_bf16, int M, int K, int block_size, int use_e4m3_scale, cudaStream_t stream) {
+int naizi_act_quant_dequant_fp4_bf16(void* x_bf16, int M, int K, int block_size, int use_e4m3_scale, cudaStream_t stream) {
     if (M <= 0 || K <= 0) return 0;
     const int total_g32 = M * (K >> 5);
     const int warps_per_block = 4;
@@ -1075,7 +1075,7 @@ int mz_act_quant_dequant_fp4_bf16(void* x_bf16, int M, int K, int block_size, in
     return (int)cudaGetLastError();
 }
 
-int mz_init_luts_on_current_device(void) {
+int naizi_init_luts_on_current_device(void) {
     init_fp8_lut_current_device();
     return (int)cudaGetLastError();
 }

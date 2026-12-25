@@ -761,7 +761,7 @@ __global__ void spec_carry_restore_kernel(
 
 extern "C" {
 
-int mz_capture_mhc_mean_tap_bf16(
+int naizi_capture_mhc_mean_tap_bf16(
     const void* h4_bf16, void* batch_taps_bf16,
     int M, int tap_idx, int H, cudaStream_t stream
 ) {
@@ -776,7 +776,7 @@ int mz_capture_mhc_mean_tap_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_qkv_half_unpack_norm_rope_bf16(
+int naizi_qkv_half_unpack_norm_rope_bf16(
     const void* qkv_lo_bf16, const void* qkv_hi_bf16,
     const void* q_norm_bf16, const void* kv_norm_bf16,
     const int32_t* positions, const float* freqs32,
@@ -808,7 +808,7 @@ int mz_qkv_half_unpack_norm_rope_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_qkv_split4_unpack_norm_rope_bf16(
+int naizi_qkv_split4_unpack_norm_rope_bf16(
     const void* qkv_4rank_bf16,
     const void* q_norm_bf16, const void* kv_norm_bf16,
     const int32_t* positions, const float* freqs32,
@@ -839,7 +839,7 @@ int mz_qkv_split4_unpack_norm_rope_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_dspark_kv_norm_rope_qdq_scatter_bf16(
+int naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
     void* kv_bf16, const void* kv_norm_bf16,
     const int32_t* positions, const float* freqs32,
     const int32_t* slot_ids, void* win_kv_pool_bf16,
@@ -856,7 +856,7 @@ int mz_dspark_kv_norm_rope_qdq_scatter_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_dspark_bidir_flash_attn_bf16(
+int naizi_dspark_bidir_flash_attn_bf16(
     const void* q_local_bf16, const void* win_kv_pool_bf16,
     const int32_t* slot_ids, const int32_t* win_start, const int32_t* win_count,
     const void* chain1_kv_bf16,
@@ -879,7 +879,7 @@ int mz_dspark_bidir_flash_attn_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_dspark_markov_step_p2p_argmax(
+int naizi_dspark_markov_step_p2p_argmax(
     int rank,
     const float* base_logits_f32,
     int32_t* prev_toks,
@@ -924,7 +924,7 @@ int mz_dspark_markov_step_p2p_argmax(
     return (int)cudaGetLastError();
 }
 
-int mz_argmax_rows_f32(
+int naizi_argmax_rows_f32(
     const float* logits_f32,
     void* part_scratch,
     void* out_pairs_8b,
@@ -940,7 +940,7 @@ int mz_argmax_rows_f32(
     return (int)cudaGetLastError();
 }
 
-int mz_spec_win_ring_snapshot_bf16(
+int naizi_spec_win_ring_snapshot_bf16(
     const void* win_ring_bf16, void* snap_ring_bf16,
     int slot_id, int base_pos, int snap_cnt, int num_layers, cudaStream_t stream
 ) {
@@ -954,7 +954,7 @@ int mz_spec_win_ring_snapshot_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_spec_win_ring_restore_bf16(
+int naizi_spec_win_ring_restore_bf16(
     const void* snap_ring_bf16, void* win_ring_bf16,
     int slot_id, int base_pos, int new_len, int restore_cnt, int num_layers, cudaStream_t stream
 ) {
@@ -968,7 +968,7 @@ int mz_spec_win_ring_restore_bf16(
     return (int)cudaGetLastError();
 }
 
-int mz_spec_carry_restore_bf16(
+int naizi_spec_carry_restore_bf16(
     const void* even_ring_ckv, const void* even_ring_cgate,
     void* carry_ckv, void* carry_cgate,
     int slot_id, int max_slots, int new_len, cudaStream_t stream
@@ -1002,7 +1002,7 @@ __global__ void gather_rows_bf16_kernel(
     }
 }
 
-int mz_gather_rows_bf16(
+int naizi_gather_rows_bf16(
     const void* src_bf16, const int32_t* row_ids, void* dst_bf16,
     int count, int row_elems, cudaStream_t stream
 ) {

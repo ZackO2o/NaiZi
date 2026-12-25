@@ -5,10 +5,10 @@ use anyhow::{bail, Result};
 use libc::c_void;
 use naizi_core::{FatalFaultKind, FatalWatchdog};
 use naizi_ffi::{
-    cuda_check, cudaMemcpyAsync, cudaStreamSynchronize, dgx_rdma_mesh_allgather,
-    dgx_rdma_mesh_allreduce_bf16, dgx_rdma_mesh_close, dgx_rdma_mesh_connect, dgx_rdma_mesh_open,
-    dgx_rdma_mesh_ring_step, dgx_rdma_probe_devices, dgx_uma_alloc_mapped, dgx_uma_free_mapped,
-    CudaStream, DgxRailEndpoint, DgxRdmaMeshCtx, CUDA_MEMCPY_DEVICE_TO_HOST,
+    cuda_check, cudaMemcpyAsync, cudaStreamSynchronize, naizi_rdma_mesh_allgather,
+    naizi_rdma_mesh_allreduce_bf16, naizi_rdma_mesh_close, naizi_rdma_mesh_connect, naizi_rdma_mesh_open,
+    naizi_rdma_mesh_ring_step, naizi_rdma_probe_devices, naizi_uma_alloc_mapped, naizi_uma_free_mapped,
+    CudaStream, NaiZiRailEndpoint, NaiZiRdmaMeshCtx, CUDA_MEMCPY_DEVICE_TO_HOST,
     CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 use std::ffi::CString;
@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 /// Probe local ConnectX-7 RoCEv2 HCAs, active port states, MTUs, and auto-detected IPv4 GIDs.
 pub fn probe_rdma_devices() -> i32 {
-    // SAFETY: `dgx_rdma_probe_devices` is a stateless read-only libibverbs device enumeration call.
-    unsafe { dgx_rdma_probe_devices() }
+    // SAFETY: `naizi_rdma_probe_devices` is a stateless read-only libibverbs device enumeration call.
+    unsafe { naizi_rdma_probe_devices() }
 }
 
 /// Unified collective transport interface decoupling the inference engine from hardcoded 2-rank RDMA.
@@ -69,13 +69,13 @@ impl CollectiveFabric for LocalFabric {
     }
 }
 
-/// Multi-peer N-rank Dual-Rail Ring fabric (`world_size ∈ {2, 4, 8}`) backed by `dgx_rdma_mesh_*`.
+/// Multi-peer N-rank Dual-Rail Ring fabric (`world_size ∈ {2, 4, 8}`) backed by `naizi_rdma_mesh_*`.
 pub struct RingNFabric {
     rank: usize,
     world_size: usize,
     aligned_chunk: usize,
     uma_host: *mut c_void,
-    mesh: *mut DgxRdmaMeshCtx,
+    mesh: *mut NaiZiRdmaMeshCtx,
     seq: AtomicU32,
     faulted: Arc<AtomicBool>,
     watchdog: Option<Arc<FatalWatchdog>>,
@@ -107,7 +107,7 @@ impl RingNFabric {
         let mut uma_dev: *mut c_void = std::ptr::null_mut();
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-            unsafe { dgx_uma_alloc_mapped(aligned * 4, &mut uma_host, &mut uma_dev) },
+            unsafe { naizi_uma_alloc_mapped(aligned * 4, &mut uma_host, &mut uma_dev) },
             "RingNFabric uma alloc",
         )?;
 
@@ -123,10 +123,10 @@ impl RingNFabric {
             vec![-1i32; num_rails]
         };
         let num_neighbors = if world_size == 2 { 1 } else { 2 };
-        let mut local_eps = vec![DgxRailEndpoint::default(); num_neighbors * num_rails];
+        let mut local_eps = vec![NaiZiRailEndpoint::default(); num_neighbors * num_rails];
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
         let mesh = unsafe {
-            dgx_rdma_mesh_open(
+            naizi_rdma_mesh_open(
                 rank as i32,
                 world_size as i32,
                 num_rails as i32,
@@ -141,20 +141,20 @@ impl RingNFabric {
         };
         if mesh.is_null() {
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-            unsafe { dgx_uma_free_mapped(uma_host) };
-            bail!("dgx_rdma_mesh_open failed for rank={} world={}", rank, world_size);
+            unsafe { naizi_uma_free_mapped(uma_host) };
+            bail!("naizi_rdma_mesh_open failed for rank={} world={}", rank, world_size);
         }
 
         let remote_eps =
             rendezvous_ring_endpoints_tcp(rank, world_size, num_rails, master_addr, &local_eps)?;
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-        let rc = unsafe { dgx_rdma_mesh_connect(mesh, remote_eps.as_ptr()) };
+        let rc = unsafe { naizi_rdma_mesh_connect(mesh, remote_eps.as_ptr()) };
         if rc != 0 {
             unsafe {
-                dgx_rdma_mesh_close(mesh);
-                dgx_uma_free_mapped(uma_host);
+                naizi_rdma_mesh_close(mesh);
+                naizi_uma_free_mapped(uma_host);
             }
-            bail!("dgx_rdma_mesh_connect failed with code {}", rc);
+            bail!("naizi_rdma_mesh_connect failed with code {}", rc);
         }
         let sync_addr = add_port_offset(master_addr, 1)?;
         let _ = rendezvous_ring_endpoints_tcp(rank, world_size, num_rails, &sync_addr, &local_eps)?;
@@ -175,7 +175,7 @@ impl RingNFabric {
         let base_seq = self.seq.fetch_add(self.world_size as u32, Ordering::Relaxed);
         // SAFETY: `self.mesh` is valid and `rx0_offset`/`rx1_offset` match the registered 4x slab layout.
         let rc = unsafe {
-            dgx_rdma_mesh_allgather(
+            naizi_rdma_mesh_allgather(
                 self.mesh,
                 0,
                 self.aligned_chunk * 2,
@@ -201,7 +201,7 @@ impl RingNFabric {
 
     pub fn ring_step(&self, local_tx_offset: usize, recv_slot: u32, bytes: u32, seq: u32) -> Result<()> {
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-        let rc = unsafe { dgx_rdma_mesh_ring_step(self.mesh, local_tx_offset, recv_slot, bytes, seq) };
+        let rc = unsafe { naizi_rdma_mesh_ring_step(self.mesh, local_tx_offset, recv_slot, bytes, seq) };
         if rc != 0 {
             self.faulted.store(true, Ordering::Release);
             let kind = if rc == -7 {
@@ -256,7 +256,7 @@ impl CollectiveFabric for RingNFabric {
         let base_seq = self.seq.fetch_add((self.world_size * 2) as u32, Ordering::Relaxed);
         // SAFETY: `self.mesh` is valid and `rx0`/`rx1` offsets lie within the registered 4x UMA slab.
         let rc = unsafe {
-            dgx_rdma_mesh_allreduce_bf16(
+            naizi_rdma_mesh_allreduce_bf16(
                 self.mesh,
                 0,
                 self.aligned_chunk * 2,
@@ -292,8 +292,8 @@ impl Drop for RingNFabric {
     fn drop(&mut self) {
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
         unsafe {
-            dgx_rdma_mesh_close(self.mesh);
-            dgx_uma_free_mapped(self.uma_host);
+            naizi_rdma_mesh_close(self.mesh);
+            naizi_uma_free_mapped(self.uma_host);
         }
     }
 }

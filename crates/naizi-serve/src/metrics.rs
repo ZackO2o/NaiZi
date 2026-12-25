@@ -12,19 +12,33 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-pub(crate) fn render_prometheus_metrics(st: &AppState) -> String {
+pub(crate) fn render_prometheus_metrics_with_opts(st: &AppState, vllm_compat: bool) -> String {
     let mut out = String::with_capacity(4096);
+    let active = st.active_count.load(Ordering::Relaxed);
+    let waiting = st.waiting_count.load(Ordering::Relaxed);
+    let prompt_toks = st.prompt_tokens_total.load(Ordering::Relaxed);
+    let gen_toks = st.generation_tokens_total.load(Ordering::Relaxed);
+    let kv_used = st.kv_pool_used_pages.load(Ordering::Relaxed);
+
     let _ = writeln!(out, "# HELP naizi_requests_active Currently active in-flight inference requests.");
     let _ = writeln!(out, "# TYPE naizi_requests_active gauge");
-    let _ = writeln!(out, "naizi_requests_active {}", st.active_count.load(Ordering::Relaxed));
+    let _ = writeln!(out, "naizi_requests_active {}", active);
 
     let _ = writeln!(out, "# HELP naizi_requests_waiting Requests waiting in scheduler admission queue.");
     let _ = writeln!(out, "# TYPE naizi_requests_waiting gauge");
-    let _ = writeln!(out, "naizi_requests_waiting {}", st.waiting_count.load(Ordering::Relaxed));
+    let _ = writeln!(out, "naizi_requests_waiting {}", waiting);
 
     let _ = writeln!(out, "# HELP naizi_requests_total Total inference requests accepted.");
     let _ = writeln!(out, "# TYPE naizi_requests_total counter");
     let _ = writeln!(out, "naizi_requests_total {}", st.req_counter.load(Ordering::Relaxed));
+
+    let _ = writeln!(out, "# HELP naizi_prompt_tokens_total Total prompt tokens accepted across all endpoints.");
+    let _ = writeln!(out, "# TYPE naizi_prompt_tokens_total counter");
+    let _ = writeln!(out, "naizi_prompt_tokens_total {}", prompt_toks);
+
+    let _ = writeln!(out, "# HELP naizi_generation_tokens_total Total output tokens generated across all endpoints.");
+    let _ = writeln!(out, "# TYPE naizi_generation_tokens_total counter");
+    let _ = writeln!(out, "naizi_generation_tokens_total {}", gen_toks);
 
     let _ = writeln!(out, "# HELP naizi_prefix_cache_hits_total Prefix cache hits across L0/L2/L3.");
     let _ = writeln!(out, "# TYPE naizi_prefix_cache_hits_total counter");
@@ -107,7 +121,29 @@ pub(crate) fn render_prometheus_metrics(st: &AppState) -> String {
             st.watchdog.fault_count(kind)
         );
     }
+    if vllm_compat {
+        let kv_frac = if st.kv_pool_total_pages > 0 {
+            (kv_used as f64) / (st.kv_pool_total_pages as f64)
+        } else {
+            0.0
+        };
+        let _ = writeln!(out, "# TYPE vllm:num_requests_running gauge");
+        let _ = writeln!(out, "vllm:num_requests_running {}", active);
+        let _ = writeln!(out, "# TYPE vllm:num_requests_waiting gauge");
+        let _ = writeln!(out, "vllm:num_requests_waiting {}", waiting);
+        let _ = writeln!(out, "# TYPE vllm:prompt_tokens_total counter");
+        let _ = writeln!(out, "vllm:prompt_tokens_total {}", prompt_toks);
+        let _ = writeln!(out, "# TYPE vllm:generation_tokens_total counter");
+        let _ = writeln!(out, "vllm:generation_tokens_total {}", gen_toks);
+        let _ = writeln!(out, "# TYPE vllm:kv_cache_usage_perc gauge");
+        let _ = writeln!(out, "vllm:kv_cache_usage_perc {:.6}", kv_frac);
+    }
     out
+}
+
+pub(crate) fn render_prometheus_metrics(st: &AppState) -> String {
+    let vllm_compat = std::env::var("NAIZI_METRICS_VLLM_COMPAT").map(|v| v == "1").unwrap_or(false);
+    render_prometheus_metrics_with_opts(st, vllm_compat)
 }
 
 pub(crate) async fn metrics_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
@@ -123,7 +159,7 @@ mod tests {
     use super::*;
     use crate::ServerConfig;
     use naizi_core::{FatalWatchdog, ParallelMode};
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     fn dummy_state() -> AppState {
         let (req_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -149,7 +185,12 @@ mod tests {
             has_dspark: true,
             engram_warm: Arc::new(AtomicBool::new(true)),
             req_tx,
+            lora_cmd_tx: None,
+            lora_epoch: Arc::new(AtomicU64::new(1)),
             req_counter: AtomicU64::new(42),
+            prompt_tokens_total: Arc::new(AtomicU64::new(12345)),
+            generation_tokens_total: Arc::new(AtomicU64::new(6789)),
+            tokenizing_inflight: Arc::new(AtomicUsize::new(0)),
             active_count: Arc::new(AtomicU64::new(3)),
             waiting_count: Arc::new(AtomicU64::new(1)),
             thinking_forced_closes: Arc::new(AtomicU64::new(2)),
@@ -192,5 +233,23 @@ mod tests {
         let text = render_prometheus_metrics(&st);
         assert!(text.contains("naizi_kv_l2_local_hits_total 9"));
         assert!(text.contains("naizi_kv_l3_nvme_hits_total 4"));
+        assert!(text.contains("naizi_prompt_tokens_total 12345"));
+        assert!(text.contains("naizi_generation_tokens_total 6789"));
+    }
+
+    #[test]
+    fn prometheus_metrics_vllm_compat_aliases_and_zero_pool_guard() {
+        let mut st = dummy_state();
+        let plain = render_prometheus_metrics_with_opts(&st, false);
+        assert!(!plain.contains("vllm:prompt_tokens_total"));
+        let compat = render_prometheus_metrics_with_opts(&st, true);
+        assert!(compat.contains("vllm:num_requests_running 3"));
+        assert!(compat.contains("vllm:num_requests_waiting 1"));
+        assert!(compat.contains("vllm:prompt_tokens_total 12345"));
+        assert!(compat.contains("vllm:generation_tokens_total 6789"));
+        assert!(compat.contains("vllm:kv_cache_usage_perc 0.007812"));
+        st.kv_pool_total_pages = 0;
+        let zero_pool = render_prometheus_metrics_with_opts(&st, true);
+        assert!(zero_pool.contains("vllm:kv_cache_usage_perc 0.000000"));
     }
 }
