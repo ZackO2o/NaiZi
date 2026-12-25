@@ -31,10 +31,12 @@ HTTP_HOST="${HTTP_HOST:-0.0.0.0}"
 HTTP_PORT="${HTTP_PORT:-8100}"
 CTRL_PORT="${CTRL_PORT:-29600}"
 RDMA_PORT="${RDMA_PORT:-29500}"
-MAX_SLOTS="${NAIZI_MAX_SLOTS:-16}"
-MAX_CHUNK="${NAIZI_MAX_CHUNK:-16384}"
+MAX_SLOTS="${NAIZI_MAX_SLOTS:-}"
+MAX_CHUNK="${NAIZI_MAX_CHUNK:-}"
 MAX_CTX="${NAIZI_MAX_CTX:-1048576}"
 ENGRAM_DIR="${ENGRAM_DIR:-}"
+NO_ENGRAM="${NO_ENGRAM:-0}"
+LORA_DIR="${LORA_DIR:-}"
 MODEL_DIR="${MODEL_ARG:-${MODEL_DIR:-/data/models/DeepSeek-V4.1-Flash-1214}}"
 LOG_DIR="${NAIZI_LOG_DIR:-/var/log/naizi}"
 
@@ -45,9 +47,9 @@ NODES=("$NODE0")
 WORLD_SIZE="${#NODES[@]}"
 
 case "$WORLD_SIZE" in
-  1) PARALLEL="tp1" ;;
-  2) PARALLEL="${NAIZI_PARALLEL:-tp2}" ;;
-  4) PARALLEL="tp4" ;;
+  1) PARALLEL="tp1"; : "${MAX_SLOTS:=16}"; : "${MAX_CHUNK:=16384}" ;;
+  2) PARALLEL="${NAIZI_PARALLEL:-tp2}"; : "${MAX_SLOTS:=16}"; : "${MAX_CHUNK:=16384}" ;;
+  4) PARALLEL="tp4"; : "${MAX_SLOTS:=32}"; : "${MAX_CHUNK:=32768}" ;;
   *) echo "[NaiZi] ERROR: Unsupported node count $WORLD_SIZE (expected 1, 2, or 4)." >&2; exit 1 ;;
 esac
 
@@ -101,17 +103,20 @@ case "$CMD" in
           >'$LOG_DIR/rank${r}.log' 2>&1 </dev/null &"
     done
     sleep 1.5
-    EXTRA_ENGRAM=""
+    EXTRA_FLAGS=""
     if [[ -n "$ENGRAM_DIR" ]]; then
-      EXTRA_ENGRAM="--engram-dir '$ENGRAM_DIR'"
-    else
-      EXTRA_ENGRAM="--no-engram"
+      EXTRA_FLAGS="$EXTRA_FLAGS --engram-dir '$ENGRAM_DIR'"
+    elif [[ "$NO_ENGRAM" == "1" ]]; then
+      EXTRA_FLAGS="$EXTRA_FLAGS --no-engram"
+    fi
+    if [[ -n "$LORA_DIR" ]]; then
+      EXTRA_FLAGS="$EXTRA_FLAGS --lora-dir '$LORA_DIR'"
     fi
     echo "  -> Starting Rank 0 Head on ${NODE0} (http://${HTTP_HOST}:${HTTP_PORT})..."
     ssh_run "$NODE0" "mkdir -p '$LOG_DIR'; pkill -x naizi 2>/dev/null || true; sleep 0.3; \
       nohup '$BIN' serve --parallel '$PARALLEL' --bind-ip '$BIND_IP' \
         --ctrl-port '$CTRL_PORT' --rdma-port '$RDMA_PORT' --gids auto \
-        --model-dir '$MODEL_DIR' $EXTRA_ENGRAM \
+        --model-dir '$MODEL_DIR' $EXTRA_FLAGS \
         --max-slots '$MAX_SLOTS' --max-chunk '$MAX_CHUNK' --max-comp-len '$MAX_CTX' \
         --host '$HTTP_HOST' --port '$HTTP_PORT' \
         >'$LOG_DIR/rank0.log' 2>&1 </dev/null &"

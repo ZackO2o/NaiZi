@@ -13,6 +13,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
   <img src="https://img.shields.io/badge/正式版-v1.0.0-22d3ee?style=flat-square" alt="Release v1.0.0" />
   <img src="https://img.shields.io/badge/开源协议-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/精度契约-100%25_原生无损-10b981?style=flat-square" alt="100% Native Zero-Loss" />
