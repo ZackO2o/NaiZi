@@ -7,7 +7,7 @@ use naizi_fabric::DualRailRdmaAllReduce;
 use naizi_ffi::*;
 
 pub(crate) const MAX_HEAD_ROWS: usize = 192;
-pub(crate) const MAX_SNAP_SLOTS: usize = 16;
+pub(crate) const MAX_SNAP_SLOTS: usize = 32;
 pub(crate) const PP2_ACT_BUF_STRIDE: usize = 161 * 1024 * 1024; //161 MiB per double-buffer slot (covers M_micro <= 4096 h4 + d_pre_mix!)
 
 

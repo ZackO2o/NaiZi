@@ -2637,7 +2637,7 @@ impl<'a> ForwardCtx<'a> {
                 let use_cert_head = *CERT_HEAD.get_or_init(|| {
                     std::env::var("NAIZI_CERT_HEAD").map(|v| v != "0").unwrap_or(true)
                 });
-                if use_cert_head && m <= 64 && (w.head.k & 255) == 0 {
+                if use_cert_head && m <= 192 && (w.head.k & 255) == 0 {
                     // 2-Stage 100% Exact BF16 Certified LM-Head:
                     // Stage 1: MXFP4 shortlist (88 MB -> ~0.38ms) -> Top-64/rank
                     // Stage 2: Exact BF16 FP32 dot product rescore on Top-64/rank (640 KB -> ~0.012ms)
@@ -2698,7 +2698,7 @@ impl<'a> ForwardCtx<'a> {
                 let use_cert_t64 = *CERT_HEAD_T64.get_or_init(|| {
                     std::env::var("NAIZI_CERT_HEAD").map(|v| v != "0").unwrap_or(true)
                 });
-                if use_cert_t64 && m <= 64 && (w.head.k & 255) == 0 {
+                if use_cert_t64 && m <= 192 && (w.head.k & 255) == 0 {
                     // 2-Stage 100% Exact BF16 Top-64 Certified LM-Head (-1.03 ms/step on C4 temp>0!)
                     cuda_check(
                         naizi_mxfp4_dspark_head_linear_f32(

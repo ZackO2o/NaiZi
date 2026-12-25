@@ -13,6 +13,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) prompt_sig: u64,
     pub(crate) shared_prefix_len: Option<usize>,
     pub(crate) image_spans: Vec<(usize, Vec<u16>)>,
+    pub(crate) image_sigs: Vec<(usize, usize, u128)>,
     pub(crate) has_images: bool,
     pub(crate) prefill_pos: usize,
     pub(crate) yoco_swa_floor: usize,
@@ -29,7 +30,8 @@ pub(crate) struct ActiveSlot {
     pub(crate) params: GenParams,
     pub(crate) rng_state: u64,
     pub(crate) conf_calib: f32,
-    //O(1) Incremental 4-gram & 3-gram Prompt/Output Lookup Index (0.0ms draft fastpath!)
+    // Incremental Suffix Automaton + O(1) 4-gram/3-gram Prompt/Output Lookup Index (0.0ms draft fastpath!)
+    pub(crate) suffix_idx: crate::suffix_automaton::NaiziSuffixIndex,
     pub(crate) ngram4: std::collections::HashMap<u64, usize>,
     pub(crate) ngram3: std::collections::HashMap<u64, usize>,
     pub(crate) ngram_indexed_len: usize,
@@ -58,14 +60,20 @@ impl ActiveSlot {
         h ^ (c as u64)
     }
 
-    ///O(1) incremental prompt+output n-gram index update + exact lossless continuation lookup!
-    ///Returns `(continuation_tokens, high_conf_flag, matched_prefix_len)`.
+    /// Incremental Suffix Automaton + O(1) 4-gram/3-gram prompt+output continuation lookup.
+    /// Returns `(continuation_tokens, high_conf_flag, matched_prefix_len)`.
     pub(crate) fn lookup_draft(&mut self, max_len: usize, eos: i32) -> (Vec<i32>, bool, usize) {
         let n = self.all_tokens.len();
         if n < 5 || max_len == 0 {
             return (Vec::new(), false, 0);
         }
-        //Index all positions up to n - 2 so a match p_hit strictly precedes the current tip (n - 1)!
+        // 1. Primary path: Exact Blumer Suffix Automaton (finds longest suffix up to 64 tokens, 0 collisions!)
+        let (sam_cont, sam_mlen) = self.suffix_idx.query_continuation(&self.all_tokens, max_len, eos, TOK_EOT);
+        if sam_mlen >= 4 && !sam_cont.is_empty() {
+            return (sam_cont, true, sam_mlen);
+        }
+        // 2. Fallback: O(1) 3-gram/4-gram hash map (captures short 3-gram structural repeats)
+        // Index all positions up to n - 2 so a match p_hit strictly precedes the current tip (n - 1)!
         let target_end = n - 1;
         let start_i = self.ngram_indexed_len.max(2);
         if start_i < target_end {
@@ -1018,6 +1026,7 @@ mod tests {
             prompt_sig: 1,
             shared_prefix_len: None,
             image_spans: Vec::new(),
+            image_sigs: Vec::new(),
             has_images: false,
             prefill_pos: 11,
             yoco_swa_floor: 0,
@@ -1051,6 +1060,7 @@ mod tests {
             },
             rng_state: 7,
             conf_calib: 0.0,
+            suffix_idx: crate::suffix_automaton::NaiziSuffixIndex::new(),
             ngram4: std::collections::HashMap::new(),
             ngram3: std::collections::HashMap::new(),
             ngram_indexed_len: 0,

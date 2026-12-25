@@ -5,8 +5,11 @@
 //! - Overflow-checked dimension & BMP bounds validation (<= 64 MP ceiling)
 //! - Exact `ImageOps.pad` centered on neutral gray `(127, 127, 127)` & BF16 patch packing
 
+pub mod cache;
 pub mod jpeg;
 pub mod ssrf;
+
+pub use cache::{prepared_image_digest128, VisionEmbedCache};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;

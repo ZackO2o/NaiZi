@@ -36,6 +36,10 @@ pub(crate) fn emit_dspark_3layers_and_markov(
 
     let fuse_dspark = rdma.is_some() && m_d <= 192;
     let async_dspark_mhc = fuse_dspark && !aux_stream.is_null() && !aux_start_ev.is_null() && !aux_done_ev.is_null();
+    static DSP_DRAFT_FP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_draft_fp4 = *DSP_DRAFT_FP4.get_or_init(|| {
+        std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v != "0").unwrap_or(true)
+    });
     static PROF_DEC_DSP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let prof_on = w.rank == 0
         && *PROF_DEC_DSP.get_or_init(|| {
@@ -148,13 +152,23 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                     s.d_kv_win as *mut c_void,
                     m_d, wqa.n, tc.rms_norm_eps, stream,
                 )?;
-                cuda_check(
-                    naizi_mxfp8_linear_bf16_ex(
-                        s.d_qr as *const c_void, wqb.w, wqb.s,
-                        s.d_q as *mut c_void, m_d, wqb.n, wqb.k, 0, 0, stream,
-                    ),
-                    "dspark_wq_b_mxfp8",
-                )?;
+                if use_draft_fp4 {
+                    cuda_check(
+                        naizi_mxfp4_draft_linear_bf16(
+                            s.d_qr as *const c_void, wqb.w, wqb.s,
+                            s.d_q as *mut c_void, m_d, wqb.n, wqb.k, stream,
+                        ),
+                        "dspark_wq_b_mxfp4",
+                    )?;
+                } else {
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
+                            s.d_qr as *const c_void, wqb.w, wqb.s,
+                            s.d_q as *mut c_void, m_d, wqb.n, wqb.k, 0, 0, stream,
+                        ),
+                        "dspark_wq_b_mxfp8",
+                    )?;
+                }
                 cuda_check(
                     naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m_d, h_local, head_dim, rope_dim, 0, stream),
                     "dspark_rope_q",
@@ -201,13 +215,23 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                     naizi_rmsnorm_bf16(s.d_qr as *const c_void, lw.q_norm as *const c_void, s.d_qr as *mut c_void, m_d, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
                     "dspark_q_norm_mxfp8",
                 )?;
-                cuda_check(
-                    naizi_mxfp8_linear_bf16_ex(
-                        s.d_qr as *const c_void, wqb.w, wqb.s,
-                        s.d_q as *mut c_void, m_d, wqb.n, wqb.k, 0, 0, stream,
-                    ),
-                    "dspark_wq_b_mxfp8",
-                )?;
+                if use_draft_fp4 {
+                    cuda_check(
+                        naizi_mxfp4_draft_linear_bf16(
+                            s.d_qr as *const c_void, wqb.w, wqb.s,
+                            s.d_q as *mut c_void, m_d, wqb.n, wqb.k, stream,
+                        ),
+                        "dspark_wq_b_mxfp4",
+                    )?;
+                } else {
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
+                            s.d_qr as *const c_void, wqb.w, wqb.s,
+                            s.d_q as *mut c_void, m_d, wqb.n, wqb.k, 0, 0, stream,
+                        ),
+                        "dspark_wq_b_mxfp8",
+                    )?;
+                }
                 cuda_check(
                     naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m_d, h_local, head_dim, rope_dim, 0, stream),
                     "dspark_rope_q",
@@ -256,13 +280,23 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                 ),
                 "dspark_wo_a_mxfp8",
             )?;
-            cuda_check(
-                naizi_mxfp8_linear_bf16_ex(
-                    s.d_wo_mid as *const c_void, lw.wo_b.w, lw.wo_b.s,
-                    s.d_attn_partial as *mut c_void, m_d, lw.wo_b.n, lw.wo_b.k, 0, 0, stream,
-                ),
-                "dspark_wo_b_mxfp8",
-            )?;
+            if use_draft_fp4 {
+                cuda_check(
+                    naizi_mxfp4_draft_linear_bf16(
+                        s.d_wo_mid as *const c_void, lw.wo_b.w, lw.wo_b.s,
+                        s.d_attn_partial as *mut c_void, m_d, lw.wo_b.n, lw.wo_b.k, stream,
+                    ),
+                    "dspark_wo_b_mxfp4",
+                )?;
+            } else {
+                cuda_check(
+                    naizi_mxfp8_linear_bf16_ex(
+                        s.d_wo_mid as *const c_void, lw.wo_b.w, lw.wo_b.s,
+                        s.d_attn_partial as *mut c_void, m_d, lw.wo_b.n, lw.wo_b.k, 0, 0, stream,
+                    ),
+                    "dspark_wo_b_mxfp8",
+                )?;
+            }
 
             if let Some(r) = rdma {
                 if aux_pending {

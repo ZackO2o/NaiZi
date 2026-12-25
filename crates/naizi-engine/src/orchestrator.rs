@@ -35,6 +35,7 @@ pub struct NaiZiEngine {
     embed_host: Vec<u16>,
     engram: Option<AsyncEngramWorker>,
     vision: Option<VisionGpuWeights>,
+    vision_cache: naizi_vision::VisionEmbedCache,
     runner: LocalGpuRunner,
     workers: WorkerRpcPool,
     pub watchdog: Arc<FatalWatchdog>,
@@ -176,7 +177,9 @@ impl NaiZiEngine {
                 };
                 eprintln!("[NaiZi] TP1 single-node ready in {:.2}s!", t_all.elapsed().as_secs_f64());
                 Ok(Self {
-                    cfg, tokenizer, embed_host, engram, vision, runner,
+                    cfg, tokenizer, embed_host, engram, vision,
+                    vision_cache: naizi_vision::VisionEmbedCache::from_env(),
+                    runner,
                     workers,
                     watchdog,
                     rpc_tx_buf: Vec::with_capacity(64 * 1024),
@@ -236,6 +239,7 @@ impl NaiZiEngine {
                     embed_host,
                     engram,
                     vision,
+                    vision_cache: naizi_vision::VisionEmbedCache::from_env(),
                     runner,
                     workers,
                     watchdog,
@@ -341,6 +345,7 @@ impl NaiZiEngine {
                     embed_host,
                     engram,
                     vision,
+                    vision_cache: naizi_vision::VisionEmbedCache::from_env(),
                     runner,
                     workers,
                     watchdog,
@@ -400,6 +405,7 @@ impl NaiZiEngine {
                     embed_host,
                     engram,
                     vision: None,
+                    vision_cache: naizi_vision::VisionEmbedCache::from_env(),
                     runner,
                     workers,
                     watchdog,
@@ -435,7 +441,12 @@ impl NaiZiEngine {
 
     ///Encode one preprocessed image into its exact LLM BF16 embedding span:
     ///  [IMAGE_START] + ([ALIGNER_ROW] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]
+    ///Uses bounded 128-bit content-hashed LRU `VisionEmbedCache` (<0.5ms hit on repeated images).
     pub fn encode_image_span(&mut self, img: &naizi_vision::PreparedImage) -> Result<Vec<u16>> {
+        let digest = naizi_vision::prepared_image_digest128(img);
+        if let Some(cached) = self.vision_cache.get(digest) {
+            return Ok(cached);
+        }
         let vc = self
             .cfg
             .vision_config
@@ -481,7 +492,7 @@ impl NaiZiEngine {
             },
             "naizi_vision_encode_image_bf16",
         )?;
-        Ok(naizi_vision::assemble_image_span_bf16(
+        let span = naizi_vision::assemble_image_span_bf16(
             &aligner_out,
             img.n_llm_h,
             img.n_llm_w,
@@ -489,7 +500,9 @@ impl NaiZiEngine {
             &vw.image_start_bf16,
             &vw.image_newline_bf16,
             &vw.image_end_bf16,
-        ))
+        );
+        self.vision_cache.insert(digest, span.clone());
+        Ok(span)
     }
 
     ///Dedicated Multimodal Prefill Chunk (injects pre-encoded ViT/Aligner BF16 spans, zeroes Engram

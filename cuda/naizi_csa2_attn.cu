@@ -169,6 +169,10 @@ __device__ __forceinline__ uint32_t float_to_sortable_u32(float f) {
     return u ^ mask;
 }
 
+__device__ __forceinline__ float csa_sortable_u32_to_float(uint32_t u) {
+    return (u & 0x80000000u) ? __uint_as_float(u ^ 0x80000000u) : __uint_as_float(~u);
+}
+
 __device__ __forceinline__ uint2 csa_quant_bf16x8_to_e4m3(
     float4 v4, uint32_t& out_sf
 ) {
@@ -1775,10 +1779,6 @@ void csa2_indexer_1pass_8q_topk512_mxf4_kernel(
         }
         __syncthreads();
     }
-}
-
-__device__ __forceinline__ float csa_sortable_u32_to_float(uint32_t u) {
-    return (u & 0x80000000u) ? __uint_as_float(u ^ 0x80000000u) : __uint_as_float(~u);
 }
 
 __device__ __forceinline__ uint64_t idx_l2_evict_first_policy() {
@@ -5595,7 +5595,7 @@ int naizi_csa2_flash_attn_sp4_mxfp8_woa(
         M, layer_id, num_layers, ratio, max_comp_len
     );
     const uint8_t *c_f8 = nullptr, *c_sf = nullptr;
-    if (M >= 512 && ratio > 0 && pool_ckv_q != nullptr && kv_src_idx >= 0 && max_comp_len <= kMaxPreQuantComp) {
+    if (M >= 512 && ratio > 0 && pool_ckv_q != nullptr && kv_src_idx >= 0) {
         const bool need_comp_quant = (layer_id == 2 || layer_id == 8 || layer_id == 14 || layer_id == 20
             || kv_src_idx != g_kv_f8.last_kv_src
             || layer_id != g_kv_f8.last_layer + 1

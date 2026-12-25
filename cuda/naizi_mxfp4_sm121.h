@@ -224,6 +224,22 @@ int naizi_cert_head_rescore_top64_bf16(
     cudaStream_t stream
 );
 
+int naizi_mxfp4_prepack_dspark_dense(
+    const uint8_t* w_fp8,
+    const uint8_t* s_fp8,
+    int N, int K,
+    cudaStream_t stream
+);
+
+int naizi_mxfp4_draft_linear_bf16(
+    const void* x_bf16,
+    const uint8_t* w_fp8,
+    const uint8_t* s_fp8,
+    void* y_bf16,
+    int M, int N, int K,
+    cudaStream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

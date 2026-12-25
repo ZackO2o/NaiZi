@@ -923,11 +923,17 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_decode(int max_m, int max_n, int 
     cublasLtMatmulAlgo_t algo;
     for (int mi = 0; mi < 7; ++mi) {
         for (int si = 0; si < 6; ++si) {
-            g_ctx.find_or_tune_plan(
+            bool cached = false;
+            bool ok = g_ctx.find_or_tune_plan(
                 ms[mi], shapes[si][0], shapes[si][1], shapes[si][2],
                 g_ctx.desc_fp8, g_ctx.d_a_q, g_ctx.d_a_q, g_ctx.d_y_tmp,
-                nullptr, layA, layB, layD, algo
+                nullptr, layA, layB, layD, algo, cached
             );
+            if (ok && !cached) {
+                cublasLtMatrixLayoutDestroy(layA);
+                cublasLtMatrixLayoutDestroy(layB);
+                cublasLtMatrixLayoutDestroy(layD);
+            }
         }
     }
     g_decode_lt_prewarmed = true;
@@ -975,11 +981,17 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     cublasLtMatmulAlgo_t algo;
     for (int mi = 0; mi < 3; ++mi) {
         for (int si = 0; si < 8; ++si) {
-            g_ctx.find_or_tune_plan(
+            bool cached = false;
+            bool ok = g_ctx.find_or_tune_plan(
                 ms[mi], shapes[si][0], shapes[si][1], shapes[si][2],
                 g_ctx.desc_fp8, d_tmp_w, g_ctx.d_a_q, d_tmp_y,
-                stream, layA, layB, layD, algo
+                stream, layA, layB, layD, algo, cached
             );
+            if (ok && !cached) {
+                cublasLtMatrixLayoutDestroy(layA);
+                cublasLtMatrixLayoutDestroy(layB);
+                cublasLtMatrixLayoutDestroy(layD);
+            }
         }
     }
     cudaStreamSynchronize(stream);

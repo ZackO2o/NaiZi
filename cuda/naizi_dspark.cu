@@ -7,7 +7,7 @@ using namespace naizi;
 
 static constexpr int kHeadDim  = 512;
 static constexpr int kSwaWin   = 128;
-static constexpr int kMaxSnap  = 16;
+static constexpr int kMaxSnap  = 32;
 
 //============================================================================
 //1. Capture 4-stream mHC mean tap before layers 37, 38, 39

@@ -5,6 +5,7 @@ pub mod metrics;
 pub mod sampling;
 pub mod scheduler;
 pub mod spec_mem;
+pub mod suffix_automaton;
 pub mod template;
 pub mod tool_parser;
 pub mod types;

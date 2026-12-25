@@ -152,6 +152,37 @@ impl LocalGpuRunner {
                     unsafe { naizi_mxfp4_prepack_s13_u32(lw.routed.s1_ptrs, lw.routed.s3_ptrs, lw.routed.exp_count, h_dim, lw.routed.inter, stream) },
                     "prepack dsp s13_u32",
                 )?;
+                if std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v != "0").unwrap_or(true) {
+                    cuda_check(
+                        unsafe { naizi_mxfp4_prepack_dspark_dense(lw.wq_b.w, lw.wq_b.s, lw.wq_b.n, lw.wq_b.k, stream) },
+                        "prepack dsp wq_b_fp4",
+                    )?;
+                    cuda_check(
+                        unsafe { naizi_mxfp4_prepack_dspark_dense(lw.wo_b.w, lw.wo_b.s, lw.wo_b.n, lw.wo_b.k, stream) },
+                        "prepack dsp wo_b_fp4",
+                    )?;
+                }
+            }
+            if std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v != "0").unwrap_or(true) {
+                let mp = dsp.main_proj;
+                if weights.world_size == 4 && (mp.n & 127) == 0 && (mp.k & 255) == 0 {
+                    let n_q = (mp.n >> 2) as usize;
+                    let k_u = mp.k as usize;
+                    // SAFETY: Rank's row-slice lies strictly inside `dsp.main_proj` allocation.
+                    unsafe {
+                        let w_sub = mp.w.add(weights.rank * n_q * k_u);
+                        let s_sub = mp.s.add(weights.rank * (n_q >> 5) * (k_u >> 5));
+                        cuda_check(
+                            naizi_mxfp4_prepack_dspark_dense(w_sub, s_sub, n_q as i32, mp.k, stream),
+                            "prepack dsp main_proj_tp4_fp4",
+                        )?;
+                    }
+                } else {
+                    cuda_check(
+                        unsafe { naizi_mxfp4_prepack_dspark_dense(mp.w, mp.s, mp.n, mp.k, stream) },
+                        "prepack dsp main_proj_fp4",
+                    )?;
+                }
             }
             cuda_check(
                 // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
@@ -990,13 +1021,27 @@ impl LocalGpuRunner {
                     let s_sub = mp.s.add(weights.rank * (n_q >> 5) * (k_u >> 5));
                     let chunk_elems = cu * n_q;
                     let my_out = s.d_sub_out.add(weights.rank * chunk_elems);
-                    cuda_check(
-                        naizi_mxfp8_linear_bf16_ex(
-                            s.d_attn_out as *const c_void, w_sub, s_sub,
-                            my_out as *mut c_void, count, n_q as i32, mp.k, 0, 0, stream,
-                        ),
-                        "dspark_seedb_main_proj_tp4",
-                    )?;
+                    static DSP_FP4_SEED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let use_dsp_fp4 = *DSP_FP4_SEED.get_or_init(|| {
+                        std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v != "0").unwrap_or(true)
+                    });
+                    if use_dsp_fp4 {
+                        cuda_check(
+                            naizi_mxfp4_draft_linear_bf16(
+                                s.d_attn_out as *const c_void, w_sub, s_sub,
+                                my_out as *mut c_void, count, n_q as i32, mp.k, stream,
+                            ),
+                            "dspark_seedb_main_proj_tp4_fp4",
+                        )?;
+                    } else {
+                        cuda_check(
+                            naizi_mxfp8_linear_bf16_ex(
+                                s.d_attn_out as *const c_void, w_sub, s_sub,
+                                my_out as *mut c_void, count, n_q as i32, mp.k, 0, 0, stream,
+                            ),
+                            "dspark_seedb_main_proj_tp4",
+                        )?;
+                    }
                     r.allgather_bf16_4rank(
                         my_out as *const c_void,
                         s.d_sub_out as *mut c_void,

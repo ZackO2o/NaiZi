@@ -94,7 +94,7 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
     let status_code = if tripped { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
     (status_code, Json(json!({
         "status": if tripped { "degraded" } else { "ok" },
-        "engine": "NaiZi v1.1.0 (Pure Rust + CUDA sm_121a)",
+        "engine": concat!("NaiZi v", env!("CARGO_PKG_VERSION"), " (Pure Rust + CUDA sm_121a)"),
         "model": st.cfg.model_name,
         "nodes": st.world_size,
         "gpus": st.world_size,
