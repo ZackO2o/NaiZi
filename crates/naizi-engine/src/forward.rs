@@ -733,6 +733,35 @@ impl<'a> ForwardCtx<'a> {
                     "fused_qkv_sp4",
                 )?;
             }
+            let swa_w = tc.sliding_window;
+            let overlap_swa = self.single_slot
+                && !self.aux_stream.is_null()
+                && !prof.on
+                && {
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *ON.get_or_init(|| std::env::var("NAIZI_SP4_OVERLAP_SWA").map(|v| v != "0").unwrap_or(true))
+                };
+            if overlap_swa {
+                // Fire kv_norm_rope + 128 KB SWA tail AllGather on aux_stream BEFORE q_norm + wq_b (~6.0 ms/L),
+                // hiding 100% of SWA RDMA latency behind wq_b and joining strictly before CSA2 compressor/indexer!
+                cuda_check(
+                    naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
+                        kv_my as *mut c_void, lw.kv_norm as *const c_void,
+                        s.d_positions.add(my_start), freqs, std::ptr::null(), std::ptr::null_mut(),
+                        m_q, tc.rms_norm_eps, stream,
+                    ),
+                    "kv_norm_rope_fp8_sp4",
+                )?;
+                cuda_check(cudaEventRecord(self.aux_start_ev, stream), "rec aux_start swa")?;
+                cuda_check(cudaStreamWaitEvent(self.aux_stream, self.aux_start_ev, 0), "wait aux_start swa")?;
+                r.allgather_bf16_4rank(
+                    kv_my.add((m_q as usize - swa_w) * tc.head_dim) as *const c_void,
+                    s.d_sp4_swa_tails as *mut c_void,
+                    (swa_w * tc.head_dim) as u32,
+                    self.aux_stream,
+                )?;
+                cuda_check(cudaEventRecord(self.aux_done_ev, self.aux_stream), "rec aux_done swa")?;
+            }
             cuda_check(
                 naizi_rmsnorm_bf16(
                     qr_my as *const c_void, lw.q_norm as *const c_void,
@@ -762,30 +791,34 @@ impl<'a> ForwardCtx<'a> {
                     "wq_b_sp4",
                 )?;
             }
-            cuda_check(
-                naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
-                    kv_my as *mut c_void, lw.kv_norm as *const c_void,
-                    s.d_positions.add(my_start), freqs, std::ptr::null(), std::ptr::null_mut(),
-                    m_q, tc.rms_norm_eps, stream,
-                ),
-                "kv_norm_rope_fp8_sp4",
-            )?;
-            prof_mark!(prof, stream, p_attn_lin);
-            let swa_w = tc.sliding_window;
-            if self.single_slot {
-                r.allgather_bf16_4rank(
-                    kv_my.add((m_q as usize - swa_w) * tc.head_dim) as *const c_void,
-                    s.d_sp4_swa_tails as *mut c_void,
-                    (swa_w * tc.head_dim) as u32,
-                    stream,
-                )?;
+            if overlap_swa {
+                cuda_check(cudaStreamWaitEvent(stream, self.aux_done_ev, 0), "wait aux_done swa")?;
+                prof_mark!(prof, stream, p_attn_lin);
             } else {
-                r.allgather_bf16_4rank(
-                    kv_my as *const c_void,
-                    s.d_kv_win as *mut c_void,
-                    (m_q as usize * tc.head_dim) as u32,
-                    stream,
+                cuda_check(
+                    naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
+                        kv_my as *mut c_void, lw.kv_norm as *const c_void,
+                        s.d_positions.add(my_start), freqs, std::ptr::null(), std::ptr::null_mut(),
+                        m_q, tc.rms_norm_eps, stream,
+                    ),
+                    "kv_norm_rope_fp8_sp4",
                 )?;
+                prof_mark!(prof, stream, p_attn_lin);
+                if self.single_slot {
+                    r.allgather_bf16_4rank(
+                        kv_my.add((m_q as usize - swa_w) * tc.head_dim) as *const c_void,
+                        s.d_sp4_swa_tails as *mut c_void,
+                        (swa_w * tc.head_dim) as u32,
+                        stream,
+                    )?;
+                } else {
+                    r.allgather_bf16_4rank(
+                        kv_my as *const c_void,
+                        s.d_kv_win as *mut c_void,
+                        (m_q as usize * tc.head_dim) as u32,
+                        stream,
+                    )?;
+                }
             }
             if prof.on {
                 cuda_check(cudaStreamSynchronize(stream), "prof swa")?;

@@ -5623,16 +5623,20 @@ int naizi_csa2_indexer_topk_qrope_bf16(
                 smem_16q_configured = true;
             }
             static int ball_prune_on = -1;
+            static int ball_min_pages = -1;
             if (ball_prune_on < 0) {
                 const char* env_bp = getenv("NAIZI_CSA2_BALL_PRUNE");
                 ball_prune_on = (env_bp && env_bp[0] == '0') ? 0 : 1;
+                const char* env_mp = getenv("NAIZI_CSA2_BALL_MIN_PAGES");
+                int mp = (env_mp && env_mp[0]) ? atoi(env_mp) : 64;
+                ball_min_pages = (mp < 8) ? 8 : mp;
             }
             const uint8_t *bq = nullptr, *bsf = nullptr;
             const float *brlo = nullptr, *brhi = nullptr;
             int ball_pages = 0;
-            if (ball_prune_on && score_stride >= 4096) {
+            if (ball_prune_on && score_stride >= ball_min_pages * 512) {
                 int full_pages = min(score_stride >> 9, max_pages);
-                if (full_pages >= 8 && g_ball_cert.ensure(full_pages * 8) == cudaSuccess) {
+                if (full_pages >= ball_min_pages && g_ball_cert.ensure(full_pages * 8) == cudaSuccess) {
                     const bool need_build = (g_ball_cert.last_kv_src != kv_src_idx
                         || g_ball_cert.last_full_pages != full_pages
                         || g_ball_cert.last_M != M
@@ -5739,16 +5743,20 @@ int naizi_csa2_indexer_topk_bf16(
                 smem_16q_configured = true;
             }
             static int ball_prune_on2 = -1;
+            static int ball_min_pages2 = -1;
             if (ball_prune_on2 < 0) {
                 const char* env_bp = getenv("NAIZI_CSA2_BALL_PRUNE");
                 ball_prune_on2 = (env_bp && env_bp[0] == '0') ? 0 : 1;
+                const char* env_mp = getenv("NAIZI_CSA2_BALL_MIN_PAGES");
+                int mp = (env_mp && env_mp[0]) ? atoi(env_mp) : 64;
+                ball_min_pages2 = (mp < 8) ? 8 : mp;
             }
             const uint8_t *bq = nullptr, *bsf = nullptr;
             const float *brlo = nullptr, *brhi = nullptr;
             int ball_pages = 0;
-            if (ball_prune_on2 && score_stride >= 4096) {
+            if (ball_prune_on2 && score_stride >= ball_min_pages2 * 512) {
                 int full_pages = min(score_stride >> 9, max_pages);
-                if (full_pages >= 8 && g_ball_cert.ensure(full_pages * 8) == cudaSuccess) {
+                if (full_pages >= ball_min_pages2 && g_ball_cert.ensure(full_pages * 8) == cudaSuccess) {
                     const bool need_build = (g_ball_cert.last_kv_src != kv_src_idx
                         || g_ball_cert.last_full_pages != full_pages
                         || g_ball_cert.last_M != M

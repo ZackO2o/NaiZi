@@ -157,9 +157,10 @@ fn main() -> Result<()> {
                     .map(PathBuf::from)
                     .or_else(|| model_dir.clone())
             };
-            let default_engram_mib = if world_size == 4 { 8192 } else { 512 };
+            let default_engram_mib = resolve_default_engram_cache_mib(world_size, read_linux_mem_available_mib());
             let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
                 .and_then(|s| s.parse().ok())
+                .or_else(|| std::env::var("NAIZI_ENGRAM_CACHE_MB").ok().and_then(|s| s.parse().ok()))
                 .unwrap_or(default_engram_mib);
             let load_dspark = !has_flag(&args[2..], "--no-dspark");
             let is_pp2_stage1 = parallel_mode == ParallelMode::Pp2;
@@ -232,9 +233,10 @@ fn main() -> Result<()> {
             let max_tokens: usize = arg_val(&args[2..], "--max-tokens")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(96);
-            let default_engram_mib = if parallel_mode == ParallelMode::Tp4 { 8192 } else { 512 };
+            let default_engram_mib = resolve_default_engram_cache_mib(parallel_mode.world_size(), read_linux_mem_available_mib());
             let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
                 .and_then(|s| s.parse().ok())
+                .or_else(|| std::env::var("NAIZI_ENGRAM_CACHE_MB").ok().and_then(|s| s.parse().ok()))
                 .unwrap_or(default_engram_mib);
             let use_graph = !has_flag(&args[2..], "--no-cuda-graph");
             let dspark = has_flag(&args[2..], "--dspark");
@@ -372,9 +374,10 @@ fn main() -> Result<()> {
                     .or_else(|| std::env::var("NAIZI_LORA_DIR").ok().filter(|s| !s.trim().is_empty()))
                     .map(PathBuf::from)
             };
-            let default_engram_mib = if parallel_mode == ParallelMode::Tp4 { 8192 } else { 512 };
+            let default_engram_mib = resolve_default_engram_cache_mib(parallel_mode.world_size(), read_linux_mem_available_mib());
             let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
                 .and_then(|s| s.parse().ok())
+                .or_else(|| std::env::var("NAIZI_ENGRAM_CACHE_MB").ok().and_then(|s| s.parse().ok()))
                 .unwrap_or(default_engram_mib);
             let use_graph = !has_flag(&args[2..], "--no-cuda-graph");
             let enable_dspark = !has_flag(&args[2..], "--no-dspark");
@@ -419,9 +422,56 @@ fn main() -> Result<()> {
     }
 }
 
+fn read_linux_mem_available_mib() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kib: usize = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kib / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Dynamically promote idle GB10 UMA headroom above the strict TP4 resident safety floor into Engram HotCache.
+/// Reserves `98 GiB` for TP4 weights/KV/Vision/scratch + OS headroom (`>= 14 GiB` free post-load on 124 GiB UMA).
+fn resolve_default_engram_cache_mib(world_size: usize, mem_avail_mib: Option<usize>) -> usize {
+    if world_size != 4 {
+        return 512;
+    }
+    let Some(avail) = mem_avail_mib else {
+        return 8192;
+    };
+    // On 124 GiB GB10 UMA before model load, avail is ~118-122 GiB -> promotes 14-16 GiB/node cleanly
+    // while keeping ~14-15 GiB free UMA after weights + KV + Engram scales + ViT load.
+    const TP4_SAFETY_FLOOR_MIB: usize = 104 * 1024;
+    if avail <= TP4_SAFETY_FLOOR_MIB + 8192 {
+        return 8192;
+    }
+    let promoted = avail.saturating_sub(TP4_SAFETY_FLOOR_MIB);
+    (promoted & !1023).clamp(8192, 16384)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_uma_engram_cache_sizing_respects_safety_floor() {
+        assert_eq!(resolve_default_engram_cache_mib(2, Some(120_000)), 512);
+        assert_eq!(resolve_default_engram_cache_mib(4, None), 8192);
+        assert_eq!(resolve_default_engram_cache_mib(4, Some(100_000)), 8192);
+        // 122 GiB idle GB10 UMA -> promotes cleanly to 16 GiB/node (leaving ~14 GiB free post-load)
+        assert_eq!(resolve_default_engram_cache_mib(4, Some(124_000)), 16384);
+        assert_eq!(resolve_default_engram_cache_mib(4, Some(118_000)), 11264);
+    }
 
     #[test]
     fn cli_arg_and_rails_parsing_defaults_and_overrides() {

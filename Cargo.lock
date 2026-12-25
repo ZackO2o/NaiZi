@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-cli"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "naizi-core",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-core"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-engine"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-engram"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-fabric"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-ffi"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-guard"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-kv"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-serve"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "naizi-vision"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

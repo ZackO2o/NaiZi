@@ -4,6 +4,85 @@ use crate::types::{GenParams, TokenEvent, TokenLogprob, TOK_EOT, TOK_THINK_END, 
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
+/// Live closed-form throughput-optimal speculative draft-width controller (`NAIZI_DRAFT_WIDTH_GUARD`).
+///
+/// Tracks an unbiased geometric acceptance estimator strictly on D-Spark drafts (excluding Suffix
+/// Automaton / SpecMem copy hits) where fully accepted short drafts never add false rejections,
+/// and chooses `k` maximizing `(1 + p + ... + p^k) / verify_ms(k + 1)` with dwell hysteresis.
+#[derive(Debug, Clone)]
+pub(crate) struct NaiziDraftWidthGuard {
+    acc_w: f64,
+    rej_w: f64,
+    cur_k: usize,
+    dwell: u32,
+}
+
+impl NaiziDraftWidthGuard {
+    pub(crate) fn new(k_max: usize) -> Self {
+        Self {
+            acc_w: 0.0,
+            rej_w: 0.0,
+            cur_k: k_max.max(2),
+            dwell: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn expected_tokens(p: f64, k: usize) -> f64 {
+        let mut tot = 1.0f64;
+        let mut reach = 1.0f64;
+        for _ in 0..k {
+            reach *= p;
+            tot += reach;
+        }
+        tot
+    }
+
+    /// Observe one completed D-Spark verification round (`is_lookup_hit == false`).
+    pub(crate) fn observe_dspark(&mut self, accepted: usize, proposed: usize, k_max: usize, ver_ms_by_m: &[f32]) {
+        if proposed == 0 || k_max <= 2 {
+            return;
+        }
+        let acc = accepted.min(proposed);
+        self.acc_w = 0.93 * self.acc_w + (acc as f64);
+        // Unbiased geometric failure indicator: full acceptance on a short draft records ZERO rejection!
+        self.rej_w = 0.93 * self.rej_w + if acc < proposed { 1.0 } else { 0.0 };
+        self.dwell = self.dwell.saturating_add(1);
+        if self.dwell < 10 {
+            return;
+        }
+        let p = ((self.acc_w + 0.5) / (self.acc_w + self.rej_w + 1.0)).clamp(0.05, 0.98);
+        let rate_at = |k: usize| -> f64 {
+            let m = (k + 1).min(ver_ms_by_m.len().saturating_sub(1));
+            let ms = (ver_ms_by_m.get(m).copied().unwrap_or(20.0).max(4.0)) as f64;
+            Self::expected_tokens(p, k) / ms
+        };
+        let r_max = rate_at(k_max);
+        let k_mid = 3usize.min(k_max);
+        let k_short = 2usize.min(k_max);
+        let r_mid = rate_at(k_mid);
+        let r_short = rate_at(k_short);
+        let best_short_k = if r_short >= r_mid { k_short } else { k_mid };
+        let best_short_r = r_short.max(r_mid);
+        // Strict asymmetric guard: only narrow on sustained low-acceptance prose (p < 0.35 && >= 22% win)
+        // so structured/code/JSON streams never lose Chain-2 K=8 bursts!
+        let next_k = if p < 0.35 && best_short_r > 1.22 * r_max {
+            best_short_k
+        } else {
+            k_max
+        };
+        if next_k != self.cur_k {
+            self.cur_k = next_k;
+            self.dwell = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current_k(&self, k_max: usize) -> usize {
+        self.cur_k.clamp(2.min(k_max), k_max)
+    }
+}
+
 pub(crate) struct ActiveSlot {
     pub(crate) slot_id: i32,
     pub(crate) all_tokens: Vec<i32>,
@@ -36,6 +115,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) ngram3: std::collections::HashMap<u64, usize>,
     pub(crate) ngram_indexed_len: usize,
     pub(crate) accept_ema: f32,
+    pub(crate) draft_width_guard: NaiziDraftWidthGuard,
     // Rejection-Posterior Feedback (`NAIZI_REJECT_FEEDBACK`): target tokens emitted past the last miss
     pub(crate) reject_hint_pos: i32,
     pub(crate) reject_hint_toks: [i32; 4],
@@ -1123,6 +1203,7 @@ mod tests {
             ngram3: std::collections::HashMap::new(),
             ngram_indexed_len: 0,
             accept_ema: 2.0,
+            draft_width_guard: NaiziDraftWidthGuard::new(5),
             reject_hint_pos: 0,
             reject_hint_toks: [-1; 4],
             reject_hint_len: 0,
@@ -1356,5 +1437,26 @@ mod tests {
         let mut b0_conf2 = 0.15f32;
         s.apply_rejection_posterior(20, &[888], &mut confs2, 101, &mut b0_conf2);
         assert!(b0_conf2 > 0.25f32);
+    }
+
+    #[test]
+    fn draft_width_guard_shrinks_on_low_prose_accept_and_recovers_on_code_burst() {
+        // Simulated GB10 verify curve: M=1..7 (19ms base + 2.2ms/token -> strong prose savings at K=2)
+        let ver_ms = [19.0f32, 19.0, 21.2, 23.4, 25.6, 27.8, 30.0, 32.2];
+        let mut g = NaiziDraftWidthGuard::new(5);
+        // Low-accept prose (0 accepted out of 5): stays wide for first 9 rounds, shrinks at round 10
+        for _ in 0..9 {
+            g.observe_dspark(0, 5, 5, &ver_ms);
+        }
+        assert_eq!(g.current_k(5), 5);
+        g.observe_dspark(0, 5, 5, &ver_ms);
+        assert!(g.current_k(5) <= 3);
+
+        // Full acceptance on short drafts records 0 rejections -> cleanly recovers back to K=5!
+        for _ in 0..32 {
+            let k = g.current_k(5);
+            g.observe_dspark(k, k, 5, &ver_ms);
+        }
+        assert_eq!(g.current_k(5), 5);
     }
 }

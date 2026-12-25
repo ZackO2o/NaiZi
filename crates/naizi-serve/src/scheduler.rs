@@ -1319,6 +1319,7 @@ impl SchedulerLoop {
                         ngram3: std::collections::HashMap::new(),
                         ngram_indexed_len: 0,
                         accept_ema: 2.8f32,
+                        draft_width_guard: crate::sampling::NaiziDraftWidthGuard::new(5),
                         reject_hint_pos: 0,
                         reject_hint_toks: [-1; 4],
                         reject_hint_len: 0,
@@ -1416,6 +1417,7 @@ impl SchedulerLoop {
                                         ngram3: std::collections::HashMap::new(),
                                         ngram_indexed_len: 0,
                                         accept_ema: 2.8f32,
+                                        draft_width_guard: crate::sampling::NaiziDraftWidthGuard::new(5),
                                         reject_hint_pos: 0,
                                         reject_hint_toks: [-1; 4],
                                         reject_hint_len: 0,
@@ -1975,6 +1977,7 @@ impl SchedulerLoop {
                                                     ngram3: std::collections::HashMap::new(),
                                                     ngram_indexed_len: 0,
                                                     accept_ema: 2.8f32,
+                                                    draft_width_guard: crate::sampling::NaiziDraftWidthGuard::new(5),
                                                     reject_hint_pos: 0,
                                                     reject_hint_toks: [-1; 4],
                                                     reject_hint_len: 0,
@@ -2417,13 +2420,21 @@ impl SchedulerLoop {
                             && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4)
                         {
                             if b == 1 {
-                                let ema = self.active[dec_indices[0]].accept_ema;
-                                if ema < 1.35f32 {
-                                    2usize.min(k_spec)
-                                } else if ema < 2.05f32 {
-                                    3usize.min(k_spec)
+                                static WIDTH_GUARD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                let use_guard = *WIDTH_GUARD_ON.get_or_init(|| {
+                                    std::env::var("NAIZI_DRAFT_WIDTH_GUARD").map(|v| v != "0").unwrap_or(true)
+                                });
+                                if use_guard {
+                                    self.active[dec_indices[0]].draft_width_guard.current_k(k_spec)
                                 } else {
-                                    k_spec
+                                    let ema = self.active[dec_indices[0]].accept_ema;
+                                    if ema < 1.35f32 {
+                                        2usize.min(k_spec)
+                                    } else if ema < 2.05f32 {
+                                        3usize.min(k_spec)
+                                    } else {
+                                        k_spec
+                                    }
                                 }
                             } else {
                                 let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
@@ -3288,6 +3299,9 @@ impl SchedulerLoop {
                             let ratio = ((k_match as f32) + 0.35f32) / (pred_gain_vec[bi] + 0.35f32);
                             s.conf_calib = (0.82f32 * s.conf_calib + 0.18f32 * (s.conf_calib * ratio.clamp(0.7, 1.45))).clamp(0.65f32, 1.42f32);
                             s.accept_ema = 0.78f32 * s.accept_ema + 0.22f32 * (k_match as f32);
+                            if b == 1 {
+                                s.draft_width_guard.observe_dspark(k_match, k_use_i, self.k_spec, &self.ver_ms_ema_b1);
+                            }
                         }
                         if all_top64_opt.is_none() && won_branch == 0 && k_match < k_use_i {
                             let hint_start_idx = v_off + k_match + 1;

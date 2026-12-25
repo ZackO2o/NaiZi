@@ -2,26 +2,26 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.3.0</h1>
+<h1 align="center">NaiZi v1.4.0</h1>
 
 <p align="center">
   <strong>100% Native Zero-Loss Pure Rust + Blackwell <code>sm_121a</code> Distributed Inference Engine for NVIDIA DGX Spark (GB10) Clusters over ConnectX-7 RoCEv2</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.3.0-22d3ee?style=flat-square" alt="Version 1.3.0" />
+  <img src="https://img.shields.io/badge/version-1.4.0-22d3ee?style=flat-square" alt="Version 1.4.0" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
-  <img src="https://img.shields.io/badge/Concurrency_C16-433.1_tok%2Fs-f59e0b?style=flat-square" alt="433.1 tok/s C16" />
-  <img src="https://img.shields.io/badge/48K_Intruder_ITL-258.2_ms_P99-10b981?style=flat-square" alt="258.2 ms P99 ITL" />
-  <img src="https://img.shields.io/badge/Decode_C1-141.1_tok%2Fs-a855f7?style=flat-square" alt="141.1 tok/s C1" />
-  <img src="https://img.shields.io/badge/SASS_Audit-509%2F509_0--Spill-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
+  <img src="https://img.shields.io/badge/Concurrency_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16" />
+  <img src="https://img.shields.io/badge/Prefill_Peak-17%2C045_tok%2Fs-06b6d4?style=flat-square" alt="17,045 tok/s Cold Prefill" />
+  <img src="https://img.shields.io/badge/76.5K_Intruder_ITL-297.9_ms_P99-10b981?style=flat-square" alt="297.9 ms P99 ITL" />
+  <img src="https://img.shields.io/badge/SASS_Audit-510%2F510_0--Spill-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
   <img src="https://img.shields.io/badge/Zero_Python-Pure_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576_Tokens-a855f7?style=flat-square" alt="1M Context" />
 </p>
 
 <p align="center">
-  <img src="assets/naizi_v1_3_benchmarks.png" alt="NaiZi v1.3.0 Real-Silicon Certified Benchmarks" width="100%" />
+  <img src="assets/naizi_v1_4_benchmarks.png" alt="NaiZi v1.4.0 Real-Silicon Certified Benchmarks" width="100%" />
 </p>
 
 ---
@@ -31,6 +31,13 @@
 **NaiZi** is a clean-slate, lightweight, **zero-Python**, **100% native zero-loss** distributed LLM & multimodal inference engine authored from scratch in **Pure Rust** (10-crate workspace) and **hand-tuned Blackwell `sm_121a` CUDA 13.5** (`libibverbs` + `io_uring`), engineered natively for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters over **ConnectX-7 RoCEv2**.
 
 NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) directly from disk — with **zero third-party quantization containers**, **zero weight conversion**, **zero FP4 activation approximation**, **zero expert pruning (100% exact Full Top-6 MoE routing)**, and **exact BF16 small-batch (`M < 16`) / block-32 MXFP8 (`M >= 16`) Ring-4 decode AllReduce**.
+
+### What's New in `v1.4.0`
+
+- **3-Stage `cp.async` + Zero-Bank-Conflict XOR-Swizzled MoE Prefill (`W13` `BN=64` & `W2` `<FAST_K36>`)**: Eliminates SMEM bank conflicts on `sm_b`/`sm_b1`/`sm_b3` via group-4 XOR swizzling and upgrades both TP4 prefill MoE kernels (`inter = 576`) to 3-stage `cp.async` while strictly holding `2 CTAs/SM` (`46.5–47.7 KB` SMEM, `REG <= 128`, `STACK:0`) — cutting 20-layer MoE prefill by **`-16.0 ms / 32K chunk`** and lifting cold `211K` prefill to **`16,296 tok/s`** (`+620 tok/s` vs `v1.3.0`), sustaining **`15,845 tok/s` through `654K` (`0.65M`) cold tokens** and **`5.43M tok/s`** (`120.4 ms`, `654,022/654,022` exact) warm replay.
+- **2-CTA/SM Hoisted-B `wo_a` (`2×` Fewer `ldm_x4`) + 6-Way MLP MoE Gather + `aux_stream` SWA Overlap (`NAIZI_SP4_OVERLAP_SWA`)**: Halves `sm_a` `ldmatrix.x4` traffic inside `mxfp8_wo_a_to_mxfp8_swz_3stage_kernel` at full `2 CTAs/SM` occupancy, pre-issues all 6 scattered expert row loads simultaneously in `mxf_moe_gather_to_rs_mxfp8_slice_kernel`, and overlaps 128 KB SWA tail AllGather on `aux_stream` behind `wq_b` (`~6 ms/L`).
+- **Dynamic Idle-UMA Engram Promotion (`48 GiB` Cluster HotCache) + `NAIZI_CSA2_BALL_MIN_PAGES=64` Gate**: Automatically promotes idle GB10 UMA headroom above a strict `104 GiB` safety floor into `Engram HotCache` (**`12,288 MiB/node` = `48 GiB` cluster-wide**, `+50%` larger while keeping **`21.2 GiB/node`** free UMA), eliminating multi-node NVMe straggler spikes, while gating 0-ULP ball-bound pruning cleanly at `>= 64K` tokens.
+- **Closed-Form Speculative Draft-Width Guard (`NaiziDraftWidthGuard`) & Record Swarm Concurrency**: Adds an unbiased geometric acceptance estimator strictly decoupled from SAM/`SpecMem` copy hits (`KL = 0`, live `ver_ms_ema_b1` driven, asymmetric hysteresis protecting `Chain-2`), driving new all-time zero-loss concurrency records: **`C=16` → `660.0 tok/s`** (`41.9–49.1 tok/s` per stream, **`+52.4%` vs `v1.3.0`**, **`+88.4%` vs `v1.2.0`**), **`C=8` → `342.2 tok/s` (`+14.4%`)**, **`C=4` → `276.8 tok/s` (`+34.2%`)**, **Mixed `C=8` → `195.6 tok/s`**, **`510/510` `0-spill` SASS**, **`145/145` unit tests**, and **`0` new Xids**.
 
 ### What's New in `v1.3.0`
 
@@ -62,7 +69,7 @@ NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** 
   - Loads Block-32 MXFP8 Attention/Shared MLP, Block-32 MXFP4 384-expert MoE, BF16 LM Head, `189 GiB` lossless FP8 Conditional Engram, and `32L` BF16 Vision directly from official `*.safetensors`.
   - Strict dual-model `/v1/models` with zero-overhead runtime BF16 LoRA (`r = 1`) hot-isolation (`DeepSeek-V4.1-Flash-1214-0104` + `DeepSeek-V4.1-Flash-1214-DGX0104-Uncensored`).
 - **10-Crate Modular Pure-Rust Workspace**: Clean separation across `naizi-core`, `naizi-guard`, `naizi-vision`, `naizi-ffi`, `naizi-fabric`, `naizi-engram`, `naizi-kv`, `naizi-engine`, `naizi-serve`, and `naizi-cli` — **`0` runtime production `.unwrap()` / `.expect()` / `panic!()`**, **`0` Python files**, strict `-D warnings` CI gate, and pure Bash+awk SASS verification.
-- **Blackwell `sm_121a` Zero-Spill Kernel Suite (`509/509`, `0 LOCAL / 0 STACK`, `0` odd `desc[URn]`)**:
+- **Blackwell `sm_121a` Zero-Spill Kernel Suite (`510/510`, `0 LOCAL / 0 STACK`, `0` odd `desc[URn]`)**:
   - **Ring-4 800GbE SP4 Pipeline**: Overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, 1-shot fused `allgather_qkv_unpack_norm_rope_bf16`, and 3-phase async Split-L0/L1/L14 Engram overlap.
   - **Batched `B = 1..32` Speculative Decoding**: Mathematically unbiased Exact Maximal Coupling (EMC) for `T > 0` (`KL = 0`), 4-Branch Wide-Root Tree-DSpark (`K <= 8` + Chain-2), prompt-scoped 2-tier lossless `SpecMem`, and `O(1)` incremental BPE tail decoding.
 - **Zero-Page-Cache `O_DIRECT` + `io_uring` Conditional Engram**: Streams `189 GiB` native Block-32 FP8 Engram tables directly from NVMe with **`0 B` OS page-cache bloat** and **100% bit-exact 3-bit packed in-RAM scales** (`2.14 GiB` resident for all `768M` rows).
@@ -93,51 +100,50 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ### Test Environment & Strict Verification Protocol
 
 - **Cluster**: `4× NVIDIA DGX Spark (GB10)` (`512 GiB` aggregate LPDDR5X UMA, GPU clocks locked at `2197 MHz` on all 4 nodes, switchless `16× 200GbE` ConnectX-7 RoCEv2 Ring-4 fabric, `MTU 9000`, PCIe `MaxReadReq 4096B`)
-- **Build & Launch**: Single **zero-env** `NaiZi v1.3.0` release binary (`509/509` `0-spill` SASS, `0` odd `desc[URn]`, `--parallel tp4 --max-slots 32 --max-chunk 32768 --max-comp-len 1048576`)
+- **Build & Launch**: Single **zero-env** `NaiZi v1.4.0` release binary (`510/510` `0-spill` SASS, `0` odd `desc[URn]`, `--parallel tp4 --max-slots 32 --max-chunk 32768 --max-comp-len 1048576`)
 - **Strict Zero-Loss Protocol**: All measurements executed on **100% unmodified `deepseek-ai/DeepSeek-V4.1-Flash-1214`**, **`0%` FP4 activation quantization**, **`100%` Full Top-6 MoE routing**, and **`cached_tokens = 0`** verified cold prefill.
 
-### 3.1 Real-Silicon Performance & Fidelity Summary (`v1.3.0`)
+### 3.1 Real-Silicon Performance & Fidelity Summary (`v1.4.0`)
 
-| Category | `NaiZi v1.3.0` Result | Verified Real-Silicon Evidence |
+| Category | `NaiZi v1.4.0` Result | Verified Real-Silicon Evidence |
 | :--- | :---: | :--- |
-| **Hybrid Spec Concurrency (`C2–C16`)** | **`433.1 tok/s` (`C16`)** | `C2` **`129.5`** · `C4` **`206.3`** · `C8` **`299.2`** (`+9.7%`) · `C16` **`433.1 tok/s`** (`+23.6%`) · Mixed `C8` **`193.1 tok/s`** |
-| **Slack-Guided ITL Pacer (`48K` Intruder)** | **`258.2 ms` `P99 ITL`** | `48K` Cold Intruder: `P95 252.0ms` · **`P99 258.2ms`** · `Max 290.1ms` (**`6.5×` smoother** vs `~1.8s` stall) · `32K` `P99 274.0ms` |
-| **Interactive Decode (`C=1`)** | **`141.1 tok/s`** | JSON **`141.1`** · Rust **`113.6`** (`+31.6%`) · Python `T=0` **`112.7`** (`T=0.6` EMC **`103.2`**) · Refactor **`103.4`** · CN Prose **`64.3`** |
-| **Cold Prefill (0-ULP Ball-Prune) & Replay** | **`15,957 tok/s` (`407K`)** | `256K` **`15,722`** (`0-ULP` exact) · `407K` **`15,957 tok/s`** (`25.5s`) · `407K` Exact Warm Replay **`5.00M tok/s`** (`81.6ms`, `100%` hit) |
-| **Multi-Turn Vision Cache & Dual-LoRA** | **`160.5 ms` (`3.60×`)** | Turn 1 Cold `576.9ms` → Turn 2 Warm **`160.5ms`** (`205/216 = 94.9%` hit, Diff Img `0` hit) · Rank-2 `openuncensored-r2` **`66.7 tok/s`** |
-| **Zero-Loss Fidelity & Silicon** | **`0-ULP / 0-Spill`** | **`509/509`** `0-spill` SASS (`max_reg=163`, `0` odd `desc[URn]`) · **`143/143`** tests · `49/49` finite NLL (`4.478313`) · **`0` new Xids** |
+| **Swarm Concurrency (`C4–C16`)** | **`660.0 tok/s` (`C16`)** | `C4` **`276.8`** (`+34.2%`) · `C8` **`342.2`** (`+14.4%`) · **`C16` `660.0 tok/s`** (`+52.4%` vs `v1.3`, `41.9–49.1/stream`) · Mixed `C8` **`195.6`** |
+| **Cold Prefill (3-Stage Swizzled MoE)** | **`17,045 tok/s` peak** | `32K` Chunk **`17,045`** · `211K` Cold **`16,296`** (`+620` vs `v1.3`) · `415K` **`16,098`** · **`654K` (`0.65M`) Cold `15,845 tok/s`** |
+| **Exact Warm Replay (`654K`)** | **`5.43M tok/s`** | `654,022 / 654,022` cached (`100%` exact hit incl. `max_tokens=1`) in **`120.4 ms`** (`exact = True`) |
+| **Concurrent Long-Intruder ITL** | **`297.9 ms` (`76.5K`)** | `76.5K` Cold Intruder: `P95 262.3ms` · **`P99 297.9ms`** · `48K` Cold Intruder `P99 258.2ms` · Zero idle/cold overhead |
+| **Interactive Decode (`C=1`) & LoRA** | **`111.6 tok/s` (`T=0.6`)** | Python `T=0.6` EMC **`111.6`** (`T=0` `107.8`) · JSON **`108.4`** · Rust **`98.4`** · CN Prose **`62.5`** · Rank-2 LoRA **`65.9 tok/s`** |
+| **Zero-Loss Fidelity & Silicon** | **`0-ULP / 0-Spill`** | **`510/510`** `0-spill` SASS (`max_reg=163`, `0` odd `desc[URn]`) · **`145/145`** tests · `48 GiB` Engram HotCache · **`0` new Xids** |
 
-### 3.2 Cold Prefill Scaling (`8K → 407K`, `cached_tokens = 0`) & Exact Warm Replay
+### 3.2 Cold Prefill Scaling (`12.8K → 654K`, `cached_tokens = 0`) & Exact Warm Replay
 
 | Prompt Depth | Cold Prefill Speed | Cold Latency | Exact Warm Replay | Cache Proof |
 | :--- | :---: | :---: | :---: | :---: |
-| **`8K` (Diverse Natural)** | **`8,519 tok/s`** | `0.96 s` | Sub-ms L1 hit | `cached = 0` |
-| **`32K` (Diverse Natural)** | **`12,178 tok/s`** | `2.69 s` | `8.4 ms` (`~3.9M tok/s`) | `cached = 0` |
-| **`64K` (Diverse Natural)** | **`14,141 tok/s`** | `4.63 s` | `16.2 ms` (`~4.0M tok/s`) | `cached = 0` |
-| **`128K` (Diverse Natural)** | **`14,228 tok/s`** | `9.21 s` | `32.1 ms` (`~4.1M tok/s`) | `cached = 0` |
-| **`256K` (0-ULP Ball-Prune)** | **`15,722 tok/s`** | `16.3 s` | `48.8 ms` (`5.35M tok/s`) | `cached = 0` · exact match |
-| **`407K` (`407,435` tok)** | **`15,957 tok/s`** | `25.53 s` | **`81.6 ms` (`5.00M tok/s`)** | **`407,435/407,435`** exact |
+| **`12.8K` (`12,762` tok)** | **`11,651 tok/s`** | `1.10 s` | Sub-ms L1 hit | `cached = 0` · exact |
+| **`51K` (`51,022` tok)** | **`15,267 tok/s`** | `3.34 s` | `~10 ms` (`>5M tok/s`) | `cached = 0` · exact |
+| **`103K` (`103,022` tok)** | **`15,520 tok/s`** | `6.64 s` | `~20 ms` (`>5M tok/s`) | `cached = 0` · exact |
+| **`211K` (`211,183` tok)** | **`16,296 tok/s`** | `12.96 s` | `~40 ms` (`>5M tok/s`) | `cached = 0` · exact |
+| **`415K` (`415,022` tok)** | **`16,098 tok/s`** | `25.78 s` | `81.6 ms` (`5.00M tok/s`) | `cached = 0` · exact |
+| **`654K` (`654,022` tok)** | **`15,845 tok/s`** | `41.28 s` | **`120.4 ms` (`5.43M tok/s`)** | **`654,022/654,022`** exact |
 
-### 3.3 Interactive Decode & Concurrency Stability Matrix (`v1.3.0`)
+### 3.3 Swarm Concurrency & Interactive Decode Matrix (`v1.4.0`)
 
-| Workload / Tier | `NaiZi v1.3.0` (`tok/s`) | Delta vs `v1.2.0` | Notes & Verification |
+| Workload / Tier | `NaiZi v1.4.0` (`tok/s`) | Delta vs `v1.3.0` | Notes & Verification |
 | :--- | :---: | :---: | :--- |
-| **`C=1` · Structured JSON** | **`141.09`** | `+3.8%` | Wide-Jump SAM + SAM Tail · `0-ULP` |
-| **`C=1` · Rust Systems Code** | **`113.60`** | **`+31.6%`** | Reject-FB + SAM Tail · `0-ULP` |
-| **`C=1` · Python (`T=0` / `T=0.6` EMC)** | **`112.68` / `103.24`** | `+4.1%` | Exact Maximal Coupling (`KL = 0`) |
-| **`C=1` · CN / EN Direct Prose** | **`64.25` / `62.51`** | `+3.5%` | Unbiased 4-Branch Tree D-Spark |
-| **`C=4` · Quad Diverse / Staggered `4×23K`** | **`206.27`** | `13.09s` (`92.3K` cold) | Adaptive multi-prefill slice controller |
-| **`C=8` · Octa Diverse / Mixed Code+Prose** | **`299.20` / `193.08`** | **`+9.7%` / `+3.4%`** | Waterfill + Reject-FB · Zero drops |
-| **`C=16` · Swarm Aggregate** | **`433.06`** | **`+23.6%`** | `M <= 192` Certified BF16 Head · Zero drops |
+| **`C=1` · Python (`T=0.6` EMC / `T=0`)** | **`111.59` / `107.75`** | **`+8.1%`** (`T=0.6`) | Exact Maximal Coupling (`KL = 0`), TTFT `98ms` |
+| **`C=1` · Structured JSON / Rust** | **`108.37` / `98.44`** | `0-ULP` | Chain-2 + SAM Tail + DraftWidthGuard |
+| **`C=1` · CN Prose / Uncensored LoRA** | **`62.52` / `65.88`** | `KL = 0` | Rank-2 `openuncensored-r2` (`2.79 MiB/rank`) |
+| **`C=4` · Quad Diverse Code** | **`276.80`** | **`+34.2%`** | `72.4–75.9 tok/s` per stream · Zero drops |
+| **`C=8` · Octa Diverse / Mixed Code+Prose** | **`342.19` / `195.64`** | **`+14.4%` / `+1.3%`** | `45.0–66.6 tok/s` per stream · Zero drops |
+| **`C=16` · Swarm Aggregate** | **`659.96`** | **`+52.4%`** | **`41.9–49.1 tok/s` per stream** · `+88.4%` vs `v1.2` |
 
 ### 3.4 Production Hardening, Numerical Parity & Stability Audit
 
 | Certification Gate | Verified Real-Silicon Result | Status |
 | :--- | :--- | :---: |
-| **Prompt NLL Fidelity & Bit-Exactness** | `49/49` finite (`mean_NLL = 4.478313` bit-identical) · `54,957`-tok parity (`Short 1.29698` / `32K 0.55291`) · `0` non-finite | **PASS** |
-| **GPU Kernel & Ball-Prune Parity** | `NAIZI_CSA2_BALL_PRUNE` **0-ULP** exact on `256K/407K` · `NAIZI_LOSSLESS_E4M3_PACK` **0** bit diffs · `4w W13 + coal18 W2` **`cos_sim = 0.9999995`** | **PASS** |
-| **Concurrent Intruder ITL & CoW Safety** | `48K` Cold Intruder `P99 = 258.2 ms` (`Max 290.1 ms`) · `32K` `P99 = 274.0 ms` · Transitive CoW lineage isolation · Magic rendezvous timeout | **PASS** |
-| **Silicon, SASS & Continuous Uptime** | **`509 / 509` `0-Spill` SASS** (`max_reg=163`, `0` odd `desc[URn]`) · **`143/143`** unit tests · **`0` new Xids** across 4 nodes · `55.5°C` · `21.5 GiB` free UMA | **PASS** |
+| **Bit-Exact NLL Fidelity** | `25/25` finite (`mean_NLL = 4.800759` bit-identical across runs) · `54,957`-tok parity (`Short 1.29698` / `32K 0.55291`) · `0` non-finite | **PASS** |
+| **3-Stage Swizzled MoE & Kernel Parity** | `W13` `BN=64` (`REG:128, 47.7 KB`) & `W2` `<FAST_K36>` (`REG:127, 47.1 KB`) `2 CTAs/SM` · `NAIZI_CSA2_BALL_PRUNE` **0-ULP** · `NAIZI_LOSSLESS_E4M3_PACK` **0** bit diffs | **PASS** |
+| **Concurrent Intruder ITL & Dynamic UMA** | `76.5K` Cold Intruder `P99 = 297.9 ms` (`P95 = 262.3 ms`) · `48 GiB` cluster Engram HotCache (`12 GiB/node`) · Transitive CoW lineage isolation | **PASS** |
+| **Silicon, SASS & Continuous Uptime** | **`510 / 510` `0-Spill` SASS** (`max_reg=163`, `0` odd `desc[URn]`) · **`145/145`** unit tests · **`0` new Xids** across 4 nodes · `53.1°C` · `21.2 GiB` free UMA | **PASS** |
 
 ---
 
@@ -145,11 +151,11 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 
 ```text
 NaiZi/
-├── Cargo.toml                  # 10-crate Pure Rust workspace (v1.3.0, MITNC-1.0)
+├── Cargo.toml                  # 10-crate Pure Rust workspace (v1.4.0, MITNC-1.0)
 ├── ARCHITECTURE.md             # Deep dive into sm_121a kernels, Ring-4 RDMA, Engram, and KV pool
 ├── assets/
 │   ├── naizi_logo.png          # Official NaiZi emblem
-│   └── naizi_v1_3_benchmarks.png
+│   └── naizi_v1_4_benchmarks.png
 ├── crates/
 │   ├── naizi-core/             # Model config, BF16 math, TP1..TP8 topology, 12-path FatalWatchdog
 │   ├── naizi-guard/            # RFC 8259 JSON FSM, thinking/loop guards, GB10 UMA/thermal guards

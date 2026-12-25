@@ -1,4 +1,4 @@
-# NaiZi v1.3.0 — System & Kernel Architecture
+# NaiZi v1.4.0 — System & Kernel Architecture
 
 **NaiZi** is a **100% Native Zero-Loss Pure Rust + Blackwell `sm_121a`** distributed inference engine engineered for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters interconnected by **ConnectX-7 RoCEv2** (`4× GB10` switchless `16× 200GbE` Ring-4 TP4 + SP4 flagship, plus unified TP1/TP2/PP2 support).
 
@@ -36,7 +36,7 @@
   - Dense projections (`wq_a`, `wq_b`, `wk`, `wv`, `wo_a`, `wo_b`, `shared_mlp`) execute native Block-32 MXFP8 via `cuBLASLt` / custom `sm_121a` Split-K kernels.
   - Routed 384-expert MoE runs native Block-32 MXFP4 weights against high-precision BF16/FP8 activations (`0%` FP4 activation quantization) with **100% Full Top-6 routing** (`cuda/naizi_norm_mhc_rope.cu`).
   - `lm_head` and norms stay in native BF16/FP32 with zero weight mutation (`M <= 192` 2-stage BF16-rescored certified head + opt-in Cauchy-Schwarz `NAIZI_INTERVAL_CERT_HEAD=1` interval verifier; opt-in 100% bit-exact lossless 2-bit Top-3 exponent packing `NAIZI_LOSSLESS_E4M3_PACK=1` with GPU bit-parity self-check).
-- **Zero-Spill SASS Gate (`509 / 509`, `0 LOCAL / 0 STACK`, `0 odd desc[URn]`)**: Every compiled kernel is enforced by `scripts/audit_sass.sh` (`spills=0`), utilizing multi-stage `cp.async`, `L2::evict_first` weight streaming, Blackwell Programmatic Dependent Launch (PDL), and post-consume `discard.global.L2`.
+- **Zero-Spill SASS Gate (`510 / 510`, `0 LOCAL / 0 STACK`, `0 odd desc[URn]`)**: Every compiled kernel is enforced by `scripts/audit_sass.sh` (`spills=0`), utilizing 3-stage `cp.async` with zero-bank-conflict XOR-swizzled `W13`/`W2` (`2 CTAs/SM`), hoisted-B `wo_a`, 6-way MLP MoE gather, `aux_stream` SWA overlap (`NAIZI_SP4_OVERLAP_SWA`), `L2::evict_first` weight streaming, Blackwell Programmatic Dependent Launch (PDL), and post-consume `discard.global.L2`.
 
 ### 2.3 Fused CSA2 Attention & 500-TFLOPS MXFP4 Paged Indexer (`cuda/naizi_csa2_attn.cu`)
 - **Physically Packed FP4 Paged Global KV Pool**: Stores `comp_kv` in `288 B/vec` (`256 B` E2M1 + `32 B` Block-16 E4M3) and `index_k` in `68 B/vec` (`64 B` E2M1 + `4 B` Block-32 UE8M0), fitting **`1,048,576` tokens across 32 concurrent slots** comfortably in GB10 UMA.
@@ -48,7 +48,7 @@
 - **System-Scope Grace-Blackwell DMA Coherence**: Uses `ld.acquire.sys.global.u32` / `st.release.sys.global.u32` fences and `ld.relaxed.sys.global.*` loads on ConnectX-7 UMA `rx_buf`, guaranteeing bit-exact cross-node repeatability.
 
 ### 2.5 Native Block-32 FP8 189 GiB Conditional Engram (`crates/naizi-engram/`, `cuda/naizi_fp8_sm80.cu`)
-- **4-Ring Continuous Sliding-Window `io_uring + O_DIRECT` + `O(1)` CLOCK Hot Cache**: Streams cold n-gram lookups directly from NVMe with **`0 B` Linux page-cache bloat**, overlapped in 3 phases behind Layer 0 and Layers 1–13 (`Split-L0/L1/L14`).
+- **4-Ring Continuous Sliding-Window `io_uring + O_DIRECT` + Dynamic Idle-UMA `O(1)` CLOCK Hot Cache**: Streams cold n-gram lookups directly from NVMe with **`0 B` Linux page-cache bloat**, overlapped in 3 phases behind Layer 0 and Layers 1–13 (`Split-L0/L1/L14`), and dynamically promotes idle GB10 UMA headroom above a strict safety floor (`12 GiB/node` = `48 GiB` cluster-wide on 4× GB10).
 - **Bit-Exact 3-Bit Packed In-RAM Scales**: Keeps all `768M` row scales resident in `2.14 GiB` RAM for zero-stall dequantization.
 
 ### 2.6 `NaiZi-KVPool`: 3-Tier CoW Paged KV Hierarchy (`crates/naizi-kv/`)

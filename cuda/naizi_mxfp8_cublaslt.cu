@@ -708,10 +708,10 @@ void mxfp8_wo_a_to_mxfp8_swz_3stage_kernel(
     const int group = lane >> 2, tid4 = lane & 3;
 
     extern __shared__ uint8_t dyn[];
-    uint8_t (*sm_a)[BM][64]  = reinterpret_cast<uint8_t (*)[BM][64]>(dyn);
-    uint8_t (*sm_b)[BN][64]  = reinterpret_cast<uint8_t (*)[BN][64]>(dyn + STAGES * BM * 64);
-    uint32_t (*sm_as)[BM]    = reinterpret_cast<uint32_t (*)[BM]>(dyn + STAGES * (BM + BN) * 64);
-    uint8_t (*sm_bs_all)[128] = reinterpret_cast<uint8_t (*)[128]>(dyn + STAGES * ((BM + BN) * 64 + BM * 4));
+    uint8_t (*sm_a)[BM][64]   = reinterpret_cast<uint8_t (*)[BM][64]>(dyn);
+    uint8_t (*sm_b)[BN][64]   = reinterpret_cast<uint8_t (*)[BN][64]>(dyn + STAGES * BM * 64);
+    uint32_t (*sm_as)[BM]     = reinterpret_cast<uint32_t (*)[BM]>(dyn + STAGES * (BM + BN) * 64);
+    uint8_t (*sm_bs_all)[128] = reinterpret_cast<uint8_t (*)[128]>(dyn + STAGES * (BM + BN) * 64 + 2 * BM * 4);
 
     if (k_blks <= 128) {
         for (int idx = t; idx < 4 * k_blks; idx += 256) {
@@ -751,7 +751,7 @@ void mxfp8_wo_a_to_mxfp8_swz_3stage_kernel(
     issue(0, 0);
     for (int ki = 0; ki < k_iters; ++ki) {
         const int st = ki & 1;
-        if (ki + 1 < k_iters) { issue((ki + 1) & 1, ki + 1); asm volatile("cp.async.wait_group 1;\n"); }
+        if (ki + 1 < k_iters) { issue(st ^ 1, ki + 1); asm volatile("cp.async.wait_group 1;\n"); }
         else { asm volatile("cp.async.wait_group 0;\n"); }
         __syncthreads();
         const uint32_t sfb_both = (k_blks <= 128)
@@ -761,29 +761,35 @@ void mxfp8_wo_a_to_mxfp8_swz_3stage_kernel(
         const uint32_t sfb1 = sfb_both >> 8;
         const int pair_st = (ki >> 1) & 1;
         const int as_sh = (ki & 1) << 4;
+        uint32_t sfa_row[4];
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int as_r = wm * 64 + mi * 16 + group + ((tid4 & 1) << 3);
+            sfa_row[mi] = sm_as[pair_st][as_r];
+        }
         #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             const int koff = ks << 5;
             const uint32_t sfb = (ks == 0) ? sfb0 : sfb1;
             const int sfa_sh = as_sh + (ks << 3);
+            uint32_t b0[4], b1[4];
             #pragma unroll
             for (int np = 0; np < 2; ++np) {
                 const int br = wn * 32 + np * 16 + (lane & 7) + ((lane >> 4) << 3);
                 const int bc = (koff + (((lane >> 3) & 1) << 4)) ^ ((br & 3) << 4);
-                uint32_t b0_0, b1_0, b0_1, b1_1;
-                ldm_x4(b0_0, b1_0, b0_1, b1_1, &sm_b[st][br][bc]);
+                ldm_x4(b0[np * 2], b1[np * 2], b0[np * 2 + 1], b1[np * 2 + 1], &sm_b[st][br][bc]);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const int ar = wm * 64 + mi * 16 + (lane & 15);
+                const int ac = (koff + ((lane >> 4) << 4)) ^ ((ar & 3) << 4);
+                uint32_t a0, a1, a2, a3;
+                ldm_x4(a0, a1, a2, a3, &sm_a[st][ar][ac]);
+                const uint32_t sfa = (sfa_row[mi] >> sfa_sh) & 0xFFu;
                 #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
-                    const int ar = wm * 64 + mi * 16 + (lane & 15);
-                    const int ac = (koff + ((lane >> 4) << 4)) ^ ((ar & 3) << 4);
-                    uint32_t a0, a1, a2, a3;
-                    ldm_x4(a0, a1, a2, a3, &sm_a[st][ar][ac]);
-                    const int as_r = wm * 64 + mi * 16 + group + ((tid4 & 1) << 3);
-                    const uint32_t sfa = (sm_as[pair_st][as_r] >> sfa_sh) & 0xFFu;
-                    mma_mxf8(acc[mi][np * 2][0], acc[mi][np * 2][1], acc[mi][np * 2][2], acc[mi][np * 2][3],
-                             a0, a1, a2, a3, b0_0, b1_0, sfa, sfb);
-                    mma_mxf8(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1], acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3],
-                             a0, a1, a2, a3, b0_1, b1_1, sfa, sfb);
+                for (int ni = 0; ni < 4; ++ni) {
+                    mma_mxf8(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                             a0, a1, a2, a3, b0[ni], b1[ni], sfa, sfb);
                 }
             }
         }
@@ -1289,7 +1295,7 @@ extern "C" int naizi_fp8_block32_mxfp8_grouped_wo_a_to_wo_b_bf16(
     err = g_ctx.ensure_buf(g_ctx.d_a_sf, g_ctx.a_sf_cap, static_cast<size_t>(m_pad) * kb_blk_pad); if (err != cudaSuccess) return err;
 
     static bool woa_smem_cfg = false;
-    constexpr int kSmem = 2 * ((128 + 128) * 64 + 128 * 4) + 4 * 128;
+    constexpr int kSmem = 2 * (128 + 128) * 64 + 2 * 128 * 4 + 4 * 128;
     if (!woa_smem_cfg) {
         cudaFuncSetAttribute(mxfp8_wo_a_to_mxfp8_swz_3stage_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
         woa_smem_cfg = true;
