@@ -1,4 +1,4 @@
-# NaiZi v1.5.0 — System & Kernel Architecture
+# NaiZi v1.5.1 — System & Kernel Architecture
 
 **NaiZi** is a **100% Native Zero-Loss Pure Rust + Blackwell `sm_121a`** distributed inference engine engineered for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters interconnected by **ConnectX-7 RoCEv2** (`4× GB10` switchless `16× 200GbE` Ring-4 TP4 + SP4 flagship, plus unified TP1/TP2/PP2 support).
 
@@ -44,7 +44,7 @@
 - **Co-Resident SP4 CSA2 Attention**: Runs full 64-head MQA over local sequence-parallel shards with `ldmatrix` XOR-swizzled QK/PV tiles, Q-RoPE, and SWA-128 cross-rank boundary exchange.
 
 ### 2.4 Ring-4 800GbE ConnectX-7 RDMA & System-Scope UMA Coherence (`cuda/naizi_ibv_bridge.c`, `cuda/naizi_rdma_sync.cu`, `cuda/naizi_rdma_ring4.cu`)
-- **Lock-Free Verbs Thread Domain (`ibv_alloc_td` + `ibv_create_qp_ex` / `ibv_wr_rdma_write_imm`)**: Supports both 2-node dual-rail and 4-node switchless Ring-4 (`NAIZI_RDMA_MAX_PEERS`) with 3-slice unequal ping-pong overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, exact BF16 Ring-4 decode AllReduce for small `M < 16`, and block-32 MXFP8 wire compression for `M >= 16` (`NAIZI_R4_MXFP8_MIN_M`).
+- **Lock-Free Verbs Thread Domain (`ibv_alloc_td` + `ibv_create_qp_ex` / `ibv_wr_rdma_write_imm`)**: Supports both 2-node dual-rail and 4-node switchless Ring-4 (`NAIZI_RDMA_MAX_PEERS`) with 3-slice unequal ping-pong overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, exact BF16 Ring-4 decode AllReduce across all single-stream batches (`M < 32`), and block-32 MXFP8 wire compression for `M >= 32` (`NAIZI_R4_MXFP8_MIN_M`).
 - **System-Scope Grace-Blackwell DMA Coherence**: Uses `ld.acquire.sys.global.u32` / `st.release.sys.global.u32` fences and `ld.relaxed.sys.global.*` loads on ConnectX-7 UMA `rx_buf`, guaranteeing bit-exact cross-node repeatability.
 
 ### 2.5 Native Block-32 FP8 189 GiB Conditional Engram (`crates/naizi-engram/`, `cuda/naizi_fp8_sm80.cu`)

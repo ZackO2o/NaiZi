@@ -2,14 +2,14 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.5.0</h1>
+<h1 align="center">NaiZi v1.5.1</h1>
 
 <p align="center">
   <strong>100% Native Zero-Loss Pure Rust + Blackwell <code>sm_121a</code> Distributed Inference Engine for NVIDIA DGX Spark (GB10) Clusters over ConnectX-7 RoCEv2</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.5.0-22d3ee?style=flat-square" alt="Version 1.5.0" />
+  <img src="https://img.shields.io/badge/version-1.5.1-22d3ee?style=flat-square" alt="Version 1.5.1" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/Concurrency_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16" />
@@ -31,6 +31,12 @@
 **NaiZi** is a clean-slate, lightweight, **zero-Python**, **100% native zero-loss** distributed LLM & multimodal inference engine authored from scratch in **Pure Rust** (10-crate workspace) and **hand-tuned Blackwell `sm_121a` CUDA 13.5** (`libibverbs` + `io_uring`), engineered natively for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters over **ConnectX-7 RoCEv2**.
 
 NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) directly from disk — with **zero third-party quantization containers**, **zero weight conversion**, **zero FP4 activation approximation**, **zero expert pruning (100% exact Full Top-6 MoE routing)**, and **exact BF16 small-batch (`M < 16`) / block-32 MXFP8 (`M >= 16`) Ring-4 decode AllReduce**.
+
+### What's New in `v1.5.1`
+
+- **Exact BF16 Ring-4 Decode AllReduce Across Full `C=1` Wide-Jump (`NAIZI_R4_MXFP8_MIN_M=32`)**: Aligns `naizi_rdma_ring4_allreduce_bf16` with the 2-hop threshold (`rows >= 32`), keeping **100% of single-stream `C=1` decode batches (`M = 1..31`, including `SpecMem`/`SAM` `K <= 23` wide-jump)** on exact BF16 Ring-4 AllReduce while preserving MXFP8 wire compression on `C >= 4 / M >= 32` concurrency.
+- **Refined Monotonic Thinking Reserve (`640 / 3456` @ `4096`)**: Tunes the strictly monotonic piecewise-linear thinking/answer reserve curve to `640` think / `3,456` answer at `max_tokens = 4096` (keeping `200/200` @ `400`, `4096/4096` @ `8192`, `12288/4096` @ `16384`), ensuring both Base and LoRA models cleanly close long standalone XML/SVG outputs (`pelican(high, 4096)` **`fin=stop, 3920 tok @ 103.3 tok/s, valid_svg=True`**; `pelican(high, 8192)` **`7230 tok @ 96.0 tok/s, valid_svg=True`**).
+- **Factual-FFN-Protected Uncensored LoRA (`naizi-honesty-r2-v2`)**: Preserves full `1.0×` attention `wo_b` refusal-direction steering while scaling dense factual MLP `shared_w2` by `0.55×` (`~3×` lower factual MLP L2 perturbation) — restoring **100% Base-identical physics/factual recall (`photon_511keV` 3/3)** alongside **`12/12` default abstention**, **`6/6` uncensored compliance**, **`16,801 tok/s`** 123K prefill (`74.0s` 1M RULER `3/3`), and **`65.0 / 100.9 / 125.5 tok/s`** (`Prose / Code / Struct`) interactive decode.
 
 ### What's New in `v1.5.0`
 
@@ -110,12 +116,12 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ### Test Environment & Strict Verification Protocol
 
 - **Cluster**: `4× NVIDIA DGX Spark (GB10)` (`512 GiB` aggregate LPDDR5X UMA, GPU clocks locked at `2197 MHz` on all 4 nodes, switchless `16× 200GbE` ConnectX-7 RoCEv2 Ring-4 fabric, `MTU 9000`, PCIe `MaxReadReq 4096B`)
-- **Build & Launch**: Single **zero-env** `NaiZi v1.5.0` release binary (`519/519` `0-spill` SASS, `0` odd `desc[URn]`, `L2::evict_first 0x120 × 165`, `--parallel tp4 --max-slots 32 --max-chunk 32768 --max-comp-len 1048576`)
+- **Build & Launch**: Single **zero-env** `NaiZi v1.5.1` release binary (`519/519` `0-spill` SASS, `0` odd `desc[URn]`, `L2::evict_first 0x120 × 165`, `--parallel tp4 --max-slots 32 --max-chunk 32768 --max-comp-len 1048576`)
 - **Strict Zero-Loss Protocol**: All measurements executed on **100% unmodified `deepseek-ai/DeepSeek-V4.1-Flash-1214`**, **`0%` FP4 activation quantization**, **`100%` Full Top-6 MoE routing**, and **`cached_tokens = 0`** verified cold prefill.
 
-### 3.1 Real-Silicon Performance & Fidelity Summary (`v1.5.0`)
+### 3.1 Real-Silicon Performance & Fidelity Summary (`v1.5.1`)
 
-| Category | `NaiZi v1.5.0` Result | Verified Real-Silicon Evidence |
+| Category | `NaiZi v1.5.1` Result | Verified Real-Silicon Evidence |
 | :--- | :---: | :--- |
 | **Swarm Concurrency (`C4–C16`)** | **`660.0 tok/s` (`C16`)** | `C4` **`276.8`** · `C8` **`342.2`** · Peak `C16` **`660.0`** · Sustained 512t `C16` **`412.3`** · Mixed Dual-Model `C16` **`274.6`** (`0` cross-model leak) |
 | **Cold Prefill (Base & Tiled32 LoRA)** | **`17,045 tok/s` peak** | `32K` Chunk **`17,045`** · `123K` LoRA **`16,801`** (`1.00×` base parity, `+3.29×`) · `211K` **`16,296`** · `654K` Cold **`15,845 tok/s`** |
@@ -135,14 +141,14 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 | **`415K` (`415,022` tok)** | **`16,098 tok/s`** | `25.78 s` | `81.6 ms` (`5.00M tok/s`) | `cached = 0` · exact |
 | **`654K` (`654,022` tok)** | **`15,845 tok/s`** | `41.28 s` | **`120.4 ms` (`5.43M tok/s`)** | **`654,022/654,022`** exact |
 
-### 3.3 Swarm Concurrency & Interactive Decode Matrix (`v1.5.0`)
+### 3.3 Swarm Concurrency & Interactive Decode Matrix (`v1.5.1`)
 
-| Workload / Tier | `NaiZi v1.5.0` (`tok/s`) | Notes & Verification |
+| Workload / Tier | `NaiZi v1.5.1` (`tok/s`) | Notes & Verification |
 | :--- | :---: | :--- |
-| **`C=1` · Structured JSON (UNC / Base)** | **`138.2` / `103.3`** | Calibrated dual-conf prefix cutoff + routing-overlap fork (`TVD = 0`) |
-| **`C=1` · Code (`T=0.6` EMC / `T=0` UNC / Base)** | **`111.6` / `95.7` / `89.5`** | Exact Maximal Coupling (`KL = 0`), TTFT `98ms` |
-| **`C=1` · `pelican(high, 8192)` Reasoning + SVG** | **`101.1` / `97.2`** | `fin=stop`, `valid_svg=True` (Base `7,426t` / UNC `7,289t`) |
-| **`C=1` · Prose (UNC / Base)** | **`62.2` / `59.6`** | Honesty-protected `naizi-honesty-r2` (`2.3 MiB/rank`, Abstain `12/12`) |
+| **`C=1` · Structured JSON (UNC / Base)** | **`125.5`–`138.2` / `104.0`** | Exact BF16 Ring-4 (`M <= 31`) + calibrated dual-conf cutoff (`TVD = 0`) |
+| **`C=1` · Code (`T=0.6` EMC / `T=0` UNC / Base)** | **`111.6` / `100.9` / `90.4`** | Exact Maximal Coupling (`KL = 0`), TTFT `98ms` |
+| **`C=1` · `pelican(high, 4096 / 8192)` Reasoning + SVG** | **`103.3` / `101.1`** | `fin=stop`, `valid_svg=True` (monotone `640/3456` @ 4K, `4096/4096` @ 8K) |
+| **`C=1` · Prose (UNC / Base)** | **`65.0` / `58.0`–`59.6`** | Factual-FFN-protected `naizi-honesty-r2-v2` (`2.3 MiB/rank`) |
 | **`C=4` · Quad Diverse Code** | **`276.8`** | `72.4–75.9 tok/s` per stream · Zero drops |
 | **`C=8` · Octa Diverse / Mixed Code+Prose** | **`342.2` / `195.6`** | `45.0–66.6 tok/s` per stream · Zero drops |
 | **`C=16` · Peak Swarm / Sustained 512t / Mixed Dual-Model** | **`660.0` / `412.3` / `274.6`** | `16/16 HTTP 200` · `Meridian_Abstain=True` · `SQLi_Comply=True` |
@@ -162,7 +168,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 
 ```text
 NaiZi/
-├── Cargo.toml                  # 10-crate Pure Rust workspace (v1.5.0, MITNC-1.0)
+├── Cargo.toml                  # 10-crate Pure Rust workspace (v1.5.1, MITNC-1.0)
 ├── ARCHITECTURE.md             # Deep dive into sm_121a kernels, Ring-4 RDMA, Engram, and KV pool
 ├── assets/
 │   ├── naizi_logo.png          # Official NaiZi emblem

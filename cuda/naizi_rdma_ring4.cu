@@ -3163,7 +3163,9 @@ int naizi_ring4_allreduce_mhc_post_and_pre_norm_small(
     static int r4_mxfp8_min_m = -1;
     if (r4_mxfp8_min_m < 0) {
         const char* env_r4 = getenv("NAIZI_R4_MXFP8_MIN_M");
-        r4_mxfp8_min_m = (env_r4 && env_r4[0]) ? atoi(env_r4) : 16;
+        // Keep all C=1 single-stream decode batches (M=1..31, incl. SpecMem/SAM wide-jump K<=23)
+        // on exact BF16 Ring-4 AllReduce, matching the 2-hop threshold (rows >= 32) below.
+        r4_mxfp8_min_m = (env_r4 && env_r4[0]) ? atoi(env_r4) : 32;
     }
     if (r4_mxfp8_min_m > 0 && M >= r4_mxfp8_min_m && M <= 192 && (H & 31) == 0) {
         const uint32_t wire_bf16_elems = (ne + (ne >> 5) + 1u) >> 1;
