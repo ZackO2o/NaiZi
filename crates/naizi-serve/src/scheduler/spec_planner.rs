@@ -486,61 +486,21 @@ impl SchedulerLoop {
                         }
                     }
 
-                    // 4a1b. NaiZi Hybrid Speculation:
-                    //   (1) Rejection-Posterior Feedback (`NAIZI_REJECT_FEEDBACK`): zero-cost Bayesian boost from last miss.
-                    //   (2) Post-Draft Suffix Tail Extension (`NAIZI_SUFFIX_TAIL_EXT`): zero-cost +4 SAM continuation after D-Spark!
-                    static REJECT_FB_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    let reject_fb_on = *REJECT_FB_ON.get_or_init(|| {
-                        std::env::var("NAIZI_REJECT_FEEDBACK").map(|v| v != "0").unwrap_or(true)
-                    });
-                    static TAIL_EXT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    let tail_ext_on = *TAIL_EXT_ON.get_or_init(|| {
-                        std::env::var("NAIZI_SUFFIX_TAIL_EXT").map(|v| v != "0").unwrap_or(true)
-                    });
-                    if reject_fb_on {
-                        for bi in 0..b {
-                            if !is_lookup_slot[bi] && !slot_drafts[bi].is_empty() {
-                                let s = &self.active[dec_indices[bi]];
-                                let next_pos = s.apos + 2;
-                                if bi == 0 && tree_has_b {
-                                    s.apply_rejection_posterior(
-                                        next_pos,
-                                        &slot_drafts[0],
-                                        &mut slot_confs[0],
-                                        tree_b_toks[0],
-                                        &mut tree_b_confs[0],
-                                    );
-                                } else {
-                                    let mut dummy_b = 0.0f32;
-                                    s.apply_rejection_posterior(
-                                        next_pos,
-                                        &slot_drafts[bi],
-                                        &mut slot_confs[bi],
-                                        -1,
-                                        &mut dummy_b,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if tail_ext_on && lookup_on && b <= 2 && all_greedy {
-                        for bi in 0..b {
-                            let allow_ext = !is_lookup_slot[bi]
-                                && slot_drafts[bi].len() >= 3
-                                && slot_drafts[bi].len() <= 8
-                                && (bi > 0 || (!tree_has_b && !tree_has_c && !tree_has_d));
-                            if allow_ext {
-                                let (ext, mlen) = self.active[dec_indices[bi]].lookup_post_draft_tail(&slot_drafts[bi], 4, eos);
-                                if mlen >= 4 && !ext.is_empty() {
-                                    let p_ext = if mlen >= 8 { 0.92f32 } else { 0.86f32 };
-                                    for &t in &ext {
-                                        slot_drafts[bi].push(t);
-                                        slot_confs[bi].push(p_ext);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // 4a1b. NaiZi Hybrid Speculation: rejection-posterior feedback & post-draft suffix tail extension.
+                    self.apply_hybrid_speculation_adjustments(
+                        dec_indices,
+                        &is_lookup_slot,
+                        &mut slot_drafts,
+                        &mut slot_confs,
+                        tree_has_b,
+                        tree_has_c,
+                        tree_has_d,
+                        &tree_b_toks,
+                        &mut tree_b_confs,
+                        lookup_on,
+                        all_greedy,
+                        eos,
+                    );
 
                     // 4a2. Online Confidence Calibration + Marginal-Gain Waterfill AdaptiveDraftHorizon (+ 2-Level Tree A/B/C/D for B==1!)
                     let max_k_per_slot: Vec<usize> = (0..b)
@@ -670,6 +630,76 @@ impl SchedulerLoop {
             tree_mask_16,
             tree_bidx_16,
         })
+    }
+
+    fn apply_hybrid_speculation_adjustments(
+        &mut self,
+        dec_indices: &[usize],
+        is_lookup_slot: &[bool],
+        slot_drafts: &mut [Vec<i32>],
+        slot_confs: &mut [Vec<f32>],
+        tree_has_b: bool,
+        tree_has_c: bool,
+        tree_has_d: bool,
+        tree_b_toks: &[i32; 3],
+        tree_b_confs: &mut [f32; 3],
+        lookup_on: bool,
+        all_greedy: bool,
+        eos: i32,
+    ) {
+        static REJECT_FB_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reject_fb_on = *REJECT_FB_ON.get_or_init(|| {
+            std::env::var("NAIZI_REJECT_FEEDBACK").map(|v| v != "0").unwrap_or(true)
+        });
+        static TAIL_EXT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tail_ext_on = *TAIL_EXT_ON.get_or_init(|| {
+            std::env::var("NAIZI_SUFFIX_TAIL_EXT").map(|v| v != "0").unwrap_or(true)
+        });
+        let b = dec_indices.len();
+        if reject_fb_on {
+            for bi in 0..b {
+                if !is_lookup_slot[bi] && !slot_drafts[bi].is_empty() {
+                    let s = &self.active[dec_indices[bi]];
+                    let next_pos = s.apos + 2;
+                    if bi == 0 && tree_has_b {
+                        s.apply_rejection_posterior(
+                            next_pos,
+                            &slot_drafts[0],
+                            &mut slot_confs[0],
+                            tree_b_toks[0],
+                            &mut tree_b_confs[0],
+                        );
+                    } else {
+                        let mut dummy_b = 0.0f32;
+                        s.apply_rejection_posterior(
+                            next_pos,
+                            &slot_drafts[bi],
+                            &mut slot_confs[bi],
+                            -1,
+                            &mut dummy_b,
+                        );
+                    }
+                }
+            }
+        }
+        if tail_ext_on && lookup_on && b <= 2 && all_greedy {
+            for bi in 0..b {
+                let allow_ext = !is_lookup_slot[bi]
+                    && slot_drafts[bi].len() >= 3
+                    && slot_drafts[bi].len() <= 8
+                    && (bi > 0 || (!tree_has_b && !tree_has_c && !tree_has_d));
+                if allow_ext {
+                    let (ext, mlen) = self.active[dec_indices[bi]].lookup_post_draft_tail(&slot_drafts[bi], 4, eos);
+                    if mlen >= 4 && !ext.is_empty() {
+                        let p_ext = if mlen >= 8 { 0.92f32 } else { 0.86f32 };
+                        for &t in &ext {
+                            slot_drafts[bi].push(t);
+                            slot_confs[bi].push(p_ext);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn collect_lookup_drafts(
