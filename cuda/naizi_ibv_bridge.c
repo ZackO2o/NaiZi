@@ -11,6 +11,9 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -211,7 +214,21 @@ naizi_rdma_ctx_t* naizi_rdma_open(
 
         int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
         rail->mr = ibv_reg_mr(rail->pd, uma_host_ptr, uma_bytes, access);
-        if (!rail->mr) { perror("ibv_reg_mr (UMA pinned)"); goto fail; }
+#ifdef __linux__
+        if (!rail->mr && errno == ENOMEM) {
+            // Fallback for GB10 kernel 7.0.0-1019-nvidia ibv_reg_mr_iova2 ENOMEM on MADV_HUGEPAGE slabs.
+            (void)madvise(uma_host_ptr, uma_bytes, MADV_NOHUGEPAGE);
+            rail->mr = ibv_reg_mr(rail->pd, uma_host_ptr, uma_bytes, access);
+        }
+#endif
+        if (!rail->mr) {
+            int saved = errno;
+            fprintf(stderr,
+                "[NaiZi RDMA] ibv_reg_mr failed on %s (%zu MiB, errno=%d: %s). "
+                "On DGX Spark kernel 7.0.0-1019-nvidia, verify LimitMEMLOCK=infinity or reduce NAIZI_KV_L2_REMOTE_MIB.\n",
+                dev_names[r], uma_bytes / (1024 * 1024), saved, strerror(saved));
+            goto fail;
+        }
 
         rail->cq_tx = ibv_create_cq(rail->ctx, NAIZI_CQ_DEPTH, NULL, NULL, 0);
         rail->cq_rx = ibv_create_cq(rail->ctx, NAIZI_CQ_DEPTH, NULL, NULL, 0);

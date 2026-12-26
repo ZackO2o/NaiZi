@@ -9,6 +9,7 @@
 #   sudo ./scripts/hw_tune.sh --unlock              # Reset GPU clocks to driver default
 #   NAIZI_HW_TUNE_MTU=9000 sudo -E ./scripts/hw_tune.sh
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 CLOCK_MODE="stable"
 TARGET_MTU="${NAIZI_HW_TUNE_MTU:-}"
@@ -48,8 +49,9 @@ case "$CLOCK_MODE" in
   *)         CLOCK_RANGE="2200,2200" ;;
 esac
 
-# 1. GB10 Unified Memory / ATS VM tuning (prevents false OOMs, kswapd storms & 64KB page-cache bloat)
+# 1. GB10 Unified Memory / ATS VM tuning (prevents false OOMs, kswapd storms, watermark boost loss & 64KB page-cache bloat)
 sysctl -w vm.min_free_kbytes=524288 >/dev/null 2>&1 || true
+sysctl -w vm.watermark_boost_factor=0 >/dev/null 2>&1 || true
 sysctl -w vm.watermark_scale_factor=10 >/dev/null 2>&1 || true
 sysctl -w vm.vfs_cache_pressure=200 >/dev/null 2>&1 || true
 sysctl -w vm.swappiness=1 >/dev/null 2>&1 || true
@@ -62,12 +64,15 @@ if [[ -f /sys/kernel/mm/transparent_hugepage/enabled ]]; then
   echo madvise > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
 fi
 
-# 2. Disable NVMe APST deep sleep (eliminates 8.5 ms wakeup cliffs on O_DIRECT Engram & L3 KV)
+# 2. Disable NVMe APST deep sleep & block-layer iostats overhead (eliminates 8.5 ms wakeup cliffs & atomic stat contention on O_DIRECT Engram/KV)
 if command -v nvme >/dev/null 2>&1; then
   for dev in /dev/nvme0 /dev/nvme1; do
     [[ -e "$dev" ]] && nvme set-feature "$dev" -f 0x0c -v 0 >/dev/null 2>&1 || true
   done
 fi
+for ios in /sys/block/nvme*/queue/iostats; do
+  [[ -f "$ios" ]] && echo 0 > "$ios" 2>/dev/null || true
+done
 
 # 3. ConnectX-7 PCIe MaxReadReq -> 4096B (eliminates small-burst PCIe read stalls on 200GbE RoCEv2)
 for bdf in $(lspci -D -d 15b3: 2>/dev/null | awk '{print $1}'); do
@@ -105,13 +110,33 @@ for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   fi
 done
 
-# 6. GB10 GPU persistence mode & clock policy (default 2200 MHz locked)
+# 5b. Disable deep ARM cpuidle states (latency > 100us, i.e., LPI-2/LPI-3) to prevent GB10 SBSA Generic Watchdog
+#     10s timeout hard resets under sustained cluster load (dgxtalk B085).
+cpuidle_disabled=0
+for st in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state*; do
+  [[ -f "$st/latency" && -f "$st/disable" ]] || continue
+  lat=$(cat "$st/latency" 2>/dev/null || echo 0)
+  if [[ "$lat" =~ ^[0-9]+$ ]] && (( lat > 100 )); then
+    echo 1 > "$st/disable" 2>/dev/null && cpuidle_disabled=$((cpuidle_disabled + 1)) || true
+  fi
+done
+echo "[NaiZi hw-tune] Disabled deep cpuidle states (>100us): $cpuidle_disabled entries"
+
+# 6. GB10 GPU persistence mode, clock policy & EC-mailbox stuck-clock readback check (dgxtalk B017/B042)
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi -pm 1 >/dev/null 2>&1 || true
   if [[ "$CLOCK_RANGE" == "unlock" ]]; then
     nvidia-smi -rgc >/dev/null 2>&1 || true
   else
-    nvidia-smi -lgc "$CLOCK_RANGE" >/dev/null 2>&1 || true
+    if ! nvidia-smi -lgc "$CLOCK_RANGE" >/dev/null 2>&1; then
+      echo "[NaiZi hw-tune] WARNING: nvidia-smi -lgc $CLOCK_RANGE returned non-zero!" >&2
+    fi
+    cur_clk=$(nvidia-smi --query-gpu=clocks.current.graphics --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ' || echo 0)
+    thr=$(nvidia-smi --query-gpu=clocks_event_reasons.active --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ' || echo "n/a")
+    echo "[NaiZi hw-tune] GPU clock readback: ${cur_clk} MHz (throttle=${thr})"
+    if [[ "$cur_clk" =~ ^[0-9]+$ ]] && (( cur_clk > 0 && cur_clk < 1000 )); then
+      echo "[NaiZi hw-tune] WARNING: GPU clock (${cur_clk} MHz) appears stuck in GB10 low-power EC state (<1000 MHz)!" >&2
+    fi
   fi
 fi
 

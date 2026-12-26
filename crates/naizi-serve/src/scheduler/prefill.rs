@@ -266,7 +266,7 @@ impl SchedulerLoop {
                         //and snapshot into L2 RDMA Pool (~0.4ms) so all sibling agents hit 100% instantly!
                         let mut hit_shared_cp = false;
                         if let Some(cp) = s.shared_prefix_len {
-                            if cp >= 256 && start < cp && cp <= end && cp < s.prompt_len
+                            if cp >= 128 && start < cp && cp <= end && cp < s.prompt_len
                                 && !self.engine.kv_store_has_l2(&s.all_tokens[..cp])
                             {
                                 end = cp;
@@ -358,7 +358,7 @@ impl SchedulerLoop {
                             let yoco_target_end = if hit_shared_cp {
                                 end
                             } else if let Some(cp) = s.shared_prefix_len {
-                                if cp >= 256 && start < cp && cp < s.prompt_len && !self.engine.kv_store_has_l2(&s.all_tokens[..cp]) {
+                                if cp >= 128 && start < cp && cp < s.prompt_len && !self.engine.kv_store_has_l2(&s.all_tokens[..cp]) {
                                     cp
                                 } else {
                                     s.prompt_len
@@ -427,9 +427,14 @@ impl SchedulerLoop {
                             }
                         }
 
-                        //Seed DSpark SWA-128 window from tail of prompt if DSpark enabled and request continues decoding
+                        // Seed DSpark SWA-128 window from tail of prompt (and shared checkpoint tail!) so both
+                        // the current request AND forked multi-turn / long-doc CoW checkpoints retain valid DSpark KV!
                         if use_dspark && !finished_on_first {
-                            let seed_min = s.prompt_len.saturating_sub(swa);
+                            let seed_min = if hit_shared_cp {
+                                end.saturating_sub(swa).min(s.prompt_len.saturating_sub(swa))
+                            } else {
+                                s.prompt_len.saturating_sub(swa)
+                            };
                             if end > seed_min {
                                 let sp = start.max(seed_min);
                                 let seed_pos: Vec<i32> = (sp..end).map(|p| p as i32).collect();
@@ -438,10 +443,19 @@ impl SchedulerLoop {
                         }
 
                         let mut forked_slots: Vec<ActiveSlot> = Vec::new();
+                        let mut cp_l0_save: Option<(i32, Vec<i32>, Option<String>, bool)> = None;
                         if hit_shared_cp {
                             let leader_sid = s.slot_id;
-                            if s.cache_salt.is_none() {
-                                self.engine.kv_store_save_slot(leader_sid, &s.all_tokens[..end], false);
+                            let cp_dspark_valid = use_dspark
+                                && !finished_on_first
+                                && ((end - start) >= swa || (s.dspark_seeded && start == s.cached_tokens));
+                            let cp_before_images = !s.has_images
+                                || s.image_sigs.iter().all(|&(img_start, _, _)| end <= img_start);
+                            if cp_before_images && s.cache_salt.is_none() {
+                                self.engine.kv_store_save_slot(leader_sid, &s.all_tokens[..end], cp_dspark_valid);
+                            }
+                            if !s.has_images {
+                                cp_l0_save = Some((leader_sid, s.all_tokens[..end].to_vec(), s.cache_salt.clone(), cp_dspark_valid));
                             }
                             s.yoco_swa_floor = end;
                             // Drain any newly arrived siblings and fork compatible waiting requests sharing [..end].
@@ -502,7 +516,7 @@ impl SchedulerLoop {
                                                 self.prefix_tokens_saved.fetch_add(end as u64, Ordering::Relaxed);
                                                 let prompt_len = wreq.prompt_tokens.len();
                                                 let prompt_sig = SpecMem::prompt_signature(&wreq.prompt_tokens);
-                                                let ds_ok = use_dspark && (prompt_len - end) >= swa;
+                                                let ds_ok = use_dspark && (cp_dspark_valid || (prompt_len - end) >= swa);
                                                 let (w_params, seed) = resolve_slot_params(wreq.params.clone(), dst_sid);
                                                 forked_slots.push(ActiveSlot {
                                                     slot_id: dst_sid,
@@ -531,6 +545,7 @@ impl SchedulerLoop {
                                                     params: w_params,
                                                     rng_state: seed,
                                                     suffix_idx: crate::suffix_automaton::NaiziSuffixIndex::new(),
+                                                    prediction_oracle: crate::suffix_automaton::NaiziPredictionOracle::from_tokens(wreq.prediction_tokens),
                                                     ngram4: std::collections::HashMap::new(),
                                                     ngram3: std::collections::HashMap::new(),
                                                     ngram_indexed_len: 0,
@@ -539,7 +554,7 @@ impl SchedulerLoop {
                                                     reject_hint_pos: 0,
                                                     reject_hint_toks: [-1; 4],
                                                     reject_hint_len: 0,
-                                                    json_grammar: wreq.params.json_mode.map(naizi_guard::JsonGrammarState::new),
+                                                    json_grammar: wreq.params.build_json_grammar(),
                                                     tx: wreq.tx,
                                                 });
                                                 continue;
@@ -562,12 +577,12 @@ impl SchedulerLoop {
                                 self.engine.kv_store_save_slot(s.slot_id, &s.all_tokens[..s.prompt_len], s.dspark_seeded);
                             }
                             if let Some(f_tok) = exact_first_tok {
-                                if !finished_on_first && s.prompt_len >= 1024 && f_tok >= 0 {
+                                if !finished_on_first && s.prompt_len >= 128 && f_tok >= 0 {
                                     let src_sid = s.slot_id;
                                     let p_toks = s.all_tokens[..s.prompt_len].to_vec();
                                     let c_salt = s.cache_salt.clone();
                                     let ds_v = s.dspark_seeded;
-                                    self.cache_exact_prompt_checkpoint(src_sid, &p_toks, &c_salt, f_tok, ds_v);
+                                    self.cache_exact_prompt_checkpoint(src_sid, &p_toks, &c_salt, Some(f_tok), ds_v);
                                 }
                             }
                             if finished_on_first {
@@ -581,6 +596,9 @@ impl SchedulerLoop {
                                 self.slot_dspark_valid[sid] = finished.dspark_seeded;
                                 self.free_slots.push_back(finished.slot_id);
                             }
+                        }
+                        if let Some((cp_sid, cp_toks, cp_salt, cp_ds_valid)) = cp_l0_save {
+                            self.cache_exact_prompt_checkpoint(cp_sid, &cp_toks, &cp_salt, None, cp_ds_valid);
                         }
                         if !forked_slots.is_empty() {
                             self.active.extend(forked_slots);

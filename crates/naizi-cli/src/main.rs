@@ -1,9 +1,11 @@
-//! NaiZi CLI — Unified Entry Point (`serve`, `worker --rank R --world-size N`, `rank1`, `bench`).
+//! NaiZi CLI — Unified Entry Point (`serve`, `worker --rank R --world-size N`, `rank1`, `bench`, `bake-lora`).
+
+mod bake_lora;
 
 use anyhow::{bail, Result};
 use naizi_core::ParallelMode;
 use naizi_engine::{
-    default_ring4_rails_for_rank, run_rank1_worker, run_worker_with_options, NaiZiEngine, Ring4Rails,
+    default_ring4_rails_for_rank, run_worker_with_options, NaiZiEngine, Ring4Rails,
 };
 use naizi_serve::{run_http_server, ServerConfig};
 use std::path::PathBuf;
@@ -83,6 +85,7 @@ fn main() -> Result<()> {
         eprintln!("  naizi rank1 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--max-chunk 512] [--max-slots 8] [--max-comp-len 16384]");
         eprintln!("  naizi bench --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--dspark] [--verify-dspark]");
         eprintln!("  naizi serve --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--gids auto] [--port 8100]");
+        eprintln!("  naizi bake-lora --model-dir <path> [--engram-dir <path>] --output-base <path> [--layer-start 12] [--layer-end 34]");
         std::process::exit(1);
     }
 
@@ -200,13 +203,25 @@ fn main() -> Result<()> {
                     .map(PathBuf::from)
                     .or_else(|| model_dir.clone())
             };
-            run_rank1_worker(
+            let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| std::env::var("NAIZI_ENGRAM_CACHE_MB").ok().and_then(|s| s.parse().ok()))
+                .unwrap_or(512);
+            let load_dspark = !has_flag(&args[2..], "--no-dspark");
+            let is_pp2_stage1 = parallel_mode == ParallelMode::Pp2;
+            run_worker_with_options(
+                1,
+                2,
                 &ctrl_addr,
                 &rdma_addr,
                 &rails,
                 &gids,
+                None,
                 model_dir.as_deref(),
                 engram_dir.as_deref(),
+                engram_cache_mib,
+                load_dspark,
+                is_pp2_stage1,
                 max_chunk,
                 max_slots,
                 max_comp_len,
@@ -418,7 +433,61 @@ fn main() -> Result<()> {
                 .build()?;
             rt.block_on(run_http_server(eng, scfg))
         }
-        other => bail!("Unknown subcommand '{}'. Expected: probe | worker | rank1 | bench | serve", other),
+        "bake-lora" => {
+            let model_dir = PathBuf::from(
+                arg_val(&args[2..], "--model-dir")
+                    .unwrap_or_else(|| "/data/models/DeepSeek-V4.1-Flash-1214".to_string()),
+            );
+            let engram_dir = if has_flag(&args[2..], "--no-engram") {
+                None
+            } else {
+                Some(PathBuf::from(
+                    arg_val(&args[2..], "--engram-dir")
+                        .unwrap_or_else(|| model_dir.to_string_lossy().into_owned()),
+                ))
+            };
+            let output_base = PathBuf::from(
+                arg_val(&args[2..], "--output-base")
+                    .unwrap_or_else(|| "./naizi-orthogonal-uncensored-v1".to_string()),
+            );
+            let layer_start: usize = arg_val(&args[2..], "--layer-start")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(12);
+            let layer_end: usize = arg_val(&args[2..], "--layer-end")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(34);
+            let bind_ip = arg_val(&args[2..], "--bind-ip")
+                .or_else(|| arg_val(&args[2..], "--master"))
+                .unwrap_or_else(|| "0.0.0.0".to_string());
+            let ctrl_addr = format!("{}:{}", bind_ip, ctrl_port);
+            let rdma_addr = format!("{}:{}", bind_ip, rdma_port);
+            let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(256);
+            let r4 = if parallel_mode == ParallelMode::Tp4 {
+                Some(parse_ring4_rails(&args[2..], 0))
+            } else {
+                None
+            };
+            let mut eng = NaiZiEngine::load_rank0_with_ring4(
+                &model_dir,
+                engram_dir.as_deref(),
+                &ctrl_addr,
+                &rdma_addr,
+                &rails,
+                &gids,
+                r4.as_ref(),
+                512,
+                2,
+                4096,
+                false,
+                false,
+                engram_cache_mib,
+                parallel_mode,
+            )?;
+            bake_lora::run_bake_lora(&mut eng, &output_base, layer_start, layer_end)
+        }
+        other => bail!("Unknown subcommand '{}'. Expected: probe | worker | rank1 | bench | serve | bake-lora", other),
     }
 }
 

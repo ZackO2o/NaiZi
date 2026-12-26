@@ -19,6 +19,34 @@ pub(crate) fn parse_image_url_str(url: &str) -> Option<naizi_vision::ImageSource
     }
 }
 
+/// Format a single tool call as DeepSeek-V4.1's native `<｜DSML｜invoke>` block so multi-turn
+/// assistant history stays 100% consistent with the model's native post-training format and avoids
+/// JSON-vs-DSML split-brain (e.g. `<｜调用｜>{...} <｜DSML｜parameter...>` hybrid leaks).
+pub(crate) fn format_dsml_invoke(name: &str, args_val: &Value) -> String {
+    let mut out = format!("<｜DSML｜invoke name=\"{}\">\n", name);
+    if let Some(obj) = args_val.as_object() {
+        for (k, v) in obj {
+            match v {
+                Value::String(s) => {
+                    out.push_str(&format!(
+                        "<｜DSML｜parameter name=\"{}\" string=\"true\">{}</｜DSML｜parameter>\n",
+                        k, s
+                    ));
+                }
+                other => {
+                    out.push_str(&format!(
+                        "<｜DSML｜parameter name=\"{}\" string=\"false\">{}</｜DSML｜parameter>\n",
+                        k,
+                        serde_json::to_string(other).unwrap_or_else(|_| "null".to_string())
+                    ));
+                }
+            }
+        }
+    }
+    out.push_str("</｜DSML｜invoke>");
+    out
+}
+
 pub(crate) fn extract_content_text_and_images(
     v: &Value,
     mut images_out: Option<&mut Vec<naizi_vision::ImageSource>>,
@@ -80,8 +108,10 @@ pub(crate) fn extract_content_text_and_images(
                     "tool_use" => {
                         let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
                         let inp = item.get("input").cloned().unwrap_or(json!({}));
-                        out.push_str(&format!("\n<tool_call>{{\"name\":{},\"arguments\":{}}}</tool_call>",
-                            serde_json::to_string(name).unwrap_or_default(), inp));
+                        out.push_str(&format!(
+                            "\n<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
+                            format_dsml_invoke(name, &inp)
+                        ));
                     }
                     "tool_result" => {
                         let cid = item.get("tool_use_id").and_then(|x| x.as_str()).unwrap_or("tool");
@@ -339,27 +369,30 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         }
     }
     if let Some(ts) = tools {
-        let tc_is_none = tool_choice
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("none"))
-            .unwrap_or(false);
-        if tc_is_none {
-            sys_parts.push("Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer the user directly in plain text.".to_string());
-        } else if let Some(arr) = ts.as_array() {
+        if let Some(arr) = ts.as_array() {
             if !arr.is_empty() {
+                let tc_is_none = tool_choice
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("none"))
+                    .unwrap_or(false);
                 let mut tc_note = String::new();
                 let last_is_tool = messages.last().map(|m| m.role == "tool").unwrap_or(false);
-                if let Some(tc) = tool_choice {
-                    if tc.as_str() == Some("required") && !last_is_tool {
-                        tc_note = " You MUST call at least one tool now.".to_string();
-                    } else if let Some(fn_name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
-                        if !last_is_tool {
-                            tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
+                if !tc_is_none {
+                    if let Some(tc) = tool_choice {
+                        if tc.as_str() == Some("required") && !last_is_tool {
+                            tc_note = " You MUST call at least one tool now.".to_string();
+                        } else if let Some(fn_name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
+                            if !last_is_tool {
+                                tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
+                            }
                         }
                     }
                 }
+                // Preserve Tools schema in the system prompt even on tool_choice="none" so KV prefix cache stays 100% hot!
+                // Use ONLY DeepSeek-V4.1's native DSML syntax (never dual-format `<tool_call>` JSON) so multi-turn
+                // coding agents never suffer JSON-vs-DSML split-brain or JSON-escaping failures on Windows/shell strings.
                 sys_parts.push(format!(
-                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using `<｜DSML｜function_calls><｜DSML｜invoke name=\"DECLARED_TOOL_NAME\"><｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>` (or `<tool_call>{{\"name\": \"DECLARED_TOOL_NAME\", \"arguments\": {{...}}}}</tool_call>`). When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
+                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name), using `<｜DSML｜function_calls><｜DSML｜invoke name=\"DECLARED_TOOL_NAME\"><｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>`. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
                     tc_note,
                     serde_json::to_string(ts).unwrap_or_default()
                 ));
@@ -393,12 +426,16 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         if !sys_body.is_empty() {
             push_tokenized_with_images(tokenizer, &sys_body, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
         }
-        if prepared_images.is_empty() && ids.len() >= 256 {
-            shared_prefix_len = Some(ids.len() & !127);
+        // Record pure-text system prefix checkpoint even on multimodal requests (when no image appeared in system prompt),
+        // enabling L2/L3 pre-image text prefix reuse across image swaps (dgxtalk IF005 / MiaAI-Lab #265).
+        if img_cursor == 0 && ids.len() >= 128 {
+            shared_prefix_len = Some(ids.len() & !1);
         }
     }
 
     let mut mi = 0usize;
+    let mut single_turn_doc_cp: Option<usize> = None;
+    let mut saw_assistant_or_tool = false;
     while mi < messages.len() {
         let m = &messages[mi];
         match m.role.as_str() {
@@ -410,10 +447,50 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 let txt = naizi_guard::neutralize_injected_control_tokens(
                     &extract_content_text_and_images(&m.content, None),
                 );
-                push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                // Generic Long-Document Q&A / RAG Shared-Prefix Checkpoint:
+                // For long text-only user turns (>= 16 KiB) with a paragraph break (`\n\n`) near the tail
+                // separating a reusable document/table from a short question, snapshot the exact even-aligned
+                // document prefix so follow-up queries over the same document hit 99%+ CoW KV cache!
+                let mut split_doc_at: Option<usize> = None;
+                if prepared_images.is_empty() && txt.len() >= 16 * 1024 && !txt.contains(IMG_SENTINEL) {
+                    let mut search_lo = txt.len().saturating_sub(2048);
+                    while search_lo < txt.len() && !txt.is_char_boundary(search_lo) {
+                        search_lo += 1;
+                    }
+                    let mut search_hi = txt.len().saturating_sub(8);
+                    while search_hi > search_lo && !txt.is_char_boundary(search_hi) {
+                        search_hi -= 1;
+                    }
+                    if search_hi > search_lo {
+                        if let Some(rel) = txt[search_lo..search_hi].rfind("\n\n") {
+                            let mut pos = search_lo + rel + 2;
+                            while pos < txt.len() && matches!(txt.as_bytes()[pos], b'\r' | b'\n') {
+                                pos += 1;
+                            }
+                            if pos >= 8192 && pos < txt.len() && txt.is_char_boundary(pos) {
+                                split_doc_at = Some(pos);
+                            }
+                        }
+                    }
+                }
+                if let Some(pos) = split_doc_at {
+                    push_tokenized_with_images(tokenizer, &txt[..pos], image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                    let doc_cp = ids.len() & !1;
+                    if doc_cp >= 128 {
+                        shared_prefix_len = Some(shared_prefix_len.map_or(doc_cp, |old| old.max(doc_cp)));
+                        if !saw_assistant_or_tool {
+                            single_turn_doc_cp = Some(doc_cp);
+                        }
+                    }
+                    push_tokenized_with_images(tokenizer, &txt[pos..], image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                } else {
+                    push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                }
                 mi += 1;
             }
             "tool" => {
+                saw_assistant_or_tool = true;
+                single_turn_doc_cp = None;
                 //Group consecutive tool responses into a single <｜User｜> turn so parallel tool_calls match cleanly!
                 ids.push(TOK_USER);
                 let mut combined = String::new();
@@ -443,26 +520,62 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 push_tokenized_with_images(tokenizer, &combined, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
             }
             "assistant" => {
+                saw_assistant_or_tool = true;
+                single_turn_doc_cp = None;
+                if enable_thinking && prepared_images.is_empty() && ids.len() >= 128 {
+                    let pre_asst_cp = ids.len() & !1;
+                    if pre_asst_cp >= 128 {
+                        shared_prefix_len = Some(shared_prefix_len.map_or(pre_asst_cp, |old| old.max(pre_asst_cp)));
+                    }
+                }
                 ids.push(TOK_ASSISTANT);
-                ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
+                let emit_hist_think_end = std::env::var("NAIZI_HISTORY_THINK_END")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                if emit_hist_think_end {
+                    ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
+                }
                 let mut txt = extract_content_text_and_images(&m.content, None);
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
-                        for item in arr {
-                            let fn_obj = item.get("function").unwrap_or(item);
-                            let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
-                            let args_val = match fn_obj.get("arguments") {
-                                Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone())),
-                                Some(other) => other.clone(),
-                                None => json!({}),
-                            };
+                        if !arr.is_empty() {
+                            let mut invokes = String::new();
+                            for item in arr {
+                                let fn_obj = item.get("function").unwrap_or(item);
+                                let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                                let args_val = match fn_obj.get("arguments") {
+                                    Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone())),
+                                    Some(other) => other.clone(),
+                                    None => json!({}),
+                                };
+                                if !invokes.is_empty() {
+                                    invokes.push('\n');
+                                }
+                                invokes.push_str(&format_dsml_invoke(name, &args_val));
+                            }
                             if !txt.is_empty() {
                                 txt.push('\n');
                             }
-                            txt.push_str(&format!("<tool_call>{}</tool_call>", json!({"name": name, "arguments": args_val})));
+                            txt.push_str(&format!(
+                                "<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
+                                invokes
+                            ));
                         }
                     } else if !tc.is_null() {
-                        txt.push_str(&format!("\n<tool_call>{}</tool_call>", tc));
+                        let fn_obj = tc.get("function").unwrap_or(tc);
+                        let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let args_val = match fn_obj.get("arguments") {
+                            Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone())),
+                            Some(other) => other.clone(),
+                            None => json!({}),
+                        };
+                        if !txt.is_empty() {
+                            txt.push('\n');
+                        }
+                        txt.push_str(&format!(
+                            "<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
+                            format_dsml_invoke(name, &args_val)
+                        ));
                     }
                 }
                 push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
@@ -472,6 +585,26 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             _ => {
                 mi += 1;
             }
+        }
+    }
+
+    if saw_assistant_or_tool && single_turn_doc_cp.is_none() && enable_thinking && prepared_images.is_empty() && ids.len() >= 128 {
+        let pre_asst_cp = ids.len() & !1;
+        if pre_asst_cp >= 128 {
+            shared_prefix_len = Some(shared_prefix_len.map_or(pre_asst_cp, |old| old.max(pre_asst_cp)));
+        }
+    }
+
+    // When tool_choice == "none", append the turn-level disable reminder AFTER the conversation history
+    // rather than replacing the system Tools block, keeping the entire system+history prefix cache intact!
+    let tc_is_none_tail = tool_choice
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    if tc_is_none_tail {
+        let note = "\n\n[Note: Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer directly in plain text.]";
+        if let Ok(enc) = tokenizer.encode(note, false) {
+            ids.extend(enc.get_ids().iter().map(|&id| id as i32));
         }
     }
 
@@ -551,5 +684,69 @@ mod tests {
         assert_eq!(map_reasoning_effort_budget(Some(&json!(25))), 25);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(999))), 100);
         assert_eq!(map_reasoning_effort_budget(None), 75);
+    }
+
+    #[test]
+    fn long_doc_user_prompt_sets_exact_bpe_shared_prefix_checkpoint() {
+        let json = r#"{
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>":0,"foo":1,"bar":2,"naizi":3,"gb10":4},
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": {"type": "Whitespace"}
+        }"#;
+        let tok = tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap();
+        let doc = "foo bar naizi gb10\n".repeat(1000); // 19 KiB document
+        let q1 = format!("{}\n\nfoo bar naizi gb10 foo", doc);
+        let q2 = format!("{}\n\nbar foo gb10 naizi bar", doc);
+        let m1 = vec![ChatMessage { role: "user".into(), content: json!(q1), name: None, tool_call_id: None, tool_calls: None }];
+        let m2 = vec![ChatMessage { role: "user".into(), content: json!(q2), name: None, tool_call_id: None, tool_calls: None }];
+        let (ids1, cp1, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &m1, &[], None, None, None, true).unwrap();
+        let (ids2, cp2, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &m2, &[], None, None, None, true).unwrap();
+        let cp = cp1.expect("expected long-doc shared prefix checkpoint");
+        assert_eq!(cp1, cp2);
+        assert_eq!(cp & 1, 0);
+        assert!(cp >= 128 && cp < ids1.len() - 4);
+        assert_eq!(ids1[..cp], ids2[..cp]);
+    }
+
+    #[test]
+    fn long_chinese_doc_user_prompt_snaps_utf8_boundaries_without_panic() {
+        let json = r#"{
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>":0,"测试":1,"问题":2,"内容":3},
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": {"type": "Whitespace"}
+        }"#;
+        let tok = tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap();
+        let mut doc = String::new();
+        for _ in 0..2400 {
+            doc.push_str("测试 内容 ");
+        }
+        doc.push_str("\n\n问题是什么？");
+        assert!(doc.len() >= 16 * 1024);
+        let msgs = vec![ChatMessage { role: "user".into(), content: json!(doc), name: None, tool_call_id: None, tool_calls: None }];
+        let (ids, cp, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &msgs, &[], None, None, None, false).unwrap();
+        let cp = cp.expect("expected valid UTF-8 Chinese shared prefix checkpoint");
+        assert_eq!(cp & 1, 0);
+        assert!(cp >= 128 && cp < ids.len());
+    }
+
+    #[test]
+    fn format_dsml_invoke_serializes_typed_parameters_verbatim() {
+        let args = json!({
+            "command": r#"Get-ChildItem -LiteralPath 'D:\My Dev\HyattToken'"#,
+            "timeoutMs": 180000
+        });
+        let dsml = format_dsml_invoke("pwsh", &args);
+        assert!(dsml.starts_with("<｜DSML｜invoke name=\"pwsh\">\n"));
+        assert!(dsml.contains("<｜DSML｜parameter name=\"command\" string=\"true\">Get-ChildItem -LiteralPath 'D:\\My Dev\\HyattToken'</｜DSML｜parameter>"));
+        assert!(dsml.contains("<｜DSML｜parameter name=\"timeoutMs\" string=\"false\">180000</｜DSML｜parameter>"));
+        assert!(dsml.ends_with("</｜DSML｜invoke>"));
     }
 }

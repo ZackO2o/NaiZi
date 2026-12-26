@@ -120,6 +120,122 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_kernel(
 //    blockIdx.x == 0: Q RMSNorm -> qr_out[M, n_qa]
 //    blockIdx.x == 1: KV RMSNorm + Tail-64 RoPE + Block-32 FP8 QDQ -> kv_out[M, 512]
 //============================================================================
+template <typename T>
+__device__ __forceinline__ const T* dspark_pdl_acquire_ptr(const T* p) {
+    asm volatile("" : "+l"(p) :: "memory");
+    return p;
+}
+
+__global__ __launch_bounds__(256)
+void qkv_half_unpack_norm_rope_kernel(
+    const __nv_bfloat16* __restrict__ qkv_lo,
+    const __nv_bfloat16* __restrict__ qkv_hi,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ kv_norm_w,
+    const int32_t* __restrict__ positions,
+    const float* __restrict__ freqs32,
+    __nv_bfloat16* __restrict__ qr_out,
+    __nv_bfloat16* __restrict__ kv_out,
+    int M, int n_qa, float eps
+) {
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int n_qa_half = n_qa >> 1;
+    const int n_kv_half = kHeadDim >> 1;
+    const int half_stride = n_qa_half + n_kv_half;
+    const __nv_bfloat16* lo_row = qkv_lo + static_cast<size_t>(m) * half_stride;
+    const __nv_bfloat16* hi_row = qkv_hi + static_cast<size_t>(m) * half_stride;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    lo_row = dspark_pdl_acquire_ptr(lo_row);
+    hi_row = dspark_pdl_acquire_ptr(hi_row);
+    __shared__ float sm_sq[8];
+
+    if (blockIdx.x == 0) {
+        float sq = 0.0f;
+        for (int d = tid; d < n_qa; d += 256) {
+            const __nv_bfloat16 bv = (d < n_qa_half) ? lo_row[d] : hi_row[d - n_qa_half];
+            const float v = __bfloat162float(bv);
+            sq = fmaf(v, v, sq);
+        }
+        float ws = warp_reduce_sum(sq);
+        if ((tid & 31) == 0) sm_sq[tid >> 5] = ws;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int i = 0; i < 8; ++i) tot += sm_sq[i];
+            sm_sq[0] = rsqrtf(tot / static_cast<float>(n_qa) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = sm_sq[0];
+        __nv_bfloat16* qdst = qr_out + static_cast<size_t>(m) * n_qa;
+        for (int d = tid; d < n_qa; d += 256) {
+            const __nv_bfloat16 bv = (d < n_qa_half) ? lo_row[d] : hi_row[d - n_qa_half];
+            const float v = __bfloat162float(bv) * inv_rms * __bfloat162float(__ldg(q_norm_w + d));
+            qdst[d] = __float2bfloat16(v);
+        }
+    } else {
+        __shared__ __align__(16) __nv_bfloat16 sm_x[kHeadDim];
+        const __nv_bfloat16 b0 = lo_row[n_qa_half + tid];
+        const __nv_bfloat16 b1 = hi_row[n_qa_half + tid];
+        sm_x[tid]       = b0;
+        sm_x[tid + 256] = b1;
+        const float v0 = __bfloat162float(b0);
+        const float v1 = __bfloat162float(b1);
+        float sq = warp_reduce_sum(v0 * v0 + v1 * v1);
+        if ((tid & 31) == 0) sm_sq[tid >> 5] = sq;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int i = 0; i < 8; ++i) tot += sm_sq[i];
+            sm_sq[0] = rsqrtf(tot / static_cast<float>(kHeadDim) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = sm_sq[0];
+        sm_x[tid]       = __float2bfloat16(__bfloat162float(__ldg(kv_norm_w + tid))       * (v0 * inv_rms));
+        sm_x[tid + 256] = __float2bfloat16(__bfloat162float(__ldg(kv_norm_w + tid + 256)) * (v1 * inv_rms));
+        __syncthreads();
+
+        const int pos = __ldg(positions + m);
+        if (tid < 32) {
+            constexpr double kInvTwoPi = 0.15915494309189533577;
+            constexpr double kTwoPi    = 6.28318530717958647693;
+            const double xd = static_cast<double>(pos) * static_cast<double>(__ldg(freqs32 + tid));
+            const float r   = static_cast<float>(xd - rint(xd * kInvTwoPi) * kTwoPi);
+            float sn, cs;
+            __sincosf(r, &sn, &cs);
+            __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(sm_x + (kHeadDim - 64)) + tid;
+            const float2 fv = __bfloat1622float2(*p2);
+            *p2 = __floats2bfloat162_rn(fv.x * cs - fv.y * sn, fv.x * sn + fv.y * cs);
+        }
+        __syncthreads();
+
+        __nv_bfloat16* dst = kv_out + static_cast<size_t>(m) * kHeadDim;
+        const int wid  = tid >> 5;
+        const int lane = tid & 31;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int kb = wid + pass * 8;
+            const int d  = kb * 32 + lane;
+            const float fv = __bfloat162float(sm_x[d]);
+            float amax = fabsf(fv);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            }
+            const float sc = (amax > 0.0f) ? fast_round_scale_pow2(amax / 448.0f) : 1.0f;
+            const float inv_s = 1.0f / sc;
+            dst[d] = __float2bfloat16(quant_dequant_fp8_e4m3_scalar(fv * inv_s) * sc);
+        }
+    }
+    __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
 
 //============================================================================
 //2c. Fused TP4 Quarter-N Split QKV Unpack + q_norm + kv_norm/RoPE/FP8-QDQ (1 launch!)
@@ -431,6 +547,39 @@ int naizi_capture_mhc_mean_tap_bf16(
 }
 
 
+
+int naizi_qkv_half_unpack_norm_rope_bf16(
+    const void* qkv_lo_bf16, const void* qkv_hi_bf16,
+    const void* q_norm_bf16, const void* kv_norm_bf16,
+    const int32_t* positions, const float* freqs32,
+    void* qr_out_bf16, void* kv_out_bf16,
+    int M, int n_qa, float eps, cudaStream_t stream
+) {
+    if (M <= 0) return 0;
+    if (n_qa <= 0 || (n_qa & 1) != 0) return (int)cudaErrorInvalidValue;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(2, M);
+    cfg.blockDim = dim3(256);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaError_t launch_err = cudaLaunchKernelEx(
+        &cfg, qkv_half_unpack_norm_rope_kernel,
+        reinterpret_cast<const __nv_bfloat16*>(qkv_lo_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(qkv_hi_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(kv_norm_bf16),
+        positions, freqs32,
+        reinterpret_cast<__nv_bfloat16*>(qr_out_bf16),
+        reinterpret_cast<__nv_bfloat16*>(kv_out_bf16),
+        M, n_qa, eps
+    );
+    return (int)(launch_err != cudaSuccess ? launch_err : cudaGetLastError());
+}
 
 int naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
     void* kv_bf16, const void* kv_norm_bf16,

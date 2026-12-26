@@ -9,7 +9,10 @@
 //! 6. `emit_moe_ffn_and_rdma` (Router + Shared Expert + Routed MoE + Zero-Copy RDMA + Next-Attn Fusion)
 //! 7. `emit_final_lm_head` (Final RMSNorm + Vocab-Sharded BF16 LM-Head)
 
-use crate::loader::{FullModelGpuWeights, LayerGpuWeights};
+use crate::loader::{
+    EngramWkvWeight, FullModelGpuWeights, HeadWeight, LayerGpuWeights, LinearWeight,
+    RoutedExpertsWeight, WoBWeight,
+};
 use crate::scratch::{will_row_shard_prefill, will_sp4_prefill, GpuScratch, HeadMode, CAND_MASK_MAX_ROWS, IDX_SCORES_MAX_FLOATS, MAX_HEAD_ROWS};
 use anyhow::{anyhow, Result};
 use libc::c_void;
@@ -228,76 +231,91 @@ impl<'a> ForwardCtx<'a> {
                     };
                     let mut eng_split_tp2 = false;
                     let mut eng_split_tp4 = false;
-                    let (w_ptr, s_ptr) = (eng_w.wkv.w, eng_w.wkv.s);
-                    // Native Blackwell MXFP8 cuBLASLt for Prefill M > 192 (keep M <= 192 Graph-capture safe)
-                    if eng_m > 192 {
-                        cuda_check(
-                            naizi_fp8_block32_mxfp8_linear_bf16(
-                                eng_in_ptr, w_ptr, s_ptr,
-                                s.d_engram_kv as *mut c_void,
-                                eng_m, 25600, eng_k_full, stream,
-                            ),
-                            "engram wkv mxfp8",
-                        )?;
-                    } else if !rs_active && eng_m <= 192 && w.world_size == 4 && rdma.is_some() {
-                        // TP4 Quarter-N Split Decode Engram WKV (150 MiB -> 37.5 MiB/node, M<=192, bit-exact)
-                        let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
-                        let n_q = 6400usize;
-                        let k_u = eng_k_full as usize;
-                        let w_sub = w_ptr.add(w.rank * n_q * k_u);
-                        let s_sub = s_ptr.add(w.rank * (n_q >> 5) * (k_u >> 5));
-                        let chunk_elems = (eng_m as usize) * n_q;
-                        let my_out = s.d_engram_kv.add(w.rank * chunk_elems);
-                        cuda_check(
-                            naizi_mxfp8_linear_bf16_ex(
-                                eng_in_ptr, w_sub, s_sub,
-                                my_out as *mut c_void,
-                                eng_m, n_q as i32, eng_k_full, 0, 0, stream,
-                            ),
-                            "engram wkv mxfp8 tp4 split",
-                        )?;
-                        r.allgather_bf16_4rank(
-                            my_out as *const c_void,
-                            s.d_engram_kv as *mut c_void,
-                            chunk_elems as u32,
-                            stream,
-                        )?;
-                        eng_split_tp4 = true;
-                    } else if !rs_active && eng_m <= 128 && w.world_size == 2 && rdma.is_some() {
-                        // TP2 Half-N Split Decode Engram WKV (150 MiB -> 75 MiB/node, bit-exact)
-                        let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
-                        let n_half = 12800usize;
-                        let k_u = eng_k_full as usize;
-                        let w_sub = w_ptr.add(w.rank * n_half * k_u);
-                        let s_sub = s_ptr.add(w.rank * (n_half >> 5) * (k_u >> 5));
-                        let chunk_elems = (eng_m as usize) * n_half;
-                        let my_out = s.d_engram_kv.add(w.rank * chunk_elems);
-                        let peer_out = s.d_engram_kv.add((1 - w.rank) * chunk_elems);
-                        let fp8_tmp = if eng_m > 32 { s.d_splitk as *mut c_void } else { std::ptr::null_mut() };
-                        cuda_check(
-                            naizi_fp8_linear_bf16(
-                                cublas, eng_in_ptr, w_sub, s_sub,
-                                my_out as *mut c_void, fp8_tmp,
-                                eng_m, n_half as i32, eng_k_full, 0, 0, stream,
-                            ),
-                            "engram wkv fp8 split",
-                        )?;
-                        r.allgather_bf16(
-                            my_out as *const c_void,
-                            peer_out as *mut c_void,
-                            chunk_elems as u32,
-                            stream,
-                        )?;
-                        eng_split_tp2 = true;
-                    } else {
-                        cuda_check(
-                            naizi_mxfp8_linear_bf16_ex(
-                                eng_in_ptr, w_ptr, s_ptr,
-                                s.d_engram_kv as *mut c_void,
-                                eng_m, 25600, eng_k_full, 0, 0, stream,
-                            ),
-                            "engram wkv mxfp8",
-                        )?;
+                    match eng_w.wkv {
+                        EngramWkvWeight::Fp8 { w: w_ptr, s: s_ptr } => {
+                            // Native Blackwell MXFP8 cuBLASLt for Prefill M > 192 (keep M <= 192 Graph-capture safe)
+                            if eng_m > 192 {
+                                cuda_check(
+                                    naizi_fp8_block32_mxfp8_linear_bf16(
+                                        eng_in_ptr, w_ptr, s_ptr,
+                                        s.d_engram_kv as *mut c_void,
+                                        eng_m, 25600, eng_k_full, stream,
+                                    ),
+                                    "engram wkv mxfp8",
+                                )?;
+                            } else if !rs_active && eng_m <= 192 && w.world_size == 4 && rdma.is_some() {
+                                // TP4 Quarter-N Split Decode Engram WKV (150 MiB -> 37.5 MiB/node, M<=192, bit-exact)
+                                let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
+                                let n_q = 6400usize;
+                                let k_u = eng_k_full as usize;
+                                let w_sub = w_ptr.add(w.rank * n_q * k_u);
+                                let s_sub = s_ptr.add(w.rank * (n_q >> 5) * (k_u >> 5));
+                                let chunk_elems = (eng_m as usize) * n_q;
+                                let my_out = s.d_engram_kv.add(w.rank * chunk_elems);
+                                cuda_check(
+                                    naizi_mxfp8_linear_bf16_ex(
+                                        eng_in_ptr, w_sub, s_sub,
+                                        my_out as *mut c_void,
+                                        eng_m, n_q as i32, eng_k_full, 0, 0, stream,
+                                    ),
+                                    "engram wkv mxfp8 tp4 split",
+                                )?;
+                                r.allgather_bf16_4rank(
+                                    my_out as *const c_void,
+                                    s.d_engram_kv as *mut c_void,
+                                    chunk_elems as u32,
+                                    stream,
+                                )?;
+                                eng_split_tp4 = true;
+                            } else if !rs_active && eng_m <= 128 && w.world_size == 2 && rdma.is_some() {
+                                // TP2 Half-N Split Decode Engram WKV (150 MiB -> 75 MiB/node, bit-exact)
+                                let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
+                                let n_half = 12800usize;
+                                let k_u = eng_k_full as usize;
+                                let w_sub = w_ptr.add(w.rank * n_half * k_u);
+                                let s_sub = s_ptr.add(w.rank * (n_half >> 5) * (k_u >> 5));
+                                let chunk_elems = (eng_m as usize) * n_half;
+                                let my_out = s.d_engram_kv.add(w.rank * chunk_elems);
+                                let peer_out = s.d_engram_kv.add((1 - w.rank) * chunk_elems);
+                                let fp8_tmp = if eng_m > 32 { s.d_splitk as *mut c_void } else { std::ptr::null_mut() };
+                                cuda_check(
+                                    naizi_fp8_linear_bf16(
+                                        cublas, eng_in_ptr, w_sub, s_sub,
+                                        my_out as *mut c_void, fp8_tmp,
+                                        eng_m, n_half as i32, eng_k_full, 0, 0, stream,
+                                    ),
+                                    "engram wkv fp8 split",
+                                )?;
+                                r.allgather_bf16(
+                                    my_out as *const c_void,
+                                    peer_out as *mut c_void,
+                                    chunk_elems as u32,
+                                    stream,
+                                )?;
+                                eng_split_tp2 = true;
+                            } else {
+                                cuda_check(
+                                    naizi_mxfp8_linear_bf16_ex(
+                                        eng_in_ptr, w_ptr, s_ptr,
+                                        s.d_engram_kv as *mut c_void,
+                                        eng_m, 25600, eng_k_full, 0, 0, stream,
+                                    ),
+                                    "engram wkv mxfp8",
+                                )?;
+                            }
+                        }
+                        EngramWkvWeight::Bf16(w_bf16) => {
+                            cuda_check(
+                                naizi_bf16_linear(
+                                    cublas,
+                                    eng_in_ptr,
+                                    w_bf16 as *const c_void,
+                                    s.d_engram_kv as *mut c_void,
+                                    eng_m, 25600, eng_k_full, 0, stream,
+                                ),
+                                "engram wkv bf16",
+                            )?;
+                        }
                     }
                     if eng_split_tp4 {
                         cuda_check(
@@ -682,12 +700,22 @@ impl<'a> ForwardCtx<'a> {
         )?;
 
         let emit_head_proj = |x_ptr: *const c_void, rows: i32, tag: &str| -> Result<()> {
-            cuda_check(
-                naizi_bf16_head_linear_f32(
-                    self.cublas, x_ptr, w.head.w as *const c_void, s.d_logits_local, rows, w.head.n, w.head.k, stream,
+            match w.head {
+                HeadWeight::Bf16 { w: hw, n, k } => cuda_check(
+                    naizi_bf16_head_linear_f32(
+                        self.cublas, x_ptr, hw as *const c_void, s.d_logits_local, rows, n, k, stream,
+                    ),
+                    tag,
                 ),
-                tag,
-            )
+                HeadWeight::Exl3(hw) => cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        x_ptr, hw.trellis, hw.suh, hw.svh,
+                        s.d_logits_local as *mut c_void, s.d_a_had, s.d_splitk,
+                        rows, hw.n, hw.k, hw.rate_x2, hw.codebook, 1, 0, 1.0, stream,
+                    ),
+                    tag,
+                ),
+            }
         };
 
         match head_mode {
@@ -704,43 +732,59 @@ impl<'a> ForwardCtx<'a> {
                 let use_cert_head = *CERT_HEAD.get_or_init(|| {
                     std::env::var("NAIZI_CERT_HEAD").map(|v| v != "0").unwrap_or(true)
                 });
-                if use_cert_head && m <= 192 && (w.head.k & 255) == 0 {
-                    // 2-Stage 100% Exact BF16 Certified LM-Head:
-                    // Stage 1: MXFP4 shortlist (88 MB -> ~0.38ms) -> Top-64/rank
-                    // Stage 2: Exact BF16 FP32 dot product rescore on Top-64/rank (640 KB -> ~0.012ms)
-                    // Stage 3: Exact FP32 global argmax across all ranks
-                    cuda_check(
-                        naizi_mxfp4_dspark_head_linear_f32(
-                            self.cublas, s.d_x_norm as *const c_void, w.head.w as *const c_void,
-                            s.d_logits_local, m, w.head.n, w.head.k, stream,
-                        ),
-                        "cert_head_stage1",
-                    )?;
-                    cuda_check(
-                        naizi_top64_rows_f32(
-                            s.d_logits_local, s.d_argmax_part as *mut c_void,
-                            m, w.vocab_local as i32, w.vocab_start as i32, stream,
-                        ),
-                        "cert_head_top64",
-                    )?;
-                    cuda_check(
-                        naizi_cert_head_rescore_top64_bf16(
-                            s.d_x_norm as *const c_void, w.head.w as *const c_void,
-                            s.d_argmax_part as *const c_void, s.d_logits_local as *mut c_void,
-                            s.d_argmax_local as *mut c_void,
-                            m, w.vocab_local as i32, w.head.k, w.vocab_start as i32, stream,
-                        ),
-                        "cert_head_rescore_bf16",
-                    )?;
-                } else {
-                    emit_head_proj(s.d_x_norm as *const c_void, m, "lm_head_all_argmax")?;
-                    cuda_check(
-                        naizi_argmax_rows_f32(
-                            s.d_logits_local, s.d_argmax_part as *mut c_void, s.d_argmax_local as *mut c_void,
-                            m, w.vocab_local as i32, w.vocab_start as i32, stream,
-                        ),
-                        "argmax_rows",
-                    )?;
+                match w.head {
+                    HeadWeight::Bf16 { w: hw, n, k } if use_cert_head && m <= 192 && (k & 255) == 0 => {
+                        cuda_check(
+                            naizi_mxfp4_dspark_head_linear_f32(
+                                self.cublas, s.d_x_norm as *const c_void, hw as *const c_void,
+                                s.d_logits_local, m, n, k, stream,
+                            ),
+                            "cert_head_stage1",
+                        )?;
+                        cuda_check(
+                            naizi_top64_rows_f32(
+                                s.d_logits_local, s.d_argmax_part as *mut c_void,
+                                m, w.vocab_local as i32, w.vocab_start as i32, stream,
+                            ),
+                            "cert_head_top64",
+                        )?;
+                        cuda_check(
+                            naizi_cert_head_rescore_top64_bf16(
+                                s.d_x_norm as *const c_void, hw as *const c_void,
+                                s.d_argmax_part as *const c_void, s.d_logits_local as *mut c_void,
+                                s.d_argmax_local as *mut c_void,
+                                m, w.vocab_local as i32, k, w.vocab_start as i32, stream,
+                            ),
+                            "cert_head_rescore_bf16",
+                        )?;
+                    }
+                    HeadWeight::Exl3(hw) if use_cert_head && m <= 16 => {
+                        cuda_check(
+                            naizi_exl3_head_cert2_linear(
+                                s.d_x_norm as *const c_void, hw.trellis, hw.suh, hw.svh,
+                                s.d_logits_local, s.d_a_had,
+                                m, hw.n, hw.k, hw.rate_x2, hw.codebook, 1, stream,
+                            ),
+                            "cert2_head_exl3_argmax",
+                        )?;
+                        cuda_check(
+                            naizi_argmax_rows_f32(
+                                s.d_logits_local, s.d_argmax_part as *mut c_void, s.d_argmax_local as *mut c_void,
+                                m, w.vocab_local as i32, w.vocab_start as i32, stream,
+                            ),
+                            "argmax_rows",
+                        )?;
+                    }
+                    _ => {
+                        emit_head_proj(s.d_x_norm as *const c_void, m, "lm_head_all_argmax")?;
+                        cuda_check(
+                            naizi_argmax_rows_f32(
+                                s.d_logits_local, s.d_argmax_part as *mut c_void, s.d_argmax_local as *mut c_void,
+                                m, w.vocab_local as i32, w.vocab_start as i32, stream,
+                            ),
+                            "argmax_rows",
+                        )?;
+                    }
                 }
                 if let Some(r) = rdma {
                     r.argmax_2rank(s.d_argmax_local as *const c_void, s.d_global_argmax_ids, m, stream)?;
@@ -765,40 +809,59 @@ impl<'a> ForwardCtx<'a> {
                 let use_cert_t64 = *CERT_HEAD_T64.get_or_init(|| {
                     std::env::var("NAIZI_CERT_HEAD").map(|v| v != "0").unwrap_or(true)
                 });
-                if use_cert_t64 && m <= 192 && (w.head.k & 255) == 0 {
-                    // 2-Stage 100% Exact BF16 Top-64 Certified LM-Head (-1.03 ms/step on C4 temp>0!)
-                    cuda_check(
-                        naizi_mxfp4_dspark_head_linear_f32(
-                            self.cublas, s.d_x_norm as *const c_void, w.head.w as *const c_void,
-                            s.d_logits_local, m, w.head.n, w.head.k, stream,
-                        ),
-                        "cert_head_t64_stage1",
-                    )?;
-                    cuda_check(
-                        naizi_top64_rows_f32(
-                            s.d_logits_local, s.d_argmax_part as *mut c_void,
-                            m, w.vocab_local as i32, w.vocab_start as i32, stream,
-                        ),
-                        "cert_head_t64_top64",
-                    )?;
-                    cuda_check(
-                        naizi_cert_head_rescore_top64_bf16(
-                            s.d_x_norm as *const c_void, w.head.w as *const c_void,
-                            s.d_argmax_part as *const c_void, s.d_argmax_part as *mut c_void,
-                            std::ptr::null_mut(),
-                            m, w.vocab_local as i32, w.head.k, w.vocab_start as i32, stream,
-                        ),
-                        "cert_head_t64_rescore_bf16",
-                    )?;
-                } else {
-                    emit_head_proj(s.d_x_norm as *const c_void, m, "lm_head_all_top64")?;
-                    cuda_check(
-                        naizi_top64_rows_f32(
-                            s.d_logits_local, s.d_argmax_part as *mut c_void,
-                            m, w.vocab_local as i32, w.vocab_start as i32, stream,
-                        ),
-                        "top64_rows",
-                    )?;
+                match w.head {
+                    HeadWeight::Bf16 { w: hw, n, k } if use_cert_t64 && m <= 192 && (k & 255) == 0 => {
+                        cuda_check(
+                            naizi_mxfp4_dspark_head_linear_f32(
+                                self.cublas, s.d_x_norm as *const c_void, hw as *const c_void,
+                                s.d_logits_local, m, n, k, stream,
+                            ),
+                            "cert_head_t64_stage1",
+                        )?;
+                        cuda_check(
+                            naizi_top64_rows_f32(
+                                s.d_logits_local, s.d_argmax_part as *mut c_void,
+                                m, w.vocab_local as i32, w.vocab_start as i32, stream,
+                            ),
+                            "cert_head_t64_top64",
+                        )?;
+                        cuda_check(
+                            naizi_cert_head_rescore_top64_bf16(
+                                s.d_x_norm as *const c_void, hw as *const c_void,
+                                s.d_argmax_part as *const c_void, s.d_argmax_part as *mut c_void,
+                                std::ptr::null_mut(),
+                                m, w.vocab_local as i32, k, w.vocab_start as i32, stream,
+                            ),
+                            "cert_head_t64_rescore_bf16",
+                        )?;
+                    }
+                    HeadWeight::Exl3(hw) if m <= 16 && use_cert_t64 => {
+                        cuda_check(
+                            naizi_exl3_head_cert2_linear(
+                                s.d_x_norm as *const c_void, hw.trellis, hw.suh, hw.svh,
+                                s.d_logits_local, s.d_a_had,
+                                m, hw.n, hw.k, hw.rate_x2, hw.codebook, 2, stream,
+                            ),
+                            "cert2_head_exl3_top64",
+                        )?;
+                        cuda_check(
+                            naizi_top64_rows_f32(
+                                s.d_logits_local, s.d_argmax_part as *mut c_void,
+                                m, w.vocab_local as i32, w.vocab_start as i32, stream,
+                            ),
+                            "top64_rows",
+                        )?;
+                    }
+                    _ => {
+                        emit_head_proj(s.d_x_norm as *const c_void, m, "lm_head_all_top64")?;
+                        cuda_check(
+                            naizi_top64_rows_f32(
+                                s.d_logits_local, s.d_argmax_part as *mut c_void,
+                                m, w.vocab_local as i32, w.vocab_start as i32, stream,
+                            ),
+                            "top64_rows",
+                        )?;
+                    }
                 }
             }
         }
@@ -966,6 +1029,21 @@ pub(crate) fn emit_40_layers_and_head(
             ctx.emit_csa2_compressor_and_indexer(lw, lid, ratio, kv_src_idx, is_kv_src, is_idx_src, yoco_l20_kv_done)?;
             let ffn_pre_done = ctx.emit_csa2_attn_o_proj_rdma(lw, local_lid, lid, ratio, kv_src_idx, freqs)?;
             ctx.emit_moe_ffn_and_rdma(lw, local_lid, lid, use_engram, ffn_pre_done)?;
+            // Optional offline residual-stream activation probe (0 overhead when `d_probe_h4` is null).
+            if !s.d_probe_h4.is_null() && !ctx.rs_active && !ctx.sp4_active && ctx.m > 0 {
+                let hu = tc.hidden_size;
+                let last_row_off = ((ctx.m as usize) - 1) * 4 * hu;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        s.d_probe_h4.add(local_lid * 4 * hu) as *mut c_void,
+                        ctx.h4_cur.add(last_row_off) as *const c_void,
+                        4 * hu * 2,
+                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    ),
+                    "probe_h4_d2d",
+                )?;
+            }
             // DeepSeek-V4.1 DSpark target layer taps: post-layer outputs of layers 37, 38, 39.
             if dspark_tap_after_layer() && !ctx.rs_active && !ctx.sp4_active && ctx.has_dspark && (37..=39).contains(&lid) && ctx.m <= 4096 {
                 cuda_check(

@@ -45,13 +45,13 @@ __device__ __forceinline__ float4 naizi_ld_evict_first_f4(const void* ptr, uint6
 
 __device__ __forceinline__ void naizi_pdl_launch_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
 
 __device__ __forceinline__ void naizi_pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;");
+    asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
 
@@ -2350,6 +2350,38 @@ int naizi_compact_blk_rows_bf16(
         reinterpret_cast<const __nv_bfloat16*>(src_bf16),
         reinterpret_cast<__nv_bfloat16*>(dst_bf16),
         B, blk, K, row_elems
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void clamped_swiglu_kernel(
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* __restrict__ up,
+    __nv_bfloat16* out,
+    int n, float limit
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = __bfloat162float(gate[i]);
+    float u = __bfloat162float(up[i]);
+    if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    float y = (g / (1.0f + expf(-g))) * u;
+    out[i] = __float2bfloat16(y);
+}
+
+int naizi_clamped_swiglu_bf16(
+    const void* gate_bf16, const void* up_bf16, void* out_bf16,
+    int num_elems, float limit, cudaStream_t stream
+) {
+    if (num_elems <= 0) return 0;
+    clamped_swiglu_kernel<<<(num_elems + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(gate_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(up_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16),
+        num_elems, limit
     );
     return (int)cudaGetLastError();
 }

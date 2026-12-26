@@ -109,8 +109,9 @@ pub(crate) struct ActiveSlot {
     pub(crate) params: GenParams,
     pub(crate) rng_state: u64,
     pub(crate) conf_calib: f32,
-    // Incremental Suffix Automaton + O(1) 4-gram/3-gram Prompt/Output Lookup Index (0.0ms draft fastpath!)
+    // Incremental Suffix Automaton + Optional External Prediction Oracle + O(1) 4-gram/3-gram Lookup Index
     pub(crate) suffix_idx: crate::suffix_automaton::NaiziSuffixIndex,
+    pub(crate) prediction_oracle: Option<crate::suffix_automaton::NaiziPredictionOracle>,
     pub(crate) ngram4: std::collections::HashMap<u64, usize>,
     pub(crate) ngram3: std::collections::HashMap<u64, usize>,
     pub(crate) ngram_indexed_len: usize,
@@ -194,16 +195,33 @@ impl ActiveSlot {
 
     /// Post-Draft Suffix Automaton tail continuation (`NAIZI_SUFFIX_TAIL_EXT`).
     pub(crate) fn lookup_post_draft_tail(&mut self, drafts: &[i32], max_ext: usize, eos: i32) -> (Vec<i32>, usize) {
+        if let Some(ref mut oracle) = self.prediction_oracle {
+            let mut probe = Vec::with_capacity(64);
+            let hist_keep = self.all_tokens.len().min(64usize.saturating_sub(drafts.len()));
+            probe.extend_from_slice(&self.all_tokens[self.all_tokens.len() - hist_keep..]);
+            probe.extend_from_slice(drafts);
+            let (pred_ext, pred_mlen) = oracle.query(&probe, max_ext, eos, TOK_EOT);
+            if pred_mlen >= 3 && !pred_ext.is_empty() {
+                return (pred_ext, pred_mlen);
+            }
+        }
         self.suffix_idx
             .query_tail_continuation(&self.all_tokens, drafts, max_ext, eos, TOK_EOT)
     }
 
-    /// Incremental Suffix Automaton + O(1) 4-gram/3-gram prompt+output continuation lookup.
+    /// Incremental Suffix Automaton + External Prediction Oracle + O(1) 4-gram/3-gram continuation lookup.
     /// Returns `(continuation_tokens, high_conf_flag, matched_prefix_len)`.
     pub(crate) fn lookup_draft(&mut self, max_len: usize, eos: i32) -> (Vec<i32>, bool, usize) {
         let n = self.all_tokens.len();
         if n < 5 || max_len == 0 {
             return (Vec::new(), false, 0);
+        }
+        // 0. Highest-priority lossless oracle: OpenAI Predicted Outputs (`prediction` field)
+        if let Some(ref mut oracle) = self.prediction_oracle {
+            let (pred_cont, pred_mlen) = oracle.query(&self.all_tokens, max_len, eos, TOK_EOT);
+            if pred_mlen >= 3 && !pred_cont.is_empty() {
+                return (pred_cont, true, pred_mlen.max(8));
+            }
         }
         // 1. Primary path: Exact Blumer Suffix Automaton (finds longest suffix up to 64 tokens, 0 collisions!)
         let (sam_cont, sam_mlen) = self.suffix_idx.query_continuation(&self.all_tokens, max_len, eos, TOK_EOT);
@@ -508,7 +526,52 @@ impl ActiveSlot {
             }
             seen_sorted.clear();
             top64.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            return self.sample_from_top64_constrained(&top64, abs_pos, eos, tokenizer);
+            // Check Top-64 first (fast path); if 0 of Top-64 satisfy the JSON schema, scan full vocab
+            // rather than silently falling back to unconstrained sampling (WenFeng #7)!
+            if let Some(ref g) = self.json_grammar {
+                let mut allowed: Vec<(i32, f32)> = Vec::with_capacity(64);
+                for &(id, logit) in &top64 {
+                    if id == eos || id == TOK_EOT {
+                        if g.can_finish() {
+                            allowed.push((id, logit));
+                        }
+                        continue;
+                    }
+                    if id >= 0 {
+                        if let Ok(piece) = tokenizer.decode(&[id as u32], true) {
+                            if !piece.is_empty() && g.try_advance_str(&piece).is_some() {
+                                allowed.push((id, logit));
+                            }
+                        }
+                    }
+                }
+                if !allowed.is_empty() {
+                    return self.sample_from_top64(&allowed, abs_pos);
+                }
+                let mut best_id: Option<i32> = None;
+                let mut best_v = f32::NEG_INFINITY;
+                for (i, &raw_v) in logits.iter().enumerate() {
+                    if !raw_v.is_finite() || raw_v <= best_v {
+                        continue;
+                    }
+                    let id = i as i32;
+                    let ok = if id == eos || id == TOK_EOT {
+                        g.can_finish()
+                    } else if let Ok(piece) = tokenizer.decode(&[id as u32], true) {
+                        !piece.is_empty() && g.try_advance_str(&piece).is_some()
+                    } else {
+                        false
+                    };
+                    if ok {
+                        best_v = raw_v;
+                        best_id = Some(id);
+                    }
+                }
+                if let Some(id) = best_id {
+                    return id;
+                }
+            }
+            return self.sample_from_top64(&top64, abs_pos);
         }
         self.sample_from_logits(logits, abs_pos)
     }
@@ -1218,6 +1281,7 @@ mod tests {
                 explicit_seed: true,
                 start_in_thinking: false,
                 json_mode: None,
+                json_schema: None,
                 logprobs: false,
                 top_logprobs: 0,
                 ignore_eos: false,
@@ -1227,6 +1291,7 @@ mod tests {
             rng_state: 7,
             conf_calib: 0.0,
             suffix_idx: crate::suffix_automaton::NaiziSuffixIndex::new(),
+            prediction_oracle: None,
             ngram4: std::collections::HashMap::new(),
             ngram3: std::collections::HashMap::new(),
             ngram_indexed_len: 0,

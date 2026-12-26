@@ -11,7 +11,7 @@ pub use input::{
     validate_max_tokens_bounds, validate_prompt_budget, validate_sampling_bounds,
     ValidatedSampling, MODEL_OFFICIAL_ID, MODEL_UNCENSORED_ID,
 };
-pub use json_grammar::{response_format_json_mode, JsonGrammarState};
+pub use json_grammar::{response_format_json_mode, CompiledSchema, JsonGrammarState};
 pub use system::{
     clamp_gb10_min_free_kbytes, read_thermal_zone_c, read_uma_mem_available_mib,
     should_clamp_min_free_kbytes, uma_guard_min_mib,

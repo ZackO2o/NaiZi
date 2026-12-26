@@ -652,4 +652,62 @@ mod http_integration_tests {
         assert_eq!(j["usage"]["prompt_tokens"], 3);
         assert_eq!(j["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
     }
+
+    #[test]
+    fn default_thinking_short_cutoff_policy_matrix() {
+        use crate::handlers::resolve_default_thinking_with_cutoff as resolve;
+        // Default ON with cutoff=256:
+        assert!(resolve(None, None, true, 256));
+        assert!(resolve(None, Some(256), true, 256));
+        assert!(resolve(None, Some(400), true, 256));
+        assert!(resolve(None, Some(6144), true, 256));
+        assert!(!resolve(None, Some(60), true, 256));
+        assert!(!resolve(None, Some(255), true, 256));
+        // Explicit intent always overrides cutoff:
+        assert!(resolve(Some(true), Some(30), true, 256));
+        assert!(resolve(Some(true), Some(60), false, 256));
+        assert!(!resolve(Some(false), Some(8192), true, 256));
+        // cutoff=0 disables short-budget auto-skip:
+        assert!(resolve(None, Some(60), true, 0));
+        // Default OFF stays off unless explicitly enabled:
+        assert!(!resolve(None, Some(4096), false, 256));
+    }
+
+    #[tokio::test]
+    async fn http_responses_accepts_reasoning_encrypted_content_and_rejects_unknown_include() {
+        let (addr, mut rx) = spawn_test_server().await;
+        tokio::spawn(async move {
+            if let Some(req) = rx.recv().await {
+                let _ = req.tx.send(TokenEvent::Token {
+                    _token_id: 3,
+                    text_delta: "OK".to_string(),
+                    is_reasoning: false,
+                    logprob: None,
+                });
+                let _ = req.tx.send(TokenEvent::Done {
+                    finish_reason: "stop".to_string(),
+                    prompt_tokens: req.prompt_tokens.len(),
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                });
+            }
+        });
+        let ok_payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "include": ["reasoning.encrypted_content"],
+            "max_output_tokens": 32
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/responses", Some(&ok_payload)).await.0, 200);
+
+        let bad_payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "include": ["unsupported.field"],
+            "max_output_tokens": 32
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/responses", Some(&bad_payload)).await.0, 400);
+    }
 }

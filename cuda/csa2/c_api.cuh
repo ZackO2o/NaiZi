@@ -401,7 +401,7 @@ int naizi_csa2_flash_attn_qrope_bf16(
     const bool strict_det = (fuse_q_rope & 2) != 0;
     const bool short_ctx = (fuse_q_rope & 4) != 0;
     fuse_q_rope &= 1;
-    if (M > 16 && (H_local % 32 == 0)) {
+    if (M > 64 && !strict_det && (H_local % 32 == 0)) {
         static bool smem_configured = false;
         constexpr size_t dyn_bytes = (64 * 528) + 8192 + 4096 + 1024 + 512 + 128 + 64;
         if (!smem_configured) {
@@ -668,6 +668,95 @@ int naizi_csa2_flash_attn_sp4_mxfp8_woa(
             c_f8, c_sf, g_kv_f8.d_meta,
             topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
             woa_q_base, woa_sf_base,
+            M, m_pad, layer_id, num_layers, kv_src_idx, max_pages, ratio, index_topk, swa_window, swa_min_pos, q_rope_flag
+        );
+    }
+    return (int)cudaGetLastError();
+}
+
+int naizi_csa2_flash_attn_tp2_exl3_woa_mxfp8(
+    const void* q_bf16, const void* kv_win_cur, const void* win_ring_bf16,
+    const int32_t* kv_page_table, const uint8_t* pool_ckv_q, const uint8_t* pool_ckv_sf,
+    const int32_t* topk_idxs, const float* attn_sink,
+    const int32_t* slot_ids, const int32_t* positions, const float* inv_freqs,
+    const void* const* wo_a_suh_ptrs,
+    void* out_woa_mxfp8_packed, int M, int layer_id, int num_layers,
+    int kv_src_idx, int max_comp_len, int max_pages, int ratio, int index_topk, int swa_window,
+    int swa_min_pos, int fuse_q_rope, cudaStream_t stream
+) {
+    if (M <= 0) return 0;
+    if (M < 128 || (M & 127) != 0) return cudaErrorInvalidValue;
+    static bool smem_tp2_configured = false;
+    constexpr size_t dyn_bytes = 35904;
+    if (!smem_tp2_configured) {
+        cudaFuncSetAttribute(csa2_flash_attn_tp2_exl3_woa_mxfp8_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dyn_bytes);
+        cudaFuncSetAttribute(csa2_flash_attn_tp2_exl3_woa_mxfp8_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dyn_bytes);
+        smem_tp2_configured = true;
+    }
+    if (layer_id == 0) g_kv_f8.last_kv_src = -1;
+    cudaError_t err = g_kv_f8.ensure(M, max_comp_len);
+    if (err != cudaSuccess) return (int)err;
+
+    int q_blocks = (M + kSwaWin + 7) / 8;
+    if (q_blocks > 256) q_blocks = 256;
+    csa2_quant_win_ring_meta_f8_kernel<<<q_blocks, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
+        reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
+        slot_ids, positions,
+        g_kv_f8.d_win_f8, g_kv_f8.d_win_sf,
+        g_kv_f8.d_ring_f8, g_kv_f8.d_ring_sf,
+        g_kv_f8.d_meta,
+        M, layer_id, num_layers, ratio, max_comp_len
+    );
+    const uint8_t *c_f8 = nullptr, *c_sf = nullptr;
+    if (M >= 512 && ratio > 0 && pool_ckv_q != nullptr && kv_src_idx >= 0) {
+        const bool need_comp_quant = (layer_id == 2 || layer_id == 8 || layer_id == 14 || layer_id == 20
+            || kv_src_idx != g_kv_f8.last_kv_src
+            || layer_id != g_kv_f8.last_layer + 1
+            || M != g_kv_f8.last_M);
+        if (need_comp_quant) {
+            csa2_quant_comp_kv_f8_kernel<<<256, 256, 0, stream>>>(
+                kv_page_table, pool_ckv_q, pool_ckv_sf,
+                g_kv_f8.d_meta,
+                g_kv_f8.d_comp_f8, g_kv_f8.d_comp_sf,
+                kv_src_idx, max_pages
+            );
+        }
+        g_kv_f8.last_kv_src = kv_src_idx;
+        g_kv_f8.last_layer  = layer_id;
+        g_kv_f8.last_M      = M;
+        c_f8 = g_kv_f8.d_comp_f8;
+        c_sf = g_kv_f8.d_comp_sf;
+    }
+
+    const int m_pad = (M + 127) & ~127;
+    uint8_t* woa_q_base  = reinterpret_cast<uint8_t*>(out_woa_mxfp8_packed);
+    uint8_t* woa_sf_base = woa_q_base + 4ULL * static_cast<size_t>(M) * 4096u;
+    const bool fast_pq = ((fuse_q_rope & 2) != 0) && (ratio == 0 || c_f8 != nullptr);
+    const int q_rope_flag = fuse_q_rope & 1;
+    const __half* const* suh_ptrs = reinterpret_cast<const __half* const*>(wo_a_suh_ptrs);
+    if (fast_pq) {
+        csa2_flash_attn_tp2_exl3_woa_mxfp8_kernel<true><<<dim3(M), 256, dyn_bytes, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
+            kv_page_table, pool_ckv_q, pool_ckv_sf,
+            g_kv_f8.d_win_f8, g_kv_f8.d_win_sf,
+            g_kv_f8.d_ring_f8, g_kv_f8.d_ring_sf,
+            c_f8, c_sf, g_kv_f8.d_meta,
+            topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
+            suh_ptrs, woa_q_base, woa_sf_base,
+            M, m_pad, layer_id, num_layers, kv_src_idx, max_pages, ratio, index_topk, swa_window, swa_min_pos, q_rope_flag
+        );
+    } else {
+        csa2_flash_attn_tp2_exl3_woa_mxfp8_kernel<false><<<dim3(M), 256, dyn_bytes, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
+            kv_page_table, pool_ckv_q, pool_ckv_sf,
+            g_kv_f8.d_win_f8, g_kv_f8.d_win_sf,
+            g_kv_f8.d_ring_f8, g_kv_f8.d_ring_sf,
+            c_f8, c_sf, g_kv_f8.d_meta,
+            topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
+            suh_ptrs, woa_q_base, woa_sf_base,
             M, m_pad, layer_id, num_layers, kv_src_idx, max_pages, ratio, index_topk, swa_window, swa_min_pos, q_rope_flag
         );
     }

@@ -82,9 +82,17 @@ fn infer_unique_tool_name(args_val: Option<&Value>, hints: &[ToolSchemaHint]) ->
     matched.map(String::from)
 }
 
-/// Strip orphan and post-invoke DSML / tool wrapper closing tags without touching normal text.
+/// Strip orphan, post-invoke, and trailing truncated bare DSML / localized tool wrapper tags.
 pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
-    if !s.contains("DSML") && !s.contains("dsml:") && !s.contains("tool▁calls") {
+    if !s.contains("DSML")
+        && !s.contains("dsml:")
+        && !s.contains("tool▁calls")
+        && !s.contains("调用")
+        && !s.contains("｜invoke｜")
+        && !s.contains("|invoke|")
+        && !s.contains("｜tool_call｜")
+        && !s.contains("|tool_call|")
+    {
         return s.to_string();
     }
     let mut out = s.to_string();
@@ -106,12 +114,111 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
         "</dsml:invoke>", "</dsml: invoke>",
         "</dsml:parameter>", "</dsml: parameter>",
         "<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>",
+        "<｜调用｜>", "</｜调用｜>", "<|调用|>", "</|调用|>",
+        "< | 调用 | >", "</ | 调用 | >", "<｜ 调用 ｜>", "</｜ 调用 ｜>",
+        "<｜invoke｜>", "</｜invoke｜>", "<|invoke|>", "</|invoke|>",
+        "<｜tool_call｜>", "</｜tool_call｜>", "<|tool_call|>", "</|tool_call|>",
     ] {
         if out.contains(w) {
             out = out.replace(w, "");
         }
     }
+    // Strip dangling orphan DSML parameter tails (e.g. `<｜DSML｜parameter name="name" string="true">pwsh`
+    // emitted without an enclosing `<｜DSML｜invoke>`).
+    for orphan_param in [
+        "<｜DSML｜parameter",
+        "<｜DSML｜ parameter",
+        "<|DSML|parameter",
+        "<|DSML| parameter",
+        "< | DSML | parameter",
+        "<dsml:parameter",
+    ] {
+        if let Some(pos) = out.find(orphan_param) {
+            if !out[..pos].contains("invoke name=\"") {
+                out.truncate(pos);
+            }
+        }
+    }
+    // Strip trailing truncated/bare DSML opener at token limit (e.g. `<｜DSML｜`, `<｜DSML｜invoke name="foo`)
+    for opener in [
+        "<｜DSML｜",
+        "</｜DSML｜",
+        "<|DSML|",
+        "</|DSML|",
+        "< | DSML |",
+        "</ | DSML |",
+        "<dsml:",
+        "</dsml:",
+    ] {
+        if let Some(pos) = out.rfind(opener) {
+            if !out[pos..].contains('>') {
+                out.truncate(pos);
+            }
+        }
+    }
     out
+}
+
+/// Strip suppressed DSML, `<tool_call>`, or localized `<｜调用｜>` envelopes emitted when `tool_choice == "none"`.
+pub(crate) fn strip_suppressed_dsml(text: &str) -> String {
+    if !text.contains("DSML")
+        && !text.contains("dsml:")
+        && !text.contains("<tool_call>")
+        && !text.contains("调用")
+    {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (open, close) in [
+        ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
+        ("<|DSML|function_calls>", "</|DSML|function_calls>"),
+        ("<dsml:function_calls>", "</dsml:function_calls>"),
+        ("<tool_call>", "</tool_call>"),
+        ("<｜调用｜>", "</｜调用｜>"),
+        ("<|调用|>", "</|调用|>"),
+    ] {
+        while let Some(s) = out.find(open) {
+            if let Some(e_rel) = out[s..].find(close) {
+                out.replace_range(s..s + e_rel + close.len(), "");
+            } else {
+                out.truncate(s);
+                break;
+            }
+        }
+    }
+    // Also strip any bare/truncated invoke or localized call block if outer wrapper was omitted
+    for opener in ["<｜DSML｜invoke", "<|DSML|invoke", "<dsml:invoke", "<｜调用｜>", "<|调用|>", "< | 调用 | >"] {
+        if let Some(s) = out.find(opener) {
+            out.truncate(s);
+        }
+    }
+    strip_dsml_wrapper_tags(&out).trim().to_string()
+}
+
+/// Return byte ranges of balanced markdown fenced code blocks (```` ```...``` ````) so quoted DSML inside code
+/// fences is preserved as text rather than hijacked as a live tool call (dgxtalk IO011).
+fn markdown_code_fence_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut in_fence: Option<usize> = None;
+    let mut off = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            match in_fence {
+                None => in_fence = Some(off),
+                Some(start) => {
+                    ranges.push((start, off + line.len()));
+                    in_fence = None;
+                }
+            }
+        }
+        off += line.len();
+    }
+    ranges
+}
+
+fn pos_inside_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
 }
 
 fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
@@ -122,11 +229,10 @@ fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
         let open_tag = &tail[tag_s..tag_s + gt_rel];
         let val_s = tag_s + gt_rel + 1;
         if open_tag.contains("name=\"name\"") {
-            if let Some(end_rel) = tail[val_s..].find('<') {
-                let nm = tail[val_s..val_s + end_rel].trim();
-                if !nm.is_empty() {
-                    return Some(nm.to_string());
-                }
+            let end_rel = tail[val_s..].find('<').unwrap_or(tail.len() - val_s);
+            let nm = tail[val_s..val_s + end_rel].trim();
+            if !nm.is_empty() {
+                return Some(nm.to_string());
             }
         }
         scan = val_s;
@@ -135,8 +241,18 @@ fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
 }
 
 fn parse_tool_json_with_recovery(raw: &str) -> (Option<Value>, Option<String>) {
-    // Handle mixed `<tool_call>{"arguments":{...}</｜DSML｜ parameter>...` tails cleanly.
-    let dsml_cut = ["</｜DSML｜", "</|DSML|", "<｜DSML｜", "<|DSML|", "</dsml:", "<dsml:"]
+    // Handle mixed `<tool_call>{"arguments":{...}</｜DSML｜ parameter>...` and
+    // `<｜调用｜>{"arguments":{...},"name":"pwsh"} <｜DSML｜parameter name="name" string="true">pwsh` tails cleanly.
+    let dsml_cut = [
+        "</｜DSML｜",
+        "</|DSML|",
+        "<｜DSML｜",
+        "<|DSML|",
+        "</ | DSML |",
+        "< | DSML |",
+        "</dsml:",
+        "<dsml:",
+    ]
         .iter()
         .filter_map(|tag| raw.find(tag))
         .min();
@@ -167,7 +283,31 @@ fn parse_tool_json_with_recovery(raw: &str) -> (Option<Value>, Option<String>) {
     (parsed, dsml_name)
 }
 
-///Parse one or multiple `<tool_call>...</tool_call>` blocks (supports parallel tool calling!).
+const JSON_TOOL_OPENERS: &[(&str, &str)] = &[
+    ("<tool_call>", "</tool_call>"),
+    ("<｜调用｜>", "</｜调用｜>"),
+    ("<|调用|>", "</|调用|>"),
+    ("< | 调用 | >", "</ | 调用 | >"),
+    ("<｜ 调用 ｜>", "</｜ 调用 ｜>"),
+    ("<｜invoke｜>", "</｜invoke｜>"),
+    ("<|invoke|>", "</|invoke|>"),
+    ("<｜tool_call｜>", "</｜tool_call｜>"),
+    ("<|tool_call|>", "</|tool_call|>"),
+];
+
+fn find_earliest_json_tool_opener(hay: &str) -> Option<(usize, &'static str, &'static str)> {
+    let mut best: Option<(usize, &'static str, &'static str)> = None;
+    for &(open, close) in JSON_TOOL_OPENERS {
+        if let Some(pos) = hay.find(open) {
+            if best.map_or(true, |(bp, _, _)| pos < bp) {
+                best = Some((pos, open, close));
+            }
+        }
+    }
+    best
+}
+
+///Parse one or multiple `<tool_call>...</tool_call>` or localized `<｜调用｜>{...}` blocks (supports parallel tool calling!).
 pub(crate) fn parse_tool_calls_from_text(text: &str) -> (String, Option<Value>) {
     parse_tool_calls_from_text_with_hints(text, &[])
 }
@@ -178,23 +318,29 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
     let mut cleaned = String::new();
     let mut cursor = 0usize;
     let ts = now_unix();
+    let fence_ranges = markdown_code_fence_ranges(text);
 
-    while let Some(rel_start) = text[cursor..].find("<tool_call>") {
+    while let Some((rel_start, open_tag, close_tag)) = find_earliest_json_tool_opener(&text[cursor..]) {
         let start = cursor + rel_start;
-        let after_open = start + 11;
+        if pos_inside_ranges(start, &fence_ranges) {
+            cleaned.push_str(&text[cursor..start + open_tag.len()]);
+            cursor = start + open_tag.len();
+            continue;
+        }
+        let after_open = start + open_tag.len();
         let rest = &text[after_open..];
-        let rel_close = rest.find("</tool_call>");
-        let rel_next = rest.find("<tool_call>");
-        //Determine segment end: earliest of `</tool_call>`, next `<tool_call>` (handles omitted closing tags or nested `<tool_call>`), or EOF.
+        let rel_close = rest.find(close_tag);
+        let rel_next = find_earliest_json_tool_opener(rest).map(|(p, _, _)| p);
+        //Determine segment end: earliest of closing tag, next opener (handles omitted closing tags or nested openers), or EOF.
         let (seg_end, next_cursor) = match (rel_close, rel_next) {
             (Some(c), Some(n)) if n < c => (after_open + n, after_open + n),
-            (Some(c), _) => (after_open + c, after_open + c + 12),
+            (Some(c), _) => (after_open + c, after_open + c + close_tag.len()),
             (None, Some(n)) => (after_open + n, after_open + n),
             (None, None) => (text.len(), text.len()),
         };
         let mut inner = text[after_open..seg_end].trim();
-        while let Some(nested) = inner.find("<tool_call>") {
-            inner = inner[nested + 11..].trim();
+        while let Some((nested, n_open, _)) = find_earliest_json_tool_opener(inner) {
+            inner = inner[nested + n_open.len()..].trim();
         }
         if inner.is_empty() {
             //Nested duplicate `<tool_call>\n<tool_call>`: keep preamble before outer tag, advance to inner tag.
@@ -238,7 +384,9 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
 
     if !formatted.is_empty() {
         cleaned.push_str(&text[cursor..]);
-        let cleaned = cleaned.replace("</tool_call>", "").replace("<tool_call>", "");
+        let cleaned = strip_dsml_wrapper_tags(&cleaned)
+            .replace("</tool_call>", "")
+            .replace("<tool_call>", "");
         return (cleaned.trim().to_string(), Some(Value::Array(formatted)));
     }
 
@@ -255,40 +403,68 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         }
         best
     };
-    const INVOKE_CLOSE_TAGS: &[&str] = &[
+    const INVOKE_CLOSE_DSML: &[&str] = &[
         "</｜DSML｜invoke>",
         "</｜DSML｜ invoke>",
         "</|DSML|invoke>",
         "</|DSML| invoke>",
         "</dsml:invoke>",
         "</dsml: invoke>",
-        "</invoke>",
     ];
-    const PARAM_CLOSE_TAGS: &[&str] = &[
+    const INVOKE_CLOSE_BARE: &[&str] = &["</invoke>"];
+    const PARAM_CLOSE_DSML: &[&str] = &[
         "</｜DSML｜parameter>",
         "</｜DSML｜ parameter>",
         "</|DSML|parameter>",
         "</|DSML| parameter>",
         "</dsml:parameter>",
         "</dsml: parameter>",
-        "</parameter>",
     ];
+    const PARAM_CLOSE_BARE: &[&str] = &["</parameter>"];
     const DSML_OPEN_WRAPPERS: &[&str] = &[
         "<｜DSML｜",
         "<|DSML|",
+        "< | DSML |",
         "<dsml:",
     ];
     let mut dsml_calls = Vec::new();
-    let first_dsml_pos = find_first_tag(text, DSML_OPEN_WRAPPERS).map(|(p, _)| p);
+    let first_dsml_pos = {
+        let mut s_pos = 0usize;
+        let mut found = None;
+        while let Some((rel, tlen)) = find_first_tag(&text[s_pos..], DSML_OPEN_WRAPPERS) {
+            let abs = s_pos + rel;
+            if !pos_inside_ranges(abs, &fence_ranges) {
+                found = Some(abs);
+                break;
+            }
+            s_pos = abs + tlen;
+        }
+        found
+    };
     let mut scan = first_dsml_pos.unwrap_or(text.len());
-    while let Some(rel) = text[scan..].find("invoke name=\"") {
-        let name_start = scan + rel + 13;
+    while let Some(rel) = text[scan..].find("invoke") {
+        let inv_abs = scan + rel;
+        if pos_inside_ranges(inv_abs, &fence_ranges) {
+            scan = inv_abs + 6;
+            continue;
+        }
+        let after_inv = &text[inv_abs + 6..];
+        let trimmed_inv = after_inv.trim_start();
+        if !trimmed_inv.starts_with("name=\"") {
+            scan = inv_abs + 6;
+            continue;
+        }
+        let name_start = text.len() - trimmed_inv.len() + 6;
         let Some(name_end_rel) = text[name_start..].find('"') else { break };
         let fn_name = text[name_start..name_start + name_end_rel].trim();
         let after_quote = name_start + name_end_rel + 1;
         let Some(open_gt) = text[after_quote..].find('>') else { break };
         let body_start = after_quote + open_gt + 1;
-        let (body_end, next_scan) = match find_first_tag(&text[body_start..], INVOKE_CLOSE_TAGS) {
+        // Prefer DSML-prefixed close tag so literal `</invoke>` inside code parameter values doesn't truncate (MiaAI-Lab #273).
+        let dsml_close = find_first_tag(&text[body_start..], INVOKE_CLOSE_DSML)
+            .or_else(|| find_first_tag(&text[body_start..], INVOKE_CLOSE_BARE));
+        let has_explicit_close = dsml_close.is_some();
+        let (body_end, next_scan) = match dsml_close {
             Some((end_rel, tag_len)) => (body_start + end_rel, body_start + end_rel + tag_len),
             None => match text[body_start..].find("invoke name=\"") {
                 Some(nxt) => (body_start + nxt, body_start + nxt),
@@ -297,10 +473,19 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         };
         let body = &text[body_start..body_end];
         let mut args_map = serde_json::Map::new();
+        let mut had_truncated_param = false;
         let mut pscan = 0usize;
-        while let Some(prel) = body[pscan..].find("parameter ") {
+        while let Some(prel) = body[pscan..].find("parameter") {
             let tag_s = pscan + prel;
-            let Some(gt_rel) = body[tag_s..].find('>') else { break };
+            let after_p = &body[tag_s + 9..];
+            if !after_p.starts_with(|c: char| c.is_ascii_whitespace() || c == 'n') {
+                pscan = tag_s + 9;
+                continue;
+            }
+            let Some(gt_rel) = body[tag_s..].find('>') else {
+                had_truncated_param = true;
+                break;
+            };
             let open_tag = &body[tag_s..tag_s + gt_rel];
             let Some(n_rel) = open_tag.find("name=\"") else {
                 pscan = tag_s + gt_rel + 1;
@@ -314,7 +499,13 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
             let pname = &open_tag[ns..ns + ne];
             let force_string = open_tag.contains("string=\"true\"");
             let val_s = tag_s + gt_rel + 1;
-            let Some((val_e_rel, pclose_len)) = find_first_tag(&body[val_s..], PARAM_CLOSE_TAGS) else { break };
+            // Prefer DSML-prefixed parameter close tag so literal `</parameter>` inside code values doesn't truncate!
+            let pclose = find_first_tag(&body[val_s..], PARAM_CLOSE_DSML)
+                .or_else(|| find_first_tag(&body[val_s..], PARAM_CLOSE_BARE));
+            let Some((val_e_rel, pclose_len)) = pclose else {
+                had_truncated_param = true;
+                break;
+            };
             let raw_v = &body[val_s..val_s + val_e_rel];
             let jv = if force_string {
                 Value::String(raw_v.to_string())
@@ -325,7 +516,8 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
             args_map.insert(pname.to_string(), jv);
             pscan = val_s + val_e_rel + pclose_len;
         }
-        if !fn_name.is_empty() {
+        // Do not salvage a truncated invoke whose parameter was cut mid-flight by max_tokens (WenFeng #25).
+        if !fn_name.is_empty() && (has_explicit_close || !had_truncated_param) {
             dsml_calls.push(json!({
                 "id": next_tool_call_id(ts),
                 "type": "function",
@@ -443,7 +635,23 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         fcleaned.push_str(&text[fcur..]);
         return (strip_dsml_wrapper_tags(&fcleaned).trim().to_string(), Some(Value::Array(fenced_calls)));
     }
-    let cleaned_plain = strip_dsml_wrapper_tags(text);
+    let cleaned_plain = if fence_ranges.is_empty() {
+        strip_dsml_wrapper_tags(text)
+    } else {
+        let mut out = String::with_capacity(text.len());
+        let mut cur = 0usize;
+        for &(s, e) in &fence_ranges {
+            if s > cur {
+                out.push_str(&strip_dsml_wrapper_tags(&text[cur..s]));
+            }
+            out.push_str(&text[s..e]);
+            cur = e;
+        }
+        if cur < text.len() {
+            out.push_str(&strip_dsml_wrapper_tags(&text[cur..]));
+        }
+        out
+    };
     if cleaned_plain.len() != text.len() {
         return (cleaned_plain.trim_end().to_string(), None);
     }
@@ -458,42 +666,134 @@ pub(crate) struct ParsedToolCall {
     pub(crate) arguments: String,
 }
 
-pub(crate) const STREAM_TOOL_TAGS_ALWAYS: &[&str] = &[
-    "<tool_call>",
-    "<｜DSML｜",
-    "</｜DSML｜",
-    "<|DSML|",
-    "</|DSML|",
-    "<dsml:",
-    "</dsml:",
-    "<｜tool▁calls▁begin｜>",
-    "<｜tool▁call▁begin｜>",
+/// Fine-grained incremental streaming tool-call events so OpenAI `delta.tool_calls` and Anthropic
+/// `input_json_delta` emit live argument chunks while DeepSeek DSML parameters are still decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamToolDelta {
+    Start { index: usize, id: String, name: String },
+    ArgsDelta { index: usize, delta: String },
+    End { index: usize },
+}
+
+#[derive(Debug, Clone)]
+enum ActiveDsmlParam {
+    StringStream,
+    BufferedTyped { key: String },
+}
+
+#[derive(Debug, Clone)]
+enum DsmlStreamState {
+    Idle,
+    InInvoke {
+        index: usize,
+        param_count: usize,
+        active_param: Option<ActiveDsmlParam>,
+    },
+}
+
+const STREAM_DSML_INVOKE_CLOSE: &[&str] = &[
+    "</｜DSML｜invoke>",
+    "</｜DSML｜ invoke>",
+    "</|DSML|invoke>",
+    "</|DSML| invoke>",
+    "</dsml:invoke>",
+    "</dsml: invoke>",
 ];
 
-pub(crate) const STREAM_TOOL_TAGS_FENCE: &[&str] = &[
-    "```json",
-    "```\n",
-    "```\r\n",
+const STREAM_DSML_PARAM_CLOSE: &[&str] = &[
+    "</｜DSML｜parameter>",
+    "</｜DSML｜ parameter>",
+    "</|DSML|parameter>",
+    "</|DSML| parameter>",
+    "</dsml:parameter>",
+    "</dsml: parameter>",
 ];
 
-pub(crate) fn find_earliest_tool_trigger(s: &str, watch_fences: bool) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for tag in STREAM_TOOL_TAGS_ALWAYS {
-        if let Some(pos) = s.find(tag) {
-            best = Some(best.map_or(pos, |b| b.min(pos)));
-        }
-    }
-    if watch_fences {
-        for tag in STREAM_TOOL_TAGS_FENCE {
-            if let Some(pos) = s.find(tag) {
-                best = Some(best.map_or(pos, |b| b.min(pos)));
+fn find_earliest_tag_in<'a>(hay: &str, tags: &[&'a str]) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for &t in tags {
+        if let Some(pos) = hay.find(t) {
+            if best.map_or(true, |(bp, _)| pos < bp) {
+                best = Some((pos, t.len()));
             }
         }
     }
     best
 }
 
-pub(crate) fn longest_tool_trigger_suffix(s: &str, watch_fences: bool) -> usize {
+fn longest_prefix_suffix(hay: &str, tags: &[&str]) -> usize {
+    let mut best = 0usize;
+    for &tag in tags {
+        let max_len = hay.len().min(tag.len().saturating_sub(1));
+        for k in (1..=max_len).rev() {
+            if k <= best {
+                break;
+            }
+            let start = hay.len() - k;
+            if hay.is_char_boundary(start) && tag.is_char_boundary(k) && &hay[start..] == &tag[..k] {
+                best = k;
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// JSON-escape raw string content without surrounding double quotes.
+fn json_escape_inner(s: &str) -> String {
+    let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    if quoted.len() >= 2 {
+        quoted[1..quoted.len() - 1].to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn stream_tool_args_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAIZI_STREAM_TOOL_ARGS")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+pub(crate) const STREAM_TOOL_TAGS_ALWAYS: &[&str] = &[
+    "<tool_call>",
+    "<｜调用｜>",
+    "<|调用|>",
+    "< | 调用 | >",
+    "<｜ 调用 ｜>",
+    "<｜invoke｜>",
+    "<|invoke|>",
+    "<｜tool_call｜>",
+    "<|tool_call|>",
+    "<｜DSML｜",
+    "</｜DSML｜",
+    "<|DSML|",
+    "</|DSML|",
+    "< | DSML |",
+    "</ | DSML |",
+    "<dsml:",
+    "</dsml:",
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁call▁begin｜>",
+];
+
+// Do NOT trigger streaming tool buffering on ordinary markdown fences (` ```json ` / ` ```\n `) because
+// `drain_complete_xml_tool_calls` only drains XML/DSML calls — watching fences stalls SSE streaming on every
+// code block in tool-enabled chats (WenFeng #7)! Non-streaming fallback still recovers fenced JSON if needed.
+pub(crate) fn find_earliest_tool_trigger(s: &str, _watch_fences: bool) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for tag in STREAM_TOOL_TAGS_ALWAYS {
+        if let Some(pos) = s.find(tag) {
+            best = Some(best.map_or(pos, |b| b.min(pos)));
+        }
+    }
+    best
+}
+
+pub(crate) fn longest_tool_trigger_suffix(s: &str, _watch_fences: bool) -> usize {
     let mut max_keep = 0usize;
     let check = |tag: &str, best: &mut usize| {
         let max_len = s.len().min(tag.len().saturating_sub(1));
@@ -511,11 +811,6 @@ pub(crate) fn longest_tool_trigger_suffix(s: &str, watch_fences: bool) -> usize 
     for tag in STREAM_TOOL_TAGS_ALWAYS {
         check(tag, &mut max_keep);
     }
-    if watch_fences {
-        for tag in STREAM_TOOL_TAGS_FENCE {
-            check(tag, &mut max_keep);
-        }
-    }
     max_keep
 }
 
@@ -530,6 +825,7 @@ pub(crate) struct StreamToolParser {
     pub(crate) next_call_idx: usize,
     pub(crate) ts: u64,
     pub(crate) hints: Vec<ToolSchemaHint>,
+    dsml_state: DsmlStreamState,
 }
 
 impl StreamToolParser {
@@ -547,7 +843,298 @@ impl StreamToolParser {
             next_call_idx: 0,
             ts: now_unix(),
             hints,
+            dsml_state: DsmlStreamState::Idle,
         }
+    }
+
+    fn emit_whole_calls_as_deltas(calls: Vec<ParsedToolCall>, out: &mut Vec<StreamToolDelta>) {
+        for tc in calls {
+            let idx = tc.index;
+            out.push(StreamToolDelta::Start {
+                index: idx,
+                id: tc.id,
+                name: tc.name,
+            });
+            out.push(StreamToolDelta::ArgsDelta {
+                index: idx,
+                delta: tc.arguments,
+            });
+            out.push(StreamToolDelta::End { index: idx });
+        }
+    }
+
+    fn drain_incremental_deltas(&mut self, emit_text: &mut String, out: &mut Vec<StreamToolDelta>) {
+        if !stream_tool_args_enabled() {
+            let mut whole = Vec::new();
+            self.drain_complete_xml_tool_calls(emit_text, &mut whole);
+            Self::emit_whole_calls_as_deltas(whole, out);
+            return;
+        }
+        loop {
+            match &mut self.dsml_state {
+                DsmlStreamState::Idle => {
+                    // 1. Complete `<tool_call>...</tool_call>` block (legacy JSON envelope)
+                    if let Some(close_rel) = self.tool_buf.find("</tool_call>") {
+                        if self.tool_buf[..close_rel].contains("<tool_call>") {
+                            let seg_end = close_rel + "</tool_call>".len();
+                            let (clean, parsed) = parse_tool_calls_from_text_with_hints(&self.tool_buf[..seg_end], &self.hints);
+                            if let Some(Value::Array(arr)) = parsed {
+                                if !arr.is_empty() {
+                                    if !clean.is_empty() {
+                                        emit_text.push_str(&clean);
+                                    }
+                                    let calls = self.convert_value_calls(&arr);
+                                    Self::emit_whole_calls_as_deltas(calls, out);
+                                    self.tool_buf.drain(..seg_end);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // 2. Live incremental DSML `<...invoke name="FN">` opener
+                    let open_match = {
+                        let mut scan = 0usize;
+                        let mut found: Option<(usize, usize, String)> = None;
+                        while let Some(rel) = self.tool_buf[scan..].find("invoke") {
+                            let inv_abs = scan + rel;
+                            let after_inv = &self.tool_buf[inv_abs + 6..];
+                            let trimmed = after_inv.trim_start();
+                            if !trimmed.starts_with("name=\"") {
+                                scan = inv_abs + 6;
+                                continue;
+                            }
+                            let ns = self.tool_buf.len() - trimmed.len() + 6;
+                            let Some(ne_rel) = self.tool_buf[ns..].find('"') else { break };
+                            let fn_name = self.tool_buf[ns..ns + ne_rel].trim().to_string();
+                            let after_q = ns + ne_rel + 1;
+                            let Some(gt_rel) = self.tool_buf[after_q..].find('>') else { break };
+                            let tag_start = self.tool_buf[..inv_abs].rfind('<').unwrap_or(inv_abs);
+                            let tag_end = after_q + gt_rel + 1;
+                            if !fn_name.is_empty() {
+                                found = Some((tag_start, tag_end, fn_name));
+                            }
+                            break;
+                        }
+                        found
+                    };
+                    if let Some((tag_start, tag_end, fn_name)) = open_match {
+                        if tag_start > 0 {
+                            let pre = strip_dsml_wrapper_tags(&self.tool_buf[..tag_start]);
+                            if !pre.trim().is_empty() {
+                                emit_text.push_str(&pre);
+                            }
+                        }
+                        let idx = self.next_call_idx;
+                        self.next_call_idx += 1;
+                        let id = next_tool_call_id(self.ts);
+                        out.push(StreamToolDelta::Start { index: idx, id, name: fn_name });
+                        out.push(StreamToolDelta::ArgsDelta { index: idx, delta: "{".to_string() });
+                        self.tool_buf.drain(..tag_end);
+                        self.dsml_state = DsmlStreamState::InInvoke {
+                            index: idx,
+                            param_count: 0,
+                            active_param: None,
+                        };
+                        continue;
+                    }
+                    break;
+                }
+                DsmlStreamState::InInvoke { index, param_count, active_param } => {
+                    let cur_idx = *index;
+                    match active_param {
+                        None => {
+                            let lead_ws = self.tool_buf.len() - self.tool_buf.trim_start().len();
+                            if lead_ws > 0 {
+                                self.tool_buf.drain(..lead_ws);
+                            }
+                            // Check if invoke closes
+                            if let Some((cpos, clen)) = find_earliest_tag_in(&self.tool_buf, STREAM_DSML_INVOKE_CLOSE) {
+                                // Only close if no earlier parameter opener precedes this close tag
+                                let earlier_param = self.tool_buf[..cpos].find("parameter");
+                                if earlier_param.is_none() {
+                                    out.push(StreamToolDelta::ArgsDelta { index: cur_idx, delta: "}".to_string() });
+                                    out.push(StreamToolDelta::End { index: cur_idx });
+                                    self.tool_buf.drain(..cpos + clen);
+                                    self.dsml_state = DsmlStreamState::Idle;
+                                    continue;
+                                }
+                            }
+                            // Look for a complete `<...parameter ... name="K" ...>` opener
+                            let param_open = {
+                                let mut found: Option<(usize, String, bool)> = None;
+                                if let Some(prel) = self.tool_buf.find("parameter") {
+                                    if let Some(gt_rel) = self.tool_buf[prel..].find('>') {
+                                        let open_tag = &self.tool_buf[prel..prel + gt_rel];
+                                        if let Some(n_rel) = open_tag.find("name=\"") {
+                                            let ns = n_rel + 6;
+                                            if let Some(ne) = open_tag[ns..].find('"') {
+                                                let pname = open_tag[ns..ns + ne].to_string();
+                                                let is_str = open_tag.contains("string=\"true\"");
+                                                found = Some((prel + gt_rel + 1, pname, is_str));
+                                            }
+                                        }
+                                    }
+                                }
+                                found
+                            };
+                            if let Some((body_start, pname, is_str)) = param_open {
+                                let comma = if *param_count > 0 { "," } else { "" };
+                                let jkey = serde_json::to_string(&pname).unwrap_or_else(|_| "\"\"".to_string());
+                                self.tool_buf.drain(..body_start);
+                                if is_str {
+                                    out.push(StreamToolDelta::ArgsDelta {
+                                        index: cur_idx,
+                                        delta: format!("{}{}:\"", comma, jkey),
+                                    });
+                                    *active_param = Some(ActiveDsmlParam::StringStream);
+                                } else {
+                                    *active_param = Some(ActiveDsmlParam::BufferedTyped { key: pname });
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(ActiveDsmlParam::StringStream) => {
+                            if let Some((cpos, clen)) = find_earliest_tag_in(&self.tool_buf, STREAM_DSML_PARAM_CLOSE) {
+                                let chunk = &self.tool_buf[..cpos];
+                                let mut delta = json_escape_inner(chunk);
+                                delta.push('"');
+                                out.push(StreamToolDelta::ArgsDelta { index: cur_idx, delta });
+                                self.tool_buf.drain(..cpos + clen);
+                                *param_count += 1;
+                                *active_param = None;
+                                continue;
+                            }
+                            // Flush safe prefix immediately while holding back only any suffix matching a close-tag prefix
+                            let hold = longest_prefix_suffix(&self.tool_buf, STREAM_DSML_PARAM_CLOSE);
+                            let safe = self.tool_buf.len().saturating_sub(hold);
+                            if safe > 0 {
+                                let escaped = json_escape_inner(&self.tool_buf[..safe]);
+                                if !escaped.is_empty() {
+                                    out.push(StreamToolDelta::ArgsDelta { index: cur_idx, delta: escaped });
+                                }
+                                self.tool_buf.drain(..safe);
+                            }
+                            break;
+                        }
+                        Some(ActiveDsmlParam::BufferedTyped { key }) => {
+                            if let Some((cpos, clen)) = find_earliest_tag_in(&self.tool_buf, STREAM_DSML_PARAM_CLOSE) {
+                                let raw_v = self.tool_buf[..cpos].trim();
+                                let jv = serde_json::from_str::<Value>(raw_v)
+                                    .unwrap_or_else(|_| Value::String(raw_v.to_string()));
+                                let comma = if *param_count > 0 { "," } else { "" };
+                                let jkey = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+                                out.push(StreamToolDelta::ArgsDelta {
+                                    index: cur_idx,
+                                    delta: format!("{}{}:{}", comma, jkey, jv),
+                                });
+                                self.tool_buf.drain(..cpos + clen);
+                                *param_count += 1;
+                                *active_param = None;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Reset buffering once back in Idle with no pending tool triggers
+        if matches!(self.dsml_state, DsmlStreamState::Idle)
+            && self.buffering_tools
+            && find_earliest_tool_trigger(&self.tool_buf, self.watch_fences).is_none()
+            && longest_tool_trigger_suffix(&self.tool_buf, self.watch_fences) == 0
+        {
+            if !self.tool_buf.is_empty() {
+                let cleaned = strip_dsml_wrapper_tags(&self.tool_buf);
+                if !cleaned.trim().is_empty() {
+                    emit_text.push_str(&cleaned);
+                }
+                self.tool_buf.clear();
+            }
+            self.buffering_tools = false;
+        }
+    }
+
+    pub(crate) fn push_reasoning_deltas(&mut self, delta: &str) -> (String, Vec<StreamToolDelta>) {
+        let mut emit_reasoning = String::new();
+        let mut emit_deltas = Vec::new();
+        if delta.is_empty() {
+            return (emit_reasoning, emit_deltas);
+        }
+        if !self.buffering_tools {
+            self.pending.push_str(delta);
+            if let Some(pos) = find_earliest_tool_trigger(&self.pending, false) {
+                emit_reasoning.push_str(&self.pending[..pos]);
+                self.tool_buf.push_str(&self.pending[pos..]);
+                self.pending.clear();
+                self.buffering_tools = true;
+                self.drain_incremental_deltas(&mut emit_reasoning, &mut emit_deltas);
+            } else {
+                let keep = longest_tool_trigger_suffix(&self.pending, false);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 {
+                    emit_reasoning.push_str(&self.pending[..flush_len]);
+                    self.pending.drain(..flush_len);
+                }
+            }
+        } else {
+            self.tool_buf.push_str(delta);
+            self.drain_incremental_deltas(&mut emit_reasoning, &mut emit_deltas);
+        }
+        (emit_reasoning, emit_deltas)
+    }
+
+    pub(crate) fn push_text_deltas(&mut self, delta: &str) -> (String, Vec<StreamToolDelta>) {
+        let mut emit_text = String::new();
+        let mut emit_deltas = Vec::new();
+        if delta.is_empty() {
+            return (emit_text, emit_deltas);
+        }
+        if !self.buffering_tools {
+            self.pending.push_str(delta);
+            if let Some(pos) = find_earliest_tool_trigger(&self.pending, self.watch_fences) {
+                emit_text.push_str(&self.pending[..pos]);
+                self.tool_buf.push_str(&self.pending[pos..]);
+                self.pending.clear();
+                self.buffering_tools = true;
+                self.drain_incremental_deltas(&mut emit_text, &mut emit_deltas);
+            } else {
+                let keep = longest_tool_trigger_suffix(&self.pending, self.watch_fences);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 {
+                    emit_text.push_str(&self.pending[..flush_len]);
+                    self.pending.drain(..flush_len);
+                }
+            }
+        } else {
+            self.tool_buf.push_str(delta);
+            self.drain_incremental_deltas(&mut emit_text, &mut emit_deltas);
+        }
+        (emit_text, emit_deltas)
+    }
+
+    pub(crate) fn finish_deltas(&mut self) -> (String, Vec<StreamToolDelta>) {
+        let mut out = Vec::new();
+        if let DsmlStreamState::InInvoke { index, active_param, .. } =
+            std::mem::replace(&mut self.dsml_state, DsmlStreamState::Idle)
+        {
+            if let Some(ActiveDsmlParam::StringStream) = active_param {
+                let rem = strip_dsml_wrapper_tags(&self.tool_buf);
+                let mut delta = json_escape_inner(&rem);
+                delta.push('"');
+                out.push(StreamToolDelta::ArgsDelta { index, delta });
+            }
+            out.push(StreamToolDelta::ArgsDelta { index, delta: "}".to_string() });
+            out.push(StreamToolDelta::End { index });
+            self.tool_buf.clear();
+            self.pending.clear();
+            self.buffering_tools = false;
+            return (String::new(), out);
+        }
+        let (tail_text, whole_calls) = self.finish();
+        Self::emit_whole_calls_as_deltas(whole_calls, &mut out);
+        (tail_text, out)
     }
 
     pub(crate) fn convert_value_calls(&mut self, arr: &[Value]) -> Vec<ParsedToolCall> {
@@ -633,7 +1220,7 @@ impl StreamToolParser {
         {
             if !self.tool_buf.is_empty() {
                 let cleaned = strip_dsml_wrapper_tags(&self.tool_buf);
-                if !cleaned.is_empty() {
+                if !cleaned.trim().is_empty() {
                     emit_text.push_str(&cleaned);
                 }
                 self.tool_buf.clear();
@@ -644,6 +1231,7 @@ impl StreamToolParser {
 
     /// Intercepts DSML / `<tool_call>` emitted while still inside thinking mode (before `</think>`),
     /// streaming clean reasoning text immediately while diverting tool markup into structured `tool_calls`.
+    #[cfg(test)]
     pub(crate) fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_reasoning = String::new();
         let mut emit_calls = Vec::new();
@@ -682,6 +1270,7 @@ impl StreamToolParser {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn push_text(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
@@ -906,5 +1495,133 @@ mod tests {
         assert_eq!(out_calls[0].name, "ping");
         assert!(!out_text.contains("DSML"));
         assert_eq!(out_text.trim(), "Checking now.");
+    }
+
+    #[test]
+    fn stream_tool_parser_does_not_stall_on_markdown_code_fence() {
+        let mut p = StreamToolParser::new(true);
+        let (t1, c1) = p.push_text("Here is JSON:\n```json\n{\"ok\":true}\n```\nDone!");
+        assert!(!p.buffering_tools, "markdown fence must not stall streaming");
+        assert!(c1.is_empty());
+        assert!(t1.contains("```json"));
+        let (t2, c2) = p.finish();
+        assert!(c2.is_empty());
+        assert_eq!(format!("{}{}", t1, t2), "Here is JSON:\n```json\n{\"ok\":true}\n```\nDone!");
+    }
+
+    #[test]
+    fn strips_bare_truncated_dsml_opener_and_suppressed_dsml() {
+        let bare = "Almost done.<｜DSML｜invoke name=\"write_file\"";
+        assert_eq!(strip_dsml_wrapper_tags(bare), "Almost done.");
+        let suppressed = "Answer is 42.<｜DSML｜function_calls><｜DSML｜invoke name=\"calc\"><｜DSML｜parameter name=\"x\">1</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+        assert_eq!(strip_suppressed_dsml(suppressed), "Answer is 42.");
+    }
+
+    #[test]
+    fn preserves_nested_bare_close_tags_in_dsml_parameter() {
+        let dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"write_file\"><｜DSML｜parameter name=\"content\" string=\"true\">example </parameter> and </invoke> literal</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+        let (_clean, calls) = parse_tool_calls_from_text(dsml);
+        let arr = calls.unwrap();
+        let args: Value = serde_json::from_str(arr[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["content"], "example </parameter> and </invoke> literal");
+    }
+
+    #[test]
+    fn preserves_quoted_dsml_inside_markdown_code_fence() {
+        let md = "Example syntax:\n```xml\n<｜DSML｜function_calls><｜DSML｜invoke name=\"demo\"></｜DSML｜invoke></｜DSML｜function_calls>\n```\n";
+        let (clean, calls) = parse_tool_calls_from_text(md);
+        assert!(calls.is_none());
+        assert!(clean.contains("<｜DSML｜function_calls>"));
+    }
+
+    #[test]
+    fn parses_localized_chinese_tool_call_with_trailing_dsml_parameter_streaming_and_non_streaming() {
+        // Reproduces exact production Vibe Coding / pwsh hybrid leak:
+        // `<｜调用｜>{"arguments":{...},"name":"pwsh"} <｜DSML｜parameter name="name" string="true">pwsh`
+        let payload = concat!(
+            "<｜调用｜>",
+            r#"{"arguments":{"command":"$env:PYTHONUTF8='1'; .venv\\Scripts\\pytest.exe -q","description":"Run final checks","timeoutMs":180000,"workdir":"D:\\My Dev\\HyattToken"},"name":"pwsh"}"#,
+            r#" <｜DSML｜parameter name="name" string="true">pwsh"#,
+        );
+        let (clean, calls) = parse_tool_calls_from_text(payload);
+        assert!(clean.is_empty(), "expected zero leaked text, got: {:?}", clean);
+        let arr = calls.expect("expected recovered tool call");
+        let arr = arr.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["function"]["name"], "pwsh");
+        let args: Value = serde_json::from_str(arr[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["timeoutMs"], 180000);
+        assert!(args["command"].as_str().unwrap().contains("pytest.exe"));
+
+        // Verify token-by-token streaming produces ZERO leaked markup into delta.content!
+        let mut p = StreamToolParser::new(false);
+        let mut out_text = String::new();
+        let mut out_calls = Vec::new();
+        for ch in [
+            "正在检查：",
+            "<｜调",
+            "用｜>",
+            r#"{"arguments":{"command":"pytest -q","timeoutMs":180000},"name":"pwsh"}"#,
+            r#" <｜DSML｜parameter name="name" string="true">pwsh"#,
+        ] {
+            let (t, c) = p.push_text(ch);
+            out_text.push_str(&t);
+            out_calls.extend(c);
+        }
+        let (t_end, c_end) = p.finish();
+        out_text.push_str(&t_end);
+        out_calls.extend(c_end);
+        assert_eq!(out_text.trim(), "正在检查：");
+        assert!(!out_text.contains("调用"));
+        assert!(!out_text.contains("DSML"));
+        assert_eq!(out_calls.len(), 1);
+        assert_eq!(out_calls[0].name, "pwsh");
+    }
+
+    #[test]
+    fn strips_orphan_dsml_parameter_tag_without_invoke() {
+        let orphan = r#"完成。<｜DSML｜parameter name="name" string="true">pwsh"#;
+        let (clean, calls) = parse_tool_calls_from_text(orphan);
+        assert!(calls.is_none());
+        assert_eq!(clean, "完成。");
+    }
+
+    #[test]
+    fn streams_dsml_string_and_typed_arguments_incrementally_as_valid_json() {
+        let mut p = StreamToolParser::new(false);
+        let chunks = [
+            "Running check.\n<｜DSML｜function_calls><｜DSML｜invoke name=\"pwsh\">",
+            "<｜DSML｜parameter name=\"command\" string=\"true\">Write-Output \"hello\\n",
+            "world\"; Get-Item 'D:\\My Dev'</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"timeoutMs\" string=\"false\">180000</｜DSML｜parameter>",
+            "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+        ];
+        let mut out_text = String::new();
+        let mut events = Vec::new();
+        for ch in chunks {
+            let (t, evs) = p.push_text_deltas(ch);
+            out_text.push_str(&t);
+            events.extend(evs);
+        }
+        let (t2, evs2) = p.finish_deltas();
+        out_text.push_str(&t2);
+        events.extend(evs2);
+
+        assert_eq!(out_text.trim(), "Running check.");
+        // Must emit Start + multiple live ArgsDelta chunks BEFORE the invoke closes!
+        let starts: Vec<_> = events.iter().filter(|e| matches!(e, StreamToolDelta::Start { .. })).collect();
+        let arg_chunks: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamToolDelta::ArgsDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert!(arg_chunks.len() >= 4, "expected incremental streaming deltas, got {:?}", arg_chunks);
+        let joined: String = arg_chunks.concat();
+        let parsed: Value = serde_json::from_str(&joined).expect("streamed args must form valid JSON");
+        assert_eq!(parsed["timeoutMs"], 180000);
+        assert_eq!(parsed["command"], "Write-Output \"hello\\nworld\"; Get-Item 'D:\\My Dev'");
     }
 }

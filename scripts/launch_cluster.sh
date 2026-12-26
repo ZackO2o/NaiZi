@@ -93,12 +93,18 @@ case "$CMD" in
   up)
     echo "[NaiZi] Launching ${WORLD_SIZE}-node cluster (mode=$PARALLEL, model=$MODEL_DIR, gids=auto)..."
     mkdir -p "$LOG_DIR"
+    WORKER_ENGRAM_FLAGS=""
+    if [[ -n "$ENGRAM_DIR" ]]; then
+      WORKER_ENGRAM_FLAGS="--engram-dir '$ENGRAM_DIR'"
+    elif [[ "$NO_ENGRAM" == "1" ]]; then
+      WORKER_ENGRAM_FLAGS="--no-engram"
+    fi
     for ((r=1; r<WORLD_SIZE; r++)); do
       echo "  -> Starting Rank $r Worker on ${NODES[$r]}..."
       ssh_run "${NODES[$r]}" "mkdir -p '$LOG_DIR'; pkill -x naizi 2>/dev/null || true; sleep 0.3; \
         nohup '$REMOTE_BIN' worker --parallel '$PARALLEL' --rank $r --world-size $WORLD_SIZE --master '$BIND_IP' \
           --ctrl-port '$CTRL_PORT' --rdma-port '$RDMA_PORT' --gids auto \
-          --model-dir '$MODEL_DIR' \
+          --model-dir '$MODEL_DIR' $WORKER_ENGRAM_FLAGS \
           --max-slots '$MAX_SLOTS' --max-chunk '$MAX_CHUNK' --max-comp-len '$MAX_CTX' \
           >'$LOG_DIR/rank${r}.log' 2>&1 </dev/null &"
     done

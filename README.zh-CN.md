@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.0.0</h1>
+<h1 align="center">NaiZi v1.0.3</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,14 +14,14 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/正式版-v1.0.0-22d3ee?style=flat-square" alt="Release v1.0.0" />
+  <img src="https://img.shields.io/badge/正式版-v1.0.3-22d3ee?style=flat-square" alt="Release v1.0.3" />
   <img src="https://img.shields.io/badge/开源协议-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/精度契约-100%25_原生无损-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_锁频-2200_MHz-06b6d4?style=flat-square" alt="2200 MHz Locked" />
   <img src="https://img.shields.io/badge/冷预填峰值-17%2C045_tok%2Fs-06b6d4?style=flat-square" alt="17,045 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/16并发吞吐-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K下短请求-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT" />
-  <img src="https://img.shields.io/badge/SASS_零溢出-458%2F458-f59e0b?style=flat-square" alt="458/458 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/SASS_零溢出-1134%2F1134-f59e0b?style=flat-square" alt="1134/1134 0-Spill SASS" />
   <img src="https://img.shields.io/badge/零_Python-纯_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
   <img src="https://img.shields.io/badge/原生上下文-100万_Token-a855f7?style=flat-square" alt="1M Context" />
 </p>
@@ -44,7 +44,7 @@
 | **长上下文瞬时记忆复现** | **`5.43M tok/s`** | 再次读取 **`65.4 万` Token 超长文档只需 `0.12 秒`** | `654K` 精确复现 **`120.4 ms`** (`654,022/654,022`) · `362K` 多轮温解码 **`54.1 tok/s`** (`192.1 ms` 首字) |
 | **重载下绝不卡顿（短请求抢占）** | **`340.7 ms` P50** | 哪怕别人正在灌入 **36 万 Token 代码库**，你的短提问依然 **`0.34 秒` 秒回** | `361,879` Token 冷预填期间并发 `16/16` 短请求全通 · `64.5K` 侵入下 **P99 ITL `296.0 ms`** |
 | **原生 32 层 BF16 视觉理解** | **`95.4 ms` 二轮** | 同一张图多轮追问 **不到 `0.1 秒`** 响应（提速 **`4.8×`**），跨图零串扰 | 首轮冷启 `459.4 ms` → 二轮温命中 **`95.4 ms`**（`92.7%` KV 命中）· `0%` 跨图冲突 |
-| **100% 原生无损 & 7×24 稳态** | **`458/458` 零溢出** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | **`0-ULP`** 精确 `logprobs` · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0 MiB` 页缓存膨胀 · `0` CX-7 错包 · `0` 新 Xid |
+| **100% 原生无损 & 7×24 稳态** | **`1,134/1,134` 零溢出** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | **`0-ULP`** 精确 `logprobs` · `MAX_REG=149` · `0` `LDL/STL` · `0 B` Swap · `0 MiB` 页缓存膨胀 · `0` CX-7 错包 · `0` 新 Xid |
 
 ---
 
@@ -55,9 +55,9 @@
 引擎直接读取磁盘上的 **Hugging Face 官方原版无损 `safetensors` 权重**（`deepseek-ai/DeepSeek-V4.1-Flash-1214`）——**无需第三方转换格式**、**不做激活 FP4 有损近似**、**100% 完整 Top-6 MoE 路由**。
 
 - **100% 原生无损数值契约 & 双模型零损共存**：原生 Block-32 MXFP8 Attention/Shared MLP、MXFP4 384 专家 MoE、精确 BF16 LM Head、FP64 精度归约 RoPE（直达 `100 万` 上下文）、`189 GiB` 原生 FP8 Engram 与 `32L` BF16 视觉编码器；单集群可同时挂载官方原版权重与运行时隔离 BF16 LoRA，预填吞吐 **`1.00×` 持平**。
-- **Blackwell `sm_121a` 零溢出算子库（`458/458`, `MAX_REG=148`）**：Ring-4 800GbE SP4 流水线重叠、精确 BF16 单流 AllReduce、0-ULP 球界剪枝 CSA2 索引器、无偏 `KL=0` 批量推测解码（EMC + 4 分支 Tree-DSpark + 纯 Rust Blumer 后缀自动机）。
+- **Blackwell `sm_121a` 零溢出算子库（`1,134/1,134`, `MAX_REG=149`）**：Ring-4 800GbE SP4 流水线重叠、精确 BF16 单流 AllReduce、0-ULP 球界剪枝 CSA2 索引器、无偏 `KL=0` 批量推测解码（EMC + 4 分支 Tree-DSpark + 纯 Rust Blumer 后缀自动机），并同时支持紧凑型 **2× GB10 TP2 EXL3 零落盘集群** 与纯 Rust **`naizi bake-lora`** 正交去审查 LoRA 烘焙。
 - **零页缓存 `O_DIRECT + io_uring` Engram 与三级分片 KV 池**：`189 GiB` FP8 Engram 直读 NVMe 零污染 OS 页缓存（`0 B` Swap），搭配 3-bit 内存无损缩放表（`2.14 GiB`）、抗扫描 `S3-FIFO` 缓存、L0 GPU FP4 / L2 CX-7 RDMA / L3 NVMe 三级 CoW KV 池，以及分块边界短请求抢占调度。
-- **完整生产级 API 与 12 路故障看门狗**：原生兼容 OpenAI（`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`），内置 Prometheus `/metrics`、RFC 8259 增量 JSON 语法机、DSML 工具调用解析器与 12 路 First-Fault CAS `FatalWatchdog`。
+- **完整生产级 API 与 12 路故障看门狗**：原生兼容 OpenAI（`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`），内置 Prometheus `/metrics`、完整 UTF-8 JSON Schema 语法状态机、在线字节流零落盘 LoRA 热切（带多节点原子回滚）、DSML 工具调用解析器与 12 路 First-Fault CAS `FatalWatchdog`。
 
 ---
 
@@ -75,7 +75,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ## 4. 快速部署（`4× GB10 · 2200 MHz 锁频 · 零环境变量`）
 
 ```bash
-# 1. 编译、运行全部 160 项单测与 0-Spill SASS 门禁审计
+# 1. 编译、运行全部 165 项单测与 0-Spill SASS 门禁审计
 RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo build --release
 bash scripts/audit_sass.sh target/release/naizi
@@ -99,7 +99,7 @@ sudo ./scripts/hw_tune.sh
   --host 0.0.0.0 --port 8100
 ```
 
-> 如需同时挂载运行时无审查 LoRA 模型，只需在 Rank 0 追加 `--lora-dir /path/to/lora-adapter`。
+> 如需同时挂载运行时无审查 LoRA 模型，只需在 Rank 0 追加 `--lora-dir /path/to/lora-adapter`（Rank 0 自动将字节流广播给所有 Worker，Worker 无需本地 LoRA 文件）；紧凑型 `2× GB10` TP2 EXL3 零落盘部署与 `naizi bake-lora` 用法请参阅 [README.md](README.md)。
 
 ---
 

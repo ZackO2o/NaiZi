@@ -49,7 +49,9 @@ impl<'a> ForwardCtx<'a> {
         let prof = &mut self.prof;
         let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required for SP4 FFN"))?;
         let sp4 = lw.sp4_full.as_ref().ok_or_else(|| anyhow!("Missing SP4 shared MLP weights"))?;
-        let r_exp = &lw.routed;
+        let RoutedExpertsWeight::MxFp4(r_exp) = &lw.routed else {
+            return Err(anyhow!("SP4 FFN requires native MXFP4 routed experts"));
+        };
         let attn_pre_done;
                 let hu = tc.hidden_size;
                 let topk_u = tc.num_experts_per_tok;

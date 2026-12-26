@@ -237,10 +237,34 @@ int naizi_csa2_flash_attn_sp4_mxfp8_woa(
     int swa_min_pos, int fuse_q_rope, cudaStream_t stream
 );
 
+int naizi_csa2_flash_attn_tp2_exl3_woa_mxfp8(
+    const void* q_bf16, const void* kv_win_cur, const void* win_ring_bf16,
+    const int32_t* kv_page_table, const uint8_t* pool_ckv_q, const uint8_t* pool_ckv_sf,
+    const int32_t* topk_idxs, const float* attn_sink,
+    const int32_t* slot_ids, const int32_t* positions, const float* inv_freqs,
+    const void* const* wo_a_suh_ptrs,
+    void* out_woa_mxfp8_packed, int M, int layer_id, int num_layers,
+    int kv_src_idx, int max_comp_len, int max_pages, int ratio, int index_topk, int swa_window,
+    int swa_min_pos, int fuse_q_rope, cudaStream_t stream
+);
+
+int naizi_clamped_swiglu_bf16(
+    const void* gate_bf16, const void* up_bf16, void* out_bf16,
+    int num_elems, float limit, cudaStream_t stream
+);
+
 //---- DSpark 5-Token Speculative Decoding & Exact KV Rollback ----
 int naizi_capture_mhc_mean_tap_bf16(
     const void* h4_bf16, void* batch_taps_bf16,
     int M, int tap_idx, int H, cudaStream_t stream
+);
+
+int naizi_qkv_half_unpack_norm_rope_bf16(
+    const void* qkv_lo_bf16, const void* qkv_hi_bf16,
+    const void* q_norm_bf16, const void* kv_norm_bf16,
+    const int32_t* positions, const float* freqs32,
+    void* qr_out_bf16, void* kv_out_bf16,
+    int M, int n_qa, float eps, cudaStream_t stream
 );
 
 

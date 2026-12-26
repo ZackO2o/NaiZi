@@ -1,11 +1,15 @@
 //! Generic N-Rank Worker Daemon (`run_worker` + `run_rank1_worker` compatibility alias).
 
 use crate::engram_worker::AsyncEngramWorker;
+use crate::loader::FullModelGpuWeights;
+use crate::loader_exl3::recv_full_model_rank1;
 use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local, load_native_mxfp_range};
 use crate::rpc::*;
 use crate::runner::LocalGpuRunner;
 use crate::scratch::{rdma_poller_core, will_sp4_prefill, HeadMode, MAX_HEAD_ROWS, PP2_ACT_BUF_STRIDE};
 use anyhow::{bail, Context, Result};
+#[cfg(target_os = "linux")]
+use naizi_core::FatalFaultKind;
 use naizi_core::{FatalWatchdog, ModelConfig};
 use naizi_engram::UringEngramEngine;
 use naizi_fabric::{add_port_offset, DualRailRdmaAllReduce};
@@ -16,6 +20,97 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 use tokenizers::Tokenizer;
+
+#[cfg(target_os = "linux")]
+fn read_worker_uma_avail_mib() -> Option<usize> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut mem_avail_kb: Option<usize> = None;
+    let mut mem_free_kb: Option<usize> = None;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            mem_avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemFree:") {
+            mem_free_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    let kb = match (mem_avail_kb, mem_free_kb) {
+        (Some(a), Some(f)) => a.max(f),
+        (Some(a), None) => a,
+        (None, Some(f)) => f,
+        (None, None) => return None,
+    };
+    Some(kb / 1024)
+}
+
+/// Background GB10 UMA memory watchdog for worker ranks (dgxtalk B036):
+/// GB10 cudaMalloc memory is uncharged to cgroups so Linux OOM killer cannot stop a unified-memory freeze.
+/// Trips FatalWatchdog(UmaCriticalLow) cleanly if worker UMA stays below critical floor after malloc_trim(0).
+fn spawn_worker_uma_watchdog(rank: usize, wd: std::sync::Arc<FatalWatchdog>) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (rank, wd);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let crit_mib: usize = std::env::var("NAIZI_WORKER_UMA_CRITICAL_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1024);
+        if crit_mib == 0 {
+            return;
+        }
+        let warn_mib: usize = std::env::var("NAIZI_MIN_FREE_UMA_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3072);
+        let _ = std::thread::Builder::new()
+            .name(format!("naizi-uma-wd-r{}", rank))
+            .spawn(move || {
+                let mut consecutive_crit = 0u32;
+                let mut warned = false;
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    if wd.is_tripped() {
+                        break;
+                    }
+                    let Some(avail) = read_worker_uma_avail_mib() else { continue; };
+                    if avail < crit_mib {
+                        // SAFETY: glibc malloc_trim(0) safely returns freed arena pages to the OS.
+                        unsafe { libc::malloc_trim(0); }
+                        let after = read_worker_uma_avail_mib().unwrap_or(avail);
+                        if after < crit_mib {
+                            consecutive_crit += 1;
+                            if consecutive_crit >= 2 {
+                                wd.trip(
+                                    FatalFaultKind::UmaCriticalLow,
+                                    format!(
+                                        "worker rank {} UMA critical low ({} MiB < {} MiB floor after malloc_trim)",
+                                        rank, after, crit_mib
+                                    ),
+                                );
+                                break;
+                            }
+                        } else {
+                            consecutive_crit = 0;
+                        }
+                    } else {
+                        consecutive_crit = 0;
+                        if avail < warn_mib {
+                            if !warned {
+                                eprintln!(
+                                    "[NaiZi Rank {}] WARNING: worker UMA headroom low ({} MiB < {} MiB)",
+                                    rank, avail, warn_mib
+                                );
+                                warned = true;
+                            }
+                        } else {
+                            warned = false;
+                        }
+                    }
+                }
+            });
+    }
+}
 
 /// Ring-4 dual-rail HCA configuration for switchless 4-node GB10 clusters.
 #[derive(Clone, Debug)]
@@ -144,7 +239,108 @@ pub fn run_worker(
     )
 }
 
-/// Extended N-rank worker daemon supporting local lossless NVMe weight loading + Ring-4 800GbE TP4.
+fn load_worker_weights(
+    rank: usize,
+    world_size: usize,
+    ctrl_master_addr: &str,
+    model_dir: Option<&Path>,
+    engram_dir: Option<&Path>,
+    engram_cache_mib: usize,
+    load_dspark: bool,
+    is_pp2_stage1: bool,
+    rpc: &mut TcpStream,
+) -> Result<(ModelConfig, FullModelGpuWeights, Option<Vec<u16>>, Option<AsyncEngramWorker>)> {
+    if let Some(mdir) = model_dir {
+        if !mdir.exists() {
+            bail!("Worker rank {} --model-dir does not exist: {}", rank, mdir.display());
+        }
+        if is_native_mxfp_model_dir(mdir) {
+            eprintln!(
+                "[NaiZi Rank {}/{}] Connected to Rank 0 at {}! Loading native lossless weights from {}...",
+                rank, world_size, ctrl_master_addr, mdir.display()
+            );
+            let cfg = ModelConfig::load(mdir)?;
+            let local_engram = if !is_pp2_stage1 {
+                if let Some(edir) = engram_dir {
+                    let tok = Tokenizer::from_file(mdir.join("tokenizer.json"))
+                        .map_err(|e| anyhow::anyhow!("Worker rank {} failed loading tokenizer.json: {}", rank, e))?;
+                    Some(AsyncEngramWorker::spawn(UringEngramEngine::load(
+                        edir,
+                        &tok,
+                        cfg.text_config.engram_pad_token_id,
+                        cfg.text_config.engram_compressed_vocab_size,
+                        engram_cache_mib,
+                    )?)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (weights, embed_host) = if is_pp2_stage1 {
+                load_native_mxfp_range(mdir, &cfg, 0, 1, 20, cfg.text_config.num_hidden_layers, true, load_dspark)?
+            } else {
+                load_native_mxfp_local(mdir, &cfg, rank, world_size, load_dspark)?
+            };
+            return Ok((cfg, weights, Some(embed_host), local_engram));
+        }
+        let is_exl3_dir = crate::loader::SafetensorsIndex::open_lazy(mdir)
+            .map(|idx| idx.has("layers.0.attn.wq_a.trellis"))
+            .unwrap_or(false);
+        if !is_exl3_dir {
+            bail!(
+                "Worker rank {} --model-dir {} contains neither official MXFP8+MXFP4+BF16 nor EXL3 safetensors weights",
+                rank,
+                mdir.display()
+            );
+        }
+    }
+    if world_size != 2 {
+        bail!(
+            "Worker rank {} (world_size={}) requires --model-dir with official MXFP8+MXFP4+BF16 weights",
+            rank, world_size
+        );
+    }
+    eprintln!(
+        "[NaiZi Rank 1/2] Connected to Rank 0 at {}! Receiving zero-disk EXL3 shard over TCP...",
+        ctrl_master_addr
+    );
+    let (cfg, weights) = recv_full_model_rank1(rpc)?;
+    Ok((cfg, weights, None, None))
+}
+
+fn handle_worker_swap_lora_bytes(rpc: &mut TcpStream, runner: &mut LocalGpuRunner, rank: usize) -> Result<()> {
+    let name_len = read_u32(rpc)? as usize;
+    let mut name_buf = vec![0u8; name_len];
+    rpc.read_exact(&mut name_buf)?;
+    let name = String::from_utf8(name_buf)?;
+
+    let path_len = read_u32(rpc)? as usize;
+    let mut path_buf = vec![0u8; path_len];
+    rpc.read_exact(&mut path_buf)?;
+    let path_label = String::from_utf8(path_buf)?;
+
+    let cfg_len = read_u32(rpc)? as usize;
+    let mut cfg_buf = vec![0u8; cfg_len];
+    if cfg_len > 0 {
+        rpc.read_exact(&mut cfg_buf)?;
+    }
+    let st_len = read_u64(rpc)? as usize;
+    let mut st_buf = vec![0u8; st_len];
+    rpc.read_exact(&mut st_buf)?;
+
+    let cfg_opt = if cfg_len > 0 { Some(cfg_buf.as_slice()) } else { None };
+    match runner.exec_swap_lora_bytes(&name, &path_label, cfg_opt, &st_buf) {
+        Ok(_) => rpc.write_all(&[0u8])?,
+        Err(e) => {
+            eprintln!("[NaiZi Worker Rank {}] swap_lora_bytes error: {:#}", rank, e);
+            rpc.write_all(&[1u8])?;
+        }
+    }
+    Ok(())
+}
+
+/// Extended N-rank worker daemon supporting local lossless NVMe weight loading + zero-disk EXL3 TCP receive.
 pub fn run_worker_with_options(
     rank: usize,
     world_size: usize,
@@ -185,40 +381,10 @@ pub fn run_worker_with_options(
         s
     };
 
-    let mdir = model_dir.ok_or_else(|| {
-        anyhow::anyhow!("Worker rank {} requires --model-dir with official safetensors weights", rank)
-    })?;
-    if !is_native_mxfp_model_dir(mdir) {
-        bail!("Worker rank {} requires official MXFP8+MXFP4+BF16 weights in {}", rank, mdir.display());
-    }
-    eprintln!(
-        "[NaiZi Rank {}/{}] Connected to Rank 0 at {}! Loading native lossless weights from {}...",
-        rank, world_size, ctrl_master_addr, mdir.display()
-    );
-    let cfg = ModelConfig::load(mdir)?;
-    let mut local_engram = if !is_pp2_stage1 {
-        if let Some(edir) = engram_dir {
-            let tok = Tokenizer::from_file(mdir.join("tokenizer.json"))
-                .map_err(|e| anyhow::anyhow!("Worker rank {} failed loading tokenizer.json: {}", rank, e))?;
-            Some(AsyncEngramWorker::spawn(UringEngramEngine::load(
-                edir,
-                &tok,
-                cfg.text_config.engram_pad_token_id,
-                cfg.text_config.engram_compressed_vocab_size,
-                engram_cache_mib,
-            )?)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let (weights, embed_host) = if is_pp2_stage1 {
-        load_native_mxfp_range(mdir, &cfg, 0, 1, 20, cfg.text_config.num_hidden_layers, true, load_dspark)?
-    } else {
-        load_native_mxfp_local(mdir, &cfg, rank, world_size, load_dspark)?
-    };
-    let local_embed_host = Some(embed_host);
+    let (cfg, weights, local_embed_host, mut local_engram) = load_worker_weights(
+        rank, world_size, ctrl_master_addr, model_dir, engram_dir,
+        engram_cache_mib, load_dspark, is_pp2_stage1, &mut rpc,
+    )?;
     let is_pp2 = weights.layer_start > 0;
     let h = cfg.text_config.hidden_size;
     let v_local = weights.vocab_local;
@@ -229,6 +395,8 @@ pub fn run_worker_with_options(
     let max_ctx_len = max_comp_len * min_ratio;
 
     let (mut runner, kv_rdma, pp2_pipe, mut pp2_kv) = if is_pp2 {
+        let wd = FatalWatchdog::new(true);
+        spawn_worker_uma_watchdog(rank, wd);
         let pipe = KvRdmaTransport::init(1, rdma_master_addr, rail_devs, gid_indices, 200)?;
         let runner = LocalGpuRunner::new(cfg, weights, None, max_m, max_slots, max_comp_len)?;
         let pk = if kv_pool_enabled {
@@ -251,6 +419,7 @@ pub fn run_worker_with_options(
         let max_payload = 80 * 1024 * 1024;
         let poller_core = rdma_poller_core();
         let wd = FatalWatchdog::new(true);
+        spawn_worker_uma_watchdog(rank, wd.clone());
         let rdma = DualRailRdmaAllReduce::init_ring4_with_watchdog(
             rank,
             rdma_master_addr,
@@ -274,6 +443,7 @@ pub fn run_worker_with_options(
         let max_payload = max_m.min(8192) * cfg.text_config.hidden_size * 2;
         let poller_core = rdma_poller_core();
         let wd = FatalWatchdog::new(true);
+        spawn_worker_uma_watchdog(rank, wd.clone());
         let rdma = DualRailRdmaAllReduce::init_with_watchdog(rank, rdma_master_addr, rail_devs, gid_indices, max_payload, poller_core, Some(wd))?;
         let runner = LocalGpuRunner::new(cfg, weights, Some(rdma), max_m, max_slots, max_comp_len)?;
 
@@ -338,6 +508,9 @@ pub fn run_worker_with_options(
                         write_f32_slice(&mut rpc, &logits_buf[..v_local])?;
                     }
                     HeadMode::AllRowsLogits => {
+                        if m * v_local > logits_buf.len() {
+                            bail!("AllRowsLogits m={} exceeds worker logits buffer capacity", m);
+                        }
                         runner.exec_step(&slot_ids, &positions, &embed_bf16, &engram_bf16, use_engram, use_cuda_graph && !has_img_mask, head_mode, yoco_keep, yoco_swa_min_pos, Some(&mut logits_buf[..m * v_local]), None)?;
                         write_f32_slice(&mut rpc, &logits_buf[..m * v_local])?;
                     }
@@ -393,7 +566,13 @@ pub fn run_worker_with_options(
                     if sig2 != 0xE2 {
                         bail!("Invalid split_l0 eng1 signal: 0x{:02x}", sig2);
                     }
-                    if want_h2d_ack {
+                    if head_mode == HeadMode::LastLogits {
+                        runner.exec_split_l0_finish_with_head(
+                            m, eng1_ptr, yoco_keep, yoco_swa_min_pos, single_slot,
+                            HeadMode::LastLogits, Some(&mut logits_buf[..v_local]), None::<fn() -> Result<()>>,
+                        )?;
+                        write_f32_slice(&mut rpc, &logits_buf[..v_local])?;
+                    } else if want_h2d_ack {
                         runner.exec_split_l0_finish(
                             m, eng1_ptr, yoco_keep, yoco_swa_min_pos, single_slot,
                             Some(|| { rpc.write_all(&[0xA5u8])?; Ok(()) }),
@@ -682,6 +861,28 @@ pub fn run_worker_with_options(
                     Ok(_) => rpc.write_all(&[0u8])?,
                     Err(e) => {
                         eprintln!("[NaiZi Worker Rank {}] swap_lora error: {:#}", rank, e);
+                        rpc.write_all(&[1u8])?;
+                    }
+                }
+            }
+            RPC_TAG_SWAP_LORA_BYTES => {
+                handle_worker_swap_lora_bytes(&mut rpc, &mut runner, rank)?;
+            }
+            RPC_TAG_PROJECT_WOB => {
+                let local_lid = read_u32(&mut rpc)? as usize;
+                let target_kind = read_u8(&mut rpc)?;
+                let rank_r = read_u32(&mut rpc)? as usize;
+                let dirs_len = read_u32(&mut rpc)? as usize;
+                let mut dirs = vec![0.0f32; dirs_len];
+                read_f32_slice(&mut rpc, &mut dirs)?;
+                match runner.exec_project_wob_rows(local_lid, target_kind, &dirs, rank_r) {
+                    Ok(a_local) => {
+                        rpc.write_all(&[0u8])?;
+                        rpc.write_all(&(a_local.len() as u32).to_le_bytes())?;
+                        write_f32_slice(&mut rpc, &a_local)?;
+                    }
+                    Err(e) => {
+                        eprintln!("[NaiZi Worker Rank {}] project_wob error: {:#}", rank, e);
                         rpc.write_all(&[1u8])?;
                     }
                 }

@@ -13,13 +13,13 @@
 
 __device__ __forceinline__ void rdma_pdl_launch_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
 
 __device__ __forceinline__ void rdma_pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;");
+    asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
 
@@ -90,6 +90,12 @@ __device__ __forceinline__ uint8_t ld_cv_u8(const uint8_t* addr) {
     uint32_t val;
     asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=r"(val) : "l"(addr));
     return static_cast<uint8_t>(val);
+}
+
+__device__ __forceinline__ uint16_t ld_cv_u16(const uint16_t* addr) {
+    uint16_t val;
+    asm volatile("ld.relaxed.sys.global.u16 %0, [%1];" : "=h"(val) : "l"(addr));
+    return val;
 }
 
 //Tight zero-jitter Blackwell acquire spin-wait (nanosleep has coarse wakeup jitter on sm_121a!)
@@ -299,7 +305,8 @@ __global__ void naizi_rdma_allreduce_fused_small_bf16_kernel(
         out4[i] = bf16x8_add(a, b);
     }
     for (uint32_t i = tail_start + tid; i < num_elems; i += blockDim.x) {
-        out[i] = __hadd(local_in[i], rx_s[i]);
+        const __nv_bfloat16 rv = __ushort_as_bfloat16(ld_cv_u16(reinterpret_cast<const uint16_t*>(rx_s + i)));
+        out[i] = __hadd(local_in[i], rv);
     }
 }
 
@@ -370,7 +377,8 @@ __global__ void naizi_rdma_reduce_large_bf16_kernel(
     const uint32_t tail_start = n8 << 3;
     const __nv_bfloat16* rx_s = slot ? rx1 : rx0;
     for (uint32_t i = tail_start + idx; i < num_elems; i += stride) {
-        out[i] = __hadd(local_in[i], rx_s[i]);
+        const __nv_bfloat16 rv = __ushort_as_bfloat16(ld_cv_u16(reinterpret_cast<const uint16_t*>(rx_s + i)));
+        out[i] = __hadd(local_in[i], rv);
     }
 }
 
@@ -3010,6 +3018,7 @@ int naizi_uma_alloc_mapped(size_t bytes, void** out_host_ptr, void** out_dev_ptr
             if (align >= 2 * 1024 * 1024) {
                 (void)madvise(h, alloc_bytes, MADV_HUGEPAGE);
             }
+            (void)madvise(h, alloc_bytes, MADV_DONTFORK);
             memset(h, 0, alloc_bytes);
             cudaError_t reg_err = cudaHostRegister(h, alloc_bytes, cudaHostRegisterMapped);
             if (reg_err == cudaSuccess) {
