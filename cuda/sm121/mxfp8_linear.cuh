@@ -1103,6 +1103,347 @@ void mxfp8_mma_k32_1pass_kernel(
     }
 }
 
+// 128-Thread 256B-Coalesced 4-CTA/SM M<=16 MXFP8 Linear (BN=32, BK=256, 24.5 KiB SMEM, PDL, 0-Spill!)
+template <bool OUT_F32, bool ACCUM_F32>
+__global__ __launch_bounds__(128, 4)
+void mxfp8_mma_m16_n32_k256_kernel(
+    const uint8_t* __restrict__ a_q,
+    const uint8_t* __restrict__ a_sf,
+    const uint8_t* __restrict__ b_q,
+    const uint8_t* __restrict__ b_sf,
+    void* __restrict__ y,
+    int M, int N, int K, int ldA, int ldAsf, int ldY
+) {
+    constexpr int BM = 16, BN = 32, BK = 256, KS = 8;
+    const int bm = blockIdx.x * BM;
+    const int bn = blockIdx.y * BN;
+    if (bm >= M || bn >= N) return;
+
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int group = lane >> 2, tid = lane & 3;
+    const int k_blks = K >> 5, k_iters = K >> 8;
+    const uint64_t pol = make_evict_first_pol();
+
+    __shared__ alignas(16) uint8_t sm_a[2][BM][BK];
+    __shared__ alignas(16) uint8_t sm_b[2][BN][BK];
+    __shared__ alignas(16) uint8_t sm_as[2][BM][KS];
+    __shared__ alignas(16) uint8_t sm_bs[2][BN][KS];
+
+    pdl_wait();
+    auto issue = [&](int st, int ki) {
+        const int k0 = ki << 8, kb0 = ki << 3;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = t + p * 128;
+            const int r = idx >> 4, c16 = (idx & 15) << 4, sc = c16 ^ ((r & 3) << 4);
+            if (bm + r < M) cp_async16(&sm_a[st][r][sc], a_q + static_cast<size_t>(bm + r) * ldA + k0 + c16);
+            else            *reinterpret_cast<uint4*>(&sm_a[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int idx = t + p * 128;
+            const int r = idx >> 4, c16 = (idx & 15) << 4, sc = c16 ^ ((r & 3) << 4);
+            if (bn + r < N) cp_async16_ef(&sm_b[st][r][sc], b_q + static_cast<size_t>(bn + r) * K + k0 + c16, pol);
+            else            *reinterpret_cast<uint4*>(&sm_b[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        {
+            const int r = t >> 3, kb = t & 7;
+            sm_as[st][r][kb] = (bm + r < M) ? a_sf[static_cast<size_t>(bm + r) * ldAsf + kb0 + kb] : 127u;
+        }
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = t + p * 128;
+            const int r = idx >> 3, kb = idx & 7;
+            sm_bs[st][r][kb] = (bn + r < N) ? b_sf[static_cast<size_t>((bn + r) >> 5) * k_blks + kb0 + kb] : 127u;
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    issue(0, 0);
+    for (int ki = 0; ki < k_iters; ++ki) {
+        const int st = ki & 1;
+        if (ki + 1 < k_iters) { issue(st ^ 1, ki + 1); asm volatile("cp.async.wait_group 1;\n"); }
+        else                  { asm volatile("cp.async.wait_group 0;\n"); }
+        __syncthreads();
+        const int c0 = warp * 8 + group;
+        const int swb = (c0 & 3) << 4;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int koff = ks << 5;
+            const int ar = lane & 15;
+            const int ac = (koff + ((lane >> 4) << 4)) ^ ((ar & 3) << 4);
+            uint32_t a0, a1, a2, a3;
+            mx_ldm_x4(a0, a1, a2, a3, &sm_a[st][ar][ac]);
+            const uint32_t sfa = static_cast<uint32_t>(sm_as[st][group + ((tid & 1) << 3)][ks]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][(koff ^ swb) + tid * 4]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][((koff + 16) ^ swb) + tid * 4]);
+            const uint32_t sfb = static_cast<uint32_t>(sm_bs[st][c0][ks]);
+            #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
+            );
+            #endif
+        }
+        __syncthreads();
+    }
+    const int r0 = bm + group, r1 = r0 + 8;
+    const int c = bn + warp * 8 + tid * 2;
+    if constexpr (OUT_F32) {
+        float* yf = reinterpret_cast<float*>(y);
+        auto st_f = [&](int r, int col, float v) {
+            if (r < M && col < N) {
+                size_t off = static_cast<size_t>(r) * ldY + col;
+                if constexpr (ACCUM_F32) yf[off] += v; else yf[off] = v;
+            }
+        };
+        st_f(r0, c + 0, acc[0]); st_f(r0, c + 1, acc[1]);
+        st_f(r1, c + 0, acc[2]); st_f(r1, c + 1, acc[3]);
+    } else {
+        __nv_bfloat16* yb = reinterpret_cast<__nv_bfloat16*>(y);
+        if (c + 1 < N) {
+            if (r0 < M) *reinterpret_cast<__nv_bfloat162*>(yb + static_cast<size_t>(r0) * ldY + c) = __floats2bfloat162_rn(acc[0], acc[1]);
+            if (r1 < M) *reinterpret_cast<__nv_bfloat162*>(yb + static_cast<size_t>(r1) * ldY + c) = __floats2bfloat162_rn(acc[2], acc[3]);
+        }
+    }
+    pdl_launch();
+}
+
+// 128-Thread 256B-Coalesced Grouped wo_a (BM=16, BN=16, KW=2, BK=256 -> 128 CTAs on 48 SMs = 1.125x tail vs 1.50x!, PDL, 0-Spill!)
+__global__ __launch_bounds__(128, 4)
+void mxfp8_grouped_wo_a_m16_n16_k256_sk2_kernel(
+    const uint8_t* __restrict__ a_q,
+    const uint8_t* __restrict__ a_sf,
+    const uint8_t* __restrict__ b_q,
+    const uint8_t* __restrict__ b_sf,
+    __nv_bfloat16* __restrict__ y,
+    int M, int G, int K_g, int N_g
+) {
+    constexpr int BM = 16, BN = 16, BK = 256, KS = 8;
+    const int n_tiles_g = N_g >> 4;
+    const int g = blockIdx.y / n_tiles_g;
+    const int bn = (blockIdx.y - g * n_tiles_g) << 4;
+    const int bm = blockIdx.x * BM;
+    if (g >= G || bn >= N_g || bm >= M) return;
+
+    const int k_blks = K_g >> 5;
+    const int ldA = G * K_g, ldAsf = G * k_blks, ldY = G * N_g;
+    const uint8_t* ag_q  = a_q  + static_cast<size_t>(g) * K_g;
+    const uint8_t* ag_sf = a_sf + static_cast<size_t>(g) * k_blks;
+    const uint8_t* bg_q  = b_q  + static_cast<size_t>(g) * N_g * K_g;
+    const uint8_t* bg_sf = b_sf + static_cast<size_t>(g) * (N_g >> 5) * k_blks;
+    __nv_bfloat16* yg    = y    + static_cast<size_t>(g) * N_g;
+
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int kw = warp >> 1, wn = warp & 1; // 2 K-splits (128 each) x 2 N-tiles (8 each) = 16 cols!
+    const int group = lane >> 2, tid = lane & 3;
+    const int k_iters = K_g >> 8;
+    const uint64_t pol = make_evict_first_pol();
+
+    __shared__ alignas(16) uint8_t sm_a[3][BM][BK];
+    __shared__ alignas(16) uint8_t sm_b[3][BN][BK];
+    __shared__ alignas(16) uint8_t sm_as[3][BM][KS];
+    __shared__ alignas(16) uint8_t sm_bs[3][BN][KS];
+
+    pdl_wait();
+    auto issue = [&](int st, int ki) {
+        const int k0 = ki << 8, kb0 = ki << 3;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = t + p * 128;
+            const int r = idx >> 4, c16 = (idx & 15) << 4, sc = c16 ^ ((r & 3) << 4);
+            if (bm + r < M) cp_async16(&sm_a[st][r][sc], ag_q + static_cast<size_t>(bm + r) * ldA + k0 + c16);
+            else            *reinterpret_cast<uint4*>(&sm_a[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+            if (bn + r < N_g) cp_async16_ef(&sm_b[st][r][sc], bg_q + static_cast<size_t>(bn + r) * K_g + k0 + c16, pol);
+            else              *reinterpret_cast<uint4*>(&sm_b[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        {
+            const int r = t >> 3, kb = t & 7;
+            sm_as[st][r][kb] = (bm + r < M) ? ag_sf[static_cast<size_t>(bm + r) * ldAsf + kb0 + kb] : 127u;
+            sm_bs[st][r][kb] = (bn + r < N_g) ? bg_sf[static_cast<size_t>((bn + r) >> 5) * k_blks + kb0 + kb] : 127u;
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    issue(0, 0);
+    if (k_iters > 1) issue(1, 1);
+    int st = 0;
+    for (int ki = 0; ki < k_iters; ++ki) {
+        if (ki + 2 < k_iters) {
+            const int nxt_st = (st == 0) ? 2 : (st - 1);
+            issue(nxt_st, ki + 2);
+            asm volatile("cp.async.wait_group 2;\n");
+        } else if (ki + 1 < k_iters) {
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+        const int c0 = wn * 8 + group;
+        const int swb = (c0 & 3) << 4;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_sub = (kw << 2) + ks;
+            const int koff = k_sub << 5;
+            const int ar = lane & 15;
+            const int ac = (koff + ((lane >> 4) << 4)) ^ ((ar & 3) << 4);
+            uint32_t a0, a1, a2, a3;
+            mx_ldm_x4(a0, a1, a2, a3, &sm_a[st][ar][ac]);
+            const uint32_t sfa = static_cast<uint32_t>(sm_as[st][group + ((tid & 1) << 3)][k_sub]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][(koff ^ swb) + tid * 4]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][((koff + 16) ^ swb) + tid * 4]);
+            const uint32_t sfb = static_cast<uint32_t>(sm_bs[st][c0][k_sub]);
+            #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
+            );
+            #endif
+        }
+        __syncthreads();
+        st = (st == 2) ? 0 : (st + 1);
+    }
+
+    float (*s_red)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(&sm_a[0][0][0]);
+    const int lc = wn * 8 + tid * 2;
+    s_red[kw][group][lc + 0]     = acc[0];
+    s_red[kw][group][lc + 1]     = acc[1];
+    s_red[kw][group + 8][lc + 0] = acc[2];
+    s_red[kw][group + 8][lc + 1] = acc[3];
+    __syncthreads();
+
+    // 128 threads = exact 16 rows x 8 bf162 pairs!
+    const int r = t >> 3;
+    const int c2 = (t & 7) << 1;
+    if (bm + r < M && bn + c2 + 1 < N_g) {
+        const float v0 = s_red[0][r][c2 + 0] + s_red[1][r][c2 + 0];
+        const float v1 = s_red[0][r][c2 + 1] + s_red[1][r][c2 + 1];
+        *reinterpret_cast<__nv_bfloat162*>(yg + static_cast<size_t>(bm + r) * ldY + bn + c2) = __floats2bfloat162_rn(v0, v1);
+    }
+    pdl_launch();
+}
+
+// 128-Thread 256B-Coalesced Grouped wo_a for TP4 (BM=16, BN=8, KW=4, BK=256 -> 128 CTAs on G=2 N_g=512 vs 64 CTAs!, PDL, 0-Spill!)
+__global__ __launch_bounds__(128, 4)
+void mxfp8_grouped_wo_a_m16_n8_k256_sk4_kernel(
+    const uint8_t* __restrict__ a_q,
+    const uint8_t* __restrict__ a_sf,
+    const uint8_t* __restrict__ b_q,
+    const uint8_t* __restrict__ b_sf,
+    __nv_bfloat16* __restrict__ y,
+    int M, int G, int K_g, int N_g
+) {
+    constexpr int BM = 16, BN = 8, BK = 256, KS = 8;
+    const int n_tiles_g = N_g >> 3;
+    const int g = blockIdx.y / n_tiles_g;
+    const int bn = (blockIdx.y - g * n_tiles_g) << 3;
+    const int bm = blockIdx.x * BM;
+    if (g >= G || bn >= N_g || bm >= M) return;
+
+    const int k_blks = K_g >> 5;
+    const int ldA = G * K_g, ldAsf = G * k_blks, ldY = G * N_g;
+    const uint8_t* ag_q  = a_q  + static_cast<size_t>(g) * K_g;
+    const uint8_t* ag_sf = a_sf + static_cast<size_t>(g) * k_blks;
+    const uint8_t* bg_q  = b_q  + static_cast<size_t>(g) * N_g * K_g;
+    const uint8_t* bg_sf = b_sf + static_cast<size_t>(g) * (N_g >> 5) * k_blks;
+    __nv_bfloat16* yg    = y    + static_cast<size_t>(g) * N_g;
+
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int kw = warp; // 4 K-splits (64 each = 2x k32) x 1 N-tile (8 cols) -> 128 CTAs on TP4!
+    const int group = lane >> 2, tid = lane & 3;
+    const int k_iters = K_g >> 8;
+    const uint64_t pol = make_evict_first_pol();
+
+    __shared__ alignas(16) uint8_t sm_a[2][BM][BK];
+    __shared__ alignas(16) uint8_t sm_b[2][BN][BK];
+    __shared__ alignas(16) uint8_t sm_as[2][BM][KS];
+    __shared__ alignas(16) uint8_t sm_bs[2][BN][KS];
+
+    pdl_wait();
+    auto issue = [&](int st, int ki) {
+        const int k0 = ki << 8, kb0 = ki << 3;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = t + p * 128;
+            const int r = idx >> 4, c16 = (idx & 15) << 4, sc = c16 ^ ((r & 3) << 4);
+            if (bm + r < M) cp_async16(&sm_a[st][r][sc], ag_q + static_cast<size_t>(bm + r) * ldA + k0 + c16);
+            else            *reinterpret_cast<uint4*>(&sm_a[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        {
+            const int r = t >> 4, c16 = (t & 15) << 4, sc = c16 ^ ((r & 3) << 4);
+            if (bn + r < N_g) cp_async16_ef(&sm_b[st][r][sc], bg_q + static_cast<size_t>(bn + r) * K_g + k0 + c16, pol);
+            else              *reinterpret_cast<uint4*>(&sm_b[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        {
+            const int r = t >> 3, kb = t & 7;
+            sm_as[st][r][kb] = (bm + r < M) ? ag_sf[static_cast<size_t>(bm + r) * ldAsf + kb0 + kb] : 127u;
+        }
+        if (t < 64) {
+            const int r = t >> 3, kb = t & 7;
+            sm_bs[st][r][kb] = (bn + r < N_g) ? bg_sf[static_cast<size_t>((bn + r) >> 5) * k_blks + kb0 + kb] : 127u;
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    issue(0, 0);
+    for (int ki = 0; ki < k_iters; ++ki) {
+        const int st = ki & 1;
+        if (ki + 1 < k_iters) { issue(st ^ 1, ki + 1); asm volatile("cp.async.wait_group 1;\n"); }
+        else                  { asm volatile("cp.async.wait_group 0;\n"); }
+        __syncthreads();
+        const int c0 = group;
+        const int swb = (c0 & 3) << 4;
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int k_sub = (kw << 1) + ks;
+            const int koff = k_sub << 5;
+            const int ar = lane & 15;
+            const int ac = (koff + ((lane >> 4) << 4)) ^ ((ar & 3) << 4);
+            uint32_t a0, a1, a2, a3;
+            mx_ldm_x4(a0, a1, a2, a3, &sm_a[st][ar][ac]);
+            const uint32_t sfa = static_cast<uint32_t>(sm_as[st][group + ((tid & 1) << 3)][k_sub]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][(koff ^ swb) + tid * 4]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][((koff + 16) ^ swb) + tid * 4]);
+            const uint32_t sfb = static_cast<uint32_t>(sm_bs[st][c0][k_sub]);
+            #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
+            );
+            #endif
+        }
+        __syncthreads();
+    }
+
+    float (*s_red)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(&sm_a[0][0][0]);
+    const int lc = tid * 2;
+    s_red[kw][group][lc + 0]     = acc[0];
+    s_red[kw][group][lc + 1]     = acc[1];
+    s_red[kw][group + 8][lc + 0] = acc[2];
+    s_red[kw][group + 8][lc + 1] = acc[3];
+    __syncthreads();
+
+    if (t < 64) {
+        const int r = t >> 2;
+        const int c2 = (t & 3) << 1;
+        if (bm + r < M && bn + c2 + 1 < N_g) {
+            const float v0 = s_red[0][r][c2 + 0] + s_red[1][r][c2 + 0] + s_red[2][r][c2 + 0] + s_red[3][r][c2 + 0];
+            const float v1 = s_red[0][r][c2 + 1] + s_red[1][r][c2 + 1] + s_red[2][r][c2 + 1] + s_red[3][r][c2 + 1];
+            *reinterpret_cast<__nv_bfloat162*>(yg + static_cast<size_t>(bm + r) * ldY + bn + c2) = __floats2bfloat162_rn(v0, v1);
+        }
+    }
+    pdl_launch();
+}
+
 // Single-Launch Fused wq_a + wkv 128B-Coalesced 1-Pass Kernel (BN=32 -> 56 CTAs, BK=128, 1.00x DRAM!)
 template <int BM>
 __global__ __launch_bounds__((BM == 16) ? 128 : 256, 1)

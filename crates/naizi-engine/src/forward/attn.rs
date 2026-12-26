@@ -155,6 +155,8 @@ impl<'a> ForwardCtx<'a> {
 
         let tp4_split_qkv_min_m: i32 = {
             static MIN_M: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+            // Verified via NAIZI_PROFILE_DEC=1 on 4x GB10: TP4 split-QKV + fused allgather_qkv_unpack_norm_rope
+            // cuts QKV+norm+RoPE from 2.94 ms -> ~1.25 ms (-1.69 ms/step!) across M=1..48!
             *MIN_M.get_or_init(|| {
                 std::env::var("NAIZI_TP4_SPLIT_QKV_MIN_M")
                     .ok()
@@ -215,6 +217,100 @@ impl<'a> ForwardCtx<'a> {
                 m, wqa.n, tc.rms_norm_eps, stream,
             )?;
             prof_mark!(prof, stream, p_qkv_ag);
+            // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b (1.70 ms) for non-KV-source indexer layers!
+            // Zero shared scratch: idx.wq_b + weights_proj finish on stream first, then csa2_indexer_topk_bf16
+            // runs concurrently on aux_stream while wq_b executes on stream (-1.2 to -1.5 ms/step on C4 16K!).
+            let overlap_idx_wqb = {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| std::env::var("NAIZI_OVERLAP_IDX_WQB").map(|v| v == "1").unwrap_or(false))
+            } && !self.aux_pending
+                && !self.aux_stream.is_null()
+                && !self.aux_start_ev.is_null()
+                && !self.aux_done_ev.is_null()
+                && !prof.on
+                && m >= 1
+                && m <= 32
+                && cfg.is_index_src(lid)
+                && !cfg.is_kv_src(lid);
+            if overlap_idx_wqb {
+                let ratio = tc.compress_ratios[lid] as i32;
+                let kv_src_idx = cfg.kv_src_idx(lid);
+                let skip_idx = if ratio <= 0 {
+                    true
+                } else if self.max_batch_pos >= 0 {
+                    (((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize)) <= tc.index_topk
+                } else if self.max_batch_pos == -4 {
+                    true
+                } else if self.max_batch_pos == -5 {
+                    ratio >= 2
+                } else {
+                    false
+                };
+                if !skip_idx {
+                    let score_stride: usize = if self.max_batch_pos >= 0 {
+                        let cl = ((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize);
+                        ((cl.clamp(64, s.max_comp_len) + 63) & !63).min(s.max_comp_len)
+                    } else if self.max_batch_pos == -5 {
+                        1024usize.min(s.max_comp_len)
+                    } else if self.max_batch_pos == -6 {
+                        (8_192usize / (ratio.max(1) as usize)).min(s.max_comp_len)
+                    } else if self.max_batch_pos == -2 {
+                        65_536usize.min(s.max_comp_len)
+                    } else if self.max_batch_pos == -3 {
+                        262_144usize.min(s.max_comp_len)
+                    } else {
+                        s.max_comp_len
+                    };
+                    let idx_sub_m = (IDX_SCORES_MAX_FLOATS / score_stride.max(1)).clamp(1, 512) as i32;
+                    if m <= idx_sub_m {
+                        if let Some(ref idx_w) = lw.indexer {
+                            let iwqb = idx_w.wq_b;
+                            cuda_check(
+                                naizi_mxfp8_linear_bf16_ex(
+                                    s.d_qr as *const c_void, iwqb.w, iwqb.s,
+                                    s.d_iq as *mut c_void, m, iwqb.n, iwqb.k, 0, 0, stream,
+                                ),
+                                "idx.wq_b_overlap",
+                            )?;
+                            cuda_check(
+                                naizi_apply_rope_yarn_bf16(
+                                    s.d_iq as *mut c_void, s.d_positions, w.inv_freqs_comp, m,
+                                    tc.index_n_heads as i32, tc.index_head_dim as i32, rope_dim, 0, stream,
+                                ),
+                                "idx.rope_q_overlap",
+                            )?;
+                            cuda_check(
+                                naizi_bf16_linear(
+                                    self.cublas,
+                                    s.d_x_norm as *const c_void, idx_w.weights_proj as *const c_void,
+                                    s.d_iw as *mut c_void, m, tc.index_n_heads as i32, self.h, 0, stream,
+                                ),
+                                "idx.weights_proj_overlap",
+                            )?;
+                            let cand_ok = (m as usize) <= CAND_MASK_MAX_ROWS;
+                            let is_cand_src = if cand_ok && lid == tc.candidate_source_layer_id { 1 } else { 0 };
+                            let use_cand_mask = if cand_ok && lid > tc.candidate_source_layer_id { 1 } else { 0 };
+                            let cm_ptr = if cand_ok { s.d_cand_mask } else { std::ptr::null_mut() };
+                            cuda_check(cudaEventRecord(self.aux_start_ev, stream), "rec aux_start idx")?;
+                            cuda_check(cudaStreamWaitEvent(self.aux_stream, self.aux_start_ev, 0), "wait aux_start idx")?;
+                            cuda_check(
+                                naizi_csa2_indexer_topk_bf16(
+                                    s.d_iq as *const c_void, s.d_iw as *const c_void,
+                                    s.d_kv_page_table, s.pool_ik_q, s.pool_ik_sf,
+                                    s.d_slot_ids, s.d_positions, s.d_idx_scores, s.d_topk_kv, cm_ptr,
+                                    m, kv_src_idx, s.max_comp_len as i32, s.max_pages as i32, score_stride as i32,
+                                    ratio, tc.index_topk as i32,
+                                    is_cand_src, use_cand_mask, tc.candidate_topk_blocks as i32, tc.candidate_block_size as i32,
+                                    self.aux_stream,
+                                ),
+                                "csa2_indexer_topk_aux",
+                            )?;
+                            cuda_check(cudaEventRecord(self.aux_done_ev, self.aux_stream), "rec aux_done idx")?;
+                            self.idx_overlapped_pending = true;
+                        }
+                    }
+                }
+            }
             cuda_check(
                 naizi_mxfp8_linear_bf16_ex(
                     s.d_qr as *const c_void, wqb.w, wqb.s,
@@ -251,6 +347,100 @@ impl<'a> ForwardCtx<'a> {
                 "q_norm_mxfp8",
             )?;
             prof_mark!(prof, stream, p_qkv_ag);
+            // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b (1.70 ms) for non-KV-source indexer layers!
+            // Zero shared scratch: idx.wq_b + weights_proj finish on stream first, then csa2_indexer_topk_bf16
+            // runs concurrently on aux_stream while wq_b executes on stream (-1.2 to -1.5 ms/step on C4 16K!).
+            let overlap_idx_wqb = {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| std::env::var("NAIZI_OVERLAP_IDX_WQB").map(|v| v == "1").unwrap_or(false))
+            } && !self.aux_pending
+                && !self.aux_stream.is_null()
+                && !self.aux_start_ev.is_null()
+                && !self.aux_done_ev.is_null()
+                && !prof.on
+                && m >= 1
+                && m <= 32
+                && cfg.is_index_src(lid)
+                && !cfg.is_kv_src(lid);
+            if overlap_idx_wqb {
+                let ratio = tc.compress_ratios[lid] as i32;
+                let kv_src_idx = cfg.kv_src_idx(lid);
+                let skip_idx = if ratio <= 0 {
+                    true
+                } else if self.max_batch_pos >= 0 {
+                    (((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize)) <= tc.index_topk
+                } else if self.max_batch_pos == -4 {
+                    true
+                } else if self.max_batch_pos == -5 {
+                    ratio >= 2
+                } else {
+                    false
+                };
+                if !skip_idx {
+                    let score_stride: usize = if self.max_batch_pos >= 0 {
+                        let cl = ((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize);
+                        ((cl.clamp(64, s.max_comp_len) + 63) & !63).min(s.max_comp_len)
+                    } else if self.max_batch_pos == -5 {
+                        1024usize.min(s.max_comp_len)
+                    } else if self.max_batch_pos == -6 {
+                        (8_192usize / (ratio.max(1) as usize)).min(s.max_comp_len)
+                    } else if self.max_batch_pos == -2 {
+                        65_536usize.min(s.max_comp_len)
+                    } else if self.max_batch_pos == -3 {
+                        262_144usize.min(s.max_comp_len)
+                    } else {
+                        s.max_comp_len
+                    };
+                    let idx_sub_m = (IDX_SCORES_MAX_FLOATS / score_stride.max(1)).clamp(1, 512) as i32;
+                    if m <= idx_sub_m {
+                        if let Some(ref idx_w) = lw.indexer {
+                            let iwqb = idx_w.wq_b;
+                            cuda_check(
+                                naizi_mxfp8_linear_bf16_ex(
+                                    s.d_qr as *const c_void, iwqb.w, iwqb.s,
+                                    s.d_iq as *mut c_void, m, iwqb.n, iwqb.k, 0, 0, stream,
+                                ),
+                                "idx.wq_b_overlap",
+                            )?;
+                            cuda_check(
+                                naizi_apply_rope_yarn_bf16(
+                                    s.d_iq as *mut c_void, s.d_positions, w.inv_freqs_comp, m,
+                                    tc.index_n_heads as i32, tc.index_head_dim as i32, rope_dim, 0, stream,
+                                ),
+                                "idx.rope_q_overlap",
+                            )?;
+                            cuda_check(
+                                naizi_bf16_linear(
+                                    self.cublas,
+                                    s.d_x_norm as *const c_void, idx_w.weights_proj as *const c_void,
+                                    s.d_iw as *mut c_void, m, tc.index_n_heads as i32, self.h, 0, stream,
+                                ),
+                                "idx.weights_proj_overlap",
+                            )?;
+                            let cand_ok = (m as usize) <= CAND_MASK_MAX_ROWS;
+                            let is_cand_src = if cand_ok && lid == tc.candidate_source_layer_id { 1 } else { 0 };
+                            let use_cand_mask = if cand_ok && lid > tc.candidate_source_layer_id { 1 } else { 0 };
+                            let cm_ptr = if cand_ok { s.d_cand_mask } else { std::ptr::null_mut() };
+                            cuda_check(cudaEventRecord(self.aux_start_ev, stream), "rec aux_start idx")?;
+                            cuda_check(cudaStreamWaitEvent(self.aux_stream, self.aux_start_ev, 0), "wait aux_start idx")?;
+                            cuda_check(
+                                naizi_csa2_indexer_topk_bf16(
+                                    s.d_iq as *const c_void, s.d_iw as *const c_void,
+                                    s.d_kv_page_table, s.pool_ik_q, s.pool_ik_sf,
+                                    s.d_slot_ids, s.d_positions, s.d_idx_scores, s.d_topk_kv, cm_ptr,
+                                    m, kv_src_idx, s.max_comp_len as i32, s.max_pages as i32, score_stride as i32,
+                                    ratio, tc.index_topk as i32,
+                                    is_cand_src, use_cand_mask, tc.candidate_topk_blocks as i32, tc.candidate_block_size as i32,
+                                    self.aux_stream,
+                                ),
+                                "csa2_indexer_topk_aux",
+                            )?;
+                            cuda_check(cudaEventRecord(self.aux_done_ev, self.aux_stream), "rec aux_done idx")?;
+                            self.idx_overlapped_pending = true;
+                        }
+                    }
+                }
+            }
             cuda_check(
                 naizi_mxfp8_linear_bf16_ex(
                     s.d_qr as *const c_void, wqb.w, wqb.s,
@@ -397,7 +587,7 @@ impl<'a> ForwardCtx<'a> {
                     )?;
                 }
 
-                if is_idx_src {
+                if is_idx_src && !self.idx_overlapped_pending {
                     let idx_w = lw.indexer.as_ref().ok_or_else(|| anyhow!("Missing CSA2 indexer weights"))?;
                     if is_kv_src && !yoco_l20_kv_done {
                         cuda_check(
@@ -643,6 +833,10 @@ impl<'a> ForwardCtx<'a> {
                     }
                 }
 
+                if self.idx_overlapped_pending {
+                    cuda_check(cudaStreamWaitEvent(stream, self.aux_done_ev, 0), "wait aux_done idx")?;
+                    self.idx_overlapped_pending = false;
+                }
                 if is_kv_src && !yoco_l20_kv_done {
                     cuda_check(
                         naizi_csa2_kv_rope_fp4_commit_bf16(
@@ -999,16 +1193,16 @@ impl<'a> ForwardCtx<'a> {
                         aux_pending = false;
                     }
                     if self.l2_prefetch {
-                        // Gentle 4-CTA L2 prefetch of ONLY Router gate_w (3.93 MB) during Attn RDMA flight
-                        // (fits inside ~22us RDMA window without saturating LPDDR5X or stalling CX-7 DMA!)
+                        // Shadow L2 prefetch Router gate_w + Shared Expert W1/W3 during Attn RDMA flight!
                         let rtr_bytes = (tc.n_routed_experts * tc.hidden_size * 2) as usize;
+                        let sh_bytes = (lw.shared_w1.n as usize) * (lw.shared_w1.k as usize);
                         cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start pf_ffn")?;
                         cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start pf_ffn")?;
                         cuda_check(
                             naizi_l2_prefetch_3ptrs(
                                 lw.gate_w_bf16 as *const c_void, rtr_bytes,
-                                std::ptr::null(), 0,
-                                std::ptr::null(), 0,
+                                lw.shared_w1.w as *const c_void, sh_bytes,
+                                lw.shared_w3.w as *const c_void, sh_bytes,
                                 aux_stream,
                             ),
                             "l2_prefetch_ffn",

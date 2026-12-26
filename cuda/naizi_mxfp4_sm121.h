@@ -207,6 +207,31 @@ int naizi_mxfp4_moe_prequant_mxfp8_w2_stage_split4(
     cudaStream_t stream
 );
 
+int naizi_mxfp4_moe_prequant_mxfp8_w2_banded_2half_rs_split4(
+    const uint8_t* my_x_q8,
+    const uint8_t* my_x_sf,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    const void* ag_ctrl_dev,
+    int my_rank, int m_q, size_t sf_off, int slot_xor,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* const* w1_ptrs, const uint8_t* const* s1_ptrs,
+    const uint8_t* const* w3_ptrs, const uint8_t* const* s3_ptrs,
+    const uint8_t* const* w2_ptrs, const uint8_t* const* s2_ptrs,
+    void* moe_group_scratch,
+    void* my_local_bf16,
+    void* rs_tx_prev, void* rs_tx_next, void* rs_tx_opp,
+    const void* rs_ctrl_dev,
+    size_t tx_half_bytes,
+    int h0, int h1,
+    int M, int topk, int hidden, int inter,
+    int exp_start, int exp_count,
+    float swiglu_limit,
+    cudaStream_t stream
+);
+
 int naizi_add_f32_inplace(
     float* dst_f32,
     const float* src_f32,

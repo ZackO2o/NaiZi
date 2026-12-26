@@ -861,6 +861,7 @@ fn handle_worker_step_tokens(
     let head_mode = HeadMode::from_u8((flags >> 2) & 7)?;
     let has_next_pf = (flags & 32) != 0;
     let next_is_sp4 = (flags & 64) != 0;
+    let split_l0_engram = (flags & 128) != 0;
     read_i32_vec(rpc, slot_ids, m)?;
     read_i32_vec(rpc, positions, m)?;
     read_i32_vec(rpc, token_ids_rx, m)?;
@@ -894,6 +895,42 @@ fn handle_worker_step_tokens(
     };
     let emb_host = local_embed_host
         .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS requires local embed_host on worker"))?;
+    if split_l0_engram && use_engram && !sp4_staged && matches!(head_mode, HeadMode::AllRowsArgmax | HeadMode::AllRowsTop64) {
+        let eng = local_engram
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS split_l0_engram requested but worker has no local Engram"))?;
+        // SAFETY: `ctx4_flat_rx` has `m * 4` contiguous i32s with alignment >= 4.
+        let ctx4_slice: &[[i32; 4]] = unsafe {
+            std::slice::from_raw_parts(ctx4_flat_rx.as_ptr() as *const [i32; 4], m)
+        };
+        eng.start_split_l1_l14(ctx4_slice.to_vec());
+        embed_bf16.resize(m * h, 0);
+        gather_embed_local(&mut embed_bf16[..m * h], emb_host, h, vmax, &token_ids_rx[..m]);
+        let eng_bufs = match head_mode {
+            HeadMode::AllRowsTop64 => {
+                let mut t64 = vec![ValIdPair::default(); m * 64];
+                let (bufs, _, _) = runner.exec_step_split_engram(
+                    slot_ids, positions, embed_bf16.as_ptr(), use_cuda_graph,
+                    HeadMode::AllRowsTop64, None, Some(&mut t64),
+                    || eng.recv_split_layer(),
+                )?;
+                // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+                let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
+                rpc.write_all(raw)?;
+                bufs
+            }
+            _ => {
+                let (bufs, _, _) = runner.exec_step_split_engram(
+                    slot_ids, positions, embed_bf16.as_ptr(), use_cuda_graph,
+                    HeadMode::AllRowsArgmax, None, None,
+                    || eng.recv_split_layer(),
+                )?;
+                bufs
+            }
+        };
+        eng.recycle(eng_bufs);
+        return Ok(());
+    }
     embed_bf16.resize(stage_rows * h, 0);
     gather_embed_local(&mut embed_bf16[..stage_rows * h], emb_host, h, vmax, &token_ids_rx[r_start..r_start + stage_rows]);
     let mut local_eng_opt: Option<[Vec<u16>; 2]> = None;
@@ -918,7 +955,12 @@ fn handle_worker_step_tokens(
             } else {
                 (0, next_m)
             };
-            eng.prefetch(next_slice[nr_start..nr_start + n_rows].to_vec());
+            let nxt_vec = next_slice[nr_start..nr_start + n_rows].to_vec();
+            if m < 128 && next_is_sp4 && next_m >= 1024 {
+                eng.prefetch_split_l1_l14(nxt_vec);
+            } else {
+                eng.prefetch(nxt_vec);
+            }
         }
         local_eng_opt = Some(full);
         local_eng_opt.as_ref().unwrap_or(engram_bf16)

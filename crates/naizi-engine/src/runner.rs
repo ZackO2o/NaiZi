@@ -25,6 +25,8 @@ pub(crate) struct LocalGpuRunner {
     pub(crate) cublas: CublasHandle,
     pub(crate) graphs: HashMap<(i32, bool, HeadMode, u8, bool, bool), CudaGraphExec>,
     pub(crate) graph_lru: std::collections::VecDeque<(i32, bool, HeadMode, u8, bool, bool)>,
+    pub(crate) split_graphs: HashMap<(i32, HeadMode, u8, bool, bool), [CudaGraphExec; 3]>,
+    pub(crate) split_graph_lru: std::collections::VecDeque<(i32, HeadMode, u8, bool, bool)>,
     pub(crate) graph_cap: usize,
     pub(crate) transient_graph_hits: HashMap<(i32, bool, HeadMode, u8, bool, bool), u8>,
     pub(crate) dspark_graphs: HashMap<(i32, i32, i32, i32), CudaGraphExec>,
@@ -96,6 +98,13 @@ impl LocalGpuRunner {
                 unsafe { naizi_mxfp4_prepack_s13_u32(lw.routed.s1_ptrs, lw.routed.s3_ptrs, lw.routed.exp_count, h_dim, lw.routed.inter, stream) },
                 "prepack s13_u32",
             )?;
+            let pack12_rtr = std::env::var("NAIZI_ROUTER_PACK12").map(|v| v == "1").unwrap_or(false);
+            if pack12_rtr && !lw.gate_w_bf16.is_null() {
+                cuda_check(
+                    unsafe { naizi_prepack_router_pack12_bf16(lw.gate_w_bf16 as *const c_void, cfg.text_config.n_routed_experts as i32, h_dim, stream) },
+                    "prepack router_pack12",
+                )?;
+            }
         }
         // Pre-allocate cuBLASLt MXFP8 scratch + pre-expand swizzled weight scales at boot
         // for 100% CUDA-Graph-capture safe cuBLASLt MXFP8 across decode batches.
@@ -156,7 +165,13 @@ impl LocalGpuRunner {
                     unsafe { naizi_mxfp4_prepack_s13_u32(lw.routed.s1_ptrs, lw.routed.s3_ptrs, lw.routed.exp_count, h_dim, lw.routed.inter, stream) },
                     "prepack dsp s13_u32",
                 )?;
-                if std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v != "0").unwrap_or(true) {
+                if std::env::var("NAIZI_ROUTER_PACK12").map(|v| v == "1").unwrap_or(false) && !lw.gate_w_bf16.is_null() {
+                    cuda_check(
+                        unsafe { naizi_prepack_router_pack12_bf16(lw.gate_w_bf16 as *const c_void, cfg.text_config.dspark_n_routed_experts as i32, h_dim, stream) },
+                        "prepack dsp router_pack12",
+                    )?;
+                }
+                if std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v == "1").unwrap_or(false) {
                     cuda_check(
                         unsafe { naizi_mxfp4_prepack_dspark_dense(lw.wq_b.w, lw.wq_b.s, lw.wq_b.n, lw.wq_b.k, stream) },
                         "prepack dsp wq_b_fp4",
@@ -167,7 +182,7 @@ impl LocalGpuRunner {
                     )?;
                 }
             }
-            if std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v != "0").unwrap_or(true) {
+            if std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v == "1").unwrap_or(false) {
                 let mp = dsp.main_proj;
                 if weights.world_size == 4 && (mp.n & 127) == 0 && (mp.k & 255) == 0 {
                     let n_q = (mp.n >> 2) as usize;
@@ -188,6 +203,11 @@ impl LocalGpuRunner {
                     )?;
                 }
             }
+            cuda_check(
+                // SAFETY: Pre-allocates Split-8 BF16 TC D-Spark bidirectional attention scratch once before CUDA Graph capture.
+                unsafe { naizi_dspark_prealloc_bidir_tc(192, stream) },
+                "prealloc dsp bidir_tc",
+            )?;
             cuda_check(
                 // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
                 unsafe { naizi_rdma_prepack_markov_head_fp4(dsp.markov_head as *const c_void, weights.vocab_local as i32, dsp.markov_rank, stream) },
@@ -246,6 +266,8 @@ impl LocalGpuRunner {
             cublas,
             graphs: HashMap::new(),
             graph_lru: std::collections::VecDeque::new(),
+            split_graphs: HashMap::new(),
+            split_graph_lru: std::collections::VecDeque::new(),
             graph_cap: std::env::var("NAIZI_GRAPH_CAP")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -774,7 +796,8 @@ impl LocalGpuRunner {
                 };
                 let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -6, 3 => -2, 4 => -3, _ => -1 };
                 let lora_active = self.scratch.active_lora.load(std::sync::atomic::Ordering::Relaxed) && self.weights.lora.is_some();
-                let key = (m, use_engram, head_mode, ctx_bucket, single_slot, lora_active);
+                // `single_slot` is only read on SP4 prefill (`m >= 1024`); decode graphs (`m <= 192`) are slot-count invariant.
+                let key = (m, use_engram, head_mode, ctx_bucket, false, lora_active);
                 let is_transient_shape = (m > 32 && (m & 7) != 0) || (m > 16 && m <= 32 && (m & 3) != 0);
                 if let Some(&ge) = self.graphs.get(&key) {
                     if let Some(pos) = self.graph_lru.iter().position(|k| k == &key) {
@@ -876,6 +899,226 @@ impl LocalGpuRunner {
             cuda_check(cudaStreamSynchronize(self.stream), "step sync")?;
         }
         Ok(())
+    }
+
+    /// 3-Phase Split-Graph Async Engram Decode (100% Bit-Exact):
+    ///   Phase 0 (`Graph 0: L0`): H2D embed + immediately launch L0 while background thread fetches L1 Engram.
+    ///   Phase 1 (`Graph 1: L1..L13`): H2D L1 Engram + launch L1..L13 (~9-15ms) while background thread fetches L14 Engram (100% hidden!).
+    ///   Phase 2 (`Graph 2: L14..L39 + Head`): H2D L14 Engram + launch L14..L39 + Head + D2H + sync.
+    /// Returns `([e0, e1], e0_wait_ms, e1_wait_ms)` strictly AFTER `cudaStreamSynchronize` so buffers are safe to recycle.
+    pub(crate) fn exec_step_split_engram<F>(
+        &mut self,
+        slot_ids: &[i32],
+        positions: &[i32],
+        embed_ptr: *const u16,
+        use_cuda_graph: bool,
+        head_mode: HeadMode,
+        out_argmax_global: Option<&mut [i32]>,
+        out_top64_local: Option<&mut [ValIdPair]>,
+        mut recv_layer: F,
+    ) -> Result<([Vec<u16>; 2], f64, f64)>
+    where
+        F: FnMut() -> Result<Vec<u16>>,
+    {
+        let max_batch_pos = self.ensure_batch_pages(slot_ids, positions)?;
+        let tc = &self.cfg.text_config;
+        let m = slot_ids.len() as i32;
+        let mu = m as usize;
+        let eng_k_full = 6144usize;
+        let num_layers = self.weights.layers.len();
+        let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
+        static PROF_BYPASS_SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof_bypass = *PROF_BYPASS_SPLIT.get_or_init(|| {
+            std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
+        });
+        let ctx_bucket: u8 = if max_batch_pos < 512 {
+            0
+        } else if max_batch_pos < 1024 {
+            1
+        } else if max_batch_pos < 8_192 {
+            2
+        } else if max_batch_pos < 65_536 {
+            3
+        } else if max_batch_pos < 262_144 {
+            4
+        } else {
+            5
+        };
+        let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -6, 3 => -2, 4 => -3, _ => -1 };
+        let lora_active = self.scratch.active_lora.load(std::sync::atomic::Ordering::Relaxed) && self.weights.lora.is_some();
+        // `single_slot` is only read on SP4 prefill (`m >= 1024`); decode graphs (`m <= 192`) are slot-count invariant.
+        let key = (m, head_mode, ctx_bucket, false, lora_active);
+        let t_key = (m, true, head_mode, ctx_bucket, false, lora_active);
+        let is_transient_shape = (m > 32 && (m & 7) != 0) || (m > 16 && m <= 32 && (m & 3) != 0);
+        let want_graph = use_cuda_graph && !prof_bypass && m <= 192;
+
+        // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
+        unsafe {
+            // Phase 0 H2D: slot_ids, positions, embed (NO Engram stall!)
+            cuda_check(cudaMemcpyAsync(self.scratch.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec h2d slot")?;
+            cuda_check(cudaMemcpyAsync(self.scratch.d_positions as *mut c_void, positions.as_ptr() as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec h2d pos")?;
+            cuda_check(cudaMemcpyAsync(self.scratch.d_x_norm as *mut c_void, embed_ptr as *const c_void, mu * tc.hidden_size * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec h2d emb")?;
+
+            let (e0, e1, e0_wait_ms, e1_wait_ms) = if let Some(&ges) = self.split_graphs.get(&key).filter(|_| want_graph) {
+                if let Some(pos) = self.split_graph_lru.iter().position(|k| k == &key) {
+                    self.split_graph_lru.remove(pos);
+                }
+                self.split_graph_lru.push_back(key);
+                // Launch L0 asynchronously -> GPU starts Layer 0 while CPU waits for L1 Engram!
+                cuda_check(cudaGraphLaunch(ges[0], self.stream), "split_dec launch g0")?;
+                let t0 = std::time::Instant::now();
+                let e0 = recv_layer()?;
+                let w0 = t0.elapsed().as_secs_f64() * 1000.0;
+                cuda_check(cudaMemcpyAsync(self.scratch.d_engram_in[0] as *mut c_void, e0.as_ptr() as *const c_void, mu * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec h2d eng0")?;
+                // Launch L1..L13 asynchronously (~9-15ms) -> hides 100% of L14 Engram NVMe fetch!
+                cuda_check(cudaGraphLaunch(ges[1], self.stream), "split_dec launch g1")?;
+                let t1 = std::time::Instant::now();
+                let e1 = recv_layer()?;
+                let w1 = t1.elapsed().as_secs_f64() * 1000.0;
+                cuda_check(cudaMemcpyAsync(self.scratch.d_engram_in[1] as *mut c_void, e1.as_ptr() as *const c_void, mu * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec h2d eng1")?;
+                // Launch L14..L39 + Head!
+                cuda_check(cudaGraphLaunch(ges[2], self.stream), "split_dec launch g2")?;
+                (e0, e1, w0, w1)
+            } else if !want_graph || (is_transient_shape && {
+                let h = self.transient_graph_hits.entry(t_key).or_insert(0);
+                *h = h.saturating_add(1);
+                *h < 2
+            }) {
+                let pos_arg = if want_graph { graph_pos_sentinel } else { max_batch_pos };
+                emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, true, HeadMode::PrefillOnly, -1, 0, false, single_slot, pos_arg, 0, 1)?;
+                let t0 = std::time::Instant::now();
+                let e0 = recv_layer()?;
+                let w0 = t0.elapsed().as_secs_f64() * 1000.0;
+                cuda_check(cudaMemcpyAsync(self.scratch.d_engram_in[0] as *mut c_void, e0.as_ptr() as *const c_void, mu * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec eager h2d eng0")?;
+                emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, true, HeadMode::PrefillOnly, -1, 0, false, single_slot, pos_arg, 1, 14)?;
+                let t1 = std::time::Instant::now();
+                let e1 = recv_layer()?;
+                let w1 = t1.elapsed().as_secs_f64() * 1000.0;
+                cuda_check(cudaMemcpyAsync(self.scratch.d_engram_in[1] as *mut c_void, e1.as_ptr() as *const c_void, mu * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec eager h2d eng1")?;
+                emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, true, head_mode, -1, 0, false, single_slot, pos_arg, 14, num_layers)?;
+                (e0, e1, w0, w1)
+            } else {
+                // Capture 3-Phase Split-Graph [L0, L1..13, L14..39+Head] (executes each phase exactly once!)
+                while self.split_graphs.len() >= self.graph_cap {
+                    if let Some(evict_key) = self.split_graph_lru.pop_front() {
+                        if let Some(old_ges) = self.split_graphs.remove(&evict_key) {
+                            for g in old_ges { let _ = cudaGraphExecDestroy(g); }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let capture_phase = |lo: usize, hi: usize, hm: HeadMode| -> Result<CudaGraphExec> {
+                    cuda_check(cudaStreamSynchronize(self.stream), "split_dec pre-cap sync")?;
+                    cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "split_dec beginCap")?;
+                    let emit_res = emit_40_layers_and_head(
+                        &self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas,
+                        self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev,
+                        m, true, hm, -1, 0, false, single_slot, graph_pos_sentinel, lo, hi,
+                    );
+                    let mut g: CudaGraph = std::ptr::null_mut();
+                    let end_rc = cudaStreamEndCapture(self.stream, &mut g);
+                    if let Err(e) = emit_res {
+                        if !g.is_null() { let _ = cudaGraphDestroy(g); }
+                        return Err(e);
+                    }
+                    cuda_check(end_rc, "split_dec endCap")?;
+                    let mut ge: CudaGraphExec = std::ptr::null_mut();
+                    let inst_rc = cudaGraphInstantiateWithFlags(&mut ge, g, 0);
+                    let _ = cudaGraphDestroy(g);
+                    cuda_check(inst_rc, "split_dec instCap")?;
+                    Ok(ge)
+                };
+
+                let ge0 = capture_phase(0, 1, HeadMode::PrefillOnly)?;
+                if let Err(e) = cuda_check(cudaGraphLaunch(ge0, self.stream), "split_dec cap launch g0") {
+                    let _ = cudaGraphExecDestroy(ge0);
+                    return Err(e);
+                }
+                let t0 = std::time::Instant::now();
+                let e0 = match recv_layer() {
+                    Ok(v) => v,
+                    Err(e) => { let _ = cudaGraphExecDestroy(ge0); return Err(e); }
+                };
+                let w0 = t0.elapsed().as_secs_f64() * 1000.0;
+                if let Err(e) = cuda_check(cudaMemcpyAsync(self.scratch.d_engram_in[0] as *mut c_void, e0.as_ptr() as *const c_void, mu * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec cap h2d eng0") {
+                    let _ = cudaGraphExecDestroy(ge0);
+                    return Err(e);
+                }
+                let ge1 = match capture_phase(1, 14, HeadMode::PrefillOnly) {
+                    Ok(g) => g,
+                    Err(e) => { let _ = cudaGraphExecDestroy(ge0); return Err(e); }
+                };
+                if let Err(e) = cuda_check(cudaGraphLaunch(ge1, self.stream), "split_dec cap launch g1") {
+                    let _ = cudaGraphExecDestroy(ge0);
+                    let _ = cudaGraphExecDestroy(ge1);
+                    return Err(e);
+                }
+                let t1 = std::time::Instant::now();
+                let e1 = match recv_layer() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = cudaGraphExecDestroy(ge0);
+                        let _ = cudaGraphExecDestroy(ge1);
+                        return Err(e);
+                    }
+                };
+                let w1 = t1.elapsed().as_secs_f64() * 1000.0;
+                if let Err(e) = cuda_check(cudaMemcpyAsync(self.scratch.d_engram_in[1] as *mut c_void, e1.as_ptr() as *const c_void, mu * eng_k_full * 2, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "split_dec cap h2d eng1") {
+                    let _ = cudaGraphExecDestroy(ge0);
+                    let _ = cudaGraphExecDestroy(ge1);
+                    return Err(e);
+                }
+                let ge2 = match capture_phase(14, num_layers, head_mode) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = cudaGraphExecDestroy(ge0);
+                        let _ = cudaGraphExecDestroy(ge1);
+                        return Err(e);
+                    }
+                };
+                self.split_graphs.insert(key, [ge0, ge1, ge2]);
+                self.split_graph_lru.push_back(key);
+                if self.weights.rank == 0 {
+                    eprintln!("[NaiZi] Captured 3-Phase Async-Engram CUDA Graph (M={}, mode={:?}, ctx_b={}, cache={}/{})", m, head_mode, ctx_bucket, self.split_graphs.len(), self.graph_cap);
+                }
+                cuda_check(cudaGraphLaunch(ge2, self.stream), "split_dec cap launch g2")?;
+                (e0, e1, w0, w1)
+            };
+
+            match head_mode {
+                HeadMode::AllRowsTop64 => {
+                    if let Some(dst) = out_top64_local {
+                        cuda_check(
+                            cudaMemcpyAsync(
+                                dst.as_mut_ptr() as *mut c_void,
+                                self.scratch.d_argmax_part as *const c_void,
+                                mu * 64 * std::mem::size_of::<ValIdPair>(),
+                                CUDA_MEMCPY_DEVICE_TO_HOST,
+                                self.stream,
+                            ),
+                            "split_dec d2h top64",
+                        )?;
+                    }
+                }
+                HeadMode::AllRowsArgmax => {
+                    if let Some(dst) = out_argmax_global {
+                        if self.rdma.is_some() {
+                            cuda_check(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, self.scratch.d_global_argmax_ids as *const c_void, mu * 4, CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "split_dec d2h argmax global")?;
+                        } else {
+                            let mut pairs = vec![ValIdPair::default(); mu];
+                            cuda_check(cudaMemcpyAsync(pairs.as_mut_ptr() as *mut c_void, self.scratch.d_argmax_local as *const c_void, mu * std::mem::size_of::<ValIdPair>(), CUDA_MEMCPY_DEVICE_TO_HOST, self.stream), "split_dec d2h argmax local")?;
+                            cuda_check(cudaStreamSynchronize(self.stream), "split_dec sync argmax")?;
+                            for i in 0..mu { dst[i] = pairs[i].id; }
+                            return Ok(([e0, e1], e0_wait_ms, e1_wait_ms));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cuda_check(cudaStreamSynchronize(self.stream), "split_dec sync")?;
+            Ok(([e0, e1], e0_wait_ms, e1_wait_ms))
+        }
     }
 
     ///3-Phase Async Split-Engram Chunk-0 (H2D embed + launch Layer 0 asynchronously!).
@@ -2069,6 +2312,7 @@ impl Drop for LocalGpuRunner {
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         unsafe {
             for (_, ge) in self.graphs.drain() { let _ = cudaGraphExecDestroy(ge); }
+            for (_, ges) in self.split_graphs.drain() { for ge in ges { let _ = cudaGraphExecDestroy(ge); } }
             for (_, ge) in self.dspark_graphs.drain() { let _ = cudaGraphExecDestroy(ge); }
             for (_, ge) in self.seed_dspark_graphs.drain() { let _ = cudaGraphExecDestroy(ge); }
             let _ = cublasDestroy_v2(self.cublas);

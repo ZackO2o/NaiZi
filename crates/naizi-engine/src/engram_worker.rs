@@ -28,6 +28,7 @@ pub(crate) struct AsyncEngramWorker {
     recycle_tx: std::sync::mpsc::Sender<[Vec<u16>; 2]>,
     io_error: Arc<AtomicBool>,
     in_flight: Option<Vec<[i32; 4]>>,
+    in_flight_split: Option<Vec<[i32; 4]>>,
 }
 
 impl AsyncEngramWorker {
@@ -100,7 +101,7 @@ impl AsyncEngramWorker {
                 }
             })
             .map_err(|e| anyhow::anyhow!("Failed spawning naizi-engram prefetch thread: {}", e))?;
-        Ok(Self { req_tx, resp_rx, split_rx, recycle_tx, io_error, in_flight: None })
+        Ok(Self { req_tx, resp_rx, split_rx, recycle_tx, io_error, in_flight: None, in_flight_split: None })
     }
 
     pub(crate) fn take_io_error(&self) -> bool {
@@ -111,15 +112,36 @@ impl AsyncEngramWorker {
         self.in_flight.as_deref() == Some(ctx4)
     }
 
+    fn drain_stale_split(&mut self) {
+        if self.in_flight_split.take().is_some() {
+            if let (Ok(e0), Ok(e1)) = (self.split_rx.recv(), self.split_rx.recv()) {
+                self.recycle([e0, e1]);
+            }
+        }
+    }
+
     pub(crate) fn prefetch(&mut self, ctx4: Vec<[i32; 4]>) {
-        if self.in_flight.is_none() && !ctx4.is_empty() {
+        if self.in_flight.is_none() && self.in_flight_split.is_none() && !ctx4.is_empty() {
             if self.req_tx.send(EngramWorkerReq::Both(ctx4.clone())).is_ok() {
                 self.in_flight = Some(ctx4);
             }
         }
     }
 
+    pub(crate) fn prefetch_split_l1_l14(&mut self, ctx4: Vec<[i32; 4]>) {
+        if self.in_flight.is_none() && self.in_flight_split.is_none() && !ctx4.is_empty() {
+            if self.req_tx.send(EngramWorkerReq::SplitL1L14(ctx4.clone())).is_ok() {
+                self.in_flight_split = Some(ctx4);
+            }
+        }
+    }
+
     pub(crate) fn start_split_l1_l14(&mut self, ctx4: Vec<[i32; 4]>) {
+        if self.in_flight_split.as_deref() == Some(ctx4.as_slice()) {
+            self.in_flight_split = None;
+            return;
+        }
+        self.drain_stale_split();
         if let Some(_pending) = self.in_flight.take() {
             if let Ok((old, _)) = self.resp_rx.recv() {
                 self.recycle(old);
@@ -142,6 +164,14 @@ impl AsyncEngramWorker {
 
     pub(crate) fn take_or_fetch(&mut self, ctx4: &[[i32; 4]]) -> ([Vec<u16>; 2], f64) {
         let t_wait = Instant::now();
+        if self.in_flight_split.as_deref() == Some(ctx4) {
+            self.in_flight_split = None;
+            if let (Ok(e0), Ok(e1)) = (self.split_rx.recv(), self.split_rx.recv()) {
+                return ([e0, e1], t_wait.elapsed().as_secs_f64() * 1000.0);
+            }
+        } else {
+            self.drain_stale_split();
+        }
         if let Some(pending) = self.in_flight.take() {
             if let Ok(res) = self.resp_rx.recv() {
                 if pending.as_slice() == ctx4 {

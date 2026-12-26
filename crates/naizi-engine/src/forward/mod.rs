@@ -188,6 +188,7 @@ struct ForwardCtx<'a> {
     single_stream_fuse_small: bool,
     l2_prefetch: bool,
     aux_pending: bool,
+    idx_overlapped_pending: bool,
     attn_pre_done: bool,
     sp4_x_fp8_valid: bool,
     h4_cur: *mut u16,
@@ -851,7 +852,7 @@ pub(crate) fn emit_40_layers_and_head(
     let prof_dec = *PROF_DEC_CFG.get_or_init(|| {
         std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
     });
-    let prof_on = (layer_lo == 0 || layer_lo == 1)
+    let prof_on = (layer_lo == 0 || layer_lo == 1 || layer_lo == 14)
         && ((layer_hi >= w.layers.len() && prof_env && m_in >= 1024)
             || (w.rank == 0 && prof_dec));
     let lagged_mhc_env = *LAGGED_MHC_CFG.get_or_init(|| {
@@ -909,6 +910,7 @@ pub(crate) fn emit_40_layers_and_head(
             single_stream_fuse_small,
             l2_prefetch,
             aux_pending: false,
+            idx_overlapped_pending: false,
             attn_pre_done: false,
             sp4_x_fp8_valid: false,
             h4_cur: s.d_h4_a,

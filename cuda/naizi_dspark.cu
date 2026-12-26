@@ -144,17 +144,19 @@ __global__ void dspark_bidir_flash_attn_kernel(
     __nv_bfloat16* __restrict__ o_local,           //[B * blk, H_local, 512]
     int B, int blk, int H_local
 ) {
+    const int H_local_eff = H_local & 0xFFFF;
+    const int c1_cnt_arg  = H_local >> 16;
     const int m_d = blockIdx.y;
     const int hd  = blockIdx.x;
     const int M_d = B * blk;
-    if (m_d >= M_d || hd >= H_local) return;
+    if (m_d >= M_d || hd >= H_local_eff) return;
 
     const int lane = threadIdx.x; //0..31, each lane holds 16 dims (d_base = lane * 16)
     const int b    = m_d / blk;
     const int d_base = lane * 16;
 
     const float4* q4 = reinterpret_cast<const float4*>(
-        q_local + (static_cast<size_t>(m_d) * H_local + hd) * kHeadDim + d_base);
+        q_local + (static_cast<size_t>(m_d) * H_local_eff + hd) * kHeadDim + d_base);
     float4 qa = __ldg(q4);
     float4 qb = __ldg(q4 + 1);
     const __nv_bfloat162* q2a = reinterpret_cast<const __nv_bfloat162*>(&qa);
@@ -219,8 +221,9 @@ __global__ void dspark_bidir_flash_attn_kernel(
         attend_vec(slot_win + static_cast<size_t>(ridx) * kHeadDim);
     }
     if (chain1_kv != nullptr) {
+        const int c1_cnt = (c1_cnt_arg > 0) ? c1_cnt_arg : blk;
         const __nv_bfloat16* c1_base = chain1_kv + static_cast<size_t>(b * blk) * kHeadDim;
-        for (int j = 0; j < blk; ++j) {
+        for (int j = 0; j < c1_cnt; ++j) {
             attend_vec(c1_base + static_cast<size_t>(j) * kHeadDim);
         }
     }
@@ -253,7 +256,7 @@ __global__ void dspark_bidir_flash_attn_kernel(
         }
     }
 
-    __nv_bfloat16* o_dst = o_local + (static_cast<size_t>(m_d) * H_local + hd) * kHeadDim + d_base;
+    __nv_bfloat16* o_dst = o_local + (static_cast<size_t>(m_d) * H_local_eff + hd) * kHeadDim + d_base;
     __nv_bfloat162 out2[8];
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -262,6 +265,347 @@ __global__ void dspark_bidir_flash_attn_kernel(
     float4* o4 = reinterpret_cast<float4*>(o_dst);
     o4[0] = reinterpret_cast<const float4*>(out2)[0];
     o4[1] = reinterpret_cast<const float4*>(out2)[1];
+}
+
+//============================================================================
+//3b. Blackwell BF16 Tensor Core Split-8 Bidirectional MQA-16 DSpark Attention
+//    Reads win_kv ONCE across all 16 local heads (16x lower KV DRAM traffic!)
+//    + fused FP64-reduced Inverse-RoPE on tail-64 dims, 0-Spill SASS.
+//============================================================================
+struct DsparkBidirTcScratch {
+    float* part_o = nullptr;  // [cap_md, 8, 16, 512]
+    float* part_m = nullptr;  // [cap_md, 8, 16]
+    float* part_l = nullptr;  // [cap_md, 8, 16]
+    int    cap_md = 0;
+};
+static DsparkBidirTcScratch g_dspark_tc_scratch;
+
+static bool ensure_dspark_tc_scratch(int need_md, cudaStream_t stream) {
+    if (need_md <= g_dspark_tc_scratch.cap_md && g_dspark_tc_scratch.part_o != nullptr) {
+        return true;
+    }
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    const int new_cap = (need_md < 64) ? 64 : ((need_md + 31) & ~31);
+    if (g_dspark_tc_scratch.part_o) { cudaFree(g_dspark_tc_scratch.part_o); g_dspark_tc_scratch.part_o = nullptr; }
+    if (g_dspark_tc_scratch.part_m) { cudaFree(g_dspark_tc_scratch.part_m); g_dspark_tc_scratch.part_m = nullptr; }
+    if (g_dspark_tc_scratch.part_l) { cudaFree(g_dspark_tc_scratch.part_l); g_dspark_tc_scratch.part_l = nullptr; }
+    g_dspark_tc_scratch.cap_md = 0;
+    const size_t o_bytes = static_cast<size_t>(new_cap) * 8u * 16u * kHeadDim * sizeof(float);
+    const size_t m_bytes = static_cast<size_t>(new_cap) * 8u * 16u * sizeof(float);
+    if (cudaMalloc(&g_dspark_tc_scratch.part_o, o_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&g_dspark_tc_scratch.part_m, m_bytes) != cudaSuccess) { cudaFree(g_dspark_tc_scratch.part_o); g_dspark_tc_scratch.part_o = nullptr; return false; }
+    if (cudaMalloc(&g_dspark_tc_scratch.part_l, m_bytes) != cudaSuccess) { cudaFree(g_dspark_tc_scratch.part_o); cudaFree(g_dspark_tc_scratch.part_m); g_dspark_tc_scratch.part_o = nullptr; g_dspark_tc_scratch.part_m = nullptr; return false; }
+    g_dspark_tc_scratch.cap_md = new_cap;
+    return true;
+}
+
+template <int NSPLITS>
+__global__ __launch_bounds__(256, 2)
+void dspark_bidir_mqa16_tc_splitk_kernel(
+    const __nv_bfloat16* __restrict__ q_local,     // [M_d, 16, 512]
+    const __nv_bfloat16* __restrict__ win_kv_pool, // [max_slots, 128, 512]
+    const int32_t* __restrict__ slot_ids,          // [B]
+    const int32_t* __restrict__ win_start,         // [B]
+    const int32_t* __restrict__ win_count,         // [B]
+    const __nv_bfloat16* __restrict__ chain1_kv,   // [M_d, 512] (nullable)
+    const __nv_bfloat16* __restrict__ draft_kv,    // [M_d, 512]
+    float* __restrict__ part_o,                    // [M_d, NSPLITS, 16, 512]
+    float* __restrict__ part_m,                    // [M_d, NSPLITS, 16]
+    float* __restrict__ part_l,                    // [M_d, NSPLITS, 16]
+    int B, int blk, int c1_cnt_arg
+) {
+    const int m_d = blockIdx.x;
+    const int sp  = blockIdx.y;
+    const int M_d = B * blk;
+    if (m_d >= M_d || sp >= NSPLITS) return;
+
+    const int b = m_d / blk;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tid4 = lane & 3;
+
+    const int slot    = __ldg(slot_ids + b);
+    const int w_start = __ldg(win_start + b);
+    const int w_cnt   = __ldg(win_count + b);
+    const int c1_cnt  = (chain1_kv != nullptr) ? ((c1_cnt_arg > 0) ? c1_cnt_arg : blk) : 0;
+    const int t_tot   = w_cnt + c1_cnt + blk;
+
+    const int chunk = (t_tot + NSPLITS - 1) / NSPLITS;
+    const int t_beg = sp * chunk;
+    const int t_end = (t_beg + chunk < t_tot) ? (t_beg + chunk) : t_tot;
+
+    const size_t ml_base = (static_cast<size_t>(m_d) * NSPLITS + sp) * 16u;
+    if (t_beg >= t_end) {
+        if (tid < 16) {
+            part_m[ml_base + tid] = -1e30f;
+            part_l[ml_base + tid] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __align__(16) __nv_bfloat16 smQ[16][512];
+    __shared__ __align__(16) __nv_bfloat16 smKV[16][512];
+    __shared__ float smS_part[8][16][16];
+    __shared__ __nv_bfloat16 smP[16][16];
+    __shared__ float sm_m[16];
+    __shared__ float sm_l[16];
+    __shared__ float sm_sc_old[16];
+
+    // Load Q[16, 512] ONCE for all 8 warps (XOR-swizzled on 8-bf16 uint4 blocks)
+    const __nv_bfloat16* q_base = q_local + static_cast<size_t>(m_d) * 16u * kHeadDim;
+    for (int idx = tid; idx < 16 * 64; idx += 256) {
+        const int r = idx >> 6;
+        const int c8 = (idx & 63) << 3;
+        const int cs = c8 ^ ((r & 3) << 3);
+        *reinterpret_cast<uint4*>(&smQ[r][cs]) = __ldg(reinterpret_cast<const uint4*>(q_base + static_cast<size_t>(r) * kHeadDim + c8));
+    }
+    if (tid < 16) {
+        sm_m[tid] = -1e30f;
+        sm_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float acc[8][4];
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        acc[ni][0] = 0.0f; acc[ni][1] = 0.0f; acc[ni][2] = 0.0f; acc[ni][3] = 0.0f;
+    }
+
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float scale_log2 = rsqrtf(static_cast<float>(kHeadDim)) * kLog2E;
+    const __nv_bfloat16* slot_win = win_kv_pool + static_cast<size_t>(slot) * kSwaWin * kHeadDim;
+    const __nv_bfloat16* c1_base  = (chain1_kv != nullptr) ? (chain1_kv + static_cast<size_t>(b * blk) * kHeadDim) : nullptr;
+    const __nv_bfloat16* dr_base  = draft_kv + static_cast<size_t>(b * blk) * kHeadDim;
+
+    for (int t0 = t_beg; t0 < t_end; t0 += 16) {
+        const int nt = (t_end - t0 < 16) ? (t_end - t0) : 16;
+        // Cooperative load of up to 16 KV vectors into smKV[16][512]
+        for (int idx = tid; idx < 16 * 64; idx += 256) {
+            const int j  = idx >> 6;
+            const int c8 = (idx & 63) << 3;
+            const int cs = c8 ^ ((j & 3) << 3);
+            if (j < nt) {
+                const int t = t0 + j;
+                const __nv_bfloat16* src;
+                if (t < w_cnt) {
+                    const int ridx = (w_start + t) & (kSwaWin - 1);
+                    src = slot_win + static_cast<size_t>(ridx) * kHeadDim;
+                } else if (t < w_cnt + c1_cnt) {
+                    src = c1_base + static_cast<size_t>(t - w_cnt) * kHeadDim;
+                } else {
+                    src = dr_base + static_cast<size_t>(t - w_cnt - c1_cnt) * kHeadDim;
+                }
+                *reinterpret_cast<uint4*>(&smKV[j][cs]) = __ldg(reinterpret_cast<const uint4*>(src + c8));
+            } else {
+                *reinterpret_cast<uint4*>(&smKV[j][cs]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // QK Tensor Core phase: warp wid covers k = [wid*64 .. wid*64+63]
+        float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int r0 = group;
+        const int r1 = group + 8;
+        const int sw0 = (r0 & 3) << 3;
+        const int sw1 = (r1 & 3) << 3;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int koff = (wid << 6) + (ks << 4);
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smQ[r0][(koff ^ sw0) + tid4 * 2]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smQ[r1][(koff ^ sw1) + tid4 * 2]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smQ[r0][((koff + 8) ^ sw0) + tid4 * 2]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smQ[r1][((koff + 8) ^ sw1) + tid4 * 2]);
+
+            const int jb0 = group;
+            const int swb0 = (jb0 & 3) << 3;
+            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&smKV[jb0][(koff ^ swb0) + tid4 * 2]);
+            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&smKV[jb0][((koff + 8) ^ swb0) + tid4 * 2]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(s0[0]), "+f"(s0[1]), "+f"(s0[2]), "+f"(s0[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01)
+            );
+
+            const int jb1 = group + 8;
+            const int swb1 = (jb1 & 3) << 3;
+            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&smKV[jb1][(koff ^ swb1) + tid4 * 2]);
+            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&smKV[jb1][((koff + 8) ^ swb1) + tid4 * 2]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(s1[0]), "+f"(s1[1]), "+f"(s1[2]), "+f"(s1[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11)
+            );
+        }
+        smS_part[wid][r0][tid4 * 2 + 0]     = s0[0];
+        smS_part[wid][r0][tid4 * 2 + 1]     = s0[1];
+        smS_part[wid][r1][tid4 * 2 + 0]     = s0[2];
+        smS_part[wid][r1][tid4 * 2 + 1]     = s0[3];
+        smS_part[wid][r0][8 + tid4 * 2 + 0] = s1[0];
+        smS_part[wid][r0][8 + tid4 * 2 + 1] = s1[1];
+        smS_part[wid][r1][8 + tid4 * 2 + 0] = s1[2];
+        smS_part[wid][r1][8 + tid4 * 2 + 1] = s1[3];
+        __syncthreads();
+
+        // Online Softmax over 16 heads x 16 keys (1 half-warp per head!)
+        {
+            const int h = tid >> 4;
+            const int j = tid & 15;
+            float logit = -1e30f;
+            if (j < nt) {
+                float sum = smS_part[0][h][j] + smS_part[1][h][j] + smS_part[2][h][j] + smS_part[3][h][j]
+                          + smS_part[4][h][j] + smS_part[5][h][j] + smS_part[6][h][j] + smS_part[7][h][j];
+                logit = sum * scale_log2;
+            }
+            float tmax = logit;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, off));
+            }
+            const float m_old = sm_m[h];
+            const float m_new = fmaxf(m_old, tmax);
+            const float e_old = (m_old > -1e29f) ? exp2f(m_old - m_new) : 0.0f;
+            const float p = (j < nt) ? exp2f(logit - m_new) : 0.0f;
+            float p_sum = p;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                p_sum += __shfl_xor_sync(0xFFFFFFFFu, p_sum, off);
+            }
+            smP[h][j] = __float2bfloat16(p);
+            if (j == 0) {
+                sm_sc_old[h] = e_old;
+                sm_l[h] = fmaf(sm_l[h], e_old, p_sum);
+                sm_m[h] = m_new;
+            }
+        }
+        __syncthreads();
+
+        // PV Tensor Core phase: warp wid owns 64 output dims [wid*64 .. wid*64+63]
+        const float sc0 = sm_sc_old[r0];
+        const float sc1 = sm_sc_old[r1];
+        const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&smP[r0][tid4 * 2]);
+        const uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&smP[r1][tid4 * 2]);
+        const uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&smP[r0][8 + tid4 * 2]);
+        const uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&smP[r1][8 + tid4 * 2]);
+        const int kr0 = tid4 * 2;
+        const int kr1 = kr0 + 1;
+        const int kr2 = kr0 + 8;
+        const int kr3 = kr0 + 9;
+        const int swk0 = (kr0 & 3) << 3;
+        const int swk1 = (kr1 & 3) << 3;
+        const int swk2 = (kr2 & 3) << 3;
+        const int swk3 = (kr3 & 3) << 3;
+
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            acc[ni][0] *= sc0; acc[ni][1] *= sc0;
+            acc[ni][2] *= sc1; acc[ni][3] *= sc1;
+            const int c = (wid << 6) + (ni << 3) + group;
+            const int c_blk = c & ~7;
+            const int c_rem = c & 7;
+            const __nv_bfloat162 vb0 = __halves2bfloat162(smKV[kr0][(c_blk ^ swk0) + c_rem], smKV[kr1][(c_blk ^ swk1) + c_rem]);
+            const __nv_bfloat162 vb1 = __halves2bfloat162(smKV[kr2][(c_blk ^ swk2) + c_rem], smKV[kr3][(c_blk ^ swk3) + c_rem]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&vb0);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&vb1);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(acc[ni][0]), "+f"(acc[ni][1]), "+f"(acc[ni][2]), "+f"(acc[ni][3])
+                : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(b0), "r"(b1)
+            );
+        }
+        __syncthreads();
+    }
+
+    // Store partial unnormalized FP32 output & (m, l)
+    float* po_base = part_o + (static_cast<size_t>(m_d) * NSPLITS + sp) * 16u * kHeadDim;
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        const int c = (wid << 6) + (ni << 3) + tid4 * 2;
+        po_base[static_cast<size_t>(group) * kHeadDim + c + 0]       = acc[ni][0];
+        po_base[static_cast<size_t>(group) * kHeadDim + c + 1]       = acc[ni][1];
+        po_base[static_cast<size_t>(group + 8) * kHeadDim + c + 0]   = acc[ni][2];
+        po_base[static_cast<size_t>(group + 8) * kHeadDim + c + 1]   = acc[ni][3];
+    }
+    if (tid < 16) {
+        part_m[ml_base + tid] = sm_m[tid];
+        part_l[ml_base + tid] = sm_l[tid];
+    }
+}
+
+template <int NSPLITS>
+__global__ __launch_bounds__(256, 4)
+void dspark_bidir_mqa16_combine_invrope_kernel(
+    const float* __restrict__ part_o,        // [M_d, NSPLITS, 16, 512]
+    const float* __restrict__ part_m,        // [M_d, NSPLITS, 16]
+    const float* __restrict__ part_l,        // [M_d, NSPLITS, 16]
+    const float* __restrict__ attn_sink,     // [16]
+    const int32_t* __restrict__ draft_pos,   // [M_d]
+    const float* __restrict__ freqs32,       // [32]
+    __nv_bfloat16* __restrict__ o_local,     // [M_d, 16, 512]
+    int M_d
+) {
+    const int hd  = blockIdx.x;
+    const int m_d = blockIdx.y;
+    if (hd >= 16 || m_d >= M_d) return;
+
+    const int tid = threadIdx.x; // 0..255 -> owns dim pair (tid*2, tid*2 + 1)
+    constexpr float kLog2E = 1.4426950408889634f;
+    float m_max = attn_sink[hd] * kLog2E;
+
+    float pm[NSPLITS];
+    float pl[NSPLITS];
+    #pragma unroll
+    for (int s = 0; s < NSPLITS; ++s) {
+        const size_t idx = (static_cast<size_t>(m_d) * NSPLITS + s) * 16u + hd;
+        pm[s] = part_m[idx];
+        pl[s] = part_l[idx];
+        if (pl[s] > 0.0f) m_max = fmaxf(m_max, pm[s]);
+    }
+
+    float l_tot = exp2f(attn_sink[hd] * kLog2E - m_max);
+    float v0 = 0.0f, v1 = 0.0f;
+    const int d = tid * 2;
+    #pragma unroll
+    for (int s = 0; s < NSPLITS; ++s) {
+        if (pl[s] > 0.0f) {
+            const float w = exp2f(pm[s] - m_max);
+            l_tot = fmaf(pl[s], w, l_tot);
+            const float* po = part_o + ((static_cast<size_t>(m_d) * NSPLITS + s) * 16u + hd) * kHeadDim + d;
+            const float2 pv = *reinterpret_cast<const float2*>(po);
+            v0 = fmaf(pv.x, w, v0);
+            v1 = fmaf(pv.y, w, v1);
+        }
+    }
+    const float inv_l = 1.0f / l_tot;
+    v0 *= inv_l;
+    v1 *= inv_l;
+
+    // Fused exact FP64-reduced Inverse RoPE on tail-64 dims [448..511] (tid 224..255)
+    if (tid >= 224) {
+        const int pair_idx = tid - 224;
+        const int pos = __ldg(draft_pos + m_d);
+        constexpr double kInvTwoPi = 0.15915494309189533577;
+        constexpr double kTwoPi    = 6.28318530717958647693;
+        const double xd = static_cast<double>(pos) * static_cast<double>(__ldg(freqs32 + pair_idx));
+        const float r   = static_cast<float>(xd - rint(xd * kInvTwoPi) * kTwoPi);
+        float sn, cs;
+        __sincosf(r, &sn, &cs);
+        const float nx0 = v0 * cs + v1 * sn;
+        const float nx1 = -v0 * sn + v1 * cs;
+        v0 = nx0;
+        v1 = nx1;
+    }
+
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(o_local + (static_cast<size_t>(m_d) * 16u + hd) * kHeadDim + d);
+    *o2 = __floats2bfloat162_rn(v0, v1);
 }
 
 //============================================================================
@@ -449,6 +793,11 @@ int naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
     return (int)cudaGetLastError();
 }
 
+int naizi_dspark_prealloc_bidir_tc(int max_md, cudaStream_t stream) {
+    if (max_md <= 0) return 0;
+    return ensure_dspark_tc_scratch(max_md, stream) ? 0 : -1;
+}
+
 int naizi_dspark_bidir_flash_attn_bf16(
     const void* q_local_bf16, const void* win_kv_pool_bf16,
     const int32_t* slot_ids, const int32_t* win_start, const int32_t* win_count,
@@ -458,7 +807,40 @@ int naizi_dspark_bidir_flash_attn_bf16(
     void* o_local_bf16, int B, int blk, int H_local, cudaStream_t stream
 ) {
     if (B <= 0 || blk <= 0) return 0;
-    dim3 grid(H_local, B * blk);
+    const int M_d = B * blk;
+    const int H_local_eff = H_local & 0xFFFF;
+    const int c1_cnt_arg  = H_local >> 16;
+    static int use_tc_bidir = -1;
+    if (use_tc_bidir < 0) {
+        const char* env = getenv("NAIZI_DSPARK_BIDIR_TC");
+        use_tc_bidir = (env && env[0] == '0') ? 0 : 1;
+    }
+    if (use_tc_bidir && H_local_eff == 16 && ensure_dspark_tc_scratch(M_d, stream)) {
+        constexpr int kSplits = 8;
+        dim3 g_sk(M_d, kSplits);
+        dspark_bidir_mqa16_tc_splitk_kernel<kSplits><<<g_sk, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q_local_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(win_kv_pool_bf16),
+            slot_ids, win_start, win_count,
+            reinterpret_cast<const __nv_bfloat16*>(chain1_kv_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(draft_kv_bf16),
+            g_dspark_tc_scratch.part_o,
+            g_dspark_tc_scratch.part_m,
+            g_dspark_tc_scratch.part_l,
+            B, blk, c1_cnt_arg
+        );
+        dim3 g_cb(16, M_d);
+        dspark_bidir_mqa16_combine_invrope_kernel<kSplits><<<g_cb, 256, 0, stream>>>(
+            g_dspark_tc_scratch.part_o,
+            g_dspark_tc_scratch.part_m,
+            g_dspark_tc_scratch.part_l,
+            attn_sink, draft_positions, freqs32,
+            reinterpret_cast<__nv_bfloat16*>(o_local_bf16),
+            M_d
+        );
+        return (int)cudaGetLastError();
+    }
+    dim3 grid(H_local_eff, M_d);
     dspark_bidir_flash_attn_kernel<<<grid, 32, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_local_bf16),
         reinterpret_cast<const __nv_bfloat16*>(win_kv_pool_bf16),

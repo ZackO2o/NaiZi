@@ -162,7 +162,7 @@ naizi_rdma_ctx_t* naizi_rdma_open(
         return NULL;
     }
     out->num_rails = num_rails;
-    out->dual_min_bytes = 16384; //single-rail for <=16KB (M=1 = 10KB!) halves WQE/CQ overhead!
+    out->dual_min_bytes = 16384; // Keep small AG (4-12 KiB) on 1 rail (~9 us); split >=16 KiB across dual rails!
     const char* dual_env = getenv("NAIZI_RDMA_DUAL_MIN_BYTES");
     if (dual_env && dual_env[0] != '\0') {
         long v = strtol(dual_env, NULL, 10);
@@ -348,7 +348,7 @@ int naizi_rdma_connect(
         if (hop_v < 1) hop_v = 1;
         if (hop_v > 255) hop_v = 255;
         const char* env_to = getenv("NAIZI_ROCE_TIMEOUT");
-        int to_v = (env_to && env_to[0]) ? atoi(env_to) : 14;
+        int to_v = (env_to && env_to[0]) ? atoi(env_to) : 16;
         if (to_v < 1) to_v = 1;
         if (to_v > 31) to_v = 31;
         const char* env_rc = getenv("NAIZI_ROCE_RETRY_CNT");
@@ -1307,6 +1307,46 @@ static void ring4_parallel_pair_op(
     }
 }
 
+static inline int ring4_post_single_rail_write_imm(
+    naizi_rail_t* rail,
+    int rid,
+    uint64_t laddr,
+    uint64_t raddr,
+    uint32_t len,
+    uint32_t imm,
+    uint64_t wid
+) {
+    while (rail->tx_signaled_inflight >= 2) {
+        int rc = drain_tx_cq_one(rail, rid);
+        if (rc != 0) return rc;
+    }
+    const int do_sig = (rail->tx_unsignaled >= 31);
+    if (do_sig) { rail->tx_unsignaled = 0; rail->tx_signaled_inflight++; }
+    else { rail->tx_unsignaled++; }
+
+    const uint32_t flags = (do_sig ? IBV_SEND_SIGNALED : 0u)
+                         | ((len <= rail->max_inline) ? IBV_SEND_INLINE : 0u);
+    if (rail->qpx) {
+        ibv_wr_start(rail->qpx);
+        rail->qpx->wr_id = wid;
+        rail->qpx->wr_flags = flags;
+        ibv_wr_rdma_write_imm(rail->qpx, rail->remote_rkey, raddr, imm);
+        ibv_wr_set_sge(rail->qpx, rail->mr->lkey, laddr, len);
+        if (ibv_wr_complete(rail->qpx) != 0) { perror("ring4 ibv_wr_complete"); return -1; }
+    } else {
+        struct ibv_sge sge = { laddr, len, rail->mr->lkey };
+        struct ibv_send_wr wr;
+        struct ibv_send_wr* bad = NULL;
+        memset(&wr, 0, sizeof(wr));
+        wr.wr_id = wid; wr.sg_list = &sge; wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.imm_data = imm; wr.send_flags = flags;
+        wr.wr.rdma.remote_addr = raddr; wr.wr.rdma.rkey = rail->remote_rkey;
+        if (ibv_post_send(rail->qp, &wr, &bad) != 0) { perror("ring4 ibv_post_send"); return -1; }
+    }
+    return 0;
+}
+
 static inline int ring4_post_write_imm(
     naizi_rdma_ctx_t* link,
     size_t local_off,
@@ -1330,37 +1370,11 @@ static inline int ring4_post_write_imm(
 
     for (int k = 0; k < active; ++k) {
         const int rid = ridx[k];
-        naizi_rail_t* rail = &link->rails[rid];
-        while (rail->tx_signaled_inflight >= 2) {
-            int rc = drain_tx_cq_one(rail, rid);
-            if (rc != 0) return rc;
-        }
-        const int do_sig = (rail->tx_unsignaled >= 31);
-        if (do_sig) { rail->tx_unsignaled = 0; rail->tx_signaled_inflight++; }
-        else { rail->tx_unsignaled++; }
-        const uint32_t flags = (do_sig ? IBV_SEND_SIGNALED : 0u)
-                             | ((rlen[k] <= rail->max_inline) ? IBV_SEND_INLINE : 0u);
         const uint64_t laddr = (uint64_t)(lbase + roff[k]);
         const uint64_t raddr = remote_base_addr + roff[k];
         const uint64_t wid   = ((uint64_t)imm << 2) | (uint64_t)k;
-        if (rail->qpx) {
-            ibv_wr_start(rail->qpx);
-            rail->qpx->wr_id = wid;
-            rail->qpx->wr_flags = flags;
-            ibv_wr_rdma_write_imm(rail->qpx, rail->remote_rkey, raddr, imm);
-            ibv_wr_set_sge(rail->qpx, rail->mr->lkey, laddr, rlen[k]);
-            if (ibv_wr_complete(rail->qpx) != 0) { perror("ring4 ibv_wr_complete"); return -1; }
-        } else {
-            struct ibv_sge sge = { laddr, rlen[k], rail->mr->lkey };
-            struct ibv_send_wr wr;
-            struct ibv_send_wr* bad = NULL;
-            memset(&wr, 0, sizeof(wr));
-            wr.wr_id = wid; wr.sg_list = &sge; wr.num_sge = 1;
-            wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-            wr.imm_data = imm; wr.send_flags = flags;
-            wr.wr.rdma.remote_addr = raddr; wr.wr.rdma.rkey = rail->remote_rkey;
-            if (ibv_post_send(rail->qp, &wr, &bad) != 0) { perror("ring4 ibv_post_send"); return -1; }
-        }
+        int rc = ring4_post_single_rail_write_imm(&link->rails[rid], rid, laddr, raddr, rlen[k], imm, wid);
+        if (rc != 0) return rc;
     }
     return active;
 }
@@ -1550,14 +1564,20 @@ int naizi_ring4_exchange_2hop(
     int ridx[2] = { (act_p == 1) ? (int)(imm1 % (uint32_t)nr) : 0, 1 };
     const uint32_t half_b = (bytes / 2u) & ~63u;
     const uint32_t rem_b  = bytes - half_b;
-    const int split_h2 = (bytes >= 32768u)
+    // Split Hop-2 across all 4 HCAs for >=16 KiB (M>=2 post_a/post_f) with early per-rail CW/CCW forwarding (-0.61 ms/step!)
+    const int split_h2 = (bytes >= 16384u)
                       && (act_p == nr) && (act_n == nr)
                       && (nr == 1 || (half_b > ctx->prev->dual_min_bytes && rem_b > ctx->next->dual_min_bytes));
+    const int per_rail_early_h2 = (nr == 2) && (act_p == 2) && (act_n == 2) && (bytes >= 16384u) && !split_h2;
 
     int p_h1[2] = {0, 0}, p_h2[2] = {0, 0};
     int n_h1[2] = {0, 0}, n_h2[2] = {0, 0};
     int hop2_cw_sent = 0;
     int hop2_ccw_sent = split_h2 ? 0 : 1;
+    int early_cw_sent[2] = {0, 0};
+    const uint64_t opp_remote_cw = (uint64_t)((int64_t)ctx->next->rails[0].remote_rx_addr[s] + ctx->opp_delta[s]);
+    const uint64_t opp_remote_ccw = (uint64_t)((int64_t)ctx->prev->rails[0].remote_rx_addr[s] + ctx->opp_delta_prev[s]) + half_b;
+    const uintptr_t lbase_prev = (uintptr_t)ctx->uma_base + rx_prev_offset;
     uint32_t polls = 0;
     uint64_t t0 = 0;
 
@@ -1567,25 +1587,40 @@ int naizi_ring4_exchange_2hop(
         rc = ring4_poll_rx_link(ctx, 1, ctx->next, act_n, ridx, imm1, split_h2 ? imm2 : 0u, n_h1, n_h2);
         if (rc != 0) return rc;
 
-        int prev_h1_done = (act_p == 1) ? p_h1[0] : (p_h1[0] && p_h1[1]);
+        if (per_rail_early_h2) {
+            // Forward each rail's exact Hop-1 slice ([0..half_b) on rail 0, [half_b..bytes) on rail 1) the instant it arrives!
+            if (!early_cw_sent[0] && p_h1[0]) {
+                int rc2 = ring4_post_single_rail_write_imm(&ctx->next->rails[0], 0, (uint64_t)lbase_prev, opp_remote_cw, half_b, imm2, ((uint64_t)imm2 << 2));
+                if (rc2 < 0) return rc2;
+                early_cw_sent[0] = 1;
+            }
+            if (!early_cw_sent[1] && p_h1[1]) {
+                int rc2 = ring4_post_single_rail_write_imm(&ctx->next->rails[1], 1, (uint64_t)(lbase_prev + half_b), opp_remote_cw + half_b, rem_b, imm2, ((uint64_t)imm2 << 2) | 1u);
+                if (rc2 < 0) return rc2;
+                early_cw_sent[1] = 1;
+            }
+            hop2_cw_sent = early_cw_sent[0] && early_cw_sent[1];
+        } else {
+            int prev_h1_done = (act_p == 1) ? p_h1[0] : (p_h1[0] && p_h1[1]);
+            int next_h1_done_chk = (act_n == 1) ? n_h1[0] : (n_h1[0] && n_h1[1]);
+            // Note: in split_h2 (bytes >= 8192), rail 0 of prev ALREADY carries exact [0..half_b) -> fire CW Hop-2 the instant p_h1[0] arrives!
+            if (!hop2_cw_sent && (split_h2 ? p_h1[0] : prev_h1_done)) {
+                int rc2 = ring4_post_write_imm(ctx->next, rx_prev_offset, opp_remote_cw, split_h2 ? half_b : bytes, imm2, imm1);
+                if (rc2 < 0) return rc2;
+                hop2_cw_sent = 1;
+            }
+            // And rail 1 of next ALREADY carries exact [half_b..bytes) -> fire CCW Hop-2 the instant n_h1[1] arrives!
+            if (split_h2 && !hop2_ccw_sent && (nr == 2 ? n_h1[1] : next_h1_done_chk)) {
+                int rc2 = ring4_post_write_imm(ctx->prev, ctx->rx_next_off[s] + half_b, opp_remote_ccw, rem_b, imm2, imm1);
+                if (rc2 < 0) return rc2;
+                hop2_ccw_sent = 1;
+            }
+        }
         int next_h1_done = (act_n == 1) ? n_h1[0] : (n_h1[0] && n_h1[1]);
-        if (!hop2_cw_sent && prev_h1_done) {
-            // HOP 2 CW: Forward rx_prev[0..len) -> next's rx_opp[0..len)
-            uint64_t opp_remote = (uint64_t)((int64_t)ctx->next->rails[0].remote_rx_addr[s] + ctx->opp_delta[s]);
-            int rc2 = ring4_post_write_imm(ctx->next, rx_prev_offset, opp_remote, split_h2 ? half_b : bytes, imm2, imm1);
-            if (rc2 < 0) return rc2;
-            hop2_cw_sent = 1;
-        }
-        if (split_h2 && !hop2_ccw_sent && next_h1_done) {
-            // HOP 2 CCW (800GbE bidirectional split!): Forward rx_next[half_b..bytes) -> prev's rx_opp[half_b..bytes)
-            uint64_t opp_remote_p = (uint64_t)((int64_t)ctx->prev->rails[0].remote_rx_addr[s] + ctx->opp_delta_prev[s]) + half_b;
-            int rc2 = ring4_post_write_imm(ctx->prev, ctx->rx_next_off[s] + half_b, opp_remote_p, rem_b, imm2, imm1);
-            if (rc2 < 0) return rc2;
-            hop2_ccw_sent = 1;
-        }
+        int prev_h1_all  = (act_p == 1) ? p_h1[0] : (p_h1[0] && p_h1[1]);
         int prev_h2_done = (act_p == 1) ? p_h2[0] : (p_h2[0] && p_h2[1]);
         int next_h2_done = split_h2 ? ((act_n == 1) ? n_h2[0] : (n_h2[0] && n_h2[1])) : 1;
-        if (hop2_cw_sent && hop2_ccw_sent && prev_h2_done && next_h2_done && next_h1_done) break;
+        if (hop2_cw_sent && hop2_ccw_sent && prev_h1_all && prev_h2_done && next_h2_done && next_h1_done) break;
 
         if ((++polls & 4095u) == 0u) {
             uint64_t now = naizi_monotonic_ns();

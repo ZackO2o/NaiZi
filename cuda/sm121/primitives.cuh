@@ -70,19 +70,23 @@ __device__ __forceinline__ void cp_async16(void* smem_ptr, const void* glob_ptr)
 }
 
 __device__ __forceinline__ void cp_async16_ef(void* smem_ptr, const void* glob_ptr, uint64_t pol) {
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" :: "r"(addr), "l"(glob_ptr), "l"(pol));
-#else
+    // Strip .L2::cache_hint on cp.async (LDGSTS) to avoid CUDA 13.5 sm_121a odd-UR descriptor hazard;
+    // keep L2::evict_first strictly on ld.global.nc (`ld_ef_u4`).
     (void)pol;
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(glob_ptr));
-#endif
 }
 
 
 __device__ __forceinline__ void cp_async4(void* smem_ptr, const void* glob_ptr) {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(addr), "l"(glob_ptr));
+}
+
+__device__ __forceinline__ void mx_ldm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
 __device__ __forceinline__ void st_cs_u4(void* dst, uint4 v) {
@@ -724,6 +728,7 @@ void quant_bf16_to_mxfp8_rowmajor_kernel(
     if (sub == 0) {
         sf_out[static_cast<size_t>(m) * k_blks + kb] = sf;
     }
+    pdl_launch();
 }
 
 // Hardware Blackwell sm_121a: Vectorized BF16 [M, K] -> Packed MXFP4 [M, K/2] + UE8M0 [M, K/32]

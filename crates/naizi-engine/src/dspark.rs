@@ -175,10 +175,19 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                     naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m_d, h_local, head_dim, rope_dim, 0, stream),
                     "dspark_rope_q",
                 )?;
-                if (chain_mode == 0 || chain_mode == 2) && b <= 4 {
+                let save_off_rows: Option<usize> = if (chain_mode == 0 || chain_mode == 2) && b <= 4 {
+                    Some(0)
+                } else if chain_mode == 1 && b == 1 {
+                    Some(blk as usize)
+                } else if chain_mode == 3 && b == 1 {
+                    Some((2 * blk) as usize)
+                } else {
+                    None
+                };
+                if let Some(off_r) = save_off_rows {
                     cuda_check(
                         cudaMemcpyAsync(
-                            s.dspark_chain1_kv[ml_idx] as *mut c_void,
+                            s.dspark_chain1_kv[ml_idx].add(off_r * (head_dim as usize)) as *mut c_void,
                             s.d_kv_win as *const c_void,
                             (m_d as usize) * (head_dim as usize) * 2,
                             CUDA_MEMCPY_DEVICE_TO_DEVICE,
@@ -187,10 +196,14 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                         "dspark_save_chain1_kv",
                     )?;
                 }
-                let chain1_ptr = if chain_mode == 1 && b <= 4 {
-                    s.dspark_chain1_kv[ml_idx] as *const c_void
+                let (chain1_ptr, h_local_enc) = if chain_mode == 1 && b <= 4 {
+                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | (blk << 16))
+                } else if chain_mode == 3 && b == 1 {
+                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((2 * blk) << 16))
+                } else if chain_mode == 4 && b == 1 {
+                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((3 * blk) << 16))
                 } else {
-                    std::ptr::null()
+                    (std::ptr::null(), h_local)
                 };
                 cuda_check(
                     naizi_dspark_bidir_flash_attn_bf16(
@@ -198,7 +211,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                         s.d_dspark_slot_ids, s.d_dspark_win_start, s.d_dspark_win_count,
                         chain1_ptr,
                         s.d_kv_win as *const c_void, lw.attn_sink, s.d_positions, freqs,
-                        s.d_attn_out as *mut c_void, b, blk, h_local, stream,
+                        s.d_attn_out as *mut c_void, b, blk, h_local_enc, stream,
                     ),
                     "dspark_bidir_attn",
                 )?;
@@ -246,10 +259,19 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                     ),
                     "dspark_kv_prep",
                 )?;
-                if (chain_mode == 0 || chain_mode == 2) && b <= 4 {
+                let save_off_rows: Option<usize> = if (chain_mode == 0 || chain_mode == 2) && b <= 4 {
+                    Some(0)
+                } else if chain_mode == 1 && b == 1 {
+                    Some(blk as usize)
+                } else if chain_mode == 3 && b == 1 {
+                    Some((2 * blk) as usize)
+                } else {
+                    None
+                };
+                if let Some(off_r) = save_off_rows {
                     cuda_check(
                         cudaMemcpyAsync(
-                            s.dspark_chain1_kv[ml_idx] as *mut c_void,
+                            s.dspark_chain1_kv[ml_idx].add(off_r * (head_dim as usize)) as *mut c_void,
                             s.d_kv_win as *const c_void,
                             (m_d as usize) * (head_dim as usize) * 2,
                             CUDA_MEMCPY_DEVICE_TO_DEVICE,
@@ -258,10 +280,14 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                         "dspark_save_chain1_kv",
                     )?;
                 }
-                let chain1_ptr = if chain_mode == 1 && b <= 4 {
-                    s.dspark_chain1_kv[ml_idx] as *const c_void
+                let (chain1_ptr, h_local_enc) = if chain_mode == 1 && b <= 4 {
+                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | (blk << 16))
+                } else if chain_mode == 3 && b == 1 {
+                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((2 * blk) << 16))
+                } else if chain_mode == 4 && b == 1 {
+                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((3 * blk) << 16))
                 } else {
-                    std::ptr::null()
+                    (std::ptr::null(), h_local)
                 };
                 cuda_check(
                     naizi_dspark_bidir_flash_attn_bf16(
@@ -269,7 +295,7 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                         s.d_dspark_slot_ids, s.d_dspark_win_start, s.d_dspark_win_count,
                         chain1_ptr,
                         s.d_kv_win as *const c_void, lw.attn_sink, s.d_positions, freqs,
-                        s.d_attn_out as *mut c_void, b, blk, h_local, stream,
+                        s.d_attn_out as *mut c_void, b, blk, h_local_enc, stream,
                     ),
                     "dspark_bidir_attn",
                 )?;
@@ -504,11 +530,20 @@ unsafe fn emit_dspark_lm_head_and_markov(
 ) -> Result<()> {
     let mut t_hm = std::time::Instant::now();
     let dsp = w.dspark.as_ref().ok_or_else(|| anyhow::anyhow!("DSpark weights not loaded"))?;
+    static DSP_HEAD_FP6: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_dsp_fp6 = *DSP_HEAD_FP6.get_or_init(|| {
+        std::env::var("NAIZI_DSPARK_HEAD_FP6").map(|v| v != "0").unwrap_or(true)
+    });
     static DSP_HEAD_FP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let use_dsp_fp4 = *DSP_HEAD_FP4.get_or_init(|| {
         std::env::var("NAIZI_DSPARK_HEAD_FP4").map(|v| v != "0").unwrap_or(true)
     });
-    if use_dsp_fp4 {
+    if use_dsp_fp6 {
+        cuda_check(
+            naizi_mxfp6_dspark_head_linear_f32(cublas, head_in_ptr, w.head.w as *const c_void, s.d_logits_local, m_head, w.head.n, w.head.k, stream),
+            "dspark_lm_head_mxfp6",
+        )?;
+    } else if use_dsp_fp4 {
         cuda_check(
             naizi_mxfp4_dspark_head_linear_f32(cublas, head_in_ptr, w.head.w as *const c_void, s.d_logits_local, m_head, w.head.n, w.head.k, stream),
             "dspark_lm_head_mxfp4",

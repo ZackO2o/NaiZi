@@ -19,6 +19,31 @@ pub(crate) fn parse_image_url_str(url: &str) -> Option<naizi_vision::ImageSource
     }
 }
 
+fn format_dsml_invoke(name: &str, args_val: &Value) -> String {
+    let mut out = format!("<｜DSML｜invoke name=\"{}\">\n", name);
+    if let Some(obj) = args_val.as_object() {
+        for (k, v) in obj {
+            match v {
+                Value::String(s) => {
+                    out.push_str(&format!(
+                        "<｜DSML｜parameter name=\"{}\" string=\"true\">{}</｜DSML｜parameter>\n",
+                        k, s
+                    ));
+                }
+                other => {
+                    let raw = serde_json::to_string(other).unwrap_or_default();
+                    out.push_str(&format!(
+                        "<｜DSML｜parameter name=\"{}\" string=\"false\">{}</｜DSML｜parameter>\n",
+                        k, raw
+                    ));
+                }
+            }
+        }
+    }
+    out.push_str("</｜DSML｜invoke>");
+    out
+}
+
 pub(crate) fn extract_content_text_and_images(
     v: &Value,
     mut images_out: Option<&mut Vec<naizi_vision::ImageSource>>,
@@ -80,8 +105,10 @@ pub(crate) fn extract_content_text_and_images(
                     "tool_use" => {
                         let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
                         let inp = item.get("input").cloned().unwrap_or(json!({}));
-                        out.push_str(&format!("\n<tool_call>{{\"name\":{},\"arguments\":{}}}</tool_call>",
-                            serde_json::to_string(name).unwrap_or_default(), inp));
+                        out.push_str(&format!(
+                            "\n<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
+                            format_dsml_invoke(name, &inp)
+                        ));
                     }
                     "tool_result" => {
                         let cid = item.get("tool_use_id").and_then(|x| x.as_str()).unwrap_or("tool");
@@ -126,7 +153,7 @@ pub(crate) fn collect_message_images(messages: &[ChatMessage]) -> Vec<naizi_visi
 /// Avoids multi-hundred-MiB glibc arena spikes when encoding 1M-token prompts while
 /// preserving bit-for-bit DeepSeek BPE token identity by cutting only after complete
 /// `\r`/`\n` newline runs (an isolated split boundary in DeepSeek's regex pre-tokenizer).
-const TOKENIZE_CHUNK_BYTES: usize = 32 * 1024;
+const TOKENIZE_CHUNK_BYTES: usize = 8 * 1024;
 
 pub(crate) fn encode_text_chunked_fast(
     tokenizer: &tokenizers::Tokenizer,
@@ -359,7 +386,7 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                     }
                 }
                 sys_parts.push(format!(
-                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using `<｜DSML｜function_calls><｜DSML｜invoke name=\"DECLARED_TOOL_NAME\"><｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>` (or `<tool_call>{{\"name\": \"DECLARED_TOOL_NAME\", \"arguments\": {{...}}}}</tool_call>`). When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
+                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using native DSML format:\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"DECLARED_TOOL_NAME\">\n<｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\nSet string=\"true\" for string parameters and string=\"false\" for JSON numbers, booleans, arrays, or objects. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
                     tc_note,
                     serde_json::to_string(ts).unwrap_or_default()
                 ));
@@ -433,13 +460,6 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                     ));
                     mi += 1;
                 }
-                let force_tool_required = matches!(
-                    tool_choice.and_then(|v| v.as_str()),
-                    Some("required")
-                );
-                if !force_tool_required {
-                    combined.push_str("\nThe tool calls above have already completed. Answer the user's original question directly and concisely in plain text using these results.");
-                }
                 push_tokenized_with_images(tokenizer, &combined, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
             }
             "assistant" => {
@@ -448,18 +468,23 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 let mut txt = extract_content_text_and_images(&m.content, None);
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
-                        for item in arr {
-                            let fn_obj = item.get("function").unwrap_or(item);
-                            let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
-                            let args_val = match fn_obj.get("arguments") {
-                                Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone())),
-                                Some(other) => other.clone(),
-                                None => json!({}),
-                            };
+                        if !arr.is_empty() {
                             if !txt.is_empty() {
                                 txt.push('\n');
                             }
-                            txt.push_str(&format!("<tool_call>{}</tool_call>", json!({"name": name, "arguments": args_val})));
+                            txt.push_str("<｜DSML｜function_calls>\n");
+                            for item in arr {
+                                let fn_obj = item.get("function").unwrap_or(item);
+                                let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                                let args_val = match fn_obj.get("arguments") {
+                                    Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+                                    Some(other) => other.clone(),
+                                    None => json!({}),
+                                };
+                                txt.push_str(&format_dsml_invoke(name, &args_val));
+                                txt.push('\n');
+                            }
+                            txt.push_str("</｜DSML｜function_calls>");
                         }
                     } else if !tc.is_null() {
                         txt.push_str(&format!("\n<tool_call>{}</tool_call>", tc));
@@ -551,5 +576,25 @@ mod tests {
         assert_eq!(map_reasoning_effort_budget(Some(&json!(25))), 25);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(999))), 100);
         assert_eq!(map_reasoning_effort_budget(None), 75);
+    }
+
+    #[test]
+    fn format_dsml_invoke_emits_pure_native_dsml_without_tool_call_conflict() {
+        let dsml = format_dsml_invoke(
+            "pwsh",
+            &json!({"command": "pytest -q", "timeoutMs": 180000}),
+        );
+        assert!(dsml.starts_with("<｜DSML｜invoke name=\"pwsh\">"));
+        assert!(dsml.contains("<｜DSML｜parameter name=\"command\" string=\"true\">pytest -q</｜DSML｜parameter>"));
+        assert!(dsml.contains("<｜DSML｜parameter name=\"timeoutMs\" string=\"false\">180000</｜DSML｜parameter>"));
+        assert!(dsml.ends_with("</｜DSML｜invoke>"));
+        assert!(!dsml.contains("<tool_call>"));
+
+        // Anthropic `tool_use` content block also serializes as native DSML
+        let tu = json!([{"type": "tool_use", "id": "toolu_1", "name": "pwsh", "input": {"command": "dir"}}]);
+        let rendered = extract_content_text_and_images(&tu, None);
+        assert!(rendered.contains("<｜DSML｜function_calls>"));
+        assert!(rendered.contains("<｜DSML｜invoke name=\"pwsh\">"));
+        assert!(!rendered.contains("<tool_call>"));
     }
 }

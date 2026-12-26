@@ -96,16 +96,31 @@ struct AlgoCacheEntry {
     bool valid;
 };
 
+struct DescKey {
+    const void* w_sf;
+    const void* a_sf;
+    bool operator==(const DescKey& o) const { return w_sf == o.w_sf && a_sf == o.a_sf; }
+};
+
+struct DescKeyHash {
+    size_t operator()(const DescKey& k) const {
+        uintptr_t a = reinterpret_cast<uintptr_t>(k.w_sf);
+        uintptr_t b = reinterpret_cast<uintptr_t>(k.a_sf);
+        return (a * 11400714819323198485ull) ^ (b * 14029467366897019727ull >> 7);
+    }
+};
+
 struct MxFp8LtCtx {
     std::mutex mu;
     std::mutex desc_mu;
     bool initialized = false;
     cublasLtHandle_t lt = nullptr;
     cublasLtMatmulDesc_t desc_fp8 = nullptr;
+    std::unordered_map<DescKey, cublasLtMatmulDesc_t, DescKeyHash> desc_cache;
     void* lt_ws = nullptr;
     size_t lt_ws_bytes = 64 * 1024 * 1024;
-    static constexpr size_t kWsSliceBytes = 32 * 1024 * 1024;
-    static constexpr uint32_t kWsSlices = 2;
+    static constexpr size_t kWsSliceBytes = 8 * 1024 * 1024;
+    static constexpr uint32_t kWsSlices = 8;
     uint32_t ws_ring_idx = 0;
 
     void* d_w_sf = nullptr; size_t w_sf_cap = 0;
@@ -163,6 +178,30 @@ struct MxFp8LtCtx {
         if (err != cudaSuccess) return err;
         cap = alloc_sz;
         return cudaSuccess;
+    }
+
+    cublasLtMatmulDesc_t get_or_create_desc(const void* dW_sf, const void* dA_sf) {
+        DescKey key{dW_sf, dA_sf};
+        std::lock_guard<std::mutex> lk(desc_mu);
+        auto it = desc_cache.find(key);
+        if (it != desc_cache.end()) return it->second;
+        if (desc_cache.size() >= 4096) {
+            cublasLtMatmulDescSetAttribute(desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dW_sf, sizeof(dW_sf));
+            cublasLtMatmulDescSetAttribute(desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dA_sf, sizeof(dA_sf));
+            return desc_fp8;
+        }
+        cublasLtMatmulDesc_t d = nullptr;
+        cublasLtMatmulDescCreate(&d, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+        int32_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dW_sf, sizeof(dW_sf));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dA_sf, sizeof(dA_sf));
+        desc_cache.emplace(key, d);
+        return d;
     }
 
     inline void* next_ws_slice() {
@@ -322,10 +361,8 @@ static cudaError_t run_cublaslt_mxfp8_strided(
     int M_eff, int N, int K, int ldD,
     cudaStream_t stream
 ) {
-    std::lock_guard<std::mutex> desc_lk(g_ctx.desc_mu);
-    cublasLtMatmulDesc_t desc = g_ctx.desc_fp8;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dW_sf, sizeof(dW_sf));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dA_sf, sizeof(dA_sf));
+    // Immutable per-(dW_sf, dA_sf) MatmulDesc eliminates per-call SetAttribute mutations & lock contention!
+    cublasLtMatmulDesc_t desc = g_ctx.get_or_create_desc(dW_sf, dA_sf);
 
     cublasLtMatrixLayout_t layA, layB, layD;
     cublasLtMatmulAlgo_t algo;

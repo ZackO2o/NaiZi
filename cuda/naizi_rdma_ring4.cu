@@ -2965,8 +2965,78 @@ int naizi_ring4_prepack_hc_fn_bf16(const float* hc_fn, int H, cudaStream_t strea
     return static_cast<int>(cudaGetLastError());
 }
 
+// L2-Resident INT8 __dp4a Markov-256 Head (8.39 MiB/rank: 100% resident in GB10 18 MiB L2, near-BF16 calibration!)
+__global__ __launch_bounds__(256)
+void r4_pack_markov_head_i8_kernel(
+    const __nv_bfloat16* __restrict__ m_head,
+    int8_t* __restrict__ out_q8,
+    float* __restrict__ out_scale,
+    int V_local
+) {
+    const int v = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (v >= V_local) return;
+    const int lane = threadIdx.x & 31;
+    const float4 raw = __ldg(reinterpret_cast<const float4*>(m_head + static_cast<size_t>(v) * 256u) + lane);
+    const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float f[8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fv = __bfloat1622float2(hp[i]);
+        f[2 * i] = fv.x; f[2 * i + 1] = fv.y;
+        amax = fmaxf(amax, fmaxf(fabsf(fv.x), fabsf(fv.y)));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float sc = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+    const float inv_s = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+    int8_t q[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int qi = __float2int_rn(f[i] * inv_s);
+        q[i] = static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    }
+    int2 packed;
+    packed.x = static_cast<int>(static_cast<uint8_t>(q[0]))
+             | (static_cast<int>(static_cast<uint8_t>(q[1])) << 8)
+             | (static_cast<int>(static_cast<uint8_t>(q[2])) << 16)
+             | (static_cast<int>(static_cast<uint8_t>(q[3])) << 24);
+    packed.y = static_cast<int>(static_cast<uint8_t>(q[4]))
+             | (static_cast<int>(static_cast<uint8_t>(q[5])) << 8)
+             | (static_cast<int>(static_cast<uint8_t>(q[6])) << 16)
+             | (static_cast<int>(static_cast<uint8_t>(q[7])) << 24);
+    reinterpret_cast<int2*>(out_q8 + static_cast<size_t>(v) * 256u)[lane] = packed;
+    if (lane == 0) out_scale[v] = sc;
+}
+
+struct R4PackedMarkovI8 { int8_t* q8; float* scale; int V_local; };
+
+static const R4PackedMarkovI8* r4_get_packed_markov_head_i8(const void* m_head_bf16, int V_local, int R, cudaStream_t stream) {
+    if (!m_head_bf16 || R != 256 || V_local <= 0) return nullptr;
+    static std::mutex g_mu;
+    static std::unordered_map<const void*, R4PackedMarkovI8> g_cache;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto it = g_cache.find(m_head_bf16);
+        if (it != g_cache.end()) return &it->second;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) return nullptr;
+    int8_t* dq = nullptr;
+    float* dsc = nullptr;
+    if (cudaMalloc(&dq, static_cast<size_t>(V_local) * 256u) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&dsc, static_cast<size_t>(V_local) * sizeof(float)) != cudaSuccess) { cudaFree(dq); return nullptr; }
+    r4_pack_markov_head_i8_kernel<<<(V_local + 7) / 8, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(m_head_bf16), dq, dsc, V_local);
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto ins = g_cache.emplace(m_head_bf16, R4PackedMarkovI8{dq, dsc, V_local});
+    if (!ins.second) { cudaFree(dq); cudaFree(dsc); }
+    return &ins.first->second;
+}
+
 int naizi_ring4_prepack_markov_head_fp4(const void* m_head_bf16, int vocab_local, int markov_rank, cudaStream_t stream) {
     (void)r4_get_packed_markov_head(m_head_bf16, vocab_local, markov_rank, stream);
+    (void)r4_get_packed_markov_head_i8(m_head_bf16, vocab_local, markov_rank, stream);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -3887,13 +3957,266 @@ int naizi_ring4_argmax_4rank(
 
 namespace {
 
-static inline bool r4_markov_use_bf16() {
-    static int on = -1;
-    if (on < 0) {
-        const char* e = getenv("NAIZI_MARKOV_BF16");
-        on = (e && e[0] == '1') ? 1 : 0;
+// 0 = FP4, 1 = BF16, 2 = INT8 __dp4a (default: 8.39 MiB L2-resident, high prose calibration!)
+static inline int r4_markov_mode() {
+    static int mode = -1;
+    if (mode < 0) {
+        const char* bf16_env = getenv("NAIZI_MARKOV_BF16");
+        if (bf16_env && bf16_env[0] == '1') {
+            mode = 1;
+        } else {
+            const char* m_env = getenv("NAIZI_MARKOV_MODE");
+            if (m_env && m_env[0] == 'f') mode = 0;       // fp4
+            else if (m_env && m_env[0] == 'b') mode = 1;  // bf16
+            else mode = 2;                                // i8 default
+        }
     }
-    return on != 0;
+    return mode;
+}
+
+template <int NB>
+__global__ __launch_bounds__(256, 2)
+void r4_markov_stage1_tree_top8_i8_kernel(
+    const float* __restrict__ base_logits_local,
+    const int32_t* __restrict__ prev_toks,
+    const int32_t* __restrict__ draft_out_ids,
+    const __nv_bfloat16* __restrict__ m_embed,
+    const int8_t* __restrict__ m_head_q8,
+    const float* __restrict__ m_head_sc,
+    R4ValIdPair* __restrict__ part_out,
+    int step_j, int vocab_local, int vocab_start
+) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ __align__(16) int8_t s_eq8[NB][256];
+    __shared__ float s_esc[NB];
+    int ptok[NB];
+    if constexpr (NB == 1) {
+        ptok[0] = (step_j == 0) ? prev_toks[0]
+                : (step_j <= 5) ? draft_out_ids[step_j - 1]
+                :                 draft_out_ids[11 + step_j - 6];
+    } else if constexpr (NB == 2) {
+        ptok[0] = draft_out_ids[0];
+        ptok[1] = draft_out_ids[5];
+    } else {
+        ptok[0] = draft_out_ids[1];
+        ptok[1] = draft_out_ids[6];
+        ptok[2] = (draft_out_ids[8] >= 0) ? draft_out_ids[8] : ptok[0];
+    }
+    if (wid < NB) {
+        const int tk = (ptok[wid] >= 0 && ptok[wid] < vocab_local * 4) ? ptok[wid] : 0;
+        const float4 e4 = __ldg(reinterpret_cast<const float4*>(m_embed + static_cast<size_t>(tk) * 256u) + lane);
+        const __nv_bfloat162* e2 = reinterpret_cast<const __nv_bfloat162*>(&e4);
+        float f[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 fv = __bfloat1622float2(e2[i]);
+            f[2 * i] = fv.x; f[2 * i + 1] = fv.y;
+            amax = fmaxf(amax, fmaxf(fabsf(fv.x), fabsf(fv.y)));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const float sc = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+        const float inv_s = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+        int8_t q[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int qi = __float2int_rn(f[i] * inv_s);
+            q[i] = static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+        }
+        int2 pk;
+        pk.x = static_cast<int>(static_cast<uint8_t>(q[0])) | (static_cast<int>(static_cast<uint8_t>(q[1])) << 8)
+             | (static_cast<int>(static_cast<uint8_t>(q[2])) << 16) | (static_cast<int>(static_cast<uint8_t>(q[3])) << 24);
+        pk.y = static_cast<int>(static_cast<uint8_t>(q[4])) | (static_cast<int>(static_cast<uint8_t>(q[5])) << 8)
+             | (static_cast<int>(static_cast<uint8_t>(q[6])) << 16) | (static_cast<int>(static_cast<uint8_t>(q[7])) << 24);
+        reinterpret_cast<int2*>(s_eq8[wid])[lane] = pk;
+        if (lane == 0) s_esc[wid] = sc;
+    }
+    __syncthreads();
+
+    int2 eq[NB];
+    float esc[NB];
+    #pragma unroll
+    for (int br = 0; br < NB; ++br) {
+        eq[br] = reinterpret_cast<const int2*>(s_eq8[br])[lane];
+        esc[br] = s_esc[br];
+    }
+
+    const float* lrow = base_logits_local + static_cast<size_t>(step_j) * vocab_local;
+    const int total_warps = gridDim.x * 8;
+    const int g_warp = blockIdx.x * 8 + wid;
+
+    float bv1[NB], bv2[NB];
+    int32_t bi1[NB], bi2[NB];
+    #pragma unroll
+    for (int br = 0; br < NB; ++br) {
+        bv1[br] = -1e38f; bv2[br] = -1e38f; bi1[br] = 0x7FFFFFFF; bi2[br] = 0x7FFFFFFF;
+    }
+
+    for (int v = g_warp; v < vocab_local; v += total_warps) {
+        const int2 w2 = __ldg(reinterpret_cast<const int2*>(m_head_q8 + static_cast<size_t>(v) * 256u) + lane);
+        const float wsc = (lane == 0) ? __ldg(m_head_sc + v) : 0.0f;
+        const float bl  = (lane == 0) ? __ldg(lrow + v) : 0.0f;
+        const int gid = vocab_start + v;
+
+        #pragma unroll
+        for (int br = 0; br < NB; ++br) {
+            int acc = __dp4a(eq[br].x, w2.x, 0);
+            acc = __dp4a(eq[br].y, w2.y, acc);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) {
+                const float tot = fmaf(static_cast<float>(acc), esc[br] * wsc, bl);
+                if (tot > bv1[br] || (tot == bv1[br] && gid < bi1[br])) {
+                    bv2[br] = bv1[br]; bi2[br] = bi1[br]; bv1[br] = tot; bi1[br] = gid;
+                } else if (tot > bv2[br] || (tot == bv2[br] && gid < bi2[br])) {
+                    bv2[br] = tot; bi2[br] = gid;
+                }
+            }
+        }
+    }
+
+    __shared__ float s_v[NB][16];
+    __shared__ int32_t s_i[NB][16];
+    if (lane == 0) {
+        #pragma unroll
+        for (int br = 0; br < NB; ++br) {
+            s_v[br][wid] = bv1[br]; s_i[br][wid] = bi1[br];
+            s_v[br][8 + wid] = bv2[br]; s_i[br][8 + wid] = bi2[br];
+        }
+    }
+    __syncthreads();
+    if (tid < NB) {
+        R4ValIdPair* dst = part_out + (static_cast<size_t>(tid) * kR4MarkovParts + blockIdx.x) * 8u;
+        for (int k = 0; k < 8; ++k) {
+            float bv = -1e38f; int32_t bi = 0x7FFFFFFF; int bidx = -1;
+            for (int j = 0; j < 16; ++j) {
+                if (s_v[tid][j] > bv || (s_v[tid][j] == bv && s_i[tid][j] < bi)) {
+                    bv = s_v[tid][j]; bi = s_i[tid][j]; bidx = j;
+                }
+            }
+            dst[k] = R4ValIdPair{bv, bi};
+            if (bidx >= 0) s_v[tid][bidx] = -1e38f;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void r4_markov_stage1_batched_top8_i8_kernel(
+    const float* __restrict__ base_logits_local,
+    const int32_t* __restrict__ prev_toks,
+    const int32_t* __restrict__ draft_out_ids,
+    const __nv_bfloat16* __restrict__ m_embed,
+    const int8_t* __restrict__ m_head_q8,
+    const float* __restrict__ m_head_sc,
+    R4ValIdPair* __restrict__ part_out,
+    int B, int blk_stride, int K, int step_j, int vocab_local, int vocab_start
+) {
+    constexpr int B_CHUNK = 8;
+    const int b_base = blockIdx.y * B_CHUNK;
+    const int b_cnt = (B - b_base < B_CHUNK) ? (B - b_base) : B_CHUNK;
+    if (b_cnt <= 0) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ __align__(16) int8_t s_eq8[B_CHUNK][256];
+    __shared__ float s_esc[B_CHUNK];
+    __shared__ float s_v1[8][B_CHUNK];
+    __shared__ int32_t s_i1[8][B_CHUNK];
+    __shared__ float s_v2[8][B_CHUNK];
+    __shared__ int32_t s_i2[8][B_CHUNK];
+
+    if (wid < b_cnt) {
+        const int b = b_base + wid;
+        int prev_tok = (step_j == 0) ? prev_toks[b] : draft_out_ids[b * K + step_j - 1];
+        if (prev_tok < 0 || prev_tok >= vocab_local * 4) prev_tok = 0;
+        const float4 e4 = __ldg(reinterpret_cast<const float4*>(m_embed + static_cast<size_t>(prev_tok) * 256u) + lane);
+        const __nv_bfloat162* e2 = reinterpret_cast<const __nv_bfloat162*>(&e4);
+        const float2 f0 = __bfloat1622float2(e2[0]);
+        const float2 f1 = __bfloat1622float2(e2[1]);
+        const float2 f2 = __bfloat1622float2(e2[2]);
+        const float2 f3 = __bfloat1622float2(e2[3]);
+        float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        const float sc = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+        const float inv_s = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+        auto q8_u8 = [&](float x) -> uint32_t {
+            int qi = __float2int_rn(x * inv_s);
+            qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+            return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+        };
+        int2 pk;
+        pk.x = static_cast<int>(q8_u8(f0.x) | (q8_u8(f0.y) << 8) | (q8_u8(f1.x) << 16) | (q8_u8(f1.y) << 24));
+        pk.y = static_cast<int>(q8_u8(f2.x) | (q8_u8(f2.y) << 8) | (q8_u8(f3.x) << 16) | (q8_u8(f3.y) << 24));
+        reinterpret_cast<int2*>(s_eq8[wid])[lane] = pk;
+        if (lane == 0) s_esc[wid] = sc;
+    }
+    if (lane < B_CHUNK) {
+        s_v1[wid][lane] = -1e38f; s_i1[wid][lane] = 0x7FFFFFFF;
+        s_v2[wid][lane] = -1e38f; s_i2[wid][lane] = 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    int2 eq[B_CHUNK];
+    #pragma unroll
+    for (int bi = 0; bi < B_CHUNK; ++bi) {
+        eq[bi] = (bi < b_cnt) ? reinterpret_cast<const int2*>(s_eq8[bi])[lane] : make_int2(0, 0);
+    }
+
+    const int total_warps = gridDim.x * 8;
+    const int g_warp = blockIdx.x * 8 + wid;
+    const size_t blk_vocab_stride = static_cast<size_t>(blk_stride) * static_cast<size_t>(vocab_local);
+    const size_t step_off = static_cast<size_t>(step_j) * static_cast<size_t>(vocab_local);
+
+    for (int v = g_warp; v < vocab_local; v += total_warps) {
+        const int2 w2 = __ldg(reinterpret_cast<const int2*>(m_head_q8 + static_cast<size_t>(v) * 256u) + lane);
+        const float wsc = (lane == 0) ? __ldg(m_head_sc + v) : 0.0f;
+        const int gid = vocab_start + v;
+
+        #pragma unroll
+        for (int bi = 0; bi < B_CHUNK; ++bi) {
+            if (bi < b_cnt) {
+                int acc = __dp4a(eq[bi].x, w2.x, 0);
+                acc = __dp4a(eq[bi].y, w2.y, acc);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+                if (lane == 0) {
+                    const int b = b_base + bi;
+                    const float bl = __ldg(base_logits_local + static_cast<size_t>(b) * blk_vocab_stride + step_off + v);
+                    const float tot = fmaf(static_cast<float>(acc), s_esc[bi] * wsc, bl);
+                    if (tot > s_v1[wid][bi] || (tot == s_v1[wid][bi] && gid < s_i1[wid][bi])) {
+                        s_v2[wid][bi] = s_v1[wid][bi]; s_i2[wid][bi] = s_i1[wid][bi];
+                        s_v1[wid][bi] = tot; s_i1[wid][bi] = gid;
+                    } else if (tot > s_v2[wid][bi] || (tot == s_v2[wid][bi] && gid < s_i2[wid][bi])) {
+                        s_v2[wid][bi] = tot; s_i2[wid][bi] = gid;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < b_cnt) {
+        const int b = b_base + tid;
+        R4ValIdPair* dst = part_out + (static_cast<size_t>(b) * kR4MarkovParts + blockIdx.x) * 8u;
+        for (int k = 0; k < 8; ++k) {
+            float bv = -1e38f; int32_t bi = 0x7FFFFFFF; int bw = -1, wh = 0;
+            for (int w = 0; w < 8; ++w) {
+                float v1 = s_v1[w][tid]; int32_t i1 = s_i1[w][tid];
+                if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; bw = w; wh = 1; }
+                float v2 = s_v2[w][tid]; int32_t i2 = s_i2[w][tid];
+                if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; bw = w; wh = 2; }
+            }
+            dst[k] = R4ValIdPair{bv, bi};
+            if (wh == 1) s_v1[bw][tid] = -1e38f;
+            else if (wh == 2) s_v2[bw][tid] = -1e38f;
+        }
+    }
 }
 
 // Exact Zero-Loss BF16 Markov-256 Top-8 Extractors (16.78 MiB/rank fits inside 24 MiB L2; toggled by NAIZI_MARKOV_BF16=1!)
@@ -4129,7 +4452,17 @@ int naizi_ring4_dspark_markov_step_4rank(
 ) {
     if (B <= 0 || B > 32) return -105;
     dim3 g1(kR4MarkovParts, (B + 7) / 8);
-    if (r4_markov_use_bf16() && markov_rank == 256) {
+    const int mk_mode = r4_markov_mode();
+    if (mk_mode == 2 && markov_rank == 256) {
+        const R4PackedMarkovI8* i8_mh = r4_get_packed_markov_head_i8(markov_head_bf16, vocab_local, markov_rank, stream);
+        if (!i8_mh) return -104;
+        r4_markov_stage1_batched_top8_i8_kernel<<<g1, 256, 0, stream>>>(
+            base_logits_local, prev_toks, draft_out_ids,
+            reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
+            i8_mh->q8, i8_mh->scale, reinterpret_cast<R4ValIdPair*>(part_buf),
+            B, blk_stride, K, step_j, vocab_local, vocab_start
+        );
+    } else if (mk_mode == 1 && markov_rank == 256) {
         r4_markov_stage1_batched_top8_bf16_kernel<<<g1, 256, 0, stream>>>(
             base_logits_local, prev_toks, draft_out_ids,
             reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
@@ -4176,13 +4509,21 @@ int naizi_ring4_dspark_markov_tree_4rank(
     int vocab_local, int vocab_start, int markov_rank, int max_steps,
     cudaStream_t stream
 ) {
-    const bool use_bf16 = r4_markov_use_bf16() && (markov_rank == 256);
-    const R4PackedMarkovFp4* fp4_mh = use_bf16 ? nullptr : r4_get_packed_markov_head(markov_head_bf16, vocab_local, markov_rank, stream);
-    if (!use_bf16 && !fp4_mh) return -104;
+    const int mk_mode = (markov_rank == 256) ? r4_markov_mode() : 0;
+    const R4PackedMarkovI8* i8_mh = (mk_mode == 2) ? r4_get_packed_markov_head_i8(markov_head_bf16, vocab_local, markov_rank, stream) : nullptr;
+    const R4PackedMarkovFp4* fp4_mh = (mk_mode == 0) ? r4_get_packed_markov_head(markov_head_bf16, vocab_local, markov_rank, stream) : nullptr;
+    if ((mk_mode == 2 && !i8_mh) || (mk_mode == 0 && !fp4_mh)) return -104;
     R4ValIdPair* top32_p = reinterpret_cast<R4ValIdPair*>(out_top32_dev);
     auto run_s1 = [&](auto nb_tag, int step_j) {
         constexpr int NB = decltype(nb_tag)::value;
-        if (use_bf16) {
+        if (mk_mode == 2) {
+            r4_markov_stage1_tree_top8_i8_kernel<NB><<<kR4MarkovParts, 256, 0, stream>>>(
+                base_logits_local, prev_toks, draft_out_ids,
+                reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),
+                i8_mh->q8, i8_mh->scale,
+                reinterpret_cast<R4ValIdPair*>(part_buf),
+                step_j, vocab_local, vocab_start);
+        } else if (mk_mode == 1) {
             r4_markov_stage1_tree_top8_bf16_kernel<NB><<<kR4MarkovParts, 256, 0, stream>>>(
                 base_logits_local, prev_toks, draft_out_ids,
                 reinterpret_cast<const __nv_bfloat16*>(markov_embed_bf16),

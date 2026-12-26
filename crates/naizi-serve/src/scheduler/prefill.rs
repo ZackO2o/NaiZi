@@ -40,7 +40,18 @@ impl SchedulerLoop {
                                 b_ranges.push((idx, r0, en.saturating_sub(st)));
                             }
                             if !b_toks.is_empty() {
-                                if self.engine.parallel_mode == ParallelMode::Tp4 && b_toks.len() >= 2048 && b_toks.len() <= 16384 {
+                                static PACKED_SP4_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                                let packed_sp4_min = *PACKED_SP4_MIN.get_or_init(|| {
+                                    std::env::var("NAIZI_PACKED_SP4_MIN_M")
+                                        .ok()
+                                        .and_then(|v| v.parse::<usize>().ok())
+                                        .unwrap_or(2048)
+                                        .clamp(1024, 16384)
+                                });
+                                let use_packed_sp4 = self.engine.parallel_mode == ParallelMode::Tp4
+                                    && b_toks.len() >= packed_sp4_min
+                                    && b_toks.len() <= 16384;
+                                if use_packed_sp4 {
                                     let pad_n = (128 - (b_toks.len() % 128)) % 128;
                                     for _ in 0..pad_n {
                                         b_sids.push(-1);
@@ -54,7 +65,7 @@ impl SchedulerLoop {
                                 let _ = try_step!(self, true, self.engine.forward_prefill_chunk(
                                     &b_sids, &b_toks, &b_pos, &b_ctx4, false, None,
                                 ), "packed_short_prefill");
-                                if use_dspark && b_toks.len() < 2048 {
+                                if use_dspark && !use_packed_sp4 {
                                     let mut seed_sids: Vec<i32> = Vec::new();
                                     let mut seed_poss: Vec<i32> = Vec::new();
                                     let mut seed_rows: Vec<i32> = Vec::new();
@@ -223,25 +234,24 @@ impl SchedulerLoop {
                             self.engine.max_m
                         };
                         let yoco_cfg_keep = naizi_engine::yoco_keep_tokens();
-                        let allow_prefix_align = self.engine.parallel_mode == ParallelMode::Tp4
+                        let is_tp4 = self.engine.parallel_mode == ParallelMode::Tp4;
+                        let allow_prefix_align = is_tp4
                             && !s.has_images
                             && yoco_cfg_keep > 0
                             && s.shared_prefix_len.is_none();
                         let calc_chunk_end = |st: usize, prompt_len: usize| -> usize {
-                            // Prefix-Aligned YOCO Chunking for TP4: emit the unaligned `prompt_len % 128` prefix
-                            // FIRST with `yoco_keep=0` (L0..L19 only, ~15-28ms!), leaving ALL subsequent chunks
-                            // 100% 128-aligned SP4 with ZERO 40-layer residual tail chunk (-100..130ms per prompt)!
-                            if allow_prefix_align && st == 0 && prompt_len >= 4096 && (prompt_len & 127) != 0 {
-                                return prompt_len & 127;
+                            // Prefix-Aligned YOCO Chunking for TP4: emit the unaligned `prompt_len % 64` prefix
+                            // FIRST with `yoco_keep=0` (L0..L19 only, ~12-22ms!), leaving ALL subsequent chunks
+                            // 100% 64-aligned SP4 (`m_q % 16 == 0`) with ZERO 40-layer residual tail chunk!
+                            if allow_prefix_align && st == 0 && prompt_len >= 4096 && (prompt_len & 63) != 0 {
+                                return prompt_len & 63;
                             }
                             let mut en = balance_continuation_chunk_end(st, prompt_len, chunk_cap);
                             if en == prompt_len && (en - st) > 1024 {
-                                //Align In-Chunk YOCO to 128 tokens (m % 128 == 0 && m_half % 64 == 0)!
-                                //Guarantees M_eff == M across all Blackwell cuBLASLt NVFP4/MXFP8 linears
-                                //(eliminates 34.6 GB / +110 ms wasted D2D memcpy cliff on non-128-aligned prompts!)
+                                let align_mask = if is_tp4 { !63usize } else { !127usize };
                                 let rem = en - st;
                                 if yoco_cfg_keep > 0 && rem > yoco_cfg_keep * 2 {
-                                    let aligned = rem & !127;
+                                    let aligned = rem & align_mask;
                                     if aligned >= 1024 && aligned > yoco_cfg_keep * 2 {
                                         return st + aligned;
                                     }
@@ -252,7 +262,7 @@ impl SchedulerLoop {
                                     prompt_len
                                 };
                                 if yoco_cut > st + 1024 {
-                                    en = st + ((yoco_cut - st) & !127);
+                                    en = st + ((yoco_cut - st) & align_mask);
                                 } else if ((en - st) & 3) != 0 {
                                     en = st + ((en - st) & !3);
                                 }
@@ -291,7 +301,8 @@ impl SchedulerLoop {
                                 && (yk_chk as usize) <= (len_chk / 4)
                                 && yk_chk <= 2048;
                             if !can_rs && !can_sp4 {
-                                let aligned = len_chk & !127;
+                                let align_mask = if self.engine.parallel_mode == ParallelMode::Tp4 { !63usize } else { !127usize };
+                                let aligned = len_chk & align_mask;
                                 if (self.engine.parallel_mode == ParallelMode::Tp2
                                     || (self.engine.parallel_mode == ParallelMode::Tp4 && !s.has_images && yk_chk <= 2048))
                                     && aligned > m_shard_cap
@@ -335,8 +346,10 @@ impl SchedulerLoop {
                             )
                         } else {
                             //Always prefetch next chunk's Engram + overlapped 400GbE CX-7 RDMA_WRITE (with exact next_yoco_keep!)
+                            //Also prefetch across sub-64 prefix-align chunks (chunk_len < 64 immediately proceeds to the SP4 body without decoding!).
+                            let prefetch_next = !is_final_chunk && !hit_shared_cp && (!has_decoders || chunk_len < 64);
                             let n_end = calc_chunk_end(end, s.prompt_len);
-                            let next_ctx4 = if !is_final_chunk && !hit_shared_cp && !has_decoders {
+                            let next_ctx4 = if prefetch_next {
                                 let mut nc = Vec::with_capacity(n_end - end);
                                 for p in end..n_end {
                                     nc.push([
@@ -350,7 +363,7 @@ impl SchedulerLoop {
                             } else {
                                 None
                             };
-                            let next_tokens = if !is_final_chunk && !hit_shared_cp && !has_decoders {
+                            let next_tokens = if prefetch_next {
                                 Some(&s.all_tokens[end..n_end])
                             } else {
                                 None
@@ -475,8 +488,13 @@ impl SchedulerLoop {
                                         }
                                         let cur_active_big = active_big_base + forked_slots.iter().filter(|x| big_guard.is_big_context(x.prompt_len)).count();
                                         let w_priv_toks = wreq.prompt_tokens.len().saturating_sub(end) + 2048;
+                                        // Exempt CoW-forked shared-prefix siblings from the big-slot serialization gate when
+                                        // the shared prefix already saves the bulk of KV pages (`end >= 256`) and only the
+                                        // private tail needs fresh KV pages.
+                                        let cow_big_ok = end >= 256
+                                            || big_guard.can_admit(wreq.prompt_tokens.len(), cur_active_big, self.free_slots.len(), false);
                                         if !self.free_slots.is_empty()
-                                            && big_guard.can_admit(wreq.prompt_tokens.len(), cur_active_big, self.free_slots.len(), false)
+                                            && cow_big_ok
                                             && self.engine.kv_pool_free_tokens() >= w_priv_toks
                                         {
                                             let evict_idx = self.free_slots
@@ -592,7 +610,7 @@ impl SchedulerLoop {
                         //to enter decode together, finish draining short prefills immediately!
                         let more_short_prefills = rem_tokens <= 1024
                             && self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 1024);
-                        if !has_decoders || more_short_prefills || (chunk_len < 128 && !is_final_chunk) {
+                        if !has_decoders || more_short_prefills || (chunk_len < 64 && !is_final_chunk) {
                             return true;
                         }
         false
@@ -623,20 +641,44 @@ impl SchedulerLoop {
             .map(|(idx, _)| idx);
         if let Some(p_idx) = prefill_pick {
             let rem_tokens = self.active[p_idx].prompt_len.saturating_sub(self.active[p_idx].prefill_pos);
-            let run_prefill_now = if !has_decoders || rem_tokens <= 512 {
+            let is_prefix_align_start = self.engine.parallel_mode == ParallelMode::Tp4
+                && !self.active[p_idx].has_images
+                && naizi_engine::yoco_keep_tokens() > 0
+                && self.active[p_idx].shared_prefix_len.is_none()
+                && self.active[p_idx].prefill_pos == 0
+                && self.active[p_idx].prompt_len >= 4096
+                && (self.active[p_idx].prompt_len & 63) != 0;
+            let after_prefix_align = self.active[p_idx].prefill_pos > 0
+                && self.active[p_idx].prefill_pos < 64
+                && self.active[p_idx].prompt_len >= 4096;
+            let run_prefill_now = if !has_decoders || rem_tokens <= 512 || after_prefix_align {
+                if has_decoders && after_prefix_align {
+                    // Consume the decode interleave budget on the SP4 body (not the tiny <128 prefix chunk)
+                    // so M<128 + SP4 body run back-to-back without discarding the in-flight SplitL1L14 prefetch!
+                    let (sum_acc, n_dec) = self.active.iter().filter(|x| !x.is_prefilling()).fold((0.0f32, 0usize), |(a, n), x| (a + 1.0 + x.accept_ema, n + 1));
+                    let avg_acc = if n_dec > 0 { sum_acc / (n_dec as f32) } else { 2.0 };
+                    let n_prefilling = self.active.iter().filter(|x| x.is_prefilling()).count();
+                    self.interleave_decode_budget = self.slice_ctrl.decode_steps_per_slice(
+                        avg_acc,
+                        n_prefilling,
+                        self.engine.parallel_mode == ParallelMode::Tp4,
+                    );
+                }
                 true
             } else if self.interleave_decode_budget > 0 {
                 self.interleave_decode_budget -= 1;
                 false
             } else {
-                let (sum_acc, n_dec) = self.active.iter().filter(|x| !x.is_prefilling()).fold((0.0f32, 0usize), |(a, n), x| (a + 1.0 + x.accept_ema, n + 1));
-                let avg_acc = if n_dec > 0 { sum_acc / (n_dec as f32) } else { 2.0 };
-                let n_prefilling = self.active.iter().filter(|x| x.is_prefilling()).count();
-                self.interleave_decode_budget = self.slice_ctrl.decode_steps_per_slice(
-                    avg_acc,
-                    n_prefilling,
-                    self.engine.parallel_mode == ParallelMode::Tp4,
-                );
+                if !is_prefix_align_start {
+                    let (sum_acc, n_dec) = self.active.iter().filter(|x| !x.is_prefilling()).fold((0.0f32, 0usize), |(a, n), x| (a + 1.0 + x.accept_ema, n + 1));
+                    let avg_acc = if n_dec > 0 { sum_acc / (n_dec as f32) } else { 2.0 };
+                    let n_prefilling = self.active.iter().filter(|x| x.is_prefilling()).count();
+                    self.interleave_decode_budget = self.slice_ctrl.decode_steps_per_slice(
+                        avg_acc,
+                        n_prefilling,
+                        self.engine.parallel_mode == ParallelMode::Tp4,
+                    );
+                }
                 true
             };
             if run_prefill_now {

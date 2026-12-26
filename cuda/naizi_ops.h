@@ -101,6 +101,12 @@ int naizi_apply_rope_yarn_bf16(
 
 
 
+int naizi_prepack_router_pack12_bf16(
+    const void* gate_w_bf16,
+    int num_experts, int H,
+    cudaStream_t stream
+);
+
 int naizi_moe_router_sqrtsoftplus_topk6_vl(
     cublasHandle_t cublas,
     const void* x_bf16, const void* gate_w_bf16, const float* gate_bias,

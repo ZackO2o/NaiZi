@@ -1525,6 +1525,182 @@ void moe_gate_gemv_bf162_v2_kernel(
     naizi_pdl_launch_dependents();
 }
 
+// ============================================================================
+// 7b. 0-ULP Bit-Exact pack12 BF16 MoE Router (-23.4% DRAM, 192-CTA SK4 TC!)
+//     Exact bijection: 32 BF16 weights -> 32B (sign|mant7) + 16B (4b exp deltas)
+//     + 1B exp_max (0xFF = exact raw BF16 fallback -> 0.000000 ULP loss!).
+// ============================================================================
+struct RouterPack12Entry {
+    uint8_t* sm;   // [E, K]       (sign<<7 | mant7)
+    uint8_t* ed;   // [E, K/2]     (delta_even | delta_odd<<4; 15 = exact signed zero)
+    uint8_t* meta; // [E, K/32]    (exp_max in 1..254, or 0xFF raw BF16 fallback)
+    int E;
+    int K;
+};
+static std::mutex g_rtr_p12_mu;
+static std::unordered_map<const void*, RouterPack12Entry> g_rtr_p12_cache;
+
+__global__ __launch_bounds__(256)
+void pack_router_bf16_to_pack12_kernel(
+    const __nv_bfloat16* __restrict__ w_bf16,
+    uint8_t* __restrict__ out_sm,
+    uint8_t* __restrict__ out_ed,
+    uint8_t* __restrict__ out_meta,
+    int E, int K
+) {
+    const int k_blks = K >> 5;
+    const int g_blk = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane  = threadIdx.x & 31;
+    if (g_blk >= E * k_blks) return;
+    const int e  = g_blk / k_blks;
+    const int kb = g_blk - e * k_blks;
+
+    const uint16_t u = *reinterpret_cast<const uint16_t*>(w_bf16 + static_cast<size_t>(e) * K + (kb << 5) + lane);
+    const uint32_t sgn = (u >> 15) & 1u;
+    const uint32_t exp = (u >> 7) & 0xFFu;
+    const uint32_t man = u & 0x7Fu;
+    const bool is_zero = (exp == 0u && man == 0u);
+    const bool bad = (exp == 255u) || (exp == 0u && man != 0u);
+
+    uint32_t emax = is_zero ? 0u : exp;
+    uint32_t emin = is_zero ? 255u : exp;
+    uint32_t any_bad = bad ? 1u : 0u;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        emax = max(emax, __shfl_xor_sync(0xFFFFFFFFu, emax, off));
+        emin = min(emin, __shfl_xor_sync(0xFFFFFFFFu, emin, off));
+        any_bad |= __shfl_xor_sync(0xFFFFFFFFu, any_bad, off);
+    }
+    const bool ok = (any_bad == 0u) && (emax == 0u || (emax <= 254u && (emax - emin) <= 14u));
+    const uint8_t meta_b = ok ? static_cast<uint8_t>(emax == 0u ? 1u : emax) : 0xFFu;
+    const uint8_t sm_b   = static_cast<uint8_t>((sgn << 7) | man);
+    const uint8_t del_b  = (!ok || is_zero) ? 15u : static_cast<uint8_t>(meta_b - exp);
+    const uint8_t del_hi = static_cast<uint8_t>(__shfl_down_sync(0xFFFFFFFFu, del_b, 1));
+
+    out_sm[static_cast<size_t>(e) * K + (kb << 5) + lane] = sm_b;
+    if ((lane & 1) == 0) {
+        out_ed[static_cast<size_t>(e) * (K >> 1) + (kb << 4) + (lane >> 1)] = static_cast<uint8_t>(del_b | (del_hi << 4));
+    }
+    if (lane == 0) {
+        out_meta[static_cast<size_t>(e) * k_blks + kb] = meta_b;
+    }
+}
+
+__device__ __forceinline__ uint32_t decode_pack12_pair(uint16_t sm2, uint8_t ed_byte, uint32_t emax) {
+    const uint32_t sm0 = sm2 & 0xFFu;
+    const uint32_t sm1 = (sm2 >> 8) & 0xFFu;
+    const uint32_t d0  = ed_byte & 0x0Fu;
+    const uint32_t d1  = (ed_byte >> 4) & 0x0Fu;
+    const uint32_t u0  = ((sm0 & 0x80u) << 8) | ((d0 == 15u) ? 0u : (((emax - d0) << 7) | (sm0 & 0x7Fu)));
+    const uint32_t u1  = ((sm1 & 0x80u) << 8) | ((d1 == 15u) ? 0u : (((emax - d1) << 7) | (sm1 & 0x7Fu)));
+    return u0 | (u1 << 16);
+}
+
+__global__ __launch_bounds__(64, 8)
+void moe_gate_pack12_m16_sk4_tc_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, K]
+    const __nv_bfloat16* __restrict__ w_raw,  // [E, K] exact fallback
+    const uint8_t* __restrict__ w_sm,         // [E, K]
+    const uint8_t* __restrict__ w_ed,         // [E, K/2]
+    const uint8_t* __restrict__ w_meta,       // [E, K/32]
+    float* __restrict__ part_logits,          // [4, M, E]
+    int M, int E, int K
+) {
+    constexpr int BM = 16, BN = 8, BK = 64;
+    const int bn = blockIdx.x << 3;
+    const int sk = blockIdx.y; // 0..3
+    if (bn >= E || sk >= 4) return;
+
+    const int t = threadIdx.x; // 0..63
+    const int wid = t >> 5;    // 0..1
+    const int lane = t & 31;
+    const int group = lane >> 2;
+    const int t4 = lane & 3;
+    const int k_blks = K >> 5;
+    const int k_split = K >> 2;
+    const int k_start = sk * k_split;
+    const int k_iters = k_split >> 6; // BK = 64
+    const int e_row = bn + group;
+    const bool e_valid = (e_row < E);
+
+    __shared__ __align__(16) __nv_bfloat16 sm_x[BM][BK];
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int ki = 0; ki < k_iters; ++ki) {
+        const int k0 = k_start + (ki << 6);
+        // 64 threads load 16 x 8 = 128 uint4s (2 per thread) into XOR-swizzled sm_x
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = t + p * 64;
+            const int r = idx >> 3;
+            const int c8 = (idx & 7) << 3;
+            const int sc = c8 ^ ((r & 3) << 3);
+            if (r < M) *reinterpret_cast<uint4*>(&sm_x[r][sc]) = __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(r) * K + k0 + c8));
+            else       *reinterpret_cast<uint4*>(&sm_x[r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        const int kb = (k0 >> 5) + wid;
+        const uint32_t emax = e_valid ? static_cast<uint32_t>(__ldg(w_meta + static_cast<size_t>(e_row) * k_blks + kb)) : 0xFFu;
+        const uint8_t* sm_p = w_sm + static_cast<size_t>(e_row) * K + (kb << 5);
+        const uint8_t* ed_p = w_ed + static_cast<size_t>(e_row) * (K >> 1) + (kb << 4);
+        const __nv_bfloat16* raw_p = w_raw + static_cast<size_t>(e_row) * K + (kb << 5);
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int k_sub = ks << 4;
+            const int koff  = (wid << 5) + k_sub;
+            const int r0 = group, r1 = group + 8;
+            const int sw0 = (r0 & 3) << 3, sw1 = (r1 & 3) << 3;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm_x[r0][(koff ^ sw0) + t4 * 2]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm_x[r1][(koff ^ sw1) + t4 * 2]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm_x[r0][((koff + 8) ^ sw0) + t4 * 2]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_x[r1][((koff + 8) ^ sw1) + t4 * 2]);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (e_valid) {
+                if (emax != 0xFFu) {
+                    const int p0 = k_sub + t4 * 2;
+                    const int p1 = p0 + 8;
+                    const uint16_t sm0 = *reinterpret_cast<const uint16_t*>(sm_p + p0);
+                    const uint8_t  ed0 = __ldg(ed_p + (p0 >> 1));
+                    const uint16_t sm1 = *reinterpret_cast<const uint16_t*>(sm_p + p1);
+                    const uint8_t  ed1 = __ldg(ed_p + (p1 >> 1));
+                    b0 = decode_pack12_pair(sm0, ed0, emax);
+                    b1 = decode_pack12_pair(sm1, ed1, emax);
+                } else {
+                    b0 = *reinterpret_cast<const uint32_t*>(raw_p + k_sub + t4 * 2);
+                    b1 = *reinterpret_cast<const uint32_t*>(raw_p + k_sub + 8 + t4 * 2);
+                }
+            }
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+            );
+        }
+        __syncthreads();
+    }
+
+    float (*s_red)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(&sm_x[0][0]);
+    const int lc = t4 * 2;
+    s_red[wid][group][lc + 0]     = acc[0];
+    s_red[wid][group][lc + 1]     = acc[1];
+    s_red[wid][group + 8][lc + 0] = acc[2];
+    s_red[wid][group + 8][lc + 1] = acc[3];
+    __syncthreads();
+
+    float* dst_sk = part_logits + static_cast<size_t>(sk) * static_cast<size_t>(M) * E;
+    for (int idx = t; idx < BM * BN; idx += 64) {
+        const int r = idx >> 3;
+        const int c = idx & 7;
+        if (r < M && bn + c < E) {
+            dst_sk[static_cast<size_t>(r) * E + bn + c] = s_red[0][r][c] + s_red[1][r][c];
+        }
+    }
+    naizi_pdl_launch_dependents();
+}
+
 //8-Tokens/CTA Zero-Spill (STACK:0) Warp-Parallel MoE Router Top-6 (E == 384 -> 12 experts/lane!)
 //Cuts CTA launches 8x (16384 -> 2048 at M=16K) and deletes 12x __syncthreads() per token!
 __global__ __launch_bounds__(256, 4)
@@ -1682,7 +1858,7 @@ void moe_router_topk_finish_v2_kernel(
     float* __restrict__ out_weights,      //[M, topk]
     int M, int E, int topk, float route_scale,
     float expert_topp, int min_k, int protect_anchor, int energy_mode,
-    float entropy_boost, float entropy_thresh
+    float entropy_boost, float entropy_thresh, int sk_parts
 ) {
     //ZERO local-memory stack spill! 256 threads parallel softplus+sqrt into 3KB SMEM,
     //then 8-warp parallel argmax topk -> ~1.5 us instead of ~12 us!
@@ -1698,11 +1874,21 @@ void moe_router_topk_finish_v2_kernel(
     __shared__ float s_wval[8];
     __shared__ int   s_wid[8];
 
+    const size_t stride_sk = static_cast<size_t>(M) * E;
     const float* lm = logits + static_cast<size_t>(m) * E;
     const float* gb = (image_mask != nullptr && gate_bias_vl != nullptr && __ldg(image_mask + m) != 0)
         ? gate_bias_vl : gate_bias;
     for (int e = tid; e < E; e += 256) {
-        float z = __ldg(lm + e);
+        float z;
+        if (sk_parts == 4) {
+            const float p0 = __ldg(lm + e);
+            const float p1 = __ldg(lm + stride_sk + e);
+            const float p2 = __ldg(lm + 2u * stride_sk + e);
+            const float p3 = __ldg(lm + 3u * stride_sk + e);
+            z = (p0 + p1) + (p2 + p3);
+        } else {
+            z = __ldg(lm + e);
+        }
         float sp = (z > 20.0f) ? z : log1pf(__expf(z));
         float raw = sqrtf(fmaxf(sp, 0.0f));
         s_raw[e]    = raw;
@@ -2099,6 +2285,34 @@ int naizi_apply_rope_yarn_bf16(
 }
 
 
+int naizi_prepack_router_pack12_bf16(
+    const void* gate_w_bf16,
+    int num_experts, int H,
+    cudaStream_t stream
+) {
+    if (!gate_w_bf16 || num_experts <= 0 || H <= 0 || (H & 255) != 0) return 0;
+    {
+        std::lock_guard<std::mutex> lk(g_rtr_p12_mu);
+        if (g_rtr_p12_cache.find(gate_w_bf16) != g_rtr_p12_cache.end()) return 0;
+    }
+    uint8_t *d_sm = nullptr, *d_ed = nullptr, *d_meta = nullptr;
+    const size_t sm_b   = static_cast<size_t>(num_experts) * H;
+    const size_t ed_b   = static_cast<size_t>(num_experts) * (H >> 1);
+    const size_t meta_b = static_cast<size_t>(num_experts) * (H >> 5);
+    if (cudaMalloc(&d_sm, sm_b) != cudaSuccess) return -1;
+    if (cudaMalloc(&d_ed, ed_b) != cudaSuccess) { cudaFree(d_sm); return -1; }
+    if (cudaMalloc(&d_meta, meta_b) != cudaSuccess) { cudaFree(d_sm); cudaFree(d_ed); return -1; }
+    const int total_blks = num_experts * (H >> 5);
+    pack_router_bf16_to_pack12_kernel<<<(total_blks + 7) >> 3, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(gate_w_bf16),
+        d_sm, d_ed, d_meta, num_experts, H
+    );
+    std::lock_guard<std::mutex> lk(g_rtr_p12_mu);
+    auto ins = g_rtr_p12_cache.emplace(gate_w_bf16, RouterPack12Entry{d_sm, d_ed, d_meta, num_experts, H});
+    if (!ins.second) { cudaFree(d_sm); cudaFree(d_ed); cudaFree(d_meta); }
+    return (int)cudaGetLastError();
+}
+
 int naizi_moe_router_sqrtsoftplus_topk6_vl(
     cublasHandle_t cublas,
     const void* x_bf16, const void* gate_w_bf16, const float* gate_bias,
@@ -2112,7 +2326,32 @@ int naizi_moe_router_sqrtsoftplus_topk6_vl(
     const bool strict_det = (allow_prune & 32) != 0;
     const bool is_prefill_mode = (allow_prune & 64) != 0;
     allow_prune &= 15;
-    if (M > 8 && M <= 192 && (H & 31) == 0) {
+    int sk_parts = 1;
+    static int pack12_on = -1;
+    if (pack12_on < 0) {
+        const char* env = getenv("NAIZI_ROUTER_PACK12");
+        pack12_on = (env && env[0] == '1') ? 1 : 0;
+    }
+    RouterPack12Entry p12_ent{};
+    if (pack12_on && M <= 16 && (num_experts & 7) == 0 && (H & 255) == 0) {
+        std::lock_guard<std::mutex> lk(g_rtr_p12_mu);
+        auto it = g_rtr_p12_cache.find(gate_w_bf16);
+        if (it != g_rtr_p12_cache.end() && it->second.E == num_experts && it->second.K == H) {
+            p12_ent = it->second;
+        }
+    }
+    if (p12_ent.sm != nullptr) {
+        // 0-ULP Bit-Exact pack12 Split-K=4 Tensor Core Router (192 CTAs = 4x48 SMs, -23.4% DRAM!)
+        naizi_launch_pdl(
+            dim3(num_experts >> 3, 4), dim3(64), 0, stream,
+            moe_gate_pack12_m16_sk4_tc_kernel,
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(gate_w_bf16),
+            p12_ent.sm, p12_ent.ed, p12_ent.meta,
+            scratch_logits_f32, M, num_experts, H
+        );
+        sk_parts = 4;
+    } else if (M > 8 && M <= 192 && (H & 31) == 0) {
         // Unified 0-ULP BF16 Tensor Core Router for M=9..192; M=1..8 uses high-BW GEMV (222 GB/s vs 188 GB/s)!
         naizi_bf16_mma_binv_linear(x_bf16, gate_w_bf16, scratch_logits_f32, M, num_experts, H, 0, stream);
     } else if (M <= 16) {
@@ -2165,7 +2404,7 @@ int naizi_moe_router_sqrtsoftplus_topk6_vl(
         scratch_logits_f32, gate_bias, gate_bias_vl, image_mask, out_ids, out_weights,
         M, num_experts, topk, route_scale,
         1.0f, topk, 0, 1,
-        0.0f, 1.0f
+        0.0f, 1.0f, sk_parts
     );
     return (int)cudaGetLastError();
 }

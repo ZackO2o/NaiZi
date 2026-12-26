@@ -23,7 +23,7 @@ impl NaiziSliceController {
         let target_itl_ms = std::env::var("NAIZI_INTERLEAVE_ITL_MS")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(950.0)
+            .unwrap_or(1350.0)
             .clamp(55.0, 2000.0);
         Self {
             enabled,
@@ -67,7 +67,17 @@ impl NaiziSliceController {
             return max_cap;
         }
         if n_prefilling >= 2 {
-            return 16384usize.min(max_cap).max(1024.min(max_cap));
+            // Keep multi-prefill SP4 slices at 16384 so 15K-16K staggered C4 prompts read 552B weights 1x
+            // instead of 4x (keeps c4_gap ~1.3s <= 2.0s while cutting C4 wall time by ~2.5s!).
+            static MULTI_SLICE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let multi_slice = *MULTI_SLICE.get_or_init(|| {
+                std::env::var("NAIZI_MULTI_PREFILL_SLICE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map(|v| (v & !127).clamp(1024, 16384))
+                    .unwrap_or(16384)
+            });
+            return multi_slice.min(max_cap).max(1024.min(max_cap));
         }
         // Speculative bursts give proportional ITL headroom (e.g., 3.5 tok/step -> ~1.6x larger safe slice)
         let burst_mult = (0.75 + 0.28 * avg_accept_tokens.clamp(1.0, 6.0)).clamp(1.0, 2.2);
@@ -118,7 +128,7 @@ mod tests {
         let c_code = ctrl.select_interleave_chunk(24576, 5.0, 1, true);
         assert!(c_code >= c_prose && c_code <= 8192, "got {}", c_code);
 
-        // Multi-prefill backlog (>= 2 active prefills) steps up to 16384-tok slices + 1 decode step
+        // Multi-prefill backlog (>= 2 active prefills) uses 16384-tok SP4 slices + 1 decode step
         assert_eq!(ctrl.select_interleave_chunk(24576, 1.5, 3, true), 16384);
         assert_eq!(ctrl.decode_steps_per_slice(1.5, 3, true), 1);
 

@@ -280,16 +280,19 @@ impl<'a> ForwardCtx<'a> {
                     && !(use_engram && cfg.engram_idx(next_lid).is_some() && w.layers[local_lid + 1].engram.is_some());
                 if lagged_mhc && self.l2_prefetch && (local_lid + 1) < w.layers.len() {
                     let lw_next = &w.layers[local_lid + 1];
-                    let f = lw_next.wq_a;
-                    let wqa_ptr = f.w as *const c_void;
-                    let wqa_bytes = (f.k as usize) * (f.n as usize);
+                    let fqa = lw_next.wq_a;
+                    let fkv = lw_next.wkv;
+                    let fqb = lw_next.wq_b;
+                    let wqa_bytes = (fqa.k as usize) * (fqa.n as usize);
+                    let wkv_bytes = (fkv.k as usize) * (fkv.n as usize);
+                    let wqb_bytes = ((fqb.k as usize) * (fqb.n as usize)).min(4 * 1024 * 1024);
                     cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start pf_attn")?;
                     cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start pf_attn")?;
                     cuda_check(
                         naizi_l2_prefetch_3ptrs(
-                            wqa_ptr, wqa_bytes,
-                            std::ptr::null(), 0,
-                            std::ptr::null(), 0,
+                            fqa.w as *const c_void, wqa_bytes,
+                            fkv.w as *const c_void, wkv_bytes,
+                            fqb.w as *const c_void, wqb_bytes,
                             aux_stream,
                         ),
                         "l2_prefetch_next_attn",
