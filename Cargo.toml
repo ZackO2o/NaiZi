@@ -15,7 +15,7 @@ members = [
 default-members = ["crates/naizi-cli"]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["ZackO2o"]
 license-file = "LICENSE"

@@ -2001,3 +2001,128 @@ void mxfp8_fused_bf16in_16xN_kernel(
     if (yr1 < M) *reinterpret_cast<__nv_bfloat162*>(y + static_cast<size_t>(yr1) * N + c) = __floats2bfloat162_rn(acc[2], acc[3]);
 }
 
+// 128-Thread Intra-CTA Split-K Pre-Quantized Fused wq_a+wkv (BN=8 -> 56-64 CTAs on 48 SMs, KW=4, BK=256, 0-Spill SASS!)
+template <int BM>
+__global__ __launch_bounds__(128, (BM <= 16) ? 4 : 2)
+void mxfp8_fused_qkv_splitk_bn8_kernel(
+    const uint8_t* __restrict__ a_q,
+    const uint8_t* __restrict__ a_sf,
+    const uint8_t* __restrict__ wqa_q, const uint8_t* __restrict__ wqa_sf, int n_qa,
+    const uint8_t* __restrict__ wkv_q, const uint8_t* __restrict__ wkv_sf, int n_kv,
+    __nv_bfloat16* __restrict__ out_qa,
+    __nv_bfloat16* __restrict__ out_kv,
+    int M, int K
+) {
+    constexpr int MI_CNT = BM >> 4;
+    constexpr int BN = 8, KW = 4, BK_TOT = 256, KS_TOT = 8;
+    const int qa_tiles = (n_qa + 7) >> 3;
+    const bool is_kv = (blockIdx.y >= qa_tiles);
+    const int bn = (is_kv ? (blockIdx.y - qa_tiles) : blockIdx.y) << 3;
+    const int N = is_kv ? n_kv : n_qa;
+    const int bm = blockIdx.x * BM;
+    if (bm >= M || bn >= N) return;
+
+    const uint8_t* b_q  = is_kv ? wkv_q  : wqa_q;
+    const uint8_t* b_sf = is_kv ? wkv_sf : wqa_sf;
+    __nv_bfloat16* y    = is_kv ? out_kv : out_qa;
+
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int kw = warp;
+    const int group = lane >> 2, tid = lane & 3;
+    const int k_blks = K >> 5, k_iters = (K + BK_TOT - 1) / BK_TOT;
+
+    __shared__ alignas(16) uint8_t sm_a[2][BM][BK_TOT];
+    __shared__ alignas(16) uint8_t sm_b[2][BN][BK_TOT];
+    __shared__ alignas(4)  uint8_t sm_as[2][BM][KS_TOT];
+    __shared__ alignas(4)  uint8_t sm_bs[256];
+
+    for (int kb = t; kb < k_blks; kb += 128) {
+        sm_bs[kb] = __ldg(b_sf + static_cast<size_t>(bn >> 5) * k_blks + kb);
+    }
+
+    auto issue = [&](int st, int ki) {
+        const int k0 = ki * BK_TOT, kb0 = ki * KS_TOT;
+        constexpr int A_PASSES = (BM * 16) / 128;
+        #pragma unroll
+        for (int p = 0; p < A_PASSES; ++p) {
+            const int idx = t + p * 128;
+            const int r = idx >> 4, c16 = (idx & 15) << 4, sc = c16 ^ ((r & 3) << 4);
+            if (bm + r < M && k0 + c16 < K) cp_async16(&sm_a[st][r][sc], a_q + static_cast<size_t>(bm + r) * K + k0 + c16);
+            else *reinterpret_cast<uint4*>(&sm_a[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        {
+            const int r = t >> 4, c16 = (t & 15) << 4, sc = c16 ^ ((r & 3) << 4);
+            if (bn + r < N && k0 + c16 < K) {
+                cp_async16(&sm_b[st][r][sc], b_q + static_cast<size_t>(bn + r) * K + k0 + c16);
+            } else {
+                *reinterpret_cast<uint4*>(&sm_b[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        for (int idx = t; idx < BM * KS_TOT; idx += 128) {
+            const int r = idx >> 3, kb = idx & 7;
+            sm_as[st][r][kb] = (bm + r < M && kb0 + kb < k_blks) ? a_sf[static_cast<size_t>(bm + r) * k_blks + kb0 + kb] : 127u;
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    float acc[MI_CNT][4];
+    #pragma unroll
+    for (int mi = 0; mi < MI_CNT; ++mi) {
+        acc[mi][0] = 0.0f; acc[mi][1] = 0.0f; acc[mi][2] = 0.0f; acc[mi][3] = 0.0f;
+    }
+    issue(0, 0);
+    for (int ki = 0; ki < k_iters; ++ki) {
+        const int st = ki & 1;
+        if (ki + 1 < k_iters) { issue(st ^ 1, ki + 1); asm volatile("cp.async.wait_group 1;\n"); }
+        else                  { asm volatile("cp.async.wait_group 0;\n"); }
+        __syncthreads();
+        const int kb0 = ki * KS_TOT;
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int koff = (kw << 6) + (ks << 5), scol = (kw << 1) + ks;
+            const int c0 = group, swb = (c0 & 3) << 4;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][(koff ^ swb) + tid * 4]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][((koff + 16) ^ swb) + tid * 4]);
+            const uint32_t sfb = static_cast<uint32_t>(sm_bs[kb0 + scol]);
+            #pragma unroll
+            for (int mi = 0; mi < MI_CNT; ++mi) {
+                const int r0 = mi * 16 + group, r1 = r0 + 8;
+                const int sw0 = (r0 & 3) << 4, sw1 = (r1 & 3) << 4;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r0][(koff ^ sw0) + tid * 4]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r1][(koff ^ sw1) + tid * 4]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r0][((koff + 16) ^ sw0) + tid * 4]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r1][((koff + 16) ^ sw1) + tid * 4]);
+                const uint32_t sfa = static_cast<uint32_t>(sm_as[st][r0 + ((tid & 1) << 3)][scol]);
+                #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
+                    : "+f"(acc[mi][0]), "+f"(acc[mi][1]), "+f"(acc[mi][2]), "+f"(acc[mi][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
+                );
+                #endif
+            }
+        }
+        __syncthreads();
+    }
+    float (*s_red)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(&sm_a[0][0][0]);
+    const int lc = tid * 2;
+    #pragma unroll
+    for (int mi = 0; mi < MI_CNT; ++mi) {
+        const int r0 = mi * 16 + group;
+        s_red[kw][r0][lc + 0]     = acc[mi][0];
+        s_red[kw][r0][lc + 1]     = acc[mi][1];
+        s_red[kw][r0 + 8][lc + 0] = acc[mi][2];
+        s_red[kw][r0 + 8][lc + 1] = acc[mi][3];
+    }
+    __syncthreads();
+    for (int idx = t; idx < BM * (BN >> 1); idx += 128) {
+        const int r = idx >> 2, c2 = (idx & 3) << 1;
+        if (bm + r < M && bn + c2 + 1 < N) {
+            float v0 = s_red[0][r][c2 + 0] + s_red[1][r][c2 + 0] + s_red[2][r][c2 + 0] + s_red[3][r][c2 + 0];
+            float v1 = s_red[0][r][c2 + 1] + s_red[1][r][c2 + 1] + s_red[2][r][c2 + 1] + s_red[3][r][c2 + 1];
+            *reinterpret_cast<__nv_bfloat162*>(y + static_cast<size_t>(bm + r) * N + bn + c2) = __floats2bfloat162_rn(v0, v1);
+        }
+    }
+}
+

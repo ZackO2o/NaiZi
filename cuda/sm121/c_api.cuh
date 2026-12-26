@@ -186,6 +186,17 @@ extern "C" int naizi_mxfp8_linear_bf16_ex(
     return run_mxfp8_mma_gemm(x_bf16, w_fp8, w_scale_blk32, y_out, M, N, K, N, out_f32, accum_f32, stream);
 }
 
+static inline int get_small_n_h2_max_m() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("NAIZI_SMALL_N_H2_MAX_M");
+        cached = (env && env[0]) ? atoi(env) : 0;
+        if (cached < 0) cached = 0;
+        if (cached > 16) cached = 16;
+    }
+    return cached;
+}
+
 extern "C" int naizi_mxfp8_fused_qkv_bf16(
     const void* x_bf16,
     const uint8_t* wqa_fp8, const uint8_t* wqa_sc, int n_qa,
@@ -195,7 +206,9 @@ extern "C" int naizi_mxfp8_fused_qkv_bf16(
     cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    if (get_mxfp8_m2_max_m() > 0 && M >= 1 && M <= get_mxfp8_m2_max_m() && (K & 31) == 0) {
+    const int n_tot_chk = n_qa + n_kv;
+    const int qkv_h2_lim = (n_tot_chk <= 512) ? max(get_mxfp8_m2_max_m(), get_small_n_h2_max_m()) : get_mxfp8_m2_max_m();
+    if (qkv_h2_lim > 0 && M >= 1 && M <= qkv_h2_lim && (K & 31) == 0) {
         auto x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
         const int n_tot = n_qa + n_kv;
         const bool use_h2 = mxfp8_hfma2_enabled() && g_mx.aq_dec != nullptr && g_mx.asf_dec != nullptr
@@ -318,6 +331,21 @@ extern "C" int naizi_mxfp8_fused_qkv_bf16(
         else               disp_qkv1(std::integral_constant<int, 192>{});
         return static_cast<int>(cudaGetLastError());
     }
+    if (M <= 64 && (n_qa & 31) == 0 && (n_kv & 31) == 0 && (n_qa + n_kv) <= 512 && (K & 255) == 0 && K <= 8192) {
+        auto disp_qkv8 = [&](auto bm_tag) {
+            constexpr int BM = decltype(bm_tag)::value;
+            dim3 grid((M + BM - 1) / BM, ((n_qa + 7) >> 3) + ((n_kv + 7) >> 3));
+            mxfp8_fused_qkv_splitk_bn8_kernel<BM><<<grid, 128, 0, stream>>>(
+                aq, asf, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
+                reinterpret_cast<__nv_bfloat16*>(out_qa_bf16),
+                reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K
+            );
+        };
+        if (M <= 16)      disp_qkv8(std::integral_constant<int, 16>{});
+        else if (M <= 32) disp_qkv8(std::integral_constant<int, 32>{});
+        else              disp_qkv8(std::integral_constant<int, 64>{});
+        return static_cast<int>(cudaGetLastError());
+    }
     if (M <= 192 && (n_qa & 15) == 0 && (n_kv & 15) == 0 && (K & 255) == 0) {
         auto disp_qkv = [&](auto bm_tag) {
             constexpr int BM = decltype(bm_tag)::value;
@@ -369,7 +397,8 @@ extern "C" int naizi_mxfp8_grouped_wo_a_bf16(
     cudaStream_t stream
 ) {
     if (M <= 0 || G <= 0) return 0;
-    if (get_mxfp8_m2_max_m() > 0 && M >= 1 && M <= get_mxfp8_m2_max_m() && (K_g & 31) == 0) {
+    const int woa_h2_lim = (G * N_g <= 1024) ? max(get_mxfp8_m2_max_m(), get_small_n_h2_max_m()) : get_mxfp8_m2_max_m();
+    if (woa_h2_lim > 0 && M >= 1 && M <= woa_h2_lim && (K_g & 31) == 0) {
         const int K_tot_h2 = G * K_g;
         const bool use_h2 = mxfp8_hfma2_enabled() && g_mx.aq_dec != nullptr && g_mx.asf_dec != nullptr
             && static_cast<size_t>(M) * K_tot_h2 * 2ull <= g_mx.aq_dec_cap
@@ -1014,7 +1043,8 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
     static int short_pre_dec16_max_cfg = -1;
     if (dec_min_m_cfg < 0) {
         const char* env_m = getenv("NAIZI_MOE_DEC_MIN_M");
-        dec_min_m_cfg = (env_m && env_m[0]) ? atoi(env_m) : 65;
+        // Crossover verified on 4x GB10 @ 2200 MHz: M<32 wins on Tier-1 HFMA2 (C1/C2/C4), M>=32 wins on single-pass dec16_kw2_e4m3 TC MMA (C8: 301+ tok/s)!
+        dec_min_m_cfg = (env_m && env_m[0]) ? atoi(env_m) : 32;
         const char* env_h = getenv("NAIZI_MOE_HOT_MIN");
         hot_min_cached = (env_h && env_h[0]) ? atoi(env_h) : 1;
         if (hot_min_cached < 1) hot_min_cached = 1;
@@ -1072,24 +1102,6 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
         quant_bf16_to_mxfp8_rowmajor_kernel<<<q_blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_bf16), aq_buf, asf_buf, M, hidden
         );
-        const int max_cold = min(kMxMaxTiles, min(static_cast<int>(max_slots), exp_count));
-        if (hot_min > 1 && max_cold >= 1) {
-            dim3 g13_c((inter + 7) / 8, max_cold);
-            const uint32_t* const* s13_u32 = lookup_packed_s13_u32(s1_ptrs, hidden);
-            mxfp4_moe_w13_swiglu_decode_kernel<<<g13_c, 256, 0, stream>>>(
-                plan, sorted_tok, reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, s13_u32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
-                inter, hidden, swiglu_limit
-            );
-            dim3 g2_c((hidden + 31) / 32, max_cold);
-            const uint64_t* const* s2_u64 = lookup_packed_s2_u64(s2_ptrs, inter);
-            mxfp4_moe_w2_accum_decode_kernel<8><<<g2_c, 256, 0, stream>>>(
-                plan, sorted_tok, sorted_slot, topk_weights,
-                reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16),
-                w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
-            );
-        }
         const int max_hot = (hot_min == 1)
             ? min(kMxMaxHotTiles, min(static_cast<int>(max_slots), exp_count + static_cast<int>((max_slots + hot_bm - 1) / hot_bm)))
             : min(kMxMaxHotTiles, static_cast<int>(max_slots / hot_min) + 1);
@@ -1120,6 +1132,58 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
                     plan, sorted_tok, sorted_slot, topk_weights,
                     gq_buf, gsf_buf,
                     w2_ptrs, s2_ptrs, y_accum_f32, det_slot_bf16, hidden, inter
+                );
+            }
+        }
+        const int max_cold = min(kMxMaxTiles, min(static_cast<int>(max_slots), exp_count));
+        if (hot_min > 1 && max_cold >= 1) {
+            const uint32_t* const* s13_u32 = lookup_packed_s13_u32(s1_ptrs, hidden);
+            const uint64_t* const* s2_u64 = lookup_packed_s2_u64(s2_ptrs, inter);
+            const bool use_cold_h2 = !in_short_pre && tier1_hfma2_enabled()
+                && g_mx.moe_aq_dec != nullptr && g_mx.moe_asf_dec != nullptr
+                && (hidden & 7) == 0
+                && static_cast<size_t>(M) * hidden * 2ull <= g_mx.moe_aq_dec_cap
+                && static_cast<size_t>(M) * sizeof(float) <= g_mx.moe_asf_dec_cap;
+            if (use_cold_h2) {
+                __half* xh = reinterpret_cast<__half*>(g_mx.moe_aq_dec);
+                float* rsc = reinterpret_cast<float*>(g_mx.moe_asf_dec);
+                bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(x_bf16), xh, rsc, M, hidden, 64.0f
+                );
+                dim3 g13_c((inter + 7) / 8, max_cold);
+                mxfp4_moe_w13_swiglu_decode_h2_kernel<8><<<g13_c, 256, 0, stream>>>(
+                    plan, sorted_tok, xh, rsc,
+                    w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, s13_u32,
+                    reinterpret_cast<__half*>(gate_tmp_bf16),
+                    inter, hidden, swiglu_limit
+                );
+                dim3 g2_c((hidden + 31) / 32, max_cold);
+                if (inter == 576 && (hidden & 31) == 0) {
+                    mxfp4_moe_w2_accum_decode_h2_coal18_kernel<<<g2_c, 256, 0, stream>>>(
+                        plan, sorted_tok, sorted_slot, topk_weights,
+                        reinterpret_cast<const __half*>(gate_tmp_bf16),
+                        w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
+                    );
+                } else {
+                    mxfp4_moe_w2_accum_decode_h2_kernel<8><<<g2_c, 256, 0, stream>>>(
+                        plan, sorted_tok, sorted_slot, topk_weights,
+                        reinterpret_cast<const __half*>(gate_tmp_bf16),
+                        w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
+                    );
+                }
+            } else {
+                dim3 g13_c((inter + 7) / 8, max_cold);
+                mxfp4_moe_w13_swiglu_decode_kernel<<<g13_c, 256, 0, stream>>>(
+                    plan, sorted_tok, reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                    w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, s13_u32,
+                    reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
+                    inter, hidden, swiglu_limit
+                );
+                dim3 g2_c((hidden + 31) / 32, max_cold);
+                mxfp4_moe_w2_accum_decode_kernel<8><<<g2_c, 256, 0, stream>>>(
+                    plan, sorted_tok, sorted_slot, topk_weights,
+                    reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16),
+                    w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
                 );
             }
         }

@@ -1045,24 +1045,33 @@ void mxfp4_moe_w13_swiglu_decode_h2_kernel(
     float acc1[8], acc3[8];
     #pragma unroll
     for (int m = 0; m < 8; ++m) { acc1[m] = 0.0f; acc3[m] = 0.0f; }
-    for (int t_idx = 0, kb = lane; kb < k_blks; ++t_idx, kb += 32) {
-        float sc1, sc3;
-        load_sc13(t_idx, kb, sc1, sc3);
-        uint32_t w1h[16], w3h[16];
-        decode32_e2m1_to_h2(ld_ef_u4(w1_u4 + kb, pol), w1h);
-        decode32_e2m1_to_h2(ld_ef_u4(w3_u4 + kb, pol), w3h);
-        const int k0 = kb << 5;
-        #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            if (m < cnt) {
-                const __half2* x2 = reinterpret_cast<const __half2*>(
-                    x_h16 + static_cast<size_t>(s_toks[m]) * hidden + k0
-                );
-                float d1, d3;
-                dot32_h2_h2_pair(w1h, w3h, x2, d1, d3);
-                acc1[m] = fmaf(d1, sc1, acc1[m]);
-                acc3[m] = fmaf(d3, sc3, acc3[m]);
+    if (lane < k_blks) {
+        uint4 rw1 = ld_ef_u4(w1_u4 + lane, pol);
+        uint4 rw3 = ld_ef_u4(w3_u4 + lane, pol);
+        for (int t_idx = 0, kb = lane; kb < k_blks; ++t_idx, kb += 32) {
+            const int nkb = kb + 32;
+            const uint4 nw1 = (nkb < k_blks) ? ld_ef_u4(w1_u4 + nkb, pol) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 nw3 = (nkb < k_blks) ? ld_ef_u4(w3_u4 + nkb, pol) : make_uint4(0u, 0u, 0u, 0u);
+            float sc1, sc3;
+            load_sc13(t_idx, kb, sc1, sc3);
+            uint32_t w1h[16], w3h[16];
+            decode32_e2m1_to_h2(rw1, w1h);
+            decode32_e2m1_to_h2(rw3, w3h);
+            const int k0 = kb << 5;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < cnt) {
+                    const __half2* x2 = reinterpret_cast<const __half2*>(
+                        x_h16 + static_cast<size_t>(s_toks[m]) * hidden + k0
+                    );
+                    float d1, d3;
+                    dot32_h2_h2_pair(w1h, w3h, x2, d1, d3);
+                    acc1[m] = fmaf(d1, sc1, acc1[m]);
+                    acc3[m] = fmaf(d3, sc3, acc3[m]);
+                }
             }
+            rw1 = nw1;
+            rw3 = nw3;
         }
     }
     #pragma unroll
@@ -1118,7 +1127,7 @@ void mxfp4_moe_w2_accum_decode_h2_coal18_kernel(
 
     const int g_tot = cnt * 72;
     for (int i = tid; i < g_tot; i += 256) {
-        int m = i / 72;
+        int m = (i * 911) >> 16; // Exact i / 72 for all 0 <= i < 576 (zero integer division!)
         int j = i - m * 72;
         s_g[m][j] = __ldg(reinterpret_cast<const uint4*>(
             gate_sorted_h16 + static_cast<size_t>(td.slot_start + m) * inter) + j);

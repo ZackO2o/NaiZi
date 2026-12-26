@@ -592,7 +592,7 @@ impl SchedulerLoop {
                         //to enter decode together, finish draining short prefills immediately!
                         let more_short_prefills = rem_tokens <= 1024
                             && self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 1024);
-                        if !has_decoders || more_short_prefills {
+                        if !has_decoders || more_short_prefills || (chunk_len < 128 && !is_final_chunk) {
                             return true;
                         }
         false

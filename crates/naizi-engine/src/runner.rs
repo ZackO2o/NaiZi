@@ -1074,7 +1074,7 @@ impl LocalGpuRunner {
                     let my_out = s.d_sub_out.add(weights.rank * chunk_elems);
                     static DSP_FP4_SEED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     let use_dsp_fp4 = *DSP_FP4_SEED.get_or_init(|| {
-                        std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v != "0").unwrap_or(true)
+                        std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v == "1").unwrap_or(false)
                     });
                     if use_dsp_fp4 {
                         cuda_check(

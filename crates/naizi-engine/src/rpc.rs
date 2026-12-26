@@ -730,16 +730,16 @@ pub(crate) fn send_rpc_commit_tree_b(
     Ok(())
 }
 
-/// Fused single-syscall post-speculative commit RPC: combines rollback_kv + optional alt-branch commit + DSpark seeding!
-pub(crate) fn send_rpc_post_spec_commit(
-    stream: &mut TcpStream,
+/// Fused single-syscall post-speculative commit RPC: combines rollback_kv + optional alt-branch commit + DSpark seeding + optional tree-spec clear!
+pub(crate) fn encode_rpc_post_spec_commit(
     tx: &mut Vec<u8>,
     rb_items: &[(i32, i32, i32, i32)],
     alt_commit: Option<(i32, i32, i32, i32, i32)>, //(slot_id, base_pos, b_offset, k_b_acc, new_len)
     seed_sids: &[i32],
     seed_poss: &[i32],
     seed_rows: &[i32],
-) -> Result<()> {
+    clear_tree_spec: bool,
+) {
     tx.clear();
     tx.push(RPC_TAG_POST_SPEC_COMMIT);
     push_u32(tx, rb_items.len() as u32);
@@ -749,15 +749,14 @@ pub(crate) fn send_rpc_post_spec_commit(
         push_i32(tx, nl);
         push_i32(tx, rc);
     }
+    let flags: u8 = (alt_commit.is_some() as u8) | ((clear_tree_spec as u8) << 1);
+    tx.push(flags);
     if let Some((sl, bp, boff, kb, nl)) = alt_commit {
-        tx.push(1u8);
         push_i32(tx, sl);
         push_i32(tx, bp);
         push_i32(tx, boff);
         push_i32(tx, kb);
         push_i32(tx, nl);
-    } else {
-        tx.push(0u8);
     }
     push_u32(tx, seed_sids.len() as u32);
     if !seed_sids.is_empty() {
@@ -765,8 +764,6 @@ pub(crate) fn send_rpc_post_spec_commit(
         push_i32_slice(tx, seed_poss);
         push_i32_slice(tx, seed_rows);
     }
-    stream.write_all(tx)?;
-    Ok(())
 }
 
 pub(crate) fn send_rpc_kv_import_staging(

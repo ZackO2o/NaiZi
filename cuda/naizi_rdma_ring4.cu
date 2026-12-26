@@ -3096,7 +3096,7 @@ int naizi_ring4_allreduce_mhc_post_and_pre_norm_small(
         );
         return static_cast<int>(cudaGetLastError());
     }
-    if (M >= 9) {
+    if (M >= 17) {
         uint32_t blks = (((ne + 7u) >> 3) + 255u) / 256u;
         if (blks < 1u) blks = 1u;
         if (blks > 48u) blks = 48u;
@@ -3393,7 +3393,7 @@ int naizi_ring4_allgather_qkv_unpack_norm_rope_bf16(
 ) {
     if (M <= 0) return 0;
     const uint32_t chunk_elems = static_cast<uint32_t>(M * ((n_qa >> 2) + 128));
-    if (chunk_elems <= 4096u && (chunk_elems & 7u) == 0u) {
+    if (chunk_elems <= 16384u && (chunk_elems & 7u) == 0u) {
         r4_stage_signal_1cta_kernel<false><<<1, 512, 0, stream>>>(
             local_in_bf16, reinterpret_cast<__nv_bfloat16*>(tx0), reinterpret_cast<__nv_bfloat16*>(tx1), ctrl_dev, chunk_elems);
     } else {

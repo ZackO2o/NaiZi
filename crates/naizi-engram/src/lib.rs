@@ -56,7 +56,7 @@ pub const ENGRAM_PRIMES: [[u64; 24]; 2] = [
 ];
 
 const DIRECT_ALIGN: usize = 4096;
-const PARALLEL_ENGRAM_WORKERS: usize = 4;
+const PARALLEL_ENGRAM_WORKERS: usize = 8;
 
 struct ParallelUringJob {
     fd0: i32,
@@ -92,13 +92,15 @@ impl ParallelUringPool {
             std::thread::Builder::new()
                 .name(format!("naizi-eng-w{}", wi))
                 .spawn(move || {
-                    //Pin Engram io_uring workers strictly to performance-governor cores {3,4,5,6} (never powersave!)
+                    // Pin Engram io_uring workers strictly to Cortex-X925 big cores {6,7,8,9,16,17,18,19} (3.9 GHz),
+                    // keeping Core 5 exclusively reserved for the busy-spinning Ring-4 RDMA poller (0 preemption!).
                     #[cfg(target_os = "linux")]
                     // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
                     unsafe {
+                        const X925_ENGRAM_CORES: [usize; 8] = [6, 7, 8, 9, 16, 17, 18, 19];
                         let mut set: libc::cpu_set_t = std::mem::zeroed();
                         libc::CPU_ZERO(&mut set);
-                        libc::CPU_SET(3 + (wi % 4), &mut set);
+                        libc::CPU_SET(X925_ENGRAM_CORES[wi % X925_ENGRAM_CORES.len()], &mut set);
                         let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
                     }
                     let uring_ptr = uring_addr as *mut NaiZiUringCtx;

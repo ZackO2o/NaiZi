@@ -1011,21 +1011,22 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     const void* a_sf = g_ctx.d_a_sf;
     cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sf, sizeof(w_sf));
     cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_sf, sizeof(a_sf));
-    const int ms[3] = {8192, 4096, 2048};
-    const int shapes[8][3] = {
+    const int ms[6] = {8192, 4096, 3840, 2048, 1024, 512};
+    const int shapes[9][3] = {
         {1280,  5120, 1280},
         {512,   5120, 512},
         {8192,  1280, 8192},
         {4096,  1280, 4096},
-        {5120,  8192, 5120},
+        {5120,  4096, 5120},
         {25600, 6144, 25600},
+        {10240, 1280, 10240},
         {2304,  5120, 2304},
         {5120,  2304, 5120},
     };
     cublasLtMatrixLayout_t layA, layB, layD;
     cublasLtMatmulAlgo_t algo;
-    for (int mi = 0; mi < 3; ++mi) {
-        for (int si = 0; si < 8; ++si) {
+    for (int mi = 0; mi < 6; ++mi) {
+        for (int si = 0; si < 9; ++si) {
             bool cached = false;
             bool ok = g_ctx.find_or_tune_plan(
                 ms[mi], shapes[si][0], shapes[si][1], shapes[si][2],

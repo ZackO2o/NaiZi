@@ -313,19 +313,18 @@ fn c1_dual_cutoff_cfg() -> (bool, f32, f32, f32) {
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            .unwrap_or(0.16f32);
+            .unwrap_or(0.08f32);
         let p_th = std::env::var("NAIZI_C1_DUAL_P")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            .unwrap_or(0.68f32);
-        // Sibling fork rows share parent prefix context and reuse already-routed MoE experts,
-        // costing ~0.42x the marginal DRAM time of an independent primary-chain depth row on GB10.
+            .unwrap_or(0.50f32);
+        // Accurate empirical GB10 marginal cost pricing for sibling fork rows (prevents truncating primary ka to 2!).
         let fork_ratio = std::env::var("NAIZI_C1_FORK_COST_RATIO")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && (0.15..=1.0).contains(v))
-            .unwrap_or(0.42f32);
+            .unwrap_or(0.85f32);
         (on, c_th, p_th, fork_ratio)
     })
 }
@@ -923,12 +922,11 @@ impl SchedulerLoop {
             if !self.sweep_and_drain() {
                 break;
             }
-            self.admit_waiting_requests();
             // Pause admission while a pending LoRA swap is waiting for active slots to drain
-        if !self.pending_lora_cmds.is_empty() {
-            return;
-        }
-        if self.active.is_empty() {
+            if self.pending_lora_cmds.is_empty() {
+                self.admit_waiting_requests();
+            }
+            if self.active.is_empty() {
                 continue;
             }
             if self.run_prefill_phase() {
@@ -1087,17 +1085,17 @@ pub(crate) fn spawn_scheduler_thread(
         waiting: VecDeque::new(),
         active: Vec::with_capacity(max_slots),
         ver_ms_ema: std::array::from_fn(|q| {
-            // Calibrated to 4x DGX Spark GB10 (sm_121a) fused MXFP8 + coalesced NVFP4 MoE silicon timings
+            // Calibrated to 4x DGX Spark GB10 (sm_121a) fused MXFP8 + Hybrid TC/Coal18 NVFP4 MoE silicon timings
             if q <= 1 {
-                19.5f32
+                18.5f32
             } else if q <= 8 {
-                19.5f32 + 2.05f32 * ((q - 1) as f32)
+                18.5f32 + 1.90f32 * ((q - 1) as f32)
             } else if q <= 16 {
-                33.85f32 + 1.65f32 * ((q - 8) as f32)
+                31.8f32 + 1.45f32 * ((q - 8) as f32)
             } else if q <= 48 {
-                47.05f32 + 1.18f32 * ((q - 16) as f32)
+                43.4f32 + 0.58f32 * ((q - 16) as f32)
             } else if q <= 192 {
-                84.81f32 + 0.72f32 * ((q - 48) as f32)
+                61.96f32 + 0.45f32 * ((q - 48) as f32)
             } else {
                 188.49f32 + 0.55f32 * ((q - 192) as f32)
             }

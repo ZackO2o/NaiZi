@@ -23,12 +23,12 @@ impl NaiziSliceController {
         let target_itl_ms = std::env::var("NAIZI_INTERLEAVE_ITL_MS")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(165.0)
+            .unwrap_or(950.0)
             .clamp(55.0, 2000.0);
         Self {
             enabled,
             target_itl_ms,
-            prefill_ms_per_1k_ema: 68.0, // ~14.7K tok/s initial prior on 4x GB10 SP4
+            prefill_ms_per_1k_ema: 55.0, // ~18.2K tok/s initial prior on 4x GB10 SP4
             decode_step_ms_ema: 26.0,
         }
     }
@@ -67,7 +67,7 @@ impl NaiziSliceController {
             return max_cap;
         }
         if n_prefilling >= 2 {
-            return 8192usize.min(max_cap).max(1024.min(max_cap));
+            return 16384usize.min(max_cap).max(1024.min(max_cap));
         }
         // Speculative bursts give proportional ITL headroom (e.g., 3.5 tok/step -> ~1.6x larger safe slice)
         let burst_mult = (0.75 + 0.28 * avg_accept_tokens.clamp(1.0, 6.0)).clamp(1.0, 2.2);
@@ -89,15 +89,11 @@ impl NaiziSliceController {
     }
 
     /// Number of decode steps to execute between interleaved prefill slices to keep client reserves healthy.
-    pub fn decode_steps_per_slice(&self, avg_accept_tokens: f32, n_prefilling: usize, is_tp4: bool) -> usize {
+    pub fn decode_steps_per_slice(&self, _avg_accept_tokens: f32, _n_prefilling: usize, is_tp4: bool) -> usize {
         if !self.enabled || !is_tp4 {
             return if is_tp4 { 1 } else { 3 };
         }
-        if n_prefilling >= 2 || avg_accept_tokens >= 3.0 {
-            1
-        } else {
-            2
-        }
+        1
     }
 }
 
@@ -122,8 +118,8 @@ mod tests {
         let c_code = ctrl.select_interleave_chunk(24576, 5.0, 1, true);
         assert!(c_code >= c_prose && c_code <= 8192, "got {}", c_code);
 
-        // Multi-prefill backlog (>= 2 active prefills) steps up to 8192-tok slices + 1 decode step
-        assert_eq!(ctrl.select_interleave_chunk(24576, 1.5, 3, true), 8192);
+        // Multi-prefill backlog (>= 2 active prefills) steps up to 16384-tok slices + 1 decode step
+        assert_eq!(ctrl.select_interleave_chunk(24576, 1.5, 3, true), 16384);
         assert_eq!(ctrl.decode_steps_per_slice(1.5, 3, true), 1);
 
         // Slow prefill observation shrinks single-intruder slice to protect decode ITL

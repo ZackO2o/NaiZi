@@ -703,7 +703,9 @@ pub fn run_worker_with_options(
                     let rc = read_i32(&mut rpc)?;
                     runner.exec_rollback_kv(sl, bp, nl, rc)?;
                 }
-                let has_alt = read_u8(&mut rpc)? != 0;
+                let alt_flags = read_u8(&mut rpc)?;
+                let has_alt = (alt_flags & 1) != 0;
+                let clear_tree = (alt_flags & 2) != 0;
                 if has_alt {
                     let sl = read_i32(&mut rpc)?;
                     let bp = read_i32(&mut rpc)?;
@@ -719,6 +721,9 @@ pub fn run_worker_with_options(
                     read_i32_vec(&mut rpc, &mut positions, n_seed)?;
                     read_i32_vec(&mut rpc, &mut row_ids, n_seed)?;
                     runner.exec_seed_dspark_rows(&slot_ids, &positions, &row_ids)?;
+                }
+                if clear_tree {
+                    runner.exec_set_tree_spec(false, 0, 0, 0, 0, &[0xFFFFFFFFu32; 16], &[-1i32; 16])?;
                 }
             }
             RPC_TAG_KV_IMPORT_STAGING => {

@@ -58,10 +58,12 @@ impl SchedulerLoop {
                             let mut lk_cap = if b == 1 {
                                 if is_same_sm || mlen >= 16 {
                                     lk.len().min(wide_k)
+                                } else if mlen >= 10 {
+                                    lk.len().min(11usize.min(wide_k))
                                 } else if mlen >= 6 {
-                                    lk.len().min(15usize.min(wide_k))
+                                    lk.len().min(9usize.min(wide_k))
                                 } else if is4 {
-                                    lk.len().min(10)
+                                    lk.len().min(7)
                                 } else {
                                     lk.len().min(4)
                                 }
@@ -170,10 +172,12 @@ impl SchedulerLoop {
                         if lookup_on && lk_agrees {
                             let mut cap = lk.len().min(if is_same_sm || mlen >= 16 {
                                 wide_k
+                            } else if mlen >= 10 {
+                                11usize.min(wide_k)
                             } else if mlen >= 6 {
-                                15usize.min(wide_k)
+                                9usize.min(wide_k)
                             } else {
-                                10
+                                7
                             });
                             if cap > 15 {
                                 let aligned_m = ((cap + 1) & !3).max(16);
@@ -353,21 +357,21 @@ impl SchedulerLoop {
                             // feed full candidates into the Waterfill allocator, which trims weak slots before 40L verify!
                             let draft_ema = 0.55f32 * mean_ema + 0.45f32 * max_ema;
                             if b <= 4 {
-                                k_draft = if draft_ema >= 3.0f32 {
+                                k_draft = if draft_ema >= 2.8f32 {
+                                    7usize.min(batch_max_k)
+                                } else if draft_ema >= 1.8f32 {
                                     6usize.min(batch_max_k)
-                                } else if draft_ema >= 1.9f32 {
-                                    5usize
                                 } else {
                                     4usize
                                 };
                             } else if b <= 8 {
-                                // Blackwell TC dec16_kw2_e4m3 MoE (M=24: 40ms, M=40: 51ms) -> unlock K=3..5 on C8!
-                                k_draft = if draft_ema >= 2.4f32 {
+                                // Blackwell Hybrid Cold/Hot TC dec16_kw2_e4m3 MoE (M>=18) -> unlock K=4..6 on C8!
+                                k_draft = if draft_ema >= 2.3f32 {
+                                    6usize.min(batch_max_k)
+                                } else if draft_ema >= 1.5f32 {
                                     5usize
-                                } else if draft_ema >= 1.6f32 {
-                                    4usize
                                 } else {
-                                    3usize
+                                    4usize
                                 };
                             } else if b <= 16 {
                                 let cap_k = if draft_ema < 1.45f32 { 3usize } else if draft_ema < 2.2f32 { 4usize } else { 5usize };
@@ -512,6 +516,8 @@ impl SchedulerLoop {
                             } else if is_lookup_slot[bi] {
                                 if b <= 4 { 12usize.min(wide_k) } else if b <= 8 { 10usize.min(wide_k) } else { 6usize }
                             } else if b <= 4 {
+                                7usize
+                            } else if b <= 8 {
                                 6usize
                             } else {
                                 5usize
@@ -1293,12 +1299,10 @@ impl SchedulerLoop {
                         per_slot_res.push((k_match, won_branch, bonus_tok, new_len));
                     }
 
-                    // Fused 1-RPC post-speculative commit (rollback + optional Branch B/C/D commit + DSpark seed!)
-                    // MUST run BEFORE set_tree_spec(false), which clears g_d_tree->b_cpos / even_pos to -1!
-                    self.engine.post_spec_commit(&rb_items, alt_commit, &seed_sids, &seed_poss, &seed_rows);
-                    if tree_active {
-                        self.engine.set_tree_spec(false, 0, 0, 0, 0, &tree_mask_16, &tree_bidx_16);
-                    }
+                    // Fused 1-RPC post-speculative commit (rollback + optional Branch B/C/D commit + DSpark seed + tree-spec clear!)
+                    // Tree-spec clear executes AFTER alt_commit inside the same RPC!
+                    let _ = (&tree_mask_16, &tree_bidx_16);
+                    self.engine.post_spec_commit(&rb_items, alt_commit, &seed_sids, &seed_poss, &seed_rows, tree_active);
 
                     // Record EXACT observed speculative throughput (tok/ms) per (temp-bucket, concurrency-tier) for Dinkelbach Auto-Bypass!
                     if b >= 2 && b <= 32 && !all_lookup_hit && ver_ms > 1.0 && ver_ms < 250.0 {

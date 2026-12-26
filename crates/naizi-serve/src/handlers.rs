@@ -398,7 +398,7 @@ pub(crate) async fn chat_completions_handler(
             return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e.to_string(), "type": "invalid_request_error"}}))).into_response();
         }
     };
-    if prompt_tokens.len() >= st.max_ctx.saturating_sub(8) {
+    if prompt_tokens.len() >= st.max_ctx {
         return (StatusCode::BAD_REQUEST, Json(json!({
             "error": {
                 "message": format!("Prompt length {} exceeds max context window {}", prompt_tokens.len(), st.max_ctx),
@@ -813,7 +813,7 @@ pub(crate) async fn completions_handler(
     if prompt_tokens.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Prompt cannot be empty"}))).into_response();
     }
-    if prompt_tokens.len() >= st.max_ctx.saturating_sub(8) {
+    if prompt_tokens.len() >= st.max_ctx {
         return (StatusCode::BAD_REQUEST, Json(json!({
             "error": {
                 "message": format!("Prompt length {} exceeds max context window {}", prompt_tokens.len(), st.max_ctx),
@@ -1024,7 +1024,7 @@ pub(crate) async fn anthropic_messages_handler(
         Ok(v) => v,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), true),
     };
-    if prompt_tokens.len() >= st.max_ctx.saturating_sub(8) {
+    if prompt_tokens.len() >= st.max_ctx {
         return api_err(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",

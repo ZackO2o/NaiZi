@@ -168,7 +168,7 @@ impl<'a> ForwardCtx<'a> {
                 std::env::var("NAIZI_TP4_SPLIT_QKV_MAX_M")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(12)
+                    .unwrap_or(48)
             })
         };
         let tp4_split_qkv = {
@@ -618,7 +618,7 @@ impl<'a> ForwardCtx<'a> {
                         } else {
                             run_idx_range(0, m)?;
                         }
-                    } else if w.world_size == 4 && is_cand_src == 0 && m >= 32 && m <= 512 {
+                    } else if w.world_size == 4 && is_cand_src == 0 && m >= 16 && m <= 512 {
                         if let Some(r) = rdma {
                             let m_q4 = m / 4;
                             let my_r0 = (w.rank as i32) * m_q4;
@@ -910,6 +910,7 @@ impl<'a> ForwardCtx<'a> {
                 ffn_pre_done = true;
             } else {
                 let qrope_flag = if h_local == 16 && self.head_dim == 512 && self.rope_dim == 64 { 1 } else { 0 };
+                let short_ctx_flag = if self.max_batch_pos == -4 || self.max_batch_pos == -5 || (self.max_batch_pos >= 0 && self.max_batch_pos < 1024) { 4 } else { 0 };
                 cuda_check(
                     naizi_csa2_flash_attn_qrope_bf16(
                         s.d_q as *const c_void, s.d_kv_win as *const c_void, s.win_ring as *const c_void,
@@ -920,7 +921,7 @@ impl<'a> ForwardCtx<'a> {
                         lw.attn_sink, s.d_slot_ids, s.d_positions, freqs, s.d_attn_out as *mut c_void,
                         m, h_local, local_lid as i32, local_num_layers as i32,
                         kv_src_idx, s.max_comp_len as i32, s.max_pages as i32, ratio, tc.index_topk as i32, tc.sliding_window as i32, swa_min_layer,
-                        qrope_flag | if self.strict_det { 2 } else { 0 }, stream,
+                        qrope_flag | short_ctx_flag | if self.strict_det { 2 } else { 0 }, stream,
                     ),
                     "csa2_flash_attn_mxfp8",
                 )?;

@@ -399,6 +399,7 @@ int naizi_csa2_flash_attn_qrope_bf16(
 ) {
     if (M <= 0) return 0;
     const bool strict_det = (fuse_q_rope & 2) != 0;
+    const bool short_ctx = (fuse_q_rope & 4) != 0;
     fuse_q_rope &= 1;
     if (M > 16 && (H_local % 32 == 0)) {
         static bool smem_configured = false;
@@ -478,7 +479,7 @@ int naizi_csa2_flash_attn_qrope_bf16(
                 const char* v = getenv("NAIZI_KV_L2_PREFETCH");
                 return (v && v[0] == '0') ? 0 : 1;
             }();
-            if (g_kv_l2_pf_on && ratio > 0 && kv_src_idx >= 0 && max_comp_len >= 8192 && topk_idxs != nullptr && pool_ckv_q != nullptr) {
+            if (g_kv_l2_pf_on && !short_ctx && ratio > 0 && kv_src_idx >= 0 && max_comp_len >= 8192 && topk_idxs != nullptr && pool_ckv_q != nullptr) {
                 csa2_kv_l2_prefetch_kernel<<<M, 256, 0, stream>>>(
                     kv_page_table, pool_ckv_q, pool_ckv_sf, topk_idxs, slot_ids, positions,
                     M, kv_src_idx, max_pages, ratio, index_topk, swa_window

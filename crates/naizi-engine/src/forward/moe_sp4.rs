@@ -362,7 +362,7 @@ impl<'a> ForwardCtx<'a> {
                     let use_3slice_rs = {
                         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         *ON.get_or_init(|| std::env::var("NAIZI_SP4_3SLICE_RS").map(|v| v != "0").unwrap_or(true))
-                    } && h0_cfg == 0 && m_q >= 4096;
+                    } && h0_cfg == 0 && m_q >= 2048;
                     let my_local_buf = if overlap_my_moe { std::ptr::null_mut() } else { s.d_sub_out as *mut c_void };
                     let emit_next_fp8 = can_fuse_next && (m_q & 15) == 0 && (h & 127) == 0;
                     let skip_next_bf16_x = if emit_next_fp8 && !cfg.is_kv_src(next_lid) && !cfg.is_index_src(next_lid) {

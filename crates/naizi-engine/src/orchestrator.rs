@@ -1273,7 +1273,7 @@ impl NaiZiEngine {
             };
         let use_split_l0_tp4 = is_contiguous_pos
             && use_engram_cfg
-            && m_chunk >= 4096
+            && m_chunk >= 1024
             && self.runner.weights.layer_start == 0
             && self.runner.weights.layers.len() > 14
             && self.engram.as_ref().map(|e| !e.is_prefetched(&ctx4_batch[..m_chunk / 4])).unwrap_or(false);
@@ -1335,11 +1335,18 @@ impl NaiZiEngine {
             self.runner.exec_split_l0_start(
                 slot_ids, positions, self.rank0_emb_buf.as_ptr(), yoco_keep, yoco_swa_min_pos, true,
             ).context("Rank 0 TP4 split_l0_start failed")?;
+            let t_e0 = Instant::now();
             let e0 = self.engram.as_mut().context("engram worker missing")?.recv_split_layer()?;
+            let e0_wait_ms = t_e0.elapsed().as_secs_f64() * 1000.0;
             self.runner.exec_split_l0_mid(
                 m_chunk, e0.as_ptr(), yoco_keep, yoco_swa_min_pos, true,
             ).context("Rank 0 TP4 split_l0_mid failed")?;
+            let t_e1 = Instant::now();
             let e1 = self.engram.as_mut().context("engram worker missing")?.recv_split_layer()?;
+            let e1_wait_ms = t_e1.elapsed().as_secs_f64() * 1000.0;
+            if std::env::var("NAIZI_PROFILE").map(|v| v == "1").unwrap_or(false) {
+                eprintln!("[TP4-SPLIT-L0 m={}] emb={:.1}ms e0_wait={:.1}ms e1_wait={:.1}ms", m_chunk, emb_ms, e0_wait_ms, e1_wait_ms);
+            }
             if let (Some(eng), Some(nxt)) = (self.engram.as_mut(), next_ctx4) {
                 if next_sp4 {
                     eng.prefetch(nxt[..nxt.len() / 4].to_vec());
@@ -2403,7 +2410,7 @@ impl NaiZiEngine {
     }
 
     /// Fused 1-RPC post-speculative commit: executes KV rollback + optional Branch B/C KV commit + DSpark seeding
-    /// in ONE TCP write (replaces up to 3 separate TCP syscalls per decode step!).
+    /// + optional tree-spec deactivation in ONE TCP broadcast (eliminates up to 4 TCP syscalls per decode step!).
     pub fn post_spec_commit(
         &mut self,
         rb_items: &[(i32, i32, i32, i32)],
@@ -2411,9 +2418,10 @@ impl NaiZiEngine {
         seed_sids: &[i32],
         seed_poss: &[i32],
         seed_rows: &[i32],
+        clear_tree_spec: bool,
     ) {
         let do_seed = self.has_dspark && !seed_sids.is_empty();
-        if rb_items.is_empty() && alt_commit.is_none() && !do_seed {
+        if rb_items.is_empty() && alt_commit.is_none() && !do_seed && !clear_tree_spec {
             return;
         }
         if self.parallel_mode == ParallelMode::Pp2 {
@@ -2426,14 +2434,24 @@ impl NaiZiEngine {
             if do_seed {
                 self.seed_dspark_explicit_rows(seed_sids, seed_poss, seed_rows);
             }
+            if clear_tree_spec {
+                self.set_tree_spec(false, 0, 0, 0, 0, &[0xFFFFFFFFu32; 16], &[-1i32; 16]);
+            }
             return;
         }
         let s_sids = if do_seed { seed_sids } else { &[] };
         let s_poss = if do_seed { seed_poss } else { &[] };
         let s_rows = if do_seed { seed_rows } else { &[] };
-        for s in self.workers.iter_mut() {
-            let _ = send_rpc_post_spec_commit(s, &mut self.rpc_tx_buf, rb_items, alt_commit, s_sids, s_poss, s_rows);
-        }
+        encode_rpc_post_spec_commit(
+            &mut self.rpc_tx_buf,
+            rb_items,
+            alt_commit,
+            s_sids,
+            s_poss,
+            s_rows,
+            clear_tree_spec,
+        );
+        let _ = self.workers.broadcast_raw(&self.rpc_tx_buf);
         for &(sl, bp, nl, rc) in rb_items {
             let _ = self.runner.exec_rollback_kv(sl, bp, nl, rc);
         }
@@ -2442,6 +2460,9 @@ impl NaiZiEngine {
         }
         if do_seed {
             let _ = self.runner.exec_seed_dspark_rows(s_sids, s_poss, s_rows);
+        }
+        if clear_tree_spec {
+            let _ = self.runner.exec_set_tree_spec(false, 0, 0, 0, 0, &[0xFFFFFFFFu32; 16], &[-1i32; 16]);
         }
     }
 
