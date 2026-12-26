@@ -25,13 +25,13 @@ struct R4ValIdPair {
 
 __device__ __forceinline__ void r4_pdl_launch_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
 
 __device__ __forceinline__ void r4_pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;");
+    asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
 
@@ -499,7 +499,10 @@ void r4_allreduce_small_bf16_kernel(
     const __nv_bfloat16* rn_s = slot ? rx_n1 : rx_n0;
     const __nv_bfloat16* ro_s = slot ? rx_o1 : rx_o0;
     for (uint32_t i = tail + tid; i < num_elems; i += blockDim.x) {
-        float s = __bfloat162float(local_in[i]) + __bfloat162float(rp_s[i]) + __bfloat162float(rn_s[i]) + __bfloat162float(ro_s[i]);
+        const __nv_bfloat16 vp = __ushort_as_bfloat16(r4_ld_sys_u16(reinterpret_cast<const uint16_t*>(rp_s + i)));
+        const __nv_bfloat16 vn = __ushort_as_bfloat16(r4_ld_sys_u16(reinterpret_cast<const uint16_t*>(rn_s + i)));
+        const __nv_bfloat16 vo = __ushort_as_bfloat16(r4_ld_sys_u16(reinterpret_cast<const uint16_t*>(ro_s + i)));
+        float s = __bfloat162float(local_in[i]) + __bfloat162float(vp) + __bfloat162float(vn) + __bfloat162float(vo);
         out[i] = __float2bfloat16(s);
     }
 }
@@ -527,7 +530,9 @@ void r4_copy_from_tx_kernel(
     for (uint32_t i = idx; i < n8; i += stride) out4[i] = r4_ld_sys_u4(tx4 + i);
     const uint32_t tail = n8 << 3;
     const __nv_bfloat16* tx_s = s_slot ? tx1 : tx0;
-    for (uint32_t i = tail + idx; i < num_elems; i += stride) out[i] = tx_s[i];
+    for (uint32_t i = tail + idx; i < num_elems; i += stride) {
+        out[i] = __ushort_as_bfloat16(r4_ld_sys_u16(reinterpret_cast<const uint16_t*>(tx_s + i)));
+    }
 }
 
 // ============================================================================

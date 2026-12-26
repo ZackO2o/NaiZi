@@ -425,7 +425,8 @@ impl GpuScratch {
             d_mhc_mix_25: owned.alloc_typed::<f32>(m_shard * 8 * 25)?,
             d_router_logits: owned.alloc_typed::<f32>(m_shard * tc.n_routed_experts)?,
             //Fixed 64 MiB d_idx_scores (16M floats) with dynamic score_stride -> supports 1M context in 64 MiB!
-            d_idx_scores: owned.alloc_typed::<f32>((max_m.min(512) * max_comp_len).min(IDX_SCORES_MAX_FLOATS).max(max_comp_len))?,
+            //Floor at 3_145_728 floats (12 MiB) so 8Q (9 MiB) & 16Q (12 MiB) 1-pass indexer scratch never OOB at max_comp_len=4096.
+            d_idx_scores: owned.alloc_typed::<f32>((max_m.min(512) * max_comp_len).min(IDX_SCORES_MAX_FLOATS).max(max_comp_len).max(3_145_728))?,
             d_x_norm: owned.alloc_typed::<u16>(max_m * h)?,
             d_sub_out: d_sub_out_ptr,
             d_sub_out_zc_off,

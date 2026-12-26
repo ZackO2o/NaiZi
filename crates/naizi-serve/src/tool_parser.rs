@@ -82,7 +82,7 @@ fn infer_unique_tool_name(args_val: Option<&Value>, hints: &[ToolSchemaHint]) ->
     matched.map(String::from)
 }
 
-/// Strip orphan and post-invoke DSML / tool wrapper closing tags without touching normal text.
+/// Strip orphan, post-invoke, and trailing truncated bare DSML wrapper openers (MiaAI-Lab #246).
 pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
     if !s.contains("DSML") && !s.contains("dsml:") && !s.contains("tool▁calls") {
         return s.to_string();
@@ -111,7 +111,71 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
             out = out.replace(w, "");
         }
     }
+    // Strip trailing truncated/bare DSML opener at token limit (e.g. `<｜DSML｜`, `<｜DSML｜invoke name="foo`)
+    for opener in ["<｜DSML｜", "</｜DSML｜", "<|DSML|", "</|DSML|", "<dsml:", "</dsml:"] {
+        if let Some(pos) = out.rfind(opener) {
+            if !out[pos..].contains('>') {
+                out.truncate(pos);
+            }
+        }
+    }
     out
+}
+
+/// Strip suppressed DSML or `<tool_call>` envelopes emitted when `tool_choice == "none"` (MiaAI-Lab #308).
+pub(crate) fn strip_suppressed_dsml(text: &str) -> String {
+    if !text.contains("DSML") && !text.contains("dsml:") && !text.contains("<tool_call>") {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (open, close) in [
+        ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
+        ("<|DSML|function_calls>", "</|DSML|function_calls>"),
+        ("<dsml:function_calls>", "</dsml:function_calls>"),
+        ("<tool_call>", "</tool_call>"),
+    ] {
+        while let Some(s) = out.find(open) {
+            if let Some(e_rel) = out[s..].find(close) {
+                out.replace_range(s..s + e_rel + close.len(), "");
+            } else {
+                out.truncate(s);
+                break;
+            }
+        }
+    }
+    // Also strip any bare/truncated invoke block if outer function_calls wrapper was omitted
+    for opener in ["<｜DSML｜invoke", "<|DSML|invoke", "<dsml:invoke"] {
+        if let Some(s) = out.find(opener) {
+            out.truncate(s);
+        }
+    }
+    strip_dsml_wrapper_tags(&out).trim().to_string()
+}
+
+/// Return byte ranges of balanced markdown fenced code blocks (```` ```...``` ````) so quoted DSML inside code
+/// fences is preserved as text rather than hijacked as a live tool call (dgxtalk IO011).
+fn markdown_code_fence_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut in_fence: Option<usize> = None;
+    let mut off = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            match in_fence {
+                None => in_fence = Some(off),
+                Some(start) => {
+                    ranges.push((start, off + line.len()));
+                    in_fence = None;
+                }
+            }
+        }
+        off += line.len();
+    }
+    ranges
+}
+
+fn pos_inside_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
 }
 
 fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
@@ -255,40 +319,68 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         }
         best
     };
-    const INVOKE_CLOSE_TAGS: &[&str] = &[
+    const INVOKE_CLOSE_DSML: &[&str] = &[
         "</｜DSML｜invoke>",
         "</｜DSML｜ invoke>",
         "</|DSML|invoke>",
         "</|DSML| invoke>",
         "</dsml:invoke>",
         "</dsml: invoke>",
-        "</invoke>",
     ];
-    const PARAM_CLOSE_TAGS: &[&str] = &[
+    const INVOKE_CLOSE_BARE: &[&str] = &["</invoke>"];
+    const PARAM_CLOSE_DSML: &[&str] = &[
         "</｜DSML｜parameter>",
         "</｜DSML｜ parameter>",
         "</|DSML|parameter>",
         "</|DSML| parameter>",
         "</dsml:parameter>",
         "</dsml: parameter>",
-        "</parameter>",
     ];
+    const PARAM_CLOSE_BARE: &[&str] = &["</parameter>"];
     const DSML_OPEN_WRAPPERS: &[&str] = &[
         "<｜DSML｜",
         "<|DSML|",
         "<dsml:",
     ];
+    let fence_ranges = markdown_code_fence_ranges(text);
     let mut dsml_calls = Vec::new();
-    let first_dsml_pos = find_first_tag(text, DSML_OPEN_WRAPPERS).map(|(p, _)| p);
+    let first_dsml_pos = {
+        let mut s_pos = 0usize;
+        let mut found = None;
+        while let Some((rel, tlen)) = find_first_tag(&text[s_pos..], DSML_OPEN_WRAPPERS) {
+            let abs = s_pos + rel;
+            if !pos_inside_ranges(abs, &fence_ranges) {
+                found = Some(abs);
+                break;
+            }
+            s_pos = abs + tlen;
+        }
+        found
+    };
     let mut scan = first_dsml_pos.unwrap_or(text.len());
-    while let Some(rel) = text[scan..].find("invoke name=\"") {
-        let name_start = scan + rel + 13;
+    while let Some(rel) = text[scan..].find("invoke") {
+        let inv_abs = scan + rel;
+        if pos_inside_ranges(inv_abs, &fence_ranges) {
+            scan = inv_abs + 6;
+            continue;
+        }
+        let after_inv = &text[inv_abs + 6..];
+        let trimmed_inv = after_inv.trim_start();
+        if !trimmed_inv.starts_with("name=\"") {
+            scan = inv_abs + 6;
+            continue;
+        }
+        let name_start = text.len() - trimmed_inv.len() + 6;
         let Some(name_end_rel) = text[name_start..].find('"') else { break };
         let fn_name = text[name_start..name_start + name_end_rel].trim();
         let after_quote = name_start + name_end_rel + 1;
         let Some(open_gt) = text[after_quote..].find('>') else { break };
         let body_start = after_quote + open_gt + 1;
-        let (body_end, next_scan) = match find_first_tag(&text[body_start..], INVOKE_CLOSE_TAGS) {
+        // Prefer DSML-prefixed close tag so literal `</invoke>` inside code parameter values doesn't truncate (MiaAI-Lab #273).
+        let dsml_close = find_first_tag(&text[body_start..], INVOKE_CLOSE_DSML)
+            .or_else(|| find_first_tag(&text[body_start..], INVOKE_CLOSE_BARE));
+        let has_explicit_close = dsml_close.is_some();
+        let (body_end, next_scan) = match dsml_close {
             Some((end_rel, tag_len)) => (body_start + end_rel, body_start + end_rel + tag_len),
             None => match text[body_start..].find("invoke name=\"") {
                 Some(nxt) => (body_start + nxt, body_start + nxt),
@@ -297,10 +389,19 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         };
         let body = &text[body_start..body_end];
         let mut args_map = serde_json::Map::new();
+        let mut had_truncated_param = false;
         let mut pscan = 0usize;
-        while let Some(prel) = body[pscan..].find("parameter ") {
+        while let Some(prel) = body[pscan..].find("parameter") {
             let tag_s = pscan + prel;
-            let Some(gt_rel) = body[tag_s..].find('>') else { break };
+            let after_p = &body[tag_s + 9..];
+            if !after_p.starts_with(|c: char| c.is_ascii_whitespace() || c == 'n') {
+                pscan = tag_s + 9;
+                continue;
+            }
+            let Some(gt_rel) = body[tag_s..].find('>') else {
+                had_truncated_param = true;
+                break;
+            };
             let open_tag = &body[tag_s..tag_s + gt_rel];
             let Some(n_rel) = open_tag.find("name=\"") else {
                 pscan = tag_s + gt_rel + 1;
@@ -314,7 +415,13 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
             let pname = &open_tag[ns..ns + ne];
             let force_string = open_tag.contains("string=\"true\"");
             let val_s = tag_s + gt_rel + 1;
-            let Some((val_e_rel, pclose_len)) = find_first_tag(&body[val_s..], PARAM_CLOSE_TAGS) else { break };
+            // Prefer DSML-prefixed parameter close tag so literal `</parameter>` inside code values doesn't truncate!
+            let pclose = find_first_tag(&body[val_s..], PARAM_CLOSE_DSML)
+                .or_else(|| find_first_tag(&body[val_s..], PARAM_CLOSE_BARE));
+            let Some((val_e_rel, pclose_len)) = pclose else {
+                had_truncated_param = true;
+                break;
+            };
             let raw_v = &body[val_s..val_s + val_e_rel];
             let jv = if force_string {
                 Value::String(raw_v.to_string())
@@ -325,7 +432,8 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
             args_map.insert(pname.to_string(), jv);
             pscan = val_s + val_e_rel + pclose_len;
         }
-        if !fn_name.is_empty() {
+        // Do not salvage a truncated invoke whose parameter was cut mid-flight by max_tokens (WenFeng #25).
+        if !fn_name.is_empty() && (has_explicit_close || !had_truncated_param) {
             dsml_calls.push(json!({
                 "id": next_tool_call_id(ts),
                 "type": "function",
@@ -443,7 +551,23 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         fcleaned.push_str(&text[fcur..]);
         return (strip_dsml_wrapper_tags(&fcleaned).trim().to_string(), Some(Value::Array(fenced_calls)));
     }
-    let cleaned_plain = strip_dsml_wrapper_tags(text);
+    let cleaned_plain = if fence_ranges.is_empty() {
+        strip_dsml_wrapper_tags(text)
+    } else {
+        let mut out = String::with_capacity(text.len());
+        let mut cur = 0usize;
+        for &(s, e) in &fence_ranges {
+            if s > cur {
+                out.push_str(&strip_dsml_wrapper_tags(&text[cur..s]));
+            }
+            out.push_str(&text[s..e]);
+            cur = e;
+        }
+        if cur < text.len() {
+            out.push_str(&strip_dsml_wrapper_tags(&text[cur..]));
+        }
+        out
+    };
     if cleaned_plain.len() != text.len() {
         return (cleaned_plain.trim_end().to_string(), None);
     }
@@ -470,30 +594,20 @@ pub(crate) const STREAM_TOOL_TAGS_ALWAYS: &[&str] = &[
     "<｜tool▁call▁begin｜>",
 ];
 
-pub(crate) const STREAM_TOOL_TAGS_FENCE: &[&str] = &[
-    "```json",
-    "```\n",
-    "```\r\n",
-];
-
-pub(crate) fn find_earliest_tool_trigger(s: &str, watch_fences: bool) -> Option<usize> {
+// Do NOT trigger streaming tool buffering on ordinary markdown fences (` ```json ` / ` ```\n `) because
+// `drain_complete_xml_tool_calls` only drains XML/DSML calls — watching fences stalls SSE streaming on every
+// code block in tool-enabled chats (WenFeng #7)! Non-streaming fallback still recovers fenced JSON if needed.
+pub(crate) fn find_earliest_tool_trigger(s: &str, _watch_fences: bool) -> Option<usize> {
     let mut best: Option<usize> = None;
     for tag in STREAM_TOOL_TAGS_ALWAYS {
         if let Some(pos) = s.find(tag) {
             best = Some(best.map_or(pos, |b| b.min(pos)));
         }
     }
-    if watch_fences {
-        for tag in STREAM_TOOL_TAGS_FENCE {
-            if let Some(pos) = s.find(tag) {
-                best = Some(best.map_or(pos, |b| b.min(pos)));
-            }
-        }
-    }
     best
 }
 
-pub(crate) fn longest_tool_trigger_suffix(s: &str, watch_fences: bool) -> usize {
+pub(crate) fn longest_tool_trigger_suffix(s: &str, _watch_fences: bool) -> usize {
     let mut max_keep = 0usize;
     let check = |tag: &str, best: &mut usize| {
         let max_len = s.len().min(tag.len().saturating_sub(1));
@@ -510,11 +624,6 @@ pub(crate) fn longest_tool_trigger_suffix(s: &str, watch_fences: bool) -> usize 
     };
     for tag in STREAM_TOOL_TAGS_ALWAYS {
         check(tag, &mut max_keep);
-    }
-    if watch_fences {
-        for tag in STREAM_TOOL_TAGS_FENCE {
-            check(tag, &mut max_keep);
-        }
     }
     max_keep
 }
@@ -906,5 +1015,42 @@ mod tests {
         assert_eq!(out_calls[0].name, "ping");
         assert!(!out_text.contains("DSML"));
         assert_eq!(out_text.trim(), "Checking now.");
+    }
+
+    #[test]
+    fn stream_tool_parser_does_not_stall_on_markdown_code_fence() {
+        let mut p = StreamToolParser::new(true);
+        let (t1, c1) = p.push_text("Here is JSON:\n```json\n{\"ok\":true}\n```\nDone!");
+        assert!(!p.buffering_tools, "markdown fence must not stall streaming");
+        assert!(c1.is_empty());
+        assert!(t1.contains("```json"));
+        let (t2, c2) = p.finish();
+        assert!(c2.is_empty());
+        assert_eq!(format!("{}{}", t1, t2), "Here is JSON:\n```json\n{\"ok\":true}\n```\nDone!");
+    }
+
+    #[test]
+    fn strips_bare_truncated_dsml_opener_and_suppressed_dsml() {
+        let bare = "Almost done.<｜DSML｜invoke name=\"write_file\"";
+        assert_eq!(strip_dsml_wrapper_tags(bare), "Almost done.");
+        let suppressed = "Answer is 42.<｜DSML｜function_calls><｜DSML｜invoke name=\"calc\"><｜DSML｜parameter name=\"x\">1</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+        assert_eq!(strip_suppressed_dsml(suppressed), "Answer is 42.");
+    }
+
+    #[test]
+    fn preserves_nested_bare_close_tags_in_dsml_parameter() {
+        let dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"write_file\"><｜DSML｜parameter name=\"content\" string=\"true\">example </parameter> and </invoke> literal</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+        let (_clean, calls) = parse_tool_calls_from_text(dsml);
+        let arr = calls.unwrap();
+        let args: Value = serde_json::from_str(arr[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["content"], "example </parameter> and </invoke> literal");
+    }
+
+    #[test]
+    fn preserves_quoted_dsml_inside_markdown_code_fence() {
+        let md = "Example syntax:\n```xml\n<｜DSML｜function_calls><｜DSML｜invoke name=\"demo\"></｜DSML｜invoke></｜DSML｜function_calls>\n```\n";
+        let (clean, calls) = parse_tool_calls_from_text(md);
+        assert!(calls.is_none());
+        assert!(clean.contains("<｜DSML｜function_calls>"));
     }
 }

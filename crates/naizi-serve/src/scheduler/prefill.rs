@@ -449,7 +449,9 @@ impl SchedulerLoop {
                             let cp_dspark_valid = use_dspark
                                 && !finished_on_first
                                 && ((end - start) >= swa || (s.dspark_seeded && start == s.cached_tokens));
-                            if !s.has_images && s.cache_salt.is_none() {
+                            let cp_before_images = !s.has_images
+                                || s.image_sigs.iter().all(|&(img_start, _, _)| end <= img_start);
+                            if cp_before_images && s.cache_salt.is_none() {
                                 self.engine.kv_store_save_slot(leader_sid, &s.all_tokens[..end], cp_dspark_valid);
                             }
                             if !s.has_images {

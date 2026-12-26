@@ -9,6 +9,7 @@
 #   sudo ./scripts/hw_tune.sh --unlock              # Reset GPU clocks to driver default
 #   NAIZI_HW_TUNE_MTU=9000 sudo -E ./scripts/hw_tune.sh
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 CLOCK_MODE="stable"
 TARGET_MTU="${NAIZI_HW_TUNE_MTU:-}"
@@ -105,13 +106,33 @@ for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   fi
 done
 
-# 6. GB10 GPU persistence mode & clock policy (default 2200 MHz locked)
+# 5b. Disable deep ARM cpuidle states (latency > 100us, i.e., LPI-2/LPI-3) to prevent GB10 SBSA Generic Watchdog
+#     10s timeout hard resets under sustained cluster load (dgxtalk B085).
+cpuidle_disabled=0
+for st in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state*; do
+  [[ -f "$st/latency" && -f "$st/disable" ]] || continue
+  lat=$(cat "$st/latency" 2>/dev/null || echo 0)
+  if [[ "$lat" =~ ^[0-9]+$ ]] && (( lat > 100 )); then
+    echo 1 > "$st/disable" 2>/dev/null && cpuidle_disabled=$((cpuidle_disabled + 1)) || true
+  fi
+done
+echo "[NaiZi hw-tune] Disabled deep cpuidle states (>100us): $cpuidle_disabled entries"
+
+# 6. GB10 GPU persistence mode, clock policy & EC-mailbox stuck-clock readback check (dgxtalk B017/B042)
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi -pm 1 >/dev/null 2>&1 || true
   if [[ "$CLOCK_RANGE" == "unlock" ]]; then
     nvidia-smi -rgc >/dev/null 2>&1 || true
   else
-    nvidia-smi -lgc "$CLOCK_RANGE" >/dev/null 2>&1 || true
+    if ! nvidia-smi -lgc "$CLOCK_RANGE" >/dev/null 2>&1; then
+      echo "[NaiZi hw-tune] WARNING: nvidia-smi -lgc $CLOCK_RANGE returned non-zero!" >&2
+    fi
+    cur_clk=$(nvidia-smi --query-gpu=clocks.current.graphics --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ' || echo 0)
+    thr=$(nvidia-smi --query-gpu=clocks_event_reasons.active --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ' || echo "n/a")
+    echo "[NaiZi hw-tune] GPU clock readback: ${cur_clk} MHz (throttle=${thr})"
+    if [[ "$cur_clk" =~ ^[0-9]+$ ]] && (( cur_clk > 0 && cur_clk < 1000 )); then
+      echo "[NaiZi hw-tune] WARNING: GPU clock (${cur_clk} MHz) appears stuck in GB10 low-power EC state (<1000 MHz)!" >&2
+    fi
   fi
 fi
 

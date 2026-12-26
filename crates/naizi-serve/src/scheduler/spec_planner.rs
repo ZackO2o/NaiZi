@@ -1390,11 +1390,15 @@ impl SchedulerLoop {
                                 self.engine.kv_store_save_slot(finished.slot_id, &self.slot_cache[sid], finished.dspark_seeded);
                             }
                         } else {
-                            self.slot_cache[sid].clear();
-                            self.slot_cache_salt[sid] = None;
-                            self.slot_image_sigs[sid].clear();
-                            self.slot_cached_first_tok[sid] = None;
-                            self.slot_dspark_valid[sid] = false;
+                            clear_slot_meta_at(
+                                &mut self.slot_cache,
+                                &mut self.slot_cache_salt,
+                                &mut self.slot_image_sigs,
+                                &mut self.slot_cached_first_tok,
+                                &mut self.slot_dspark_valid,
+                                &mut self.slot_lineage,
+                                finished.slot_id,
+                            );
                             self.engine.reset_slot(finished.slot_id);
                         }
                         self.free_slots.push_back(finished.slot_id);

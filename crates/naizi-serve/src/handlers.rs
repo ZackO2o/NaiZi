@@ -7,7 +7,7 @@ use crate::template::{
 };
 use crate::tool_parser::{
     extract_tool_schema_hints, parse_tool_calls_from_text_with_hints,
-    ParsedToolCall, StreamToolParser,
+    strip_suppressed_dsml, ParsedToolCall, StreamToolParser,
 };
 use crate::types::{
     merge_lora_cache_salt, now_unix, parse_stop, resolve_lora_scale_q8, AnthropicCountTokensReq,
@@ -18,13 +18,46 @@ use crate::{AppState, MAX_WAITING_QUEUE};
 use anyhow::Result;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
     Json,
 };
+
+/// Attach `X-Accel-Buffering: no` + `Cache-Control: no-cache` on SSE responses so nginx/reverse proxies
+/// never buffer 5s keepalive comments during long prefills (dgxtalk IF020 / fly9i #26).
+fn sse_no_buffer_response(resp: Response) -> Response {
+    let mut resp = resp;
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    resp
+}
+
+/// Normalize Anthropic `tool_choice` (`{"type":"none"|"auto"|"any"|"tool","name":...}`) to OpenAI format.
+fn normalize_anthropic_tool_choice(tc: Option<&Value>) -> Option<Value> {
+    let v = tc?;
+    if let Some(s) = v.as_str() {
+        return Some(Value::String(s.to_string()));
+    }
+    match v.get("type").and_then(|t| t.as_str()) {
+        Some("none") => Some(Value::String("none".to_string())),
+        Some("auto") => Some(Value::String("auto".to_string())),
+        Some("any") => Some(Value::String("required".to_string())),
+        Some("tool") => v
+            .get("name")
+            .and_then(|n| n.as_str())
+            .map(|name| json!({"type": "function", "function": {"name": name}})),
+        _ => None,
+    }
+}
 use futures_util::stream::StreamExt as _;
 use naizi_core::ParallelMode;
 use naizi_guard::{
@@ -289,9 +322,17 @@ fn admit_and_resolve_model(
         ));
     }
     if let Some(avail_mib) = read_uma_mem_available_mib() {
-        if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(avail_mib, naizi_guard::oom_floor_mib()) {
-            let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            return Err(api_err(sc, "overloaded_error", msg, anthropic));
+        let floor = naizi_guard::oom_floor_mib();
+        if naizi_guard::check_oom_floor_admission(avail_mib, floor).is_err() {
+            // Self-healing glibc arena trim before rejecting (dgxtalk B036 / WenFeng v1.3).
+            #[cfg(target_os = "linux")]
+            // SAFETY: glibc malloc_trim(0) safely returns freed arena pages to the OS.
+            unsafe { libc::malloc_trim(0); }
+            let after_mib = read_uma_mem_available_mib().unwrap_or(avail_mib);
+            if let Err((code, msg)) = naizi_guard::check_oom_floor_admission(after_mib, floor) {
+                let sc = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                return Err(api_err(sc, "overloaded_error", msg, anthropic));
+            }
         }
     }
     let tok_guard = TokenizingGuard::enter(&st.tokenizing_inflight);
@@ -469,7 +510,8 @@ pub(crate) async fn chat_completions_handler(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e.to_string(), "type": "invalid_request_error"}}))).into_response(),
     };
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
-    let eff_cache_salt = merge_lora_cache_salt(req.cache_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
+    let user_salt = req.cache_salt.or(req.prompt_cache_key);
+    let eff_cache_salt = merge_lora_cache_salt(user_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
     let params = GenParams {
         max_tokens,
         max_thinking_tokens,
@@ -562,12 +604,17 @@ pub(crate) async fn chat_completions_handler(
                             r_toks += 1;
                         }
                         if !allow_stream_tools {
-                            let d = if is_reasoning {
-                                json!({"reasoning_content": text_delta})
+                            let clean_delta = if tools_disabled {
+                                strip_suppressed_dsml(&text_delta)
                             } else {
-                                json!({"content": text_delta})
+                                text_delta
                             };
-                            if !text_delta.is_empty() && sse_tx.send(Ok(make_chunk(d, Value::Null, None, lp_json))).is_err() {
+                            let d = if is_reasoning {
+                                json!({"reasoning_content": clean_delta})
+                            } else {
+                                json!({"content": clean_delta})
+                            };
+                            if !clean_delta.is_empty() && sse_tx.send(Ok(make_chunk(d, Value::Null, None, lp_json))).is_err() {
                                 return;
                             }
                         } else if is_reasoning {
@@ -684,9 +731,11 @@ pub(crate) async fn chat_completions_handler(
                 }
             }
         });
-        return Sse::new(UnboundedReceiverStream::new(sse_rx))
-            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
-            .into_response();
+        return sse_no_buffer_response(
+            Sse::new(UnboundedReceiverStream::new(sse_rx))
+                .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
+                .into_response(),
+        );
     }
 
     let mut content = String::new();
@@ -730,7 +779,9 @@ pub(crate) async fn chat_completions_handler(
         }
     }
 
-    let (mut clean_content, mut tool_calls) = if tools_disabled || !has_tools {
+    let (mut clean_content, mut tool_calls) = if tools_disabled {
+        (strip_suppressed_dsml(&content), None)
+    } else if !has_tools {
         (content.clone(), None)
     } else {
         parse_tool_calls_from_text_with_hints(&content, &tool_hints)
@@ -867,7 +918,8 @@ pub(crate) async fn completions_handler(
     };
     let prompt_echo_logprobs = want_echo && want_lp;
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
-    let eff_cache_salt = merge_lora_cache_salt(req.cache_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
+    let user_salt = req.cache_salt.or(req.prompt_cache_key);
+    let eff_cache_salt = merge_lora_cache_salt(user_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
     let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_tokens, 128, avail) {
         Ok(v) => v,
         Err(e) => {
@@ -960,9 +1012,11 @@ pub(crate) async fn completions_handler(
         .chain(futures_util::stream::once(async {
             Ok::<Event, Infallible>(Event::default().data("[DONE]"))
         }));
-        return Sse::new(sse_stream)
-            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
-            .into_response();
+        return sse_no_buffer_response(
+            Sse::new(sse_stream)
+                .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
+                .into_response(),
+        );
     }
 
     let mut text = String::new();
@@ -1046,6 +1100,13 @@ pub(crate) async fn anthropic_messages_handler(
         Err(resp) => return resp,
     };
 
+    let norm_tool_choice = normalize_anthropic_tool_choice(req.tool_choice.as_ref());
+    let tools_disabled = norm_tool_choice
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+
     let (prompt_tokens, shared_prefix_len, images) = match format_deepseek_chat_tokens(
         &st.tokenizer,
         st.bos_id,
@@ -1054,7 +1115,7 @@ pub(crate) async fn anthropic_messages_handler(
         &all_msgs,
         &prepared_images,
         req.tools.as_ref(),
-        None,
+        norm_tool_choice.as_ref(),
         None,
         enable_thinking,
     ) {
@@ -1086,7 +1147,8 @@ pub(crate) async fn anthropic_messages_handler(
     };
     let max_thinking_tokens = resolve_thinking_budget(enable_thinking, max_tokens, explicit_budget, None);
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
-    let eff_cache_salt = merge_lora_cache_salt(None, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
+    let user_salt = req.cache_salt.or(req.prompt_cache_key);
+    let eff_cache_salt = merge_lora_cache_salt(user_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
     let params = GenParams {
         max_tokens,
         max_thinking_tokens,
@@ -1116,13 +1178,14 @@ pub(crate) async fn anthropic_messages_handler(
     st.prompt_tokens_total.fetch_add(p_tok_cnt, Ordering::Relaxed);
 
     let msg_id = format!("msg_nz_{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
-    let has_tools = req.tools.as_ref().and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
-    let tool_hints = extract_tool_schema_hints(req.tools.as_ref());
+    let has_tools = !tools_disabled && req.tools.as_ref().and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+    let tool_hints = if tools_disabled { Vec::new() } else { extract_tool_schema_hints(req.tools.as_ref()) };
 
     if req.stream.unwrap_or(false) {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
             let mut parser = StreamToolParser::with_hints(has_tools, tool_hints);
+            let allow_stream_tools = has_tools && !tools_disabled;
             let mut open_block: Option<(usize, &'static str)> = None;
             let mut next_block_idx = 0usize;
             let mut total_tool_calls = 0usize;
@@ -1222,7 +1285,17 @@ pub(crate) async fn anthropic_messages_handler(
                 };
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, .. } => {
-                        if is_reasoning {
+                        if !allow_stream_tools {
+                            let clean_delta = if tools_disabled {
+                                strip_suppressed_dsml(&text_delta)
+                            } else {
+                                text_delta
+                            };
+                            let kind = if is_reasoning { "thinking" } else { "text" };
+                            if !emit_text_or_thinking(kind, &clean_delta, &mut open_block, &mut next_block_idx) {
+                                return;
+                            }
+                        } else if is_reasoning {
                             last_was_reasoning = true;
                             let (emit_r, emit_calls) = parser.push_reasoning(&text_delta);
                             if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
@@ -1255,16 +1328,18 @@ pub(crate) async fn anthropic_messages_handler(
                         }
                     }
                     TokenEvent::PromptLogprobs { .. } => {}
-                    TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, .. } => {
-                        let (tail_text, tail_calls) = parser.finish();
-                        let tail_kind = if last_was_reasoning { "thinking" } else { "text" };
-                        if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
-                            return;
-                        }
-                        for tc in tail_calls {
-                            total_tool_calls += 1;
-                            if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
+                    TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
+                        if allow_stream_tools {
+                            let (tail_text, tail_calls) = parser.finish();
+                            let tail_kind = if last_was_reasoning { "thinking" } else { "text" };
+                            if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
                                 return;
+                            }
+                            for tc in tail_calls {
+                                total_tool_calls += 1;
+                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
+                                    return;
+                                }
                             }
                         }
                         if !close_open(&mut open_block) {
@@ -1280,7 +1355,11 @@ pub(crate) async fn anthropic_messages_handler(
                         let _ = send_ev("message_delta", json!({
                             "type": "message_delta",
                             "delta": {"stop_reason": sr, "stop_sequence": Value::Null},
-                            "usage": {"input_tokens": prompt_tokens, "output_tokens": completion_tokens}
+                            "usage": {
+                                "input_tokens": prompt_tokens,
+                                "output_tokens": completion_tokens,
+                                "cache_read_input_tokens": cached_tokens
+                            }
                         }));
                         let _ = send_ev("message_stop", json!({"type": "message_stop"}));
                         return;
@@ -1288,9 +1367,11 @@ pub(crate) async fn anthropic_messages_handler(
                 }
             }
         });
-        return Sse::new(UnboundedReceiverStream::new(sse_rx))
-            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
-            .into_response();
+        return sse_no_buffer_response(
+            Sse::new(UnboundedReceiverStream::new(sse_rx))
+                .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5)))
+                .into_response(),
+        );
     }
 
     let mut text = String::new();
@@ -1298,6 +1379,7 @@ pub(crate) async fn anthropic_messages_handler(
     let mut stop_reason = "end_turn".to_string();
     let mut p_toks = 0usize;
     let mut c_toks = 0usize;
+    let mut cached_toks = 0usize;
     while let Some(ev) = rx.recv().await {
         match ev {
             TokenEvent::Token { text_delta, is_reasoning, .. } => {
@@ -1308,16 +1390,19 @@ pub(crate) async fn anthropic_messages_handler(
                 }
             }
             TokenEvent::PromptLogprobs { .. } => {}
-            TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, .. } => {
+            TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
                 stop_reason = if finish_reason == "length" { "max_tokens".to_string() } else { "end_turn".to_string() };
                 p_toks = prompt_tokens;
                 c_toks = completion_tokens;
+                cached_toks = cached_tokens;
                 break;
             }
         }
     }
 
-    let (mut clean_text, mut parsed_tcs) = if has_tools {
+    let (mut clean_text, mut parsed_tcs) = if tools_disabled {
+        (strip_suppressed_dsml(&text), None)
+    } else if has_tools {
         parse_tool_calls_from_text_with_hints(&text, &tool_hints)
     } else {
         (text.clone(), None)
@@ -1375,7 +1460,8 @@ pub(crate) async fn anthropic_messages_handler(
         "stop_sequence": Value::Null,
         "usage": {
             "input_tokens": p_toks,
-            "output_tokens": c_toks
+            "output_tokens": c_toks,
+            "cache_read_input_tokens": cached_toks
         }
     }))
     .into_response()
@@ -1473,7 +1559,8 @@ pub(crate) async fn responses_handler(
     };
     let max_thinking_tokens = resolve_thinking_budget(enable_thinking, max_tokens, None, effort);
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
-    let eff_cache_salt = merge_lora_cache_salt(None, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
+    let user_salt = req.cache_salt.or(req.prompt_cache_key);
+    let eff_cache_salt = merge_lora_cache_salt(user_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
     let params = GenParams {
         max_tokens,
         max_thinking_tokens,

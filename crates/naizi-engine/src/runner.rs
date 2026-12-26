@@ -1253,12 +1253,20 @@ impl LocalGpuRunner {
                 } else {
                     cuda_check(cudaStreamSynchronize(self.stream), "seed_dspark_pre_cap")?;
                     cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "seed_dspark_begin_cap")?;
-                    emit_seed_body(&self.weights, &self.scratch, self.rdma.as_ref(), self.stream)?;
+                    let emit_res = emit_seed_body(&self.weights, &self.scratch, self.rdma.as_ref(), self.stream);
                     let mut g: CudaGraph = std::ptr::null_mut();
-                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "seed_dspark_end_cap")?;
+                    let end_rc = cudaStreamEndCapture(self.stream, &mut g);
+                    if let Err(e) = emit_res {
+                        if !g.is_null() {
+                            let _ = cudaGraphDestroy(g);
+                        }
+                        return Err(e);
+                    }
+                    cuda_check(end_rc, "seed_dspark_end_cap")?;
                     let mut ge: CudaGraphExec = std::ptr::null_mut();
-                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "seed_dspark_inst")?;
-                    cuda_check(cudaGraphDestroy(g), "seed_dspark_dest")?;
+                    let inst_rc = cudaGraphInstantiateWithFlags(&mut ge, g, 0);
+                    let _ = cudaGraphDestroy(g);
+                    cuda_check(inst_rc, "seed_dspark_inst")?;
                     self.seed_dspark_graphs.insert(count, ge);
                     cuda_check(cudaGraphLaunch(ge, self.stream), "seed_dspark_graph_launch")?;
                 }
@@ -1549,12 +1557,20 @@ impl LocalGpuRunner {
                 } else {
                     cuda_check(cudaStreamSynchronize(self.stream), "pre-cap dsp")?;
                     cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCap dsp")?;
-                    emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b_pad, blk, k, chain_mode)?;
+                    let emit_res = emit_dspark_3layers_and_markov(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, b_pad, blk, k, chain_mode);
                     let mut g: CudaGraph = std::ptr::null_mut();
-                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "endCap dsp")?;
+                    let end_rc = cudaStreamEndCapture(self.stream, &mut g);
+                    if let Err(e) = emit_res {
+                        if !g.is_null() {
+                            let _ = cudaGraphDestroy(g);
+                        }
+                        return Err(e);
+                    }
+                    cuda_check(end_rc, "endCap dsp")?;
                     let mut ge: CudaGraphExec = std::ptr::null_mut();
-                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "instCap dsp")?;
-                    cuda_check(cudaGraphDestroy(g), "destCap dsp")?;
+                    let inst_rc = cudaGraphInstantiateWithFlags(&mut ge, g, 0);
+                    let _ = cudaGraphDestroy(g);
+                    cuda_check(inst_rc, "instCap dsp")?;
                     self.dspark_graphs.insert(key, ge);
                     if self.weights.rank == 0 {
                         eprintln!("[NaiZi] Captured 3-Layer DSpark + Markov-256 FP4 Dual-Rail RDMA CUDA Graph (B={}, K={}, chain={})", b_pad, k, chain_mode);
@@ -1636,12 +1652,20 @@ impl LocalGpuRunner {
                 } else {
                     cuda_check(cudaStreamSynchronize(self.stream), "pp2 s0 pre-cap")?;
                     cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "pp2 s0 beginCap")?;
-                    emit_40_layers_and_head(&self.weights, &self.scratch, None, &self.cfg, self.cublas, self.stream, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), m, use_engram, HeadMode::PrefillOnly, -1, 0, false, false, graph_pos_sentinel, 0, self.weights.layers.len())?;
+                    let emit_res = emit_40_layers_and_head(&self.weights, &self.scratch, None, &self.cfg, self.cublas, self.stream, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), m, use_engram, HeadMode::PrefillOnly, -1, 0, false, false, graph_pos_sentinel, 0, self.weights.layers.len());
                     let mut g: CudaGraph = std::ptr::null_mut();
-                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "pp2 s0 endCap")?;
+                    let end_rc = cudaStreamEndCapture(self.stream, &mut g);
+                    if let Err(e) = emit_res {
+                        if !g.is_null() {
+                            let _ = cudaGraphDestroy(g);
+                        }
+                        return Err(e);
+                    }
+                    cuda_check(end_rc, "pp2 s0 endCap")?;
                     let mut ge: CudaGraphExec = std::ptr::null_mut();
-                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "pp2 s0 instCap")?;
-                    cuda_check(cudaGraphDestroy(g), "pp2 s0 destCap")?;
+                    let inst_rc = cudaGraphInstantiateWithFlags(&mut ge, g, 0);
+                    let _ = cudaGraphDestroy(g);
+                    cuda_check(inst_rc, "pp2 s0 instCap")?;
                     self.graphs.insert(key, ge);
                     eprintln!("[NaiZi PP2 Stage 0] Captured 20-Layer Full-Width CUDA Graph (M={}, engram={})", m, use_engram);
                     ge
@@ -1699,12 +1723,20 @@ impl LocalGpuRunner {
                     ge
                 } else {
                     cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "pp2 s1 beginCap")?;
-                    emit_40_layers_and_head(&self.weights, &self.scratch, None, &self.cfg, self.cublas, self.stream, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), m, false, head_mode, -1, 0, false, false, graph_pos_sentinel, 0, self.weights.layers.len())?;
+                    let emit_res = emit_40_layers_and_head(&self.weights, &self.scratch, None, &self.cfg, self.cublas, self.stream, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), m, false, head_mode, -1, 0, false, false, graph_pos_sentinel, 0, self.weights.layers.len());
                     let mut g: CudaGraph = std::ptr::null_mut();
-                    cuda_check(cudaStreamEndCapture(self.stream, &mut g), "pp2 s1 endCap")?;
+                    let end_rc = cudaStreamEndCapture(self.stream, &mut g);
+                    if let Err(e) = emit_res {
+                        if !g.is_null() {
+                            let _ = cudaGraphDestroy(g);
+                        }
+                        return Err(e);
+                    }
+                    cuda_check(end_rc, "pp2 s1 endCap")?;
                     let mut ge: CudaGraphExec = std::ptr::null_mut();
-                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, g, 0), "pp2 s1 instCap")?;
-                    cuda_check(cudaGraphDestroy(g), "pp2 s1 destCap")?;
+                    let inst_rc = cudaGraphInstantiateWithFlags(&mut ge, g, 0);
+                    let _ = cudaGraphDestroy(g);
+                    cuda_check(inst_rc, "pp2 s1 instCap")?;
                     self.graphs.insert(key, ge);
                     eprintln!("[NaiZi PP2 Stage 1] Captured 20-Layer+Head Full-Width CUDA Graph (M={}, mode={:?})", m, head_mode);
                     ge

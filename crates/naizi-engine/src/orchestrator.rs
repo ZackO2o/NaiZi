@@ -2635,18 +2635,28 @@ impl NaiZiEngine {
             s_rows,
             clear_tree_spec,
         );
-        let _ = self.workers.broadcast_raw(&self.rpc_tx_buf);
+        if let Err(e) = self.workers.broadcast_raw(&self.rpc_tx_buf) {
+            self.watchdog.inspect_and_trip_if_fatal(&format!("post_spec_commit broadcast failed: {}", e));
+        }
         for &(sl, bp, nl, rc) in rb_items {
-            let _ = self.runner.exec_rollback_kv(sl, bp, nl, rc);
+            if let Err(e) = self.runner.exec_rollback_kv(sl, bp, nl, rc) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("post_spec_commit rollback_kv failed: {}", e));
+            }
         }
         if let Some((sl, bp, boff, kb, nl)) = alt_commit {
-            let _ = self.runner.exec_commit_tree_b(sl, bp, boff, kb, nl);
+            if let Err(e) = self.runner.exec_commit_tree_b(sl, bp, boff, kb, nl) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("post_spec_commit commit_tree_b failed: {}", e));
+            }
         }
         if do_seed {
-            let _ = self.runner.exec_seed_dspark_rows(s_sids, s_poss, s_rows);
+            if let Err(e) = self.runner.exec_seed_dspark_rows(s_sids, s_poss, s_rows) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("post_spec_commit seed_dspark_rows failed: {}", e));
+            }
         }
         if clear_tree_spec {
-            let _ = self.runner.exec_set_tree_spec(false, 0, 0, 0, 0, &[0xFFFFFFFFu32; 16], &[-1i32; 16]);
+            if let Err(e) = self.runner.exec_set_tree_spec(false, 0, 0, 0, 0, &[0xFFFFFFFFu32; 16], &[-1i32; 16]) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("post_spec_commit clear_tree_spec failed: {}", e));
+            }
         }
     }
 
@@ -2655,9 +2665,13 @@ impl NaiZiEngine {
             return;
         }
         for s in self.workers.iter_mut() {
-            let _ = send_rpc_seed_dspark_batch(s, &mut self.rpc_tx_buf, sids, poss, rows);
+            if let Err(e) = send_rpc_seed_dspark_batch(s, &mut self.rpc_tx_buf, sids, poss, rows) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("seed_dspark_explicit_rows rpc failed: {}", e));
+            }
         }
-        let _ = self.runner.exec_seed_dspark_rows(sids, poss, rows);
+        if let Err(e) = self.runner.exec_seed_dspark_rows(sids, poss, rows) {
+            self.watchdog.inspect_and_trip_if_fatal(&format!("seed_dspark_explicit_rows exec failed: {}", e));
+        }
     }
 
     ///Adaptive Narrow DSpark (blk=5 bidirectional body, k=1..5 Markov steps!)
@@ -2822,10 +2836,14 @@ impl NaiZiEngine {
             return;
         }
         for s in self.workers.iter_mut() {
-            let _ = send_rpc_snapshot_kv_batch(s, &mut self.rpc_tx_buf, &items);
+            if let Err(e) = send_rpc_snapshot_kv_batch(s, &mut self.rpc_tx_buf, &items) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("snapshot_kv_batch rpc failed: {}", e));
+            }
         }
         for (sl, base_pos, snap_cnt) in items {
-            let _ = self.runner.exec_snapshot_kv(sl, base_pos, snap_cnt);
+            if let Err(e) = self.runner.exec_snapshot_kv(sl, base_pos, snap_cnt) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("snapshot_kv_batch exec failed: {}", e));
+            }
         }
     }
 
@@ -2839,10 +2857,14 @@ impl NaiZiEngine {
             return;
         }
         for s in self.workers.iter_mut() {
-            let _ = send_rpc_rollback_kv_batch(s, &mut self.rpc_tx_buf, &items);
+            if let Err(e) = send_rpc_rollback_kv_batch(s, &mut self.rpc_tx_buf, &items) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("rollback_kv_batch rpc failed: {}", e));
+            }
         }
         for (sl, base_pos, new_len, restore_cnt) in items {
-            let _ = self.runner.exec_rollback_kv(sl, base_pos, new_len, restore_cnt);
+            if let Err(e) = self.runner.exec_rollback_kv(sl, base_pos, new_len, restore_cnt) {
+                self.watchdog.inspect_and_trip_if_fatal(&format!("rollback_kv_batch exec failed: {}", e));
+            }
         }
     }
 

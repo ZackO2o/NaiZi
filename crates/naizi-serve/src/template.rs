@@ -339,25 +339,26 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         }
     }
     if let Some(ts) = tools {
-        let tc_is_none = tool_choice
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("none"))
-            .unwrap_or(false);
-        if tc_is_none {
-            sys_parts.push("Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer the user directly in plain text.".to_string());
-        } else if let Some(arr) = ts.as_array() {
+        if let Some(arr) = ts.as_array() {
             if !arr.is_empty() {
+                let tc_is_none = tool_choice
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("none"))
+                    .unwrap_or(false);
                 let mut tc_note = String::new();
                 let last_is_tool = messages.last().map(|m| m.role == "tool").unwrap_or(false);
-                if let Some(tc) = tool_choice {
-                    if tc.as_str() == Some("required") && !last_is_tool {
-                        tc_note = " You MUST call at least one tool now.".to_string();
-                    } else if let Some(fn_name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
-                        if !last_is_tool {
-                            tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
+                if !tc_is_none {
+                    if let Some(tc) = tool_choice {
+                        if tc.as_str() == Some("required") && !last_is_tool {
+                            tc_note = " You MUST call at least one tool now.".to_string();
+                        } else if let Some(fn_name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
+                            if !last_is_tool {
+                                tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
+                            }
                         }
                     }
                 }
+                // Preserve Tools schema in the system prompt even on tool_choice="none" so KV prefix cache stays 100% hot!
                 sys_parts.push(format!(
                     "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using `<｜DSML｜function_calls><｜DSML｜invoke name=\"DECLARED_TOOL_NAME\"><｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>` (or `<tool_call>{{\"name\": \"DECLARED_TOOL_NAME\", \"arguments\": {{...}}}}</tool_call>`). When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
                     tc_note,
@@ -393,7 +394,9 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         if !sys_body.is_empty() {
             push_tokenized_with_images(tokenizer, &sys_body, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
         }
-        if prepared_images.is_empty() && ids.len() >= 128 {
+        // Record pure-text system prefix checkpoint even on multimodal requests (when no image appeared in system prompt),
+        // enabling L2/L3 pre-image text prefix reuse across image swaps (dgxtalk IF005 / MiaAI-Lab #265).
+        if img_cursor == 0 && ids.len() >= 128 {
             shared_prefix_len = Some(ids.len() & !1);
         }
     }
@@ -494,7 +497,12 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                     }
                 }
                 ids.push(TOK_ASSISTANT);
-                ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
+                let emit_hist_think_end = std::env::var("NAIZI_HISTORY_THINK_END")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                if emit_hist_think_end {
+                    ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
+                }
                 let mut txt = extract_content_text_and_images(&m.content, None);
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
@@ -529,6 +537,19 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         let pre_asst_cp = ids.len() & !1;
         if pre_asst_cp >= 128 {
             shared_prefix_len = Some(shared_prefix_len.map_or(pre_asst_cp, |old| old.max(pre_asst_cp)));
+        }
+    }
+
+    // When tool_choice == "none", append the turn-level disable reminder AFTER the conversation history
+    // rather than replacing the system Tools block, keeping the entire system+history prefix cache intact!
+    let tc_is_none_tail = tool_choice
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    if tc_is_none_tail {
+        let note = "\n\n[Note: Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer directly in plain text.]";
+        if let Ok(enc) = tokenizer.encode(note, false) {
+            ids.extend(enc.get_ids().iter().map(|&id| id as i32));
         }
     }
 

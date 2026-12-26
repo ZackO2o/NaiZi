@@ -8,6 +8,8 @@ use crate::rpc::*;
 use crate::runner::LocalGpuRunner;
 use crate::scratch::{rdma_poller_core, will_sp4_prefill, HeadMode, MAX_HEAD_ROWS, PP2_ACT_BUF_STRIDE};
 use anyhow::{bail, Context, Result};
+#[cfg(target_os = "linux")]
+use naizi_core::FatalFaultKind;
 use naizi_core::{FatalWatchdog, ModelConfig};
 use naizi_engram::UringEngramEngine;
 use naizi_fabric::{add_port_offset, DualRailRdmaAllReduce};
@@ -18,6 +20,97 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 use tokenizers::Tokenizer;
+
+#[cfg(target_os = "linux")]
+fn read_worker_uma_avail_mib() -> Option<usize> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut mem_avail_kb: Option<usize> = None;
+    let mut mem_free_kb: Option<usize> = None;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            mem_avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemFree:") {
+            mem_free_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    let kb = match (mem_avail_kb, mem_free_kb) {
+        (Some(a), Some(f)) => a.max(f),
+        (Some(a), None) => a,
+        (None, Some(f)) => f,
+        (None, None) => return None,
+    };
+    Some(kb / 1024)
+}
+
+/// Background GB10 UMA memory watchdog for worker ranks (dgxtalk B036):
+/// GB10 cudaMalloc memory is uncharged to cgroups so Linux OOM killer cannot stop a unified-memory freeze.
+/// Trips FatalWatchdog(UmaCriticalLow) cleanly if worker UMA stays below critical floor after malloc_trim(0).
+fn spawn_worker_uma_watchdog(rank: usize, wd: std::sync::Arc<FatalWatchdog>) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (rank, wd);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let crit_mib: usize = std::env::var("NAIZI_WORKER_UMA_CRITICAL_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1024);
+        if crit_mib == 0 {
+            return;
+        }
+        let warn_mib: usize = std::env::var("NAIZI_MIN_FREE_UMA_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3072);
+        let _ = std::thread::Builder::new()
+            .name(format!("naizi-uma-wd-r{}", rank))
+            .spawn(move || {
+                let mut consecutive_crit = 0u32;
+                let mut warned = false;
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    if wd.is_tripped() {
+                        break;
+                    }
+                    let Some(avail) = read_worker_uma_avail_mib() else { continue; };
+                    if avail < crit_mib {
+                        // SAFETY: glibc malloc_trim(0) safely returns freed arena pages to the OS.
+                        unsafe { libc::malloc_trim(0); }
+                        let after = read_worker_uma_avail_mib().unwrap_or(avail);
+                        if after < crit_mib {
+                            consecutive_crit += 1;
+                            if consecutive_crit >= 2 {
+                                wd.trip(
+                                    FatalFaultKind::UmaCriticalLow,
+                                    format!(
+                                        "worker rank {} UMA critical low ({} MiB < {} MiB floor after malloc_trim)",
+                                        rank, after, crit_mib
+                                    ),
+                                );
+                                break;
+                            }
+                        } else {
+                            consecutive_crit = 0;
+                        }
+                    } else {
+                        consecutive_crit = 0;
+                        if avail < warn_mib {
+                            if !warned {
+                                eprintln!(
+                                    "[NaiZi Rank {}] WARNING: worker UMA headroom low ({} MiB < {} MiB)",
+                                    rank, avail, warn_mib
+                                );
+                                warned = true;
+                            }
+                        } else {
+                            warned = false;
+                        }
+                    }
+                }
+            });
+    }
+}
 
 /// Ring-4 dual-rail HCA configuration for switchless 4-node GB10 clusters.
 #[derive(Clone, Debug)]
@@ -302,6 +395,8 @@ pub fn run_worker_with_options(
     let max_ctx_len = max_comp_len * min_ratio;
 
     let (mut runner, kv_rdma, pp2_pipe, mut pp2_kv) = if is_pp2 {
+        let wd = FatalWatchdog::new(true);
+        spawn_worker_uma_watchdog(rank, wd);
         let pipe = KvRdmaTransport::init(1, rdma_master_addr, rail_devs, gid_indices, 200)?;
         let runner = LocalGpuRunner::new(cfg, weights, None, max_m, max_slots, max_comp_len)?;
         let pk = if kv_pool_enabled {
@@ -324,6 +419,7 @@ pub fn run_worker_with_options(
         let max_payload = 80 * 1024 * 1024;
         let poller_core = rdma_poller_core();
         let wd = FatalWatchdog::new(true);
+        spawn_worker_uma_watchdog(rank, wd.clone());
         let rdma = DualRailRdmaAllReduce::init_ring4_with_watchdog(
             rank,
             rdma_master_addr,
@@ -347,6 +443,7 @@ pub fn run_worker_with_options(
         let max_payload = max_m.min(8192) * cfg.text_config.hidden_size * 2;
         let poller_core = rdma_poller_core();
         let wd = FatalWatchdog::new(true);
+        spawn_worker_uma_watchdog(rank, wd.clone());
         let rdma = DualRailRdmaAllReduce::init_with_watchdog(rank, rdma_master_addr, rail_devs, gid_indices, max_payload, poller_core, Some(wd))?;
         let runner = LocalGpuRunner::new(cfg, weights, Some(rdma), max_m, max_slots, max_comp_len)?;
 

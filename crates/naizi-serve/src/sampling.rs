@@ -508,7 +508,52 @@ impl ActiveSlot {
             }
             seen_sorted.clear();
             top64.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            return self.sample_from_top64_constrained(&top64, abs_pos, eos, tokenizer);
+            // Check Top-64 first (fast path); if 0 of Top-64 satisfy the JSON schema, scan full vocab
+            // rather than silently falling back to unconstrained sampling (WenFeng #7)!
+            if let Some(ref g) = self.json_grammar {
+                let mut allowed: Vec<(i32, f32)> = Vec::with_capacity(64);
+                for &(id, logit) in &top64 {
+                    if id == eos || id == TOK_EOT {
+                        if g.can_finish() {
+                            allowed.push((id, logit));
+                        }
+                        continue;
+                    }
+                    if id >= 0 {
+                        if let Ok(piece) = tokenizer.decode(&[id as u32], true) {
+                            if !piece.is_empty() && g.try_advance_str(&piece).is_some() {
+                                allowed.push((id, logit));
+                            }
+                        }
+                    }
+                }
+                if !allowed.is_empty() {
+                    return self.sample_from_top64(&allowed, abs_pos);
+                }
+                let mut best_id: Option<i32> = None;
+                let mut best_v = f32::NEG_INFINITY;
+                for (i, &raw_v) in logits.iter().enumerate() {
+                    if !raw_v.is_finite() || raw_v <= best_v {
+                        continue;
+                    }
+                    let id = i as i32;
+                    let ok = if id == eos || id == TOK_EOT {
+                        g.can_finish()
+                    } else if let Ok(piece) = tokenizer.decode(&[id as u32], true) {
+                        !piece.is_empty() && g.try_advance_str(&piece).is_some()
+                    } else {
+                        false
+                    };
+                    if ok {
+                        best_v = raw_v;
+                        best_id = Some(id);
+                    }
+                }
+                if let Some(id) = best_id {
+                    return id;
+                }
+            }
+            return self.sample_from_top64(&top64, abs_pos);
         }
         self.sample_from_logits(logits, abs_pos)
     }

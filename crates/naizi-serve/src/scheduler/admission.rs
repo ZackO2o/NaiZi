@@ -199,13 +199,28 @@ impl SchedulerLoop {
                     if req.tx.is_closed() {
                         continue;
                     }
-                    // Refresh LoRA cache salt against live lora_epoch so requests queued prior to a
-                    // hot-swap never match warm KV slots generated under the previous LoRA adapter.
+                    // Refresh LoRA cache salt against live lora_epoch while preserving any user tenant prefix!
                     if req.params.lora_scale_q8 > 0 {
                         let live_epoch = self.lora_epoch.load(Ordering::Relaxed);
                         let expected_tag = format!("lora:{}:{}", live_epoch, req.params.lora_scale_q8);
                         if !req.cache_salt.as_deref().map(|s| s.ends_with(&expected_tag)).unwrap_or(false) {
-                            req.cache_salt = Some(expected_tag);
+                            let user_prefix = req.cache_salt.as_deref().and_then(|s| {
+                                if let Some(idx) = s.rfind("|lora:") {
+                                    let p = &s[..idx];
+                                    if !p.is_empty() { Some(p.to_string()) } else { None }
+                                } else if s.starts_with("lora:") {
+                                    None
+                                } else if !s.is_empty() {
+                                    Some(s.to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                            req.cache_salt = crate::types::merge_lora_cache_salt(
+                                user_prefix,
+                                live_epoch,
+                                req.params.lora_scale_q8,
+                            );
                         }
                     }
                     if req.params.prompt_echo_logprobs {
@@ -279,8 +294,17 @@ impl SchedulerLoop {
                         }
                     }
 
-                    let l23_match = if req_has_images || req.cache_salt.is_some() {
+                    // Allow multimodal requests to reuse pure-text pre-image prefixes from L2/L3 KV Store
+                    // (fixes cached=0 drop on image swap, dgxtalk IF005 / MiaAI-Lab #265)!
+                    let l23_match = if req.cache_salt.is_some() {
                         None
+                    } else if req_has_images {
+                        let first_img_start = req.images.iter().map(|(s, _)| *s).min().unwrap_or(0);
+                        if first_img_start >= 64 {
+                            engine.kv_store_find_longest(&req.prompt_tokens[..first_img_start])
+                        } else {
+                            None
+                        }
                     } else {
                         engine.kv_store_find_longest(&req.prompt_tokens)
                     };
@@ -324,52 +348,57 @@ impl SchedulerLoop {
                         None => false,
                     };
 
-                    //KV Pool Oversubscription Admission Guard:
-                    //Guarantees 16 x 100K distinct cold requests (1.6M > 1.1M pool) NEVER exhaust physical FP4 pages!
-                    //Reclaim idle cached warm slots first; if active slots still reserve too much of the pool, defer safely to `waiting`.
-                    if !active.is_empty() {
-                        let pool_cap = engine.kv_pool_total_pages().saturating_sub(64);
-                        let active_rem_pages: usize = active
-                            .iter()
-                            .map(|sl| {
-                                let rem = sl.prompt_len.saturating_sub(sl.prefill_pos) + sl.params.max_tokens.min(4096);
-                                est_kv_pages_for_tokens(rem)
-                            })
-                            .sum();
-                        let new_priv_toks = if !use_l23 && best_pos.is_some() && best_hit_len >= 512 {
-                            req.prompt_tokens.len().saturating_sub(best_hit_len) + req.params.max_tokens.min(4096) + 512
-                        } else {
-                            req.prompt_tokens.len() + req.params.max_tokens.min(4096)
-                        };
-                        let new_need_pages = est_kv_pages_for_tokens(new_priv_toks);
-                        let min_uma = uma_guard_min_mib();
-                        let uma_low = min_uma > 0
-                            && read_uma_mem_available_mib().map(|m| m < min_uma).unwrap_or(false);
-                        if uma_low || engine.kv_pool_used_pages() + active_rem_pages + new_need_pages > pool_cap {
-                            // First evict non-matching idle warm slots to L2/L3 to free physical pages & UMA headroom
-                            let protect_sid = if !use_l23 { best_pos.map(|fi| free_slots[fi]) } else { None };
-                            for &idle_sid in free_slots.iter() {
-                                if !uma_low && engine.kv_pool_used_pages() + active_rem_pages + new_need_pages <= pool_cap {
-                                    break;
-                                }
-                                if Some(idle_sid) == protect_sid {
-                                    continue;
-                                }
-                                if !slot_cache[idle_sid as usize].is_empty() {
-                                    if slot_cache_salt[idle_sid as usize].is_none() && slot_image_sigs[idle_sid as usize].is_empty() {
-                                        engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
-                                    }
-                                    clear_slot_meta_at(slot_cache, slot_cache_salt, slot_image_sigs, slot_cached_first_tok, slot_dspark_valid, slot_lineage, idle_sid);
-                                    engine.reset_slot(idle_sid);
-                                }
+                    //KV Pool Oversubscription + GB10 UMA Admission Guard (active even when active.is_empty() for B036!):
+                    let min_uma = uma_guard_min_mib();
+                    let uma_low = min_uma > 0
+                        && read_uma_mem_available_mib().map(|m| m < min_uma).unwrap_or(false);
+                    let pool_cap = engine.kv_pool_total_pages().saturating_sub(64);
+                    let active_rem_pages: usize = active
+                        .iter()
+                        .map(|sl| {
+                            let rem = sl.prompt_len.saturating_sub(sl.prefill_pos) + sl.params.max_tokens.min(4096);
+                            est_kv_pages_for_tokens(rem)
+                        })
+                        .sum();
+                    let new_priv_toks = if !use_l23 && best_pos.is_some() && best_hit_len >= 512 {
+                        req.prompt_tokens.len().saturating_sub(best_hit_len) + req.params.max_tokens.min(4096) + 512
+                    } else {
+                        req.prompt_tokens.len() + req.params.max_tokens.min(4096)
+                    };
+                    let new_need_pages = est_kv_pages_for_tokens(new_priv_toks);
+                    let pool_over = !active.is_empty()
+                        && engine.kv_pool_used_pages() + active_rem_pages + new_need_pages > pool_cap;
+                    if uma_low || pool_over {
+                        // First evict non-matching idle warm slots to L2/L3 to free physical pages & UMA headroom
+                        let protect_sid = if !use_l23 { best_pos.map(|fi| free_slots[fi]) } else { None };
+                        for &idle_sid in free_slots.iter() {
+                            if !uma_low && engine.kv_pool_used_pages() + active_rem_pages + new_need_pages <= pool_cap {
+                                break;
                             }
-                            let still_uma_low = min_uma > 0
-                                && !active.is_empty()
-                                && read_uma_mem_available_mib().map(|m| m < min_uma).unwrap_or(false);
-                            if still_uma_low || engine.kv_pool_used_pages() + active_rem_pages + new_need_pages > pool_cap {
-                                deferred.push(req);
+                            if Some(idle_sid) == protect_sid {
                                 continue;
                             }
+                            if !slot_cache[idle_sid as usize].is_empty() {
+                                if slot_cache_salt[idle_sid as usize].is_none() && slot_image_sigs[idle_sid as usize].is_empty() {
+                                    engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
+                                }
+                                clear_slot_meta_at(slot_cache, slot_cache_salt, slot_image_sigs, slot_cached_first_tok, slot_dspark_valid, slot_lineage, idle_sid);
+                                engine.reset_slot(idle_sid);
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        if uma_low {
+                            // SAFETY: glibc malloc_trim(0) safely returns freed arena pages to the OS.
+                            unsafe { libc::malloc_trim(0); }
+                        }
+                        let still_uma_low = min_uma > 0
+                            && !active.is_empty()
+                            && read_uma_mem_available_mib().map(|m| m < min_uma).unwrap_or(false);
+                        let still_pool_over = !active.is_empty()
+                            && engine.kv_pool_used_pages() + active_rem_pages + new_need_pages > pool_cap;
+                        if still_uma_low || still_pool_over {
+                            deferred.push(req);
+                            continue;
                         }
                     }
 
@@ -402,6 +431,11 @@ impl SchedulerLoop {
                                     clear_slot_meta_at(slot_cache, slot_cache_salt, slot_image_sigs, slot_cached_first_tok, slot_dspark_valid, slot_lineage, dst_sid);
                                 }
                                 if let Some(shared_pgs) = engine.fork_slot_kv(warm_sid, dst_sid, best_hit_len) {
+                                    // Preserve hot shared-prefix LRU order (MiaAI-Lab #245): move warm_sid to MRU tail!
+                                    if let Some(w_pos) = free_slots.iter().position(|&s| s == warm_sid) {
+                                        free_slots.remove(w_pos);
+                                        free_slots.push_back(warm_sid);
+                                    }
                                     link_cow_lineage_at(slot_lineage, next_lineage_id, warm_sid, dst_sid);
                                     cow_fork_hits.fetch_add(1, Ordering::Relaxed);
                                     cow_pages_shared.fetch_add(shared_pgs as u64, Ordering::Relaxed);
@@ -476,11 +510,7 @@ impl SchedulerLoop {
                                 if slot_cache_salt[idle_sid as usize].is_none() && slot_image_sigs[idle_sid as usize].is_empty() {
                                     engine.kv_store_save_slot(idle_sid, &slot_cache[idle_sid as usize], slot_dspark_valid[idle_sid as usize]);
                                 }
-                                slot_cache[idle_sid as usize].clear();
-                                slot_cache_salt[idle_sid as usize] = None;
-                                slot_image_sigs[idle_sid as usize].clear();
-                                slot_cached_first_tok[idle_sid as usize] = None;
-                                slot_dspark_valid[idle_sid as usize] = false;
+                                clear_slot_meta_at(slot_cache, slot_cache_salt, slot_image_sigs, slot_cached_first_tok, slot_dspark_valid, slot_lineage, idle_sid);
                                 engine.reset_slot(idle_sid);
                             }
                         }
@@ -530,6 +560,8 @@ impl SchedulerLoop {
                     } else {
                         None
                     };
+                    let first_img_start = req.images.iter().map(|(s, _)| *s).min().unwrap_or(usize::MAX);
+                    let safe_shared_prefix_len = req.shared_prefix_len.filter(|&cp| !req_has_images || cp <= first_img_start);
                     let mut new_slot = ActiveSlot {
                         slot_id,
                         all_tokens: req.prompt_tokens,
@@ -537,7 +569,7 @@ impl SchedulerLoop {
                         cached_tokens: prefill_start,
                         cache_salt: req.cache_salt,
                         prompt_sig,
-                        shared_prefix_len: if req_has_images { None } else { req.shared_prefix_len },
+                        shared_prefix_len: safe_shared_prefix_len,
                         image_spans: encoded_spans,
                         image_sigs: req_image_sigs,
                         has_images: req_has_images,

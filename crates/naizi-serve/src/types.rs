@@ -192,6 +192,8 @@ pub(crate) struct ChatCompletionReq {
     #[serde(default)]
     pub(crate) cache_salt: Option<String>,
     #[serde(default)]
+    pub(crate) prompt_cache_key: Option<String>,
+    #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
 
@@ -234,6 +236,8 @@ pub(crate) struct RawCompletionReq {
     #[serde(default)]
     pub(crate) cache_salt: Option<String>,
     #[serde(default)]
+    pub(crate) prompt_cache_key: Option<String>,
+    #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
 
@@ -260,6 +264,12 @@ pub(crate) struct AnthropicReq {
     pub(crate) thinking: Option<Value>,
     #[serde(default)]
     pub(crate) tools: Option<Value>,
+    #[serde(default)]
+    pub(crate) tool_choice: Option<Value>,
+    #[serde(default)]
+    pub(crate) cache_salt: Option<String>,
+    #[serde(default)]
+    pub(crate) prompt_cache_key: Option<String>,
     #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
@@ -298,6 +308,10 @@ pub(crate) struct ResponsesReq {
     pub(crate) top_p: Option<f32>,
     #[serde(default)]
     pub(crate) reasoning: Option<Value>,
+    #[serde(default)]
+    pub(crate) cache_salt: Option<String>,
+    #[serde(default)]
+    pub(crate) prompt_cache_key: Option<String>,
     #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
