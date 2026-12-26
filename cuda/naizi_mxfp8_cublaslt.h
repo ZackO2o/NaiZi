@@ -9,6 +9,7 @@ extern "C" {
 // Native Blackwell sm_121a Block-32 MXFP8 cuBLASLt & Fused Attention Projection Kernels
 int naizi_fp8_block32_mxfp8_prewarm_decode(int max_m, int max_n, int max_k);
 int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream);
+int naizi_fp8_block32_mxfp8_prewarm_prefill_tp2(cudaStream_t stream);
 int naizi_fp8_block32_mxfp8_precache_wsf(
     const uint8_t* w_scale_blk32,
     int N, int K,

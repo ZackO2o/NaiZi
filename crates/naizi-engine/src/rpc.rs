@@ -203,6 +203,8 @@ pub(crate) const RPC_TAG_DRAFT_DSPARK_LOCAL: u8 = 24;
 pub(crate) const RPC_TAG_STEP_TOKENS_COMPACT: u8 = 25;
 pub(crate) const RPC_TAG_SET_LORA_MASK: u8 = 26;
 pub(crate) const RPC_TAG_SWAP_LORA: u8 = 27;
+pub(crate) const RPC_TAG_SWAP_LORA_BYTES: u8 = 28;
+pub(crate) const RPC_TAG_PROJECT_WOB: u8 = 29;
 
 #[inline]
 pub(crate) fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -963,6 +965,63 @@ pub(crate) fn read_f32_slice(stream: &mut TcpStream, dst: &mut [f32]) -> Result<
     let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, nbytes) };
     stream.read_exact(raw)?;
     Ok(())
+}
+
+/// Broadcast raw PEFT LoRA adapter bytes (`adapter_config.json` + `adapter_model.safetensors`)
+/// to zero-disk worker ranks so hot-swapping requires ZERO local LoRA files on workers!
+pub(crate) fn send_rpc_swap_lora_bytes(
+    stream: &mut TcpStream,
+    tx: &mut Vec<u8>,
+    name: &str,
+    path_label: &str,
+    cfg_json: Option<&[u8]>,
+    st_bytes: &[u8],
+) -> Result<()> {
+    tx.clear();
+    tx.push(RPC_TAG_SWAP_LORA_BYTES);
+    let nb = name.as_bytes();
+    push_u32(tx, nb.len() as u32);
+    tx.extend_from_slice(nb);
+    let pb = path_label.as_bytes();
+    push_u32(tx, pb.len() as u32);
+    tx.extend_from_slice(pb);
+    let cb = cfg_json.unwrap_or(&[]);
+    push_u32(tx, cb.len() as u32);
+    tx.extend_from_slice(cb);
+    push_u64(tx, st_bytes.len() as u64);
+    stream.write_all(tx)?;
+    stream.write_all(st_bytes)?;
+    let status = read_u8(stream)?;
+    if status != 0 {
+        anyhow::bail!("Worker failed loading inline LoRA bytes (status={})", status);
+    }
+    Ok(())
+}
+
+pub(crate) fn send_rpc_project_wob(
+    s: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    local_lid: usize,
+    target_kind: u8,
+    rank_r: usize,
+    dirs_f32: &[f32],
+) -> Result<Vec<f32>> {
+    buf.clear();
+    buf.push(RPC_TAG_PROJECT_WOB);
+    push_u32(buf, local_lid as u32);
+    buf.push(target_kind);
+    push_u32(buf, rank_r as u32);
+    push_u32(buf, dirs_f32.len() as u32);
+    s.write_all(buf)?;
+    write_f32_slice(s, dirs_f32)?;
+    let status = read_u8(s)?;
+    if status != 0 {
+        bail!("Worker RPC_TAG_PROJECT_WOB failed with status {}", status);
+    }
+    let out_len = read_u32(s)? as usize;
+    let mut out = vec![0.0f32; out_len];
+    read_f32_slice(s, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]

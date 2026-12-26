@@ -2,7 +2,8 @@
 //! Binary-Root Tree-DSpark, 3-Tier KV Store, and 12-Path Fatal Watchdog integration.
 
 use crate::engram_worker::{AsyncEngramWorker, DsparkStats};
-use crate::loader::{load_vision_weights, VisionGpuWeights};
+use crate::loader::{load_vision_weights, SafetensorsIndex, VisionGpuWeights};
+use crate::loader_exl3::{load_full_model_pp2_rank0_and_stream, load_full_model_rank0_and_stream};
 use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local, load_native_mxfp_range};
 use crate::rpc::*;
 use crate::runner::LocalGpuRunner;
@@ -134,16 +135,26 @@ impl NaiZiEngine {
             }
         };
 
-        if !is_native_mxfp_model_dir(model_dir) {
+        let is_native = is_native_mxfp_model_dir(model_dir);
+        let is_exl3 = !is_native
+            && SafetensorsIndex::open_lazy(model_dir)
+                .map(|idx| idx.has("layers.0.attn.wq_a.trellis"))
+                .unwrap_or(false);
+        let dwm_overlay_buf: Option<PathBuf> = std::env::var("NAIZI_DWM_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let dwm_overlay_dir = dwm_overlay_buf.as_deref();
+        if !is_native && !is_exl3 {
             anyhow::bail!(
-                "NaiZi requires official unmodified MXFP8+MXFP4+BF16 safetensors weights in {}",
+                "NaiZi requires either official MXFP8+MXFP4+BF16 safetensors or EXL3 safetensors weights in {}",
                 model_dir.display()
             );
         }
 
         // 1. Accept (world_size - 1) worker control connections ordered by rank (0 for TP1, 1 for TP2/PP2, N-1 for TP4/TP8)
         let world_size = parallel_mode.world_size();
-        let workers = if world_size > 1 {
+        let mut workers = if world_size > 1 {
             let listener = TcpListener::bind(ctrl_bind_addr)
                 .with_context(|| format!("Rank 0 failed binding control addr {}", ctrl_bind_addr))?;
             eprintln!(
@@ -165,7 +176,11 @@ impl NaiZiEngine {
 
         match parallel_mode {
             ParallelMode::Tp1 => {
-                let (weights, embed_host) = load_native_mxfp_local(model_dir, &cfg, 0, 1, load_dspark)?;
+                let (weights, embed_host) = if is_native {
+                    load_native_mxfp_local(model_dir, &cfg, 0, 1, load_dspark)?
+                } else {
+                    load_full_model_rank0_and_stream(model_dir, dwm_overlay_dir, engram_dir, &cfg, 1, load_dspark, None)?
+                };
                 let has_dspark = weights.dspark.is_some();
                 let runner = LocalGpuRunner::new(
                     cfg.clone(), weights, None, max_m, max_slots, max_comp_len,
@@ -193,6 +208,11 @@ impl NaiZiEngine {
                 })
             }
             ParallelMode::Tp4 => {
+                if !is_native {
+                    anyhow::bail!(
+                        "TP4 requires official unmodified MXFP8+MXFP4+BF16 safetensors weights; use --parallel tp2 for EXL3 checkpoints"
+                    );
+                }
                 let (weights, embed_host) = load_native_mxfp_local(model_dir, &cfg, 0, 4, load_dspark)?;
                 let has_dspark = weights.dspark.is_some();
 
@@ -270,8 +290,12 @@ impl NaiZiEngine {
                 );
             }
             ParallelMode::Tp2 => {
-                // 2. Load Rank 0 exact TP2 shard directly from local NVMe
-                let (weights, embed_host) = load_native_mxfp_local(model_dir, &cfg, 0, 2, load_dspark)?;
+                // 2. Load Rank 0 exact TP2 shard (Native local NVMe OR EXL3 with zero-disk TCP stream to Rank 1)
+                let (weights, embed_host) = if is_native {
+                    load_native_mxfp_local(model_dir, &cfg, 0, 2, load_dspark)?
+                } else {
+                    load_full_model_rank0_and_stream(model_dir, dwm_overlay_dir, engram_dir, &cfg, 2, load_dspark, workers.primary_mut())?
+                };
                 let has_dspark = weights.dspark.is_some();
 
                 // 3. Establish Dual-Rail 200GbE ConnectX-7 RoCEv2 Zero-Copy UMA AllReduce
@@ -370,8 +394,15 @@ impl NaiZiEngine {
             }
             ParallelMode::Pp2 => {
                 // 2. Asymmetric PP2: Stage 0 (Rank 0 = L0..20 + local Engram) + Stage 1 (Rank 1 = L20..40 + full Head + 3L DSpark)
-                let (weights, embed_host) = load_native_mxfp_range(model_dir, &cfg, 0, 1, 0, 20, false, false)?;
-                let has_dspark = load_dspark;
+                let (weights, embed_host, has_dspark) = if is_native {
+                    let (w, emb) = load_native_mxfp_range(model_dir, &cfg, 0, 1, 0, 20, false, false)?;
+                    (w, emb, load_dspark)
+                } else {
+                    let r1 = workers
+                        .primary_mut()
+                        .ok_or_else(|| anyhow::anyhow!("PP2 requires connected Rank 1 worker"))?;
+                    load_full_model_pp2_rank0_and_stream(model_dir, dwm_overlay_dir, engram_dir, &cfg, 20, load_dspark, r1)?
+                };
 
                 // 3. Dual-Rail 400GbE One-Sided CX-7 Activation Pipeline (328 MiB >= 2 x 161 MiB double-buffer)
                 let pp2_pipe = KvRdmaTransport::init(0, rdma_bind_addr, rail_devs, gid_indices, 200)?;
@@ -799,19 +830,147 @@ impl NaiZiEngine {
     }
 
     /// Hot-swap or unload a PEFT LoRA adapter across all ranks in lockstep (zero server restart!).
+    /// Reads files once on Rank 0 and broadcasts inline safetensors bytes to all worker ranks
+    /// (works identically on both zero-disk EXL3 workers and local-NVMe TP4 workers, with atomic rollback).
     pub fn swap_lora(&mut self, dir: Option<&Path>) -> Result<Option<(String, usize, f32, usize, usize)>> {
-        let path_str = dir.map(|p| p.to_string_lossy().into_owned());
-        for s in self.workers.iter_mut() {
-            send_rpc_swap_lora(s, &mut self.rpc_tx_buf, path_str.as_deref())?;
+        if let Some(p) = dir {
+            let cfg_path = p.join("adapter_config.json");
+            let st_path = p.join("adapter_model.safetensors");
+            let cfg_bytes = if cfg_path.exists() {
+                Some(std::fs::read(&cfg_path).with_context(|| format!("Reading {}", cfg_path.display()))?)
+            } else {
+                None
+            };
+            let st_bytes = std::fs::read(&st_path).with_context(|| format!("Reading {}", st_path.display()))?;
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("lora")
+                .to_string();
+            let path_label = p.to_string_lossy().into_owned();
+            // Load Rank 0 first (validates rank, shapes, and GPU allocation before touching workers)
+            let summary = self.runner.exec_swap_lora_bytes(&name, &path_label, cfg_bytes.as_deref(), &st_bytes)?;
+            let mut failed_worker: Option<(usize, anyhow::Error)> = None;
+            for (wi, s) in self.workers.iter_mut().enumerate() {
+                if let Err(e) = send_rpc_swap_lora_bytes(
+                    s,
+                    &mut self.rpc_tx_buf,
+                    &name,
+                    &path_label,
+                    cfg_bytes.as_deref(),
+                    &st_bytes,
+                ) {
+                    failed_worker = Some((wi, e));
+                    break;
+                }
+            }
+            if let Some((fail_wi, e)) = failed_worker {
+                for s in self.workers.iter_mut().take(fail_wi) {
+                    let _ = send_rpc_swap_lora(s, &mut self.rpc_tx_buf, None);
+                }
+                let _ = self.runner.exec_swap_lora(None);
+                self.last_lora_active = false;
+                return Err(e);
+            }
+            self.last_lora_active = false;
+            eprintln!(
+                "[NaiZi LoRA] Cluster loaded `{}` (r={}, alpha={}, tensors={}, {:.1} KiB/rank) from {}",
+                summary.0,
+                summary.1,
+                summary.2,
+                summary.3,
+                summary.4 as f64 / 1024.0,
+                p.display()
+            );
+            Ok(Some(summary))
+        } else {
+            for s in self.workers.iter_mut() {
+                send_rpc_swap_lora(s, &mut self.rpc_tx_buf, None)?;
+            }
+            self.last_lora_active = false;
+            self.runner.exec_swap_lora(None)
         }
-        self.last_lora_active = false;
-        self.runner.exec_swap_lora(dir)
     }
 
     pub fn active_lora_info(&self) -> Option<(String, String, usize, f32, usize, usize)> {
         self.runner.weights.lora.as_ref().map(|a| {
             (a.name.clone(), a.path.clone(), a.rank_r, a.alpha, a.num_tensors, a.total_gpu_bytes)
         })
+    }
+
+    /// Offline residual-stream probe: runs a single prompt through all 40 layers on slot 0
+    /// (with LoRA disabled) and returns the last-token 4-stream-averaged mHC hidden vector `[num_layers * H]`.
+    pub fn probe_prompt_hidden_states(&mut self, token_ids: &[i32]) -> Result<Vec<f32>> {
+        if token_ids.is_empty() {
+            anyhow::bail!("probe_prompt_hidden_states requires non-empty token_ids");
+        }
+        self.runner.set_layer_probe(true)?;
+        self.reset_slot(0);
+        let n = token_ids.len();
+        let pad = self.cfg.pad_token_id;
+        let slot_ids = vec![0i32; n];
+        let positions: Vec<i32> = (0..n).map(|p| p as i32).collect();
+        let mut ctx4 = Vec::with_capacity(n);
+        for p in 0..n {
+            ctx4.push([
+                token_ids[p],
+                if p >= 1 { token_ids[p - 1] } else { pad },
+                if p >= 2 { token_ids[p - 2] } else { pad },
+                if p >= 3 { token_ids[p - 3] } else { pad },
+            ]);
+        }
+        let zero_lora = vec![0u8; n];
+        self.set_lora_rows(&zero_lora)?;
+        let _ = self.forward_prefill_chunk(&slot_ids, token_ids, &positions, &ctx4, true, None)?;
+        let hidden = self.runner.read_layer_probe_f32()?;
+        self.reset_slot(0);
+        Ok(hidden)
+    }
+
+    /// Disable and free the temporary offline probe buffer.
+    pub fn disable_layer_probe(&mut self) -> Result<()> {
+        self.runner.set_layer_probe(false)
+    }
+
+    /// Exact closed-form TP-gathered projection `A_full[r, k_full] = dirs[r, :] @ W[:, k_full]`.
+    /// `target_kind`: `0 = attn.wo_b`, `1 = ffn.shared_experts.w2`.
+    pub fn project_target_directions(
+        &mut self,
+        lid: usize,
+        target_kind: u8,
+        rank_r: usize,
+        dirs_f32: &[f32],
+    ) -> Result<Vec<f32>> {
+        let tc = &self.cfg.text_config;
+        let k_full = if target_kind == 0 {
+            tc.o_groups * tc.o_lora_rank
+        } else {
+            tc.moe_intermediate_size
+        };
+        let world_size = self.parallel_mode.world_size();
+        let k_local = k_full / world_size;
+        let a0 = self.runner.exec_project_wob_rows(lid, target_kind, dirs_f32, rank_r)?;
+        if world_size == 1 {
+            return Ok(a0);
+        }
+        let mut a_full = vec![0.0f32; rank_r * k_full];
+        for j in 0..rank_r {
+            a_full[j * k_full..j * k_full + k_local]
+                .copy_from_slice(&a0[j * k_local..(j + 1) * k_local]);
+        }
+        for (wi, s) in self.workers.iter_mut().enumerate() {
+            let rank = wi + 1;
+            let a_w = send_rpc_project_wob(s, &mut self.rpc_tx_buf, lid, target_kind, rank_r, dirs_f32)?;
+            if a_w.len() != rank_r * k_local {
+                anyhow::bail!("Worker rank {} project_target returned {} floats (expected {})", rank, a_w.len(), rank_r * k_local);
+            }
+            for j in 0..rank_r {
+                let dst_off = j * k_full + rank * k_local;
+                a_full[dst_off..dst_off + k_local]
+                    .copy_from_slice(&a_w[j * k_local..(j + 1) * k_local]);
+            }
+        }
+        Ok(a_full)
     }
 
     ///Zero-Copy L0 CoW Prefix Fork on ALL ranks in lockstep (0 B RDMA, ~0.03 ms, 1x physical FP4 pages!).
@@ -1508,10 +1667,10 @@ impl NaiZiEngine {
             let use_split_l0 = !rdma_prefetched_hit
                 && rs_half_staged
                 && use_engram
-                && !need_logits
                 && m_chunk >= 4096
                 && self.runner.weights.layer_start == 0
-                && self.runner.weights.layers.len() > 14;
+                && self.runner.weights.layers.len() > 14
+                && self.engram.as_ref().map(|e| !e.is_prefetched(ctx4_batch)).unwrap_or(false);
             if use_split_l0 {
                 let m_half = m_chunk / 2;
                 let single_slot = slot_ids.first().map(|&s0| slot_ids.iter().all(|&x| x == s0)).unwrap_or(false);
@@ -1528,19 +1687,22 @@ impl NaiZiEngine {
                 Self::stage_embed_and_engram_parallel_off(base, &self.embed_host, h, vmax, &token_ids[m_half..], None, 0);
                 let engram_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
 
-                let next_rdma_plan = if let (Some(ntoks), Some(ref nctx)) = (next_tokens, &next_ctx4) {
-                    let nm = ntoks.len();
-                    let next_rs = will_row_shard_prefill(
-                        self.runner.rdma.is_some(), self.runner.weights.layer_start,
-                        nm as i32, h as i32, sh_inter_local, next_yoco_keep,
-                    );
-                    let n_stage_rows = if next_rs { nm / 2 } else { nm };
-                    let n_bytes = n_stage_rows * h * 2 + n_stage_rows * 6144 * 2 * 2;
-                    if nm >= 64 && nm == nctx.len() && n_bytes <= naizi_kv::KV_STAGING_BYTES {
-                        Some((nm, n_bytes, next_rs))
+                let next_rdma_plan = if !need_logits {
+                    if let (Some(ntoks), Some(ref nctx)) = (next_tokens, &next_ctx4) {
+                        let nm = ntoks.len();
+                        let next_rs = will_row_shard_prefill(
+                            self.runner.rdma.is_some(), self.runner.weights.layer_start,
+                            nm as i32, h as i32, sh_inter_local, next_yoco_keep,
+                        );
+                        let n_stage_rows = if next_rs { nm / 2 } else { nm };
+                        let n_bytes = n_stage_rows * h * 2 + n_stage_rows * 6144 * 2 * 2;
+                        if nm >= 64 && nm == nctx.len() && n_bytes <= naizi_kv::KV_STAGING_BYTES {
+                            Some((nm, n_bytes, next_rs))
+                        } else { None }
                     } else { None }
                 } else { None };
                 let want_h2d_ack = next_rdma_plan.is_some();
+                let split_head_mode = if need_logits { HeadMode::LastLogits } else { HeadMode::PrefillOnly };
 
                 let t_gpu = Instant::now();
                 //Send ONLY 80 MiB embed (~1.9 ms) & trigger Layer 0 IMMEDIATELY on both GPUs!
@@ -1549,7 +1711,7 @@ impl NaiZiEngine {
                 if let Some(s) = self.workers.primary_mut() {
                     send_rpc_step_rdma(
                         s, &mut self.rpc_tx_buf, slot_ids, positions,
-                        true, self.use_cuda_graph, HeadMode::PrefillOnly, yoco_keep, yoco_swa_min_pos,
+                        true, self.use_cuda_graph, split_head_mode, yoco_keep, yoco_swa_min_pos,
                         want_h2d_ack, true, true,
                     ).context("split_l0 RPC send failed")?;
                 }
@@ -1662,6 +1824,23 @@ impl NaiZiEngine {
                             Ok(())
                         }),
                     ).context("Rank 0 split_l0_finish failed")?;
+                } else if need_logits {
+                    let v_local = self.runner.weights.vocab_local;
+                    let v_full = self.cfg.text_config.vocab_size;
+                    let mut full_logits = vec![0.0f32; v_full];
+                    self.runner.exec_split_l0_finish_with_head(
+                        m_chunk, eng1_ptr, yoco_keep, yoco_swa_min_pos, single_slot,
+                        HeadMode::LastLogits, Some(&mut full_logits[..v_local]), None::<fn() -> Result<()>>,
+                    ).context("Rank 0 split_l0_finish_with_head failed")?;
+                    if let Some(old_eng) = self.rank0_eng_buf.take() {
+                        if let Some(eng) = self.engram.as_ref() { eng.recycle(old_eng); }
+                    }
+                    if let Some(s) = self.workers.primary_mut() {
+                        read_f32_slice(s, &mut full_logits[v_local..]).context("Rank 1 split_l0 logits recv failed")?;
+                    }
+                    let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!("[CHUNK M={} yoco={} rs=true split_l0=3phase logits=true] prep={:.1}ms gpu={:.1}ms ({:.0} tok/s)", m_chunk, yoco_keep, engram_ms, gpu_ms, (m_chunk as f64) * 1000.0 / gpu_ms.max(1e-6));
+                    return Ok((Some(full_logits), engram_ms, gpu_ms));
                 } else {
                     self.runner.exec_split_l0_finish(
                         m_chunk, eng1_ptr, yoco_keep, yoco_swa_min_pos, single_slot, None::<fn() -> Result<()>>,
@@ -1730,8 +1909,10 @@ impl NaiZiEngine {
                 None
             };
 
-            if let (Some(eng), Some(ref nxt)) = (self.engram.as_mut(), &next_ctx4) {
-                eng.prefetch(nxt.clone());
+            if m_chunk >= 512 {
+                if let (Some(eng), Some(ref nxt)) = (self.engram.as_mut(), &next_ctx4) {
+                    eng.prefetch(nxt.clone());
+                }
             }
 
             let t_gpu = Instant::now();
@@ -2021,11 +2202,11 @@ impl NaiZiEngine {
             let pipe_ptr = self.pp2_pipe.as_ref().context("pp2_pipe missing")?.staging_ptr();
             let xfer_bytes = self
                 .runner
-                .exec_pp2_stage0(slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph, pipe_ptr)
+                .exec_pp2_stage0(slot_ids, positions, &embed_bf16, &engram_full, use_engram, false, pipe_ptr)
                 .context("PP2 Stage 0 all_rows_logits failed")?;
             self.pp2_pipe.as_ref().context("pp2_pipe missing")?.write_to_remote(0, 0, xfer_bytes).context("PP2 RDMA write failed")?;
             let s = self.workers.primary_mut().context("PP2 Stage 1 worker RPC missing")?;
-            send_rpc_pp2_stage1(s, &mut self.rpc_tx_buf, 0, slot_ids, positions, self.use_cuda_graph, HeadMode::AllRowsLogits)
+            send_rpc_pp2_stage1(s, &mut self.rpc_tx_buf, 0, slot_ids, positions, false, HeadMode::AllRowsLogits)
                 .context("PP2 Stage 1 RPC failed")?;
             let _ = read_u8(s).context("PP2 Stage 1 ACK failed")?;
             let mut full_logits = vec![0.0f32; m * self.cfg.text_config.vocab_size];
@@ -2036,7 +2217,7 @@ impl NaiZiEngine {
         if let Some(s) = self.workers.primary_mut() {
             send_rpc_step(
                 s, &mut self.rpc_tx_buf, slot_ids, positions, &embed_bf16, &engram_full,
-                use_engram, self.use_cuda_graph, HeadMode::AllRowsLogits, -1, 0,
+                use_engram, false, HeadMode::AllRowsLogits, -1, 0,
             ).context("Rank 0 RPC send failed")?;
         }
         let v_local = self.runner.weights.vocab_local;
@@ -2044,7 +2225,7 @@ impl NaiZiEngine {
         let mut r0_logits = vec![0.0f32; m * v_local];
         let mut r1_logits = vec![0.0f32; m * v_local];
         self.runner.exec_step(
-            slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+            slot_ids, positions, &embed_bf16, &engram_full, use_engram, false,
             HeadMode::AllRowsLogits, -1, 0, Some(&mut r0_logits), None,
         ).context("Rank 0 exec_step failed")?;
         if let Some(s) = self.workers.primary_mut() {

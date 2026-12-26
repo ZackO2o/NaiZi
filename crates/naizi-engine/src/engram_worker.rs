@@ -25,7 +25,7 @@ pub(crate) struct AsyncEngramWorker {
     req_tx: std::sync::mpsc::Sender<EngramWorkerReq>,
     resp_rx: std::sync::mpsc::Receiver<([Vec<u16>; 2], f64)>,
     split_rx: std::sync::mpsc::Receiver<Vec<u16>>,
-    recycle_tx: std::sync::mpsc::Sender<[Vec<u16>; 2]>,
+    recycle_tx: std::sync::mpsc::SyncSender<[Vec<u16>; 2]>,
     io_error: Arc<AtomicBool>,
     in_flight: Option<Vec<[i32; 4]>>,
 }
@@ -35,7 +35,7 @@ impl AsyncEngramWorker {
         let (req_tx, req_rx) = std::sync::mpsc::channel::<EngramWorkerReq>();
         let (resp_tx, resp_rx) = std::sync::mpsc::channel::<([Vec<u16>; 2], f64)>();
         let (split_tx, split_rx) = std::sync::mpsc::channel::<Vec<u16>>();
-        let (recycle_tx, recycle_rx) = std::sync::mpsc::channel::<[Vec<u16>; 2]>();
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<[Vec<u16>; 2]>(2);
         let io_error = Arc::new(AtomicBool::new(false));
         let io_err_bg = Arc::clone(&io_error);
         std::thread::Builder::new()
@@ -76,7 +76,6 @@ impl AsyncEngramWorker {
                             let need = ctx4_batch.len() * 6144;
                             let [mut e0, mut e1] = recycle_rx.try_recv().unwrap_or_else(|_| [Vec::new(), Vec::new()]);
                             e0.resize(need, 0u16);
-                            e1.resize(need, 0u16);
                             if let Err(err) = engram.gather_batch_bf16(0, &ctx4_batch, &mut e0) {
                                 eprintln!("[NaiZi Engram] FATAL gather_batch_bf16(L1) error: {}", err);
                                 io_err_bg.store(true, Ordering::Release);
@@ -86,6 +85,7 @@ impl AsyncEngramWorker {
                                 engram.set_active_decode(false);
                                 break;
                             }
+                            e1.resize(need, 0u16);
                             if let Err(err) = engram.gather_batch_bf16(1, &ctx4_batch, &mut e1) {
                                 eprintln!("[NaiZi Engram] FATAL gather_batch_bf16(L14) error: {}", err);
                                 io_err_bg.store(true, Ordering::Release);
@@ -136,7 +136,7 @@ impl AsyncEngramWorker {
 
     pub(crate) fn recycle(&self, bufs: [Vec<u16>; 2]) {
         if bufs[0].capacity() >= 6144 * 4 {
-            let _ = self.recycle_tx.send(bufs);
+            let _ = self.recycle_tx.try_send(bufs);
         }
     }
 

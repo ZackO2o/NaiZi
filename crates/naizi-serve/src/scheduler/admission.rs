@@ -21,6 +21,9 @@ impl SchedulerLoop {
         let n = req.prompt_tokens.len();
         let v_full = self.engine.cfg.text_config.vocab_size;
         let pad = self.pad;
+        // Exact BF16 path (M<=64) for short prompts eliminates MXFP8/FP8 activation noise on NLL;
+        // longer documents keep 192-row batches for high throughput.
+        let chunk_cap = if n <= 2048 { 64usize } else { 192usize };
         let mut token_logprobs: Vec<Option<f32>> = vec![None; n];
         let mut ok = true;
         let mut start = 0usize;
@@ -29,7 +32,7 @@ impl SchedulerLoop {
                 ok = false;
                 break;
             }
-            let end = (start + 192).min(n);
+            let end = (start + chunk_cap).min(n);
             let m = end - start;
             let slot_ids = vec![sid; m];
             let positions: Vec<i32> = (start..end).map(|p| p as i32).collect();
@@ -43,34 +46,78 @@ impl SchedulerLoop {
                 ]);
             }
             let lora_rows = vec![req.params.lora_scale_q8; m];
-            let _ = self.engine.set_lora_rows(&lora_rows);
-            match self.engine.forward_all_rows_logits(&slot_ids, &req.prompt_tokens[start..end], &positions, &ctx4) {
-                Ok((logits, _, _)) => {
-                    for r in 0..m {
-                        let abs_pos = start + r;
-                        if abs_pos + 1 >= n {
-                            break;
-                        }
-                        let next_tok = req.prompt_tokens[abs_pos + 1] as usize;
-                        let row = &logits[r * v_full..(r + 1) * v_full];
-                        if next_tok < row.len() {
-                            let mut max_v = f32::NEG_INFINITY;
-                            for &v in row {
-                                if v > max_v {
-                                    max_v = v;
+            if check_engine_res(
+                self.engine.set_lora_rows(&lora_rows),
+                &self.watchdog,
+                "prompt_echo_logprobs_lora",
+            ).is_none() {
+                ok = false;
+                break;
+            }
+            match check_engine_res(
+                self.engine.forward_all_rows_logits(&slot_ids, &req.prompt_tokens[start..end], &positions, &ctx4),
+                &self.watchdog,
+                "prompt_echo_logprobs_forward",
+            ) {
+                Some((logits, _, _)) => {
+                    let score_rows = m.min(n.saturating_sub(start + 1));
+                    if score_rows > 0 {
+                        let prompt_slice = &req.prompt_tokens[start + 1..start + 1 + score_rows];
+                        let out_slice = &mut token_logprobs[start + 1..start + 1 + score_rows];
+                        let n_threads = score_rows.min(8);
+                        if n_threads <= 1 {
+                            for r in 0..score_rows {
+                                let next_tok = prompt_slice[r] as usize;
+                                let row = &logits[r * v_full..(r + 1) * v_full];
+                                if next_tok < row.len() {
+                                    let mut max_v = f32::NEG_INFINITY;
+                                    for &v in row {
+                                        if v > max_v {
+                                            max_v = v;
+                                        }
+                                    }
+                                    let mut sum_exp = 0.0f64;
+                                    for &v in row {
+                                        sum_exp += ((v - max_v) as f64).exp();
+                                    }
+                                    let lp = (row[next_tok] - max_v) as f64 - sum_exp.ln();
+                                    out_slice[r] = Some(lp as f32);
                                 }
                             }
-                            let mut sum_exp = 0.0f64;
-                            for &v in row {
-                                sum_exp += ((v - max_v) as f64).exp();
-                            }
-                            let lp = (row[next_tok] - max_v) as f64 - sum_exp.ln();
-                            token_logprobs[abs_pos + 1] = Some(lp as f32);
+                        } else {
+                            let per = (score_rows + n_threads - 1) / n_threads;
+                            let logits_ref = &logits;
+                            std::thread::scope(|scope| {
+                                for (ti, out_chunk) in out_slice.chunks_mut(per).enumerate() {
+                                    let r_base = ti * per;
+                                    let tok_chunk = &prompt_slice[r_base..r_base + out_chunk.len()];
+                                    scope.spawn(move || {
+                                        for (local_r, slot_out) in out_chunk.iter_mut().enumerate() {
+                                            let r = r_base + local_r;
+                                            let next_tok = tok_chunk[local_r] as usize;
+                                            let row = &logits_ref[r * v_full..(r + 1) * v_full];
+                                            if next_tok < row.len() {
+                                                let mut max_v = f32::NEG_INFINITY;
+                                                for &v in row {
+                                                    if v > max_v {
+                                                        max_v = v;
+                                                    }
+                                                }
+                                                let mut sum_exp = 0.0f64;
+                                                for &v in row {
+                                                    sum_exp += ((v - max_v) as f64).exp();
+                                                }
+                                                let lp = (row[next_tok] - max_v) as f64 - sum_exp.ln();
+                                                *slot_out = Some(lp as f32);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
                         }
                     }
                 }
-                Err(e) => {
-                    eprintln!("[NaiZi Fidelity] forward_all_rows_logits failed: {}", e);
+                None => {
                     ok = false;
                     break;
                 }
@@ -518,7 +565,7 @@ impl SchedulerLoop {
                         reject_hint_pos: 0,
                         reject_hint_toks: [-1; 4],
                         reject_hint_len: 0,
-                        json_grammar: req.params.json_mode.map(naizi_guard::JsonGrammarState::new),
+                        json_grammar: req.params.build_json_grammar(),
                         tx: req.tx,
                     };
                     if let Some(ftok) = exact_replay_tok {
@@ -614,7 +661,7 @@ impl SchedulerLoop {
                                         reject_hint_pos: 0,
                                         reject_hint_toks: [-1; 4],
                                         reject_hint_len: 0,
-                                        json_grammar: wreq.params.json_mode.map(naizi_guard::JsonGrammarState::new),
+                                        json_grammar: wreq.params.build_json_grammar(),
                                         tx: wreq.tx,
                                     });
                                     continue;

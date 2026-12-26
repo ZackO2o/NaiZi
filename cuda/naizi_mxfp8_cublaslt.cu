@@ -716,7 +716,7 @@ void mxfp8_wqb_rope_3stage_kernel(
     }
 }
 
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256)
 void mxfp8_wo_a_to_mxfp8_swz_3stage_kernel(
     const uint8_t* __restrict__ a_q_base,
     const uint8_t* __restrict__ a_sf_base,
@@ -1027,6 +1027,60 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     cublasLtMatmulAlgo_t algo;
     for (int mi = 0; mi < 6; ++mi) {
         for (int si = 0; si < 9; ++si) {
+            bool cached = false;
+            bool ok = g_ctx.find_or_tune_plan(
+                ms[mi], shapes[si][0], shapes[si][1], shapes[si][2],
+                g_ctx.desc_fp8, d_tmp_w, g_ctx.d_a_q, d_tmp_y,
+                stream, layA, layB, layD, algo, cached
+            );
+            if (ok && !cached) {
+                cublasLtMatrixLayoutDestroy(layA);
+                cublasLtMatrixLayoutDestroy(layB);
+                cublasLtMatrixLayoutDestroy(layD);
+            }
+        }
+    }
+    cudaStreamSynchronize(stream);
+    cudaFree(d_tmp_y);
+    cudaFree(d_tmp_w);
+    return 0;
+}
+
+extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_tp2(cudaStream_t stream) {
+    cudaError_t err = g_ctx.ensure_init();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    const int max_m = 8192, max_n = 25600, max_k = 6144;
+    const int k_blk_pad = ((max_k >> 5) + 3) & ~3;
+    const int m_pad = (max_m + 127) & ~127;
+    const int n_pad = (max_n + 127) & ~127;
+    err = g_ctx.ensure_buf(g_ctx.d_a_q,  g_ctx.a_q_cap,  static_cast<size_t>(max_m) * max_k);          if (err != cudaSuccess) return static_cast<int>(err);
+    err = g_ctx.ensure_buf(g_ctx.d_a_sf, g_ctx.a_sf_cap, static_cast<size_t>(m_pad) * k_blk_pad);      if (err != cudaSuccess) return static_cast<int>(err);
+    err = g_ctx.ensure_buf(g_ctx.d_w_sf, g_ctx.w_sf_cap, static_cast<size_t>(n_pad) * k_blk_pad);      if (err != cudaSuccess) return static_cast<int>(err);
+    void* d_tmp_w = nullptr;
+    void* d_tmp_y = nullptr;
+    const size_t tmp_w_bytes = static_cast<size_t>(25600) * 6144ull;
+    const size_t tmp_y_bytes = static_cast<size_t>(max_m) * 25600ull * 2ull;
+    err = cudaMalloc(&d_tmp_w, tmp_w_bytes);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = cudaMalloc(&d_tmp_y, tmp_y_bytes);
+    if (err != cudaSuccess) { cudaFree(d_tmp_w); return static_cast<int>(err); }
+    cudaMemsetAsync(g_ctx.d_a_q,  0,    static_cast<size_t>(max_m) * max_k, stream);
+    cudaMemsetAsync(g_ctx.d_a_sf, 0x7F, static_cast<size_t>(m_pad) * k_blk_pad, stream);
+    cudaMemsetAsync(g_ctx.d_w_sf, 0x7F, static_cast<size_t>(n_pad) * k_blk_pad, stream);
+    cudaMemsetAsync(d_tmp_w,      0,    tmp_w_bytes, stream);
+    const void* w_sf = g_ctx.d_w_sf;
+    const void* a_sf = g_ctx.d_a_sf;
+    cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sf, sizeof(w_sf));
+    cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_sf, sizeof(a_sf));
+    const int ms[3] = {8192, 4096, 2048};
+    const int shapes[2][3] = {
+        {25600, 6144, 25600},
+        {16384, 1280, 16384},
+    };
+    cublasLtMatrixLayout_t layA, layB, layD;
+    cublasLtMatmulAlgo_t algo;
+    for (int mi = 0; mi < 3; ++mi) {
+        for (int si = 0; si < 2; ++si) {
             bool cached = false;
             bool ok = g_ctx.find_or_tune_plan(
                 ms[mi], shapes[si][0], shapes[si][1], shapes[si][2],

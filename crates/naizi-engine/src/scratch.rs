@@ -214,7 +214,8 @@ pub(crate) struct GpuScratch {
     pub(crate) d_sub_out: *mut u16,
     pub(crate) d_sub_out_zc_off: Option<u64>,
 
-    // Scratch & MoE grouping
+    // Scratch, EXL3 pre-Had & MoE grouping
+    pub(crate) d_a_had: *mut c_void,
     pub(crate) d_splitk: *mut f32,
     pub(crate) d_moe_group_scratch: *mut c_void,
 
@@ -247,6 +248,7 @@ pub(crate) struct GpuScratch {
     pub(crate) d_sh_gate: *mut u16,
     pub(crate) d_sh_up: *mut u16,
     pub(crate) d_moe_gate: *mut u16,
+    pub(crate) d_moe_up: *mut u16,
     pub(crate) d_moe_accum_f32: *mut f32,
 
     //SP4 4-Node Sequence-Parallel Prefill Scratch (allocated only when world_size == 4)
@@ -295,6 +297,8 @@ pub(crate) struct GpuScratch {
     pub(crate) d_lora_rows: *mut u8,
     pub(crate) d_lora_part: *mut f32,
     pub(crate) active_lora: std::sync::atomic::AtomicBool,
+    // Optional offline residual-stream probe buffer (`[local_layers, 4, H]` BF16, null in production)
+    pub(crate) d_probe_h4: *mut u16,
     owned_ptrs: Vec<*mut c_void>,
 }
 
@@ -317,6 +321,7 @@ impl GpuScratch {
         world_size: usize,
         local_num_layers: usize,
         has_engram_layers: bool,
+        is_native_mxfp: bool,
         max_m: usize,
         max_slots: usize,
         max_comp_len: usize,
@@ -364,10 +369,11 @@ impl GpuScratch {
         //  - d_q (512 MiB) <-> d_moe_gate (216 MiB) <-> d_wo_mid (64 MiB)
         //  - d_attn_out (512 MiB) <-> d_engram_kv (400 MiB) <-> d_iq (256 MiB) <-> d_sh_gate + d_sh_up (72 MiB)
         //  - d_sub_out (160 MiB) <-> d_attn_partial (160 MiB)
-        let d_moe_gate_ptr = if moe_gate_elems <= q_elems {
-            d_q_ptr
+        let (d_moe_gate_ptr, d_moe_up_ptr) = if 2 * moe_gate_elems <= q_elems {
+            // SAFETY: Disjoint second half of `d_q_ptr` (length `q_elems >= 2 * moe_gate_elems`).
+            (d_q_ptr, unsafe { d_q_ptr.add(moe_gate_elems) })
         } else {
-            owned.alloc_typed::<u16>(moe_gate_elems)?
+            (owned.alloc_typed::<u16>(moe_gate_elems)?, owned.alloc_typed::<u16>(moe_gate_elems)?)
         };
         let wo_mid_elems = max_m * g_local * tc.o_lora_rank;
         let d_wo_mid_ptr = if wo_mid_elems <= q_elems {
@@ -424,6 +430,11 @@ impl GpuScratch {
             d_sub_out: d_sub_out_ptr,
             d_sub_out_zc_off,
 
+            d_a_had: if is_native_mxfp {
+                std::ptr::null_mut()
+            } else {
+                owned.alloc_typed::<u16>(max_m.min(256) * 16384)? as *mut c_void
+            },
             d_splitk: owned.alloc_typed::<f32>((max_m.min(256) * 16384).max(4 * 1024 * 1024).max(vocab_local * 4))?,
             d_moe_group_scratch: owned.alloc_zeroed::<u8>((512 * 1024).max(262_144 + max_m * tc.num_experts_per_tok * 12))? as *mut c_void,
 
@@ -461,7 +472,12 @@ impl GpuScratch {
             d_sh_gate: d_sh_gate_ptr,
             d_sh_up: d_sh_up_ptr,
             d_moe_gate: d_moe_gate_ptr,
-            d_moe_accum_f32: owned.alloc_typed::<f32>(max_m.min(8192) * h)?,
+            d_moe_up: d_moe_up_ptr,
+            d_moe_accum_f32: owned.alloc_typed::<f32>(if world_size == 2 {
+                if is_native_mxfp { max_m * h } else { max_m.min(1024) * h }
+            } else {
+                max_m.min(8192) * h
+            })?,
             d_sp4_x_q4: if sp4_enabled { owned.alloc_typed::<u8>(max_m * h)? } else { std::ptr::null_mut() },
             d_sp4_x_sf: if sp4_enabled { owned.alloc_typed::<u8>(max_m * (h / 32))? } else { std::ptr::null_mut() },
             d_sp4_x_fp8: if sp4_enabled { owned.alloc_typed::<u8>(m_shard * h)? } else { std::ptr::null_mut() },
@@ -510,6 +526,7 @@ impl GpuScratch {
             d_lora_rows: owned.alloc_zeroed::<u8>(max_m)?,
             d_lora_part: owned.alloc_typed::<f32>(max_m * 8 * 64)?,
             active_lora: std::sync::atomic::AtomicBool::new(false),
+            d_probe_h4: std::ptr::null_mut(),
             owned_ptrs: owned.into_vec(),
         })
     }

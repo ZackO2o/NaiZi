@@ -9,9 +9,10 @@
 //! - Immediate `MADV_DONTNEED` + `POSIX_FADV_DONTNEED` shard eviction -> zero Linux 7.0 64KB page cache bloat!
 
 use crate::loader::{
-    ArenaBuilder, CompressorGpuWeights, DsparkGpuWeights, EngramGpuWeights, EpMxFp4Experts,
-    Fp8Weight, FullModelGpuWeights, HeadWeight, IndexerGpuWeights, LayerGpuWeights,
-    SafetensorsIndex, Sp4FullAttnGpu,
+    ArenaBuilder, CompressorGpuWeights, DsparkGpuWeights, EngramGpuWeights, EngramWkvWeight,
+    EpMxFp4Experts, Fp8Weight, FullModelGpuWeights, HeadWeight, IndexerGpuWeights,
+    LayerGpuWeights, LinearWeight, RoutedExpertsWeight, SafetensorsIndex, Sp4FullAttnGpu,
+    WoBWeight,
 };
 use anyhow::{bail, Result};
 use naizi_core::ModelConfig;
@@ -21,7 +22,9 @@ use std::time::Instant;
 /// Detect whether `model_dir` holds official unquantized MXFP8+MXFP4+BF16 safetensors weights.
 pub fn is_native_mxfp_model_dir(model_dir: &Path) -> bool {
     if let Ok(idx) = SafetensorsIndex::open_lazy(model_dir) {
-        idx.has("layers.0.attn.wq_a.weight") && idx.has("layers.0.attn.wq_a.scale")
+        idx.has("layers.0.attn.wq_a.weight")
+            && idx.has("layers.0.attn.wq_a.scale")
+            && !idx.has("layers.0.attn.wq_a.trellis")
     } else {
         false
     }
@@ -218,7 +221,7 @@ fn load_native_layer(
     let inter_local = tc.moe_intermediate_size / world_size;
     // Pre-open all shards referenced by this layer so 384 experts can be sharded in parallel across Grace cores!
     store.ensure_shards_for_prefix(&format!("{}.", prefix))?;
-    let mut ab = ArenaBuilder::new(2048 * 1024 * 1024);
+    let mut ab = ArenaBuilder::new(if world_size <= 2 { 3600 } else { 2048 } * 1024 * 1024);
 
     let attn_norm_off = push_bf16_tensor(store, &mut ab, &format!("{}.attn_norm.weight", prefix))?;
     let ffn_norm_off = push_bf16_tensor(store, &mut ab, &format!("{}.ffn_norm.weight", prefix))?;
@@ -569,13 +572,13 @@ fn load_native_layer(
             norm: base.add(norm) as *mut u16,
         });
         let indexer = indexer_off.map(|(wqb, wp, wk, kn)| IndexerGpuWeights {
-            wq_b: wqb.resolve(base),
+            wq_b: LinearWeight::MxFp8(wqb.resolve(base)),
             weights_proj: base.add(wp) as *mut u16,
             wk: wk.map(|o| base.add(o) as *mut u16).unwrap_or(std::ptr::null_mut()),
             k_norm: kn.map(|o| base.add(o) as *mut u16).unwrap_or(std::ptr::null_mut()),
         });
         let engram = engram_off.map(|(wkv, qw, kw)| EngramGpuWeights {
-            wkv: wkv.resolve(base),
+            wkv: EngramWkvWeight::Fp8 { w: base.add(wkv.w_off), s: base.add(wkv.s_off) },
             q_weight: base.add(qw) as *mut u16,
             k_weight: base.add(kw) as *mut u16,
         });
@@ -591,14 +594,19 @@ fn load_native_layer(
             hc_ffn_fn: base.add(hc_ffn_fn_off) as *mut f32,
             hc_ffn_scale: base.add(hc_ffn_scale_off) as *mut f32,
             hc_ffn_base: base.add(hc_ffn_base_off) as *mut f32,
-            wq_a: wq_a_off.resolve(base),
+            wq_a: LinearWeight::MxFp8(wq_a_off.resolve(base)),
             q_norm: base.add(q_norm_off) as *mut u16,
-            wq_b: wq_b_off.resolve(base),
-            wkv: wkv_off.resolve(base),
+            wq_b: LinearWeight::MxFp8(wq_b_off.resolve(base)),
+            wkv: LinearWeight::MxFp8(wkv_off.resolve(base)),
             kv_norm: base.add(kv_norm_off) as *mut u16,
             attn_sink: base.add(attn_sink_off) as *mut f32,
-            wo_a: wo_a_off.resolve(base),
-            wo_b: wo_b_off.resolve(base),
+            wo_a_slices: Vec::new(),
+            wo_a_trellis_ptrs: std::ptr::null(),
+            wo_a_suh_ptrs: std::ptr::null(),
+            wo_a_svh_ptrs: std::ptr::null(),
+            wo_a_mxfp8: Some(wo_a_off.resolve(base)),
+            wo_b: WoBWeight::NativeFp8(wo_b_off.resolve(base)),
+            sp2_peer: None,
             sp4_full: sp4_attn_offs.zip(sp4_sh_offs).map(|((wqb_f, sink_f, woa_f, wob_f), (sw1_f, sw3_f, sw2_f))| {
                 Sp4FullAttnGpu {
                     wq_b: wqb_f.resolve(base),
@@ -616,10 +624,10 @@ fn load_native_layer(
             gate_w_bf16: base.add(gate_w_off) as *mut u16,
             gate_bias_f32: base.add(gate_bias_off) as *mut f32,
             gate_bias_vl_f32: gate_bias_vl_off.map(|o| base.add(o) as *mut f32).unwrap_or(std::ptr::null_mut()),
-            shared_w1: sh_w1_off.resolve(base),
-            shared_w3: sh_w3_off.resolve(base),
-            shared_w2: sh_w2_off.resolve(base),
-            routed: EpMxFp4Experts {
+            shared_w1: LinearWeight::MxFp8(sh_w1_off.resolve(base)),
+            shared_w3: LinearWeight::MxFp8(sh_w3_off.resolve(base)),
+            shared_w2: LinearWeight::MxFp8(sh_w2_off.resolve(base)),
+            routed: RoutedExpertsWeight::MxFp4(EpMxFp4Experts {
                 exp_start: routed_exp_start,
                 exp_count: routed_exp_count as i32,
                 inter: routed_inter as i32,
@@ -629,7 +637,7 @@ fn load_native_layer(
                 s3_ptrs: pbase.add(s3_po) as *mut *const u8,
                 w2_ptrs: pbase.add(w2_po) as *mut *const u8,
                 s2_ptrs: pbase.add(s2_po) as *mut *const u8,
-            },
+            }),
             total_gpu_bytes,
         })
     }
@@ -798,7 +806,7 @@ pub fn load_native_mxfp_range(
         unsafe {
             Some(DsparkGpuWeights {
                 _arena: d_arena,
-                main_proj: main_proj_off.resolve(db),
+                main_proj: LinearWeight::MxFp8(main_proj_off.resolve(db)),
                 main_norm: db.add(main_norm_off) as *mut u16,
                 layers: d_layers,
                 final_norm: db.add(final_norm_off) as *mut u16,
@@ -828,7 +836,7 @@ pub fn load_native_mxfp_range(
                 dspark,
                 lora: None,
                 final_norm: if has_head { hb.add(final_norm_off) as *mut u16 } else { std::ptr::null_mut() },
-                head: HeadWeight {
+                head: HeadWeight::Bf16 {
                     w: if has_head { hb.add(head_off) as *mut u16 } else { std::ptr::null_mut() },
                     n: head_n,
                     k: head_k,

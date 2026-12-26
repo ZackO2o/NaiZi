@@ -1218,6 +1218,7 @@ mod tests {
                 explicit_seed: true,
                 start_in_thinking: false,
                 json_mode: None,
+                json_schema: None,
                 logprobs: false,
                 top_logprobs: 0,
                 ignore_eos: false,

@@ -38,11 +38,22 @@ pub(crate) struct GenParams {
     pub(crate) explicit_seed: bool,
     pub(crate) start_in_thinking: bool,
     pub(crate) json_mode: Option<bool>,
+    pub(crate) json_schema: Option<std::sync::Arc<naizi_guard::CompiledSchema>>,
     pub(crate) logprobs: bool,
     pub(crate) top_logprobs: usize,
     pub(crate) ignore_eos: bool,
     pub(crate) prompt_echo_logprobs: bool,
     pub(crate) lora_scale_q8: u8,
+}
+
+impl GenParams {
+    pub(crate) fn build_json_grammar(&self) -> Option<naizi_guard::JsonGrammarState> {
+        if let Some(ref schema) = self.json_schema {
+            Some(naizi_guard::JsonGrammarState::from_schema(std::sync::Arc::clone(schema)))
+        } else {
+            self.json_mode.map(naizi_guard::JsonGrammarState::new)
+        }
+    }
 }
 
 pub(crate) enum LoraCmd {
@@ -56,6 +67,17 @@ pub(crate) struct LoraLoadReq {
     pub(crate) path: String,
 }
 
+fn default_uncensored_lora_scale_q8() -> u8 {
+    static SCALE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("NAIZI_UNCENSORED_SCALE_Q8")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .map(|v| v.clamp(1, 255) as u8)
+            .unwrap_or(100)
+    })
+}
+
 #[inline]
 pub(crate) fn resolve_lora_scale_q8(model: &str, explicit: Option<f32>) -> u8 {
     if let Some(s) = explicit {
@@ -65,7 +87,7 @@ pub(crate) fn resolve_lora_scale_q8(model: &str, explicit: Option<f32>) -> u8 {
         return (s * 100.0).round().clamp(0.0, 255.0) as u8;
     }
     if naizi_guard::is_uncensored_model(model) {
-        100
+        default_uncensored_lora_scale_q8()
     } else {
         0
     }

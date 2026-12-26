@@ -2354,6 +2354,38 @@ int naizi_compact_blk_rows_bf16(
     return (int)cudaGetLastError();
 }
 
+__global__ void clamped_swiglu_kernel(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    __nv_bfloat16* __restrict__ out,
+    int n, float limit
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = __bfloat162float(gate[i]);
+    float u = __bfloat162float(up[i]);
+    if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    float y = (g / (1.0f + expf(-g))) * u;
+    out[i] = __float2bfloat16(y);
+}
+
+int naizi_clamped_swiglu_bf16(
+    const void* gate_bf16, const void* up_bf16, void* out_bf16,
+    int num_elems, float limit, cudaStream_t stream
+) {
+    if (num_elems <= 0) return 0;
+    clamped_swiglu_kernel<<<(num_elems + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(gate_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(up_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16),
+        num_elems, limit
+    );
+    return (int)cudaGetLastError();
+}
+
 int naizi_expand_embed_mhc4_bf16(
     const void* emb_bf16, void* out_h4_bf16, float* out_pre_mix,
     int M, int H, cudaStream_t stream

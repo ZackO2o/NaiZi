@@ -166,8 +166,11 @@ pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl Into
         })
     };
     let mut entries = vec![make_entry(&st.cfg.model_name)];
-    if st.cfg.model_name != naizi_guard::MODEL_UNCENSORED_ID {
+    if st.cfg.model_name == naizi_guard::MODEL_OFFICIAL_ID {
         entries.push(make_entry(naizi_guard::MODEL_UNCENSORED_ID));
+    } else if !st.cfg.model_name.to_ascii_lowercase().ends_with("-uncensored") {
+        let unc_id = format!("{}-Uncensored", st.cfg.model_name);
+        entries.push(make_entry(&unc_id));
     }
     Json(json!({
         "object": "list",
@@ -244,6 +247,31 @@ fn api_err(status: StatusCode, err_type: &str, msg: impl Into<String>, anthropic
     } else {
         (status, Json(json!({"error": {"message": message, "type": err_type}}))).into_response()
     }
+}
+
+fn default_thinking_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NAIZI_DEFAULT_THINKING")
+            .map(|v| {
+                let s = v.trim();
+                s == "1"
+                    || s.eq_ignore_ascii_case("on")
+                    || s.eq_ignore_ascii_case("true")
+                    || s.eq_ignore_ascii_case("enabled")
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn default_thinking_min_max_tokens() -> usize {
+    static MIN_TOKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_TOKS.get_or_init(|| {
+        std::env::var("NAIZI_DEFAULT_THINKING_MIN_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(6144)
+    })
 }
 
 /// Shared admission check (queue cap + UMA OOM floor + model validation) across all inference endpoints.
@@ -366,7 +394,7 @@ pub(crate) async fn chat_completions_handler(
                 _ => false,
             })
         })
-        .unwrap_or(false);
+        .unwrap_or_else(default_thinking_enabled);
     let effort_budget = map_reasoning_effort_budget(req.reasoning_effort.as_ref());
     let tools_disabled = req
         .tool_choice
@@ -409,9 +437,14 @@ pub(crate) async fn chat_completions_handler(
     }
 
     let avail = st.max_ctx.saturating_sub(prompt_tokens.len()).max(1);
+    let default_max_toks = if enable_thinking && default_thinking_enabled() {
+        default_thinking_min_max_tokens()
+    } else {
+        1024
+    };
     let max_tokens = match naizi_guard::validate_max_tokens_bounds(
         req.max_completion_tokens.or(req.max_tokens),
-        1024,
+        default_max_toks,
         avail,
     ) {
         Ok(v) => v,
@@ -449,6 +482,7 @@ pub(crate) async fn chat_completions_handler(
         explicit_seed: req.seed.is_some(),
         start_in_thinking: enable_thinking,
         json_mode: naizi_guard::response_format_json_mode(req.response_format.as_ref()),
+        json_schema: naizi_guard::CompiledSchema::from_response_format(req.response_format.as_ref()),
         logprobs: req.logprobs.unwrap_or(false),
         top_logprobs: req.top_logprobs.unwrap_or(0).min(20),
         ignore_eos: false,
@@ -786,7 +820,7 @@ pub(crate) async fn completions_handler(
         }
         Value::String(s) => {
             prompt_tokens.reserve(s.len() / 4 + 8);
-            if req.add_special_tokens.unwrap_or(false) {
+            if req.add_special_tokens.unwrap_or(true) {
                 prompt_tokens.push(st.bos_id);
             }
             if let Err(e) = crate::template::encode_text_chunked_fast(&st.tokenizer, s.as_str(), &mut prompt_tokens) {
@@ -796,7 +830,7 @@ pub(crate) async fn completions_handler(
         Value::Array(arr) => {
             let s = arr.first().and_then(|v| v.as_str()).unwrap_or("");
             prompt_tokens.reserve(s.len() / 4 + 8);
-            if req.add_special_tokens.unwrap_or(false) {
+            if req.add_special_tokens.unwrap_or(true) {
                 prompt_tokens.push(st.bos_id);
             }
             if let Err(e) = crate::template::encode_text_chunked_fast(&st.tokenizer, s, &mut prompt_tokens) {
@@ -804,7 +838,7 @@ pub(crate) async fn completions_handler(
             }
         }
         _ => {
-            if req.add_special_tokens.unwrap_or(false) {
+            if req.add_special_tokens.unwrap_or(true) {
                 prompt_tokens.push(st.bos_id);
             }
         }
@@ -860,6 +894,7 @@ pub(crate) async fn completions_handler(
         explicit_seed: req.seed.is_some(),
         start_in_thinking: false,
         json_mode: None,
+        json_schema: None,
         logprobs: want_lp,
         top_logprobs: 0,
         ignore_eos: req.ignore_eos.unwrap_or(false),
@@ -1057,6 +1092,7 @@ pub(crate) async fn anthropic_messages_handler(
         explicit_seed: false,
         start_in_thinking: enable_thinking,
         json_mode: None,
+        json_schema: None,
         logprobs: false,
         top_logprobs: 0,
         ignore_eos: false,
@@ -1436,6 +1472,7 @@ pub(crate) async fn responses_handler(
         explicit_seed: false,
         start_in_thinking: enable_thinking,
         json_mode: None,
+        json_schema: None,
         logprobs: false,
         top_logprobs: 0,
         ignore_eos: false,

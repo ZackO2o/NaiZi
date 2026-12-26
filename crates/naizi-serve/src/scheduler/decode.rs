@@ -95,16 +95,22 @@ impl SchedulerLoop {
                 }
 
                 // Keep DSpark SWA seeded in ONE batched RPC (~0.2ms) so Dinkelbach Auto-Bypass can seamlessly
-                // switch between direct M=B continuous batching (Prose) and DSpark speculative (Code/B=1).
+                // switch between direct M=B continuous batching (Prose) and DSpark speculative (Code/B=1),
+                // AND any unseeded slot self-heals once 128 contiguous tail tokens have been seeded!
                 if use_dspark {
                     let mut seed_sids = Vec::with_capacity(b);
                     let mut seed_poss = Vec::with_capacity(b);
                     let mut seed_rows = Vec::with_capacity(b);
                     for (bi, &idx) in dec_indices.iter().enumerate() {
-                        if self.active[idx].dspark_seeded {
-                            seed_sids.push(slot_ids[bi]);
-                            seed_poss.push(positions[bi]);
-                            seed_rows.push(bi as i32);
+                        seed_sids.push(slot_ids[bi]);
+                        seed_poss.push(positions[bi]);
+                        seed_rows.push(bi as i32);
+                        let s = &mut self.active[idx];
+                        if !s.dspark_seeded {
+                            let seeded_tail = s.prompt_len.saturating_sub(s.cached_tokens) + s.decoded_len + 1;
+                            if seeded_tail >= self.swa {
+                                s.dspark_seeded = true;
+                            }
                         }
                     }
                     if !seed_sids.is_empty() {

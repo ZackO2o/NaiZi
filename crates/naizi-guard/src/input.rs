@@ -17,6 +17,7 @@ pub const MODEL_UNCENSORED_ID: &str = "DeepSeek-V4.1-Flash-1214-DGX0104-Uncensor
 pub fn is_uncensored_model(model: &str) -> bool {
     let t = model.trim();
     t.eq_ignore_ascii_case(MODEL_UNCENSORED_ID)
+        || t.to_ascii_lowercase().ends_with("-uncensored")
 }
 
 /// Validate requested model name against configured model + canonical NaiZi dual-model IDs.
@@ -26,10 +27,13 @@ pub fn resolve_valid_model(requested: Option<&str>, configured: &str) -> Option<
         None => Some(configured.to_string()),
         Some(m) => {
             let trimmed = m.trim();
+            let configured_unc = format!("{}-Uncensored", configured);
             if trimmed.is_empty()
                 || trimmed.eq_ignore_ascii_case(configured)
+                || trimmed.eq_ignore_ascii_case(&configured_unc)
                 || trimmed.eq_ignore_ascii_case(MODEL_OFFICIAL_ID)
                 || trimmed.eq_ignore_ascii_case(MODEL_UNCENSORED_ID)
+                || trimmed.eq_ignore_ascii_case("DeepSeek-V4.1-Flash-1214-Uncensored")
                 || trimmed.eq_ignore_ascii_case("deepseek-flash")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash")
                 || trimmed.eq_ignore_ascii_case("deepseek-v4.1-flash-1214")

@@ -17,11 +17,190 @@ impl<'a> ForwardCtx<'a> {
     ) -> Result<()> {
         let (w, s, rdma, cfg, stream) = (self.w, self.s, self.rdma, self.cfg, self.stream);
         let tc = &cfg.text_config;
-        let (h_local, head_dim, rope_dim, m, m_q, my_start, sp4_active) = (
-            self.h_local, self.head_dim, self.rope_dim, self.m, self.m_q, self.my_start, self.sp4_active,
+        let (h_local, head_dim, rope_dim, m, m_half, m_q, my_start, peer_start, rs_active, sp4_active) = (
+            self.h_local, self.head_dim, self.rope_dim, self.m, self.m_half, self.m_q,
+            self.my_start, self.peer_start, self.rs_active, self.sp4_active,
         );
         let prof = &mut self.prof;
-        let (wqa, wkv_w, wqb) = (lw.wq_a, lw.wkv, lw.wq_b);
+        let fuse_q_rope_attn = (h_local == 16 || h_local == 32) && head_dim == 512 && rope_dim == 64;
+        if let (LinearWeight::Exl3(wqa), LinearWeight::Exl3(wkv_e), LinearWeight::Exl3(wqb)) =
+            (lw.wq_a, lw.wkv, lw.wq_b)
+        {
+            if rs_active {
+                let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required for rs_active"))?;
+                let x_my = s.d_x_norm.add(my_start * tc.hidden_size);
+                let qr_my = s.d_qr.add(my_start * tc.q_lora_rank);
+                let kv_my = s.d_kv_win.add(my_start * tc.head_dim);
+                cuda_check(
+                    naizi_exl3_fused_qkv_bf16(
+                        x_my as *const c_void,
+                        wqa.trellis, wqa.suh, wqa.svh, wqa.n, wqa.rate_x2,
+                        wkv_e.trellis, wkv_e.suh, wkv_e.svh, wkv_e.n, wkv_e.rate_x2,
+                        qr_my as *mut c_void, kv_my as *mut c_void,
+                        s.d_a_had, s.d_splitk, m_half, wqa.k, wqa.codebook, stream,
+                    ),
+                    "fused_qkv_exl3_rs",
+                )?;
+                cuda_check(
+                    naizi_rmsnorm_bf16(qr_my as *const c_void, lw.q_norm as *const c_void, qr_my as *mut c_void, m_half, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
+                    "q_norm_exl3_rs",
+                )?;
+                cuda_check(
+                    naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
+                        kv_my as *mut c_void, lw.kv_norm as *const c_void,
+                        s.d_positions.add(my_start), freqs, std::ptr::null(), std::ptr::null_mut(),
+                        m_half, tc.rms_norm_eps, stream,
+                    ),
+                    "kv_norm_rope_exl3_rs",
+                )?;
+                prof_mark!(prof, stream, p_qkv_gemm);
+                r.allgather_bf16(
+                    qr_my as *const c_void,
+                    s.d_qr.add(peer_start * tc.q_lora_rank) as *mut c_void,
+                    (m_half as usize * tc.q_lora_rank) as u32,
+                    stream,
+                )?;
+                r.allgather_bf16(
+                    kv_my as *const c_void,
+                    s.d_kv_win.add(peer_start * tc.head_dim) as *mut c_void,
+                    (m_half as usize * tc.head_dim) as u32,
+                    stream,
+                )?;
+                prof_mark!(prof, stream, p_qkv_ag);
+                cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        s.d_qr as *const c_void, wqb.trellis, wqb.suh, wqb.svh,
+                        s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
+                        m, wqb.n, wqb.k, wqb.rate_x2, wqb.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "wq_b_exl3_rs",
+                )?;
+                prof_mark!(prof, stream, p_wqb);
+                if !fuse_q_rope_attn {
+                    cuda_check(
+                        naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
+                        "rope_q_exl3_rs",
+                    )?;
+                }
+                prof_mark!(prof, stream, p_rope_q);
+                return Ok(());
+            }
+            let tp2_split_qkv = {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| std::env::var("NAIZI_SPLIT_QKV").map(|v| v == "1").unwrap_or(false))
+            } && w.world_size == 2 && rdma.is_some() && m >= 1 && m <= 64 && (wqa.n & 127) == 0 && wkv_e.n == 512;
+            if tp2_split_qkv {
+                let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
+                let half_stride = ((wqa.n >> 1) + (wkv_e.n >> 1)) as usize;
+                let chunk_elems = (m as usize) * half_stride;
+                let my_half_buf = s.d_sub_out.add(w.rank * chunk_elems);
+                let peer_half_buf = s.d_sub_out.add((1 - w.rank) * chunk_elems);
+                cuda_check(
+                    naizi_exl3_fused_qkv_half_bf16(
+                        s.d_x_norm as *const c_void,
+                        wqa.trellis, wqa.suh, wqa.svh, wqa.n, wqa.rate_x2,
+                        wkv_e.trellis, wkv_e.suh, wkv_e.svh, wkv_e.n, wkv_e.rate_x2,
+                        my_half_buf as *mut c_void, s.d_a_had, s.d_splitk,
+                        m, wqa.k, wqa.codebook, w.rank as i32, stream,
+                    ),
+                    "fused_qkv_exl3_tp2_half",
+                )?;
+                prof_mark!(prof, stream, p_qkv_gemm);
+                r.allgather_bf16(my_half_buf as *const c_void, peer_half_buf as *mut c_void, chunk_elems as u32, stream)?;
+                cuda_check(
+                    naizi_qkv_half_unpack_norm_rope_bf16(
+                        s.d_sub_out as *const c_void,
+                        s.d_sub_out.add(chunk_elems) as *const c_void,
+                        lw.q_norm as *const c_void, lw.kv_norm as *const c_void,
+                        s.d_positions, freqs,
+                        s.d_qr as *mut c_void, s.d_kv_win as *mut c_void,
+                        m, wqa.n, tc.rms_norm_eps, stream,
+                    ),
+                    "qkv_half_unpack_norm_rope",
+                )?;
+                prof_mark!(prof, stream, p_qkv_ag);
+                cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        s.d_qr as *const c_void, wqb.trellis, wqb.suh, wqb.svh,
+                        s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
+                        m, wqb.n, wqb.k, wqb.rate_x2, wqb.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "wq_b_exl3_split",
+                )?;
+                prof_mark!(prof, stream, p_wqb);
+                if !fuse_q_rope_attn {
+                    cuda_check(
+                        naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
+                        "rope_q_exl3_split",
+                    )?;
+                }
+                prof_mark!(prof, stream, p_rope_q);
+                return Ok(());
+            }
+            cuda_check(
+                naizi_exl3_fused_qkv_bf16(
+                    s.d_x_norm as *const c_void,
+                    wqa.trellis, wqa.suh, wqa.svh, wqa.n, wqa.rate_x2,
+                    wkv_e.trellis, wkv_e.suh, wkv_e.svh, wkv_e.n, wkv_e.rate_x2,
+                    s.d_qr as *mut c_void, s.d_kv_win as *mut c_void,
+                    s.d_a_had, s.d_splitk, m, wqa.k, wqa.codebook, stream,
+                ),
+                "fused_qkv_exl3",
+            )?;
+            prof_mark!(prof, stream, p_qkv_gemm);
+            if m <= 64 && lw.indexer.is_none() {
+                cuda_check(
+                    naizi_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
+                        s.d_qr as *const c_void, lw.q_norm as *const c_void, wqb.suh,
+                        s.d_a_had, m, wqb.k, tc.rms_norm_eps, stream,
+                    ),
+                    "q_norm_prehad_exl3",
+                )?;
+                cuda_check(
+                    naizi_exl3_linear_prehad_ex(
+                        s.d_a_had, wqb.trellis, wqb.svh,
+                        s.d_q as *mut c_void, s.d_splitk,
+                        m, wqb.n, wqb.k, wqb.rate_x2, wqb.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "wq_b_prehad_exl3",
+                )?;
+            } else {
+                cuda_check(
+                    naizi_rmsnorm_bf16(s.d_qr as *const c_void, lw.q_norm as *const c_void, s.d_qr as *mut c_void, m, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
+                    "q_norm_exl3",
+                )?;
+                cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        s.d_qr as *const c_void, wqb.trellis, wqb.suh, wqb.svh,
+                        s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
+                        m, wqb.n, wqb.k, wqb.rate_x2, wqb.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "wq_b_exl3",
+                )?;
+            }
+            prof_mark!(prof, stream, p_wqb);
+            if !fuse_q_rope_attn {
+                cuda_check(
+                    naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
+                    "rope_q_exl3",
+                )?;
+            }
+            cuda_check(
+                naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
+                    s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
+                    s.d_positions, freqs, std::ptr::null(), std::ptr::null_mut(),
+                    m, tc.rms_norm_eps, stream,
+                ),
+                "kv_norm_rope_exl3",
+            )?;
+            prof_mark!(prof, stream, p_rope_q);
+            return Ok(());
+        }
+        let (LinearWeight::MxFp8(wqa), LinearWeight::MxFp8(wkv_w), LinearWeight::MxFp8(wqb)) =
+            (lw.wq_a, lw.wkv, lw.wq_b)
+        else {
+            return Err(anyhow!("Mixed EXL3/MXFP8 QKV weights"));
+        };
         if sp4_active {
             let sp4 = lw.sp4_full.as_ref().ok_or_else(|| anyhow!("Missing SP4 full attention weights"))?;
             let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required for SP4"))?;
@@ -491,16 +670,31 @@ impl<'a> ForwardCtx<'a> {
                     let run_idx_range = |r0: i32, r_cnt: i32| -> Result<()> {
                         if r_cnt <= 0 { return Ok(()); }
                         let r0u = r0 as usize;
-                        let wqb = idx_w.wq_b;
-                        cuda_check(
-                            naizi_mxfp8_linear_bf16_ex(
-                                s.d_qr.add(r0u * tc.q_lora_rank) as *const c_void,
-                                wqb.w, wqb.s,
-                                s.d_iq.add(r0u * tc.index_n_heads * tc.index_head_dim) as *mut c_void,
-                                r_cnt, wqb.n, wqb.k, 0, 0, stream,
-                            ),
-                            "idx.wq_b_mxfp8",
-                        )?;
+                        match idx_w.wq_b {
+                            LinearWeight::MxFp8(wqb) => {
+                                cuda_check(
+                                    naizi_mxfp8_linear_bf16_ex(
+                                        s.d_qr.add(r0u * tc.q_lora_rank) as *const c_void,
+                                        wqb.w, wqb.s,
+                                        s.d_iq.add(r0u * tc.index_n_heads * tc.index_head_dim) as *mut c_void,
+                                        r_cnt, wqb.n, wqb.k, 0, 0, stream,
+                                    ),
+                                    "idx.wq_b_mxfp8",
+                                )?;
+                            }
+                            LinearWeight::Exl3(wqb) => {
+                                cuda_check(
+                                    naizi_exl3_linear_bf16_ex(
+                                        s.d_qr.add(r0u * tc.q_lora_rank) as *const c_void,
+                                        wqb.trellis, wqb.suh, wqb.svh,
+                                        s.d_iq.add(r0u * tc.index_n_heads * tc.index_head_dim) as *mut c_void,
+                                        s.d_a_had, s.d_splitk,
+                                        r_cnt, wqb.n, wqb.k, wqb.rate_x2, wqb.codebook, 0, 0, 1.0, stream,
+                                    ),
+                                    "idx.wq_b_exl3",
+                                )?;
+                            }
+                        }
                         //Zero-DRAM 8Q/CTA 1-pass MXFP4 Indexer fuses tail-64 YaRN Q-RoPE into SMEM quant (deletes 134 MB/L idx.rope_q!)
                         let use_1pass_fused_rope = is_cand_src == 0
                             && use_cand_mask == 0
@@ -909,56 +1103,171 @@ impl<'a> ForwardCtx<'a> {
                 )?;
                 ffn_pre_done = true;
             } else {
-                let qrope_flag = if h_local == 16 && self.head_dim == 512 && self.rope_dim == 64 { 1 } else { 0 };
+                let qrope_flag = if (h_local == 16 || h_local == 32) && self.head_dim == 512 && self.rope_dim == 64 { 1 } else { 0 };
                 let short_ctx_flag = if self.max_batch_pos == -4 || self.max_batch_pos == -5 || (self.max_batch_pos >= 0 && self.max_batch_pos < 1024) { 4 } else { 0 };
-                cuda_check(
-                    naizi_csa2_flash_attn_qrope_bf16(
-                        s.d_q as *const c_void, s.d_kv_win as *const c_void, s.win_ring as *const c_void,
-                        if ratio > 0 { s.d_kv_page_table } else { std::ptr::null() },
-                        if ratio > 0 { s.pool_ckv_q } else { std::ptr::null() },
-                        if ratio > 0 { s.pool_ckv_sf } else { std::ptr::null() },
-                        if ratio > 0 { s.d_topk_kv as *const i32 } else { std::ptr::null() },
-                        lw.attn_sink, s.d_slot_ids, s.d_positions, freqs, s.d_attn_out as *mut c_void,
-                        m, h_local, local_lid as i32, local_num_layers as i32,
-                        kv_src_idx, s.max_comp_len as i32, s.max_pages as i32, ratio, tc.index_topk as i32, tc.sliding_window as i32, swa_min_layer,
-                        qrope_flag | short_ctx_flag | if self.strict_det { 2 } else { 0 }, stream,
-                    ),
-                    "csa2_flash_attn_mxfp8",
-                )?;
+                let tp2_fused_woa = {
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *ON.get_or_init(|| std::env::var("NAIZI_TP2_FUSED_WOA").map(|v| v != "0").unwrap_or(true))
+                } && h_local == 32
+                    && g_local == 4
+                    && self.head_dim == 512
+                    && self.rope_dim == 64
+                    && m >= 128
+                    && (m & 127) == 0
+                    && lw.wo_a_mxfp8.is_none()
+                    && lw.wo_a_slices.len() == 4
+                    && matches!(lw.wo_b, WoBWeight::Exl3(_));
+                if tp2_fused_woa {
+                    let fast_pq_flag: i32 = if self.single_slot
+                        && (ratio == 0 || (self.max_batch_pos >= 0 && ((self.max_batch_pos + 1) / ratio) <= 524_288))
+                    {
+                        3
+                    } else {
+                        1
+                    };
+                    cuda_check(
+                        naizi_csa2_flash_attn_tp2_exl3_woa_mxfp8(
+                            s.d_q as *const c_void, s.d_kv_win as *const c_void, s.win_ring as *const c_void,
+                            if ratio > 0 { s.d_kv_page_table } else { std::ptr::null() },
+                            if ratio > 0 { s.pool_ckv_q } else { std::ptr::null() },
+                            if ratio > 0 { s.pool_ckv_sf } else { std::ptr::null() },
+                            if ratio > 0 { s.d_topk_kv as *const i32 } else { std::ptr::null() },
+                            lw.attn_sink, s.d_slot_ids, s.d_positions, freqs,
+                            lw.wo_a_suh_ptrs,
+                            s.d_attn_out as *mut c_void,
+                            m, local_lid as i32, local_num_layers as i32,
+                            kv_src_idx, s.max_comp_len as i32, s.max_pages as i32, ratio, tc.index_topk as i32,
+                            tc.sliding_window as i32, swa_min_layer, fast_pq_flag, stream,
+                        ),
+                        "csa2_flash_attn_tp2_exl3_woa_mxfp8",
+                    )?;
+                } else {
+                    cuda_check(
+                        naizi_csa2_flash_attn_qrope_bf16(
+                            s.d_q as *const c_void, s.d_kv_win as *const c_void, s.win_ring as *const c_void,
+                            if ratio > 0 { s.d_kv_page_table } else { std::ptr::null() },
+                            if ratio > 0 { s.pool_ckv_q } else { std::ptr::null() },
+                            if ratio > 0 { s.pool_ckv_sf } else { std::ptr::null() },
+                            if ratio > 0 { s.d_topk_kv as *const i32 } else { std::ptr::null() },
+                            lw.attn_sink, s.d_slot_ids, s.d_positions, freqs, s.d_attn_out as *mut c_void,
+                            m, h_local, local_lid as i32, local_num_layers as i32,
+                            kv_src_idx, s.max_comp_len as i32, s.max_pages as i32, ratio, tc.index_topk as i32, tc.sliding_window as i32, swa_min_layer,
+                            qrope_flag | short_ctx_flag | if self.strict_det { 2 } else { 0 }, stream,
+                        ),
+                        "csa2_flash_attn_mxfp8",
+                    )?;
+                }
                 cuda_check(
                     naizi_kv_win_commit_bf16(s.d_kv_win as *const c_void, s.d_slot_ids, s.d_positions, s.win_ring as *mut c_void, m, local_lid as i32, local_num_layers as i32, stream),
                     "kv_win_commit_mxfp8",
                 )?;
                 prof_mark!(prof, stream, p_csa_attn);
-                cuda_check(
-                    naizi_mxfp8_grouped_wo_a_bf16(
-                        s.d_attn_out as *const c_void, lw.wo_a.w, lw.wo_a.s,
-                        s.d_wo_mid as *mut c_void, m, g_local, lw.wo_a.k, lw.wo_a.n / g_local, stream,
-                    ),
-                    "wo_a_mxfp8",
-                )?;
-                cuda_check(
-                    naizi_mxfp8_linear_bf16_ex(
-                        s.d_wo_mid as *const c_void, lw.wo_b.w, lw.wo_b.s,
-                        s.d_attn_partial as *mut c_void, m, lw.wo_b.n, lw.wo_b.k, 0, 0, stream,
-                    ),
-                    "wo_b_mxfp8",
-                )?;
-                if s.active_lora.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let Some(lt) = self.w.lora.as_ref().and_then(|a| a.layers.get(local_lid)).and_then(|ll| ll.wo_b.as_ref()) {
+                let lora_wob = if s.active_lora.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.w.lora.as_ref().and_then(|a| a.layers.get(local_lid)).and_then(|ll| ll.wo_b.as_ref())
+                } else {
+                    None
+                };
+                if let Some(woa) = lw.wo_a_mxfp8 {
+                    cuda_check(
+                        naizi_mxfp8_grouped_wo_a_bf16(
+                            s.d_attn_out as *const c_void, woa.w, woa.s,
+                            s.d_wo_mid as *mut c_void, m, g_local, woa.k, woa.n / g_local, stream,
+                        ),
+                        "wo_a_mxfp8",
+                    )?;
+                    if let WoBWeight::NativeFp8(wob) = lw.wo_b {
                         cuda_check(
-                            naizi_lora_add_sm121(
-                                s.d_wo_mid as *const c_void,
-                                lt.a_tp as *const c_void,
-                                lt.b_t as *const c_void,
-                                s.d_lora_rows,
-                                s.d_lora_part,
-                                s.d_attn_partial as *mut c_void,
-                                m, lt.k_local, lt.rank_r, lt.n_out, 0, stream,
+                            naizi_mxfp8_linear_bf16_ex(
+                                s.d_wo_mid as *const c_void, wob.w, wob.s,
+                                s.d_attn_partial as *mut c_void, m, wob.n, wob.k, 0, 0, stream,
                             ),
-                            "wo_b_lora",
+                            "wo_b_mxfp8",
                         )?;
                     }
+                } else if let Some(sl0) = lw.wo_a_slices.first() {
+                    if let WoBWeight::Exl3(wb) = lw.wo_b {
+                        if tp2_fused_woa {
+                            cuda_check(
+                                naizi_exl3_blackwell_grouped_wo_a_prequant_mxfp8(
+                                    s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_svh_ptrs,
+                                    s.d_wo_mid as *mut c_void, m, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
+                                ),
+                                "wo_a_exl3_prequant_mxfp8",
+                            )?;
+                            cuda_check(
+                                naizi_exl3_linear_bf16_ex(
+                                    s.d_wo_mid as *const c_void, wb.trellis, wb.suh, wb.svh,
+                                    s.d_attn_partial as *mut c_void, s.d_a_had, s.d_splitk,
+                                    m, wb.n, wb.k, wb.rate_x2, wb.codebook, 0, 0, 1.0, stream,
+                                ),
+                                "wo_b_exl3_prequant",
+                            )?;
+                        } else if m <= 64 && lora_wob.is_none() {
+                            cuda_check(
+                                naizi_exl3_grouped_wo_a_to_wob_prehad_ex(
+                                    s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
+                                    wb.suh, s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk,
+                                    m, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
+                                ),
+                                "wo_a_to_wob_prehad_exl3",
+                            )?;
+                            cuda_check(
+                                naizi_exl3_linear_prehad_ex(
+                                    s.d_wo_mid as *const c_void, wb.trellis, wb.svh,
+                                    s.d_attn_partial as *mut c_void, s.d_splitk,
+                                    m, wb.n, wb.k, wb.rate_x2, wb.codebook, 0, 0, 1.0, stream,
+                                ),
+                                "wo_b_prehad_exl3",
+                            )?;
+                        } else {
+                            cuda_check(
+                                naizi_exl3_grouped_wo_a_bf16_ex(
+                                    s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
+                                    s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk,
+                                    m, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
+                                ),
+                                "wo_a_exl3",
+                            )?;
+                            cuda_check(
+                                naizi_exl3_linear_bf16_ex(
+                                    s.d_wo_mid as *const c_void, wb.trellis, wb.suh, wb.svh,
+                                    s.d_attn_partial as *mut c_void, s.d_a_had, s.d_splitk,
+                                    m, wb.n, wb.k, wb.rate_x2, wb.codebook, 0, 0, 1.0, stream,
+                                ),
+                                "wo_b_exl3",
+                            )?;
+                        }
+                    } else if let WoBWeight::NativeFp8(wob) = lw.wo_b {
+                        cuda_check(
+                            naizi_exl3_grouped_wo_a_bf16_ex(
+                                s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_suh_ptrs, lw.wo_a_svh_ptrs,
+                                s.d_wo_mid as *mut c_void, s.d_a_had, s.d_splitk,
+                                m, g_local, sl0.k, sl0.n, sl0.rate_x2, sl0.codebook, stream,
+                            ),
+                            "wo_a_exl3_fp8b",
+                        )?;
+                        cuda_check(
+                            naizi_mxfp8_linear_bf16_ex(
+                                s.d_wo_mid as *const c_void, wob.w, wob.s,
+                                s.d_attn_partial as *mut c_void, m, wob.n, wob.k, 0, 0, stream,
+                            ),
+                            "wo_b_native_fp8",
+                        )?;
+                    }
+                }
+                if let Some(lt) = lora_wob {
+                    cuda_check(
+                        naizi_lora_add_sm121(
+                            s.d_wo_mid as *const c_void,
+                            lt.a_tp as *const c_void,
+                            lt.b_t as *const c_void,
+                            s.d_lora_rows,
+                            s.d_lora_part,
+                            s.d_attn_partial as *mut c_void,
+                            m, lt.k_local, lt.rank_r, lt.n_out, 0, stream,
+                        ),
+                        "wo_b_lora",
+                    )?;
                 }
                 prof_mark!(prof, stream, p_wo_ab);
 

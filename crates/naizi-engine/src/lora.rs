@@ -14,8 +14,6 @@ use naizi_core::ModelConfig;
 use naizi_ffi::{cudaFree, cudaMalloc, cudaMemcpy, cuda_check, CUDA_MEMCPY_HOST_TO_DEVICE};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -127,14 +125,17 @@ fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
-fn read_tensor_f32(f: &mut File, data_base: u64, meta: &StTensorMeta) -> Result<Vec<f32>> {
+fn read_tensor_f32_slice(st_bytes: &[u8], data_base: usize, meta: &StTensorMeta) -> Result<Vec<f32>> {
     if meta.data_offsets[1] < meta.data_offsets[0] {
         bail!("Invalid safetensors data_offsets {:?}", meta.data_offsets);
     }
-    let len = meta.data_offsets[1] - meta.data_offsets[0];
-    f.seek(SeekFrom::Start(data_base + meta.data_offsets[0] as u64))?;
-    let mut raw = vec![0u8; len];
-    f.read_exact(&mut raw)?;
+    let start = data_base.saturating_add(meta.data_offsets[0]);
+    let end = data_base.saturating_add(meta.data_offsets[1]);
+    if end > st_bytes.len() || start > end {
+        bail!("LoRA tensor offset [{}, {}) out of bounds (file {} B)", start, end, st_bytes.len());
+    }
+    let raw = &st_bytes[start..end];
+    let len = raw.len();
     match meta.dtype.as_str() {
         "BF16" => {
             let mut out = Vec::with_capacity(len / 2);
@@ -192,26 +193,66 @@ pub fn load_peft_adapter(
     if !st_path.exists() {
         bail!("LoRA weights not found at {}", st_path.display());
     }
-    let peft_cfg: PeftAdapterConfig = if cfg_path.exists() {
-        let txt = std::fs::read_to_string(&cfg_path)
-            .with_context(|| format!("Reading {}", cfg_path.display()))?;
-        serde_json::from_str(&txt).with_context(|| format!("Parsing {}", cfg_path.display()))?
+    let cfg_bytes = if cfg_path.exists() {
+        Some(std::fs::read(&cfg_path).with_context(|| format!("Reading {}", cfg_path.display()))?)
     } else {
-        PeftAdapterConfig { r: 1, lora_alpha: 1.0 }
+        None
+    };
+    let st_bytes = std::fs::read(&st_path).with_context(|| format!("Reading {}", st_path.display()))?;
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lora")
+        .to_string();
+    let path_label = dir.to_string_lossy().into_owned();
+    load_peft_adapter_from_bytes(
+        &name,
+        &path_label,
+        cfg_bytes.as_deref(),
+        &st_bytes,
+        cfg,
+        rank,
+        world_size,
+        layer_start,
+        layer_end,
+    )
+}
+
+/// Load a PEFT LoRA adapter directly from in-memory bytes (used by zero-disk worker ranks!).
+pub fn load_peft_adapter_from_bytes(
+    name: &str,
+    path_label: &str,
+    cfg_json: Option<&[u8]>,
+    st_bytes: &[u8],
+    cfg: &ModelConfig,
+    rank: usize,
+    world_size: usize,
+    layer_start: usize,
+    layer_end: usize,
+) -> Result<LoraAdapterGpu> {
+    let peft_cfg: PeftAdapterConfig = match cfg_json {
+        Some(raw) if !raw.is_empty() => {
+            serde_json::from_slice(raw).context("Parsing adapter_config.json bytes")?
+        }
+        _ => PeftAdapterConfig { r: 1, lora_alpha: 1.0 },
     };
     if peft_cfg.r == 0 || peft_cfg.r > 64 {
         bail!("LoRA rank r={} out of supported range 1..=64", peft_cfg.r);
     }
+    if st_bytes.len() < 8 {
+        bail!("LoRA safetensors payload truncated ({} B)", st_bytes.len());
+    }
+    let hlen = u64::from_le_bytes([
+        st_bytes[0], st_bytes[1], st_bytes[2], st_bytes[3],
+        st_bytes[4], st_bytes[5], st_bytes[6], st_bytes[7],
+    ]) as usize;
+    let data_base = 8usize.saturating_add(hlen);
+    if data_base > st_bytes.len() {
+        bail!("LoRA safetensors header length {} exceeds payload {} B", hlen, st_bytes.len());
+    }
+    let hdr_bytes = &st_bytes[8..data_base];
 
-    let mut f = File::open(&st_path).with_context(|| format!("Opening {}", st_path.display()))?;
-    let mut hlen_buf = [0u8; 8];
-    f.read_exact(&mut hlen_buf)?;
-    let hlen = u64::from_le_bytes(hlen_buf);
-    let mut hdr_bytes = vec![0u8; hlen as usize];
-    f.read_exact(&mut hdr_bytes)?;
-    let data_base = 8 + hlen;
-
-    let raw_hdr: serde_json::Value = serde_json::from_slice(&hdr_bytes)?;
+    let raw_hdr: serde_json::Value = serde_json::from_slice(hdr_bytes)?;
     let obj = raw_hdr.as_object().ok_or_else(|| anyhow::anyhow!("Invalid safetensors header"))?;
     let mut metas: HashMap<String, StTensorMeta> = HashMap::new();
     for (k, v) in obj {
@@ -255,8 +296,7 @@ pub fn load_peft_adapter(
         None
     };
 
-    let build_target = |f: &mut File,
-                        ka: &str,
+    let build_target = |ka: &str,
                         kb: &str,
                         k_full: usize,
                         n_out: usize,
@@ -276,8 +316,8 @@ pub fn load_peft_adapter(
             );
         }
         let scale = peft_cfg.lora_alpha / (r as f32);
-        let a_f32 = read_tensor_f32(f, data_base, ma)?;
-        let b_f32 = read_tensor_f32(f, data_base, mb)?;
+        let a_f32 = read_tensor_f32_slice(st_bytes, data_base, ma)?;
+        let b_f32 = read_tensor_f32_slice(st_bytes, data_base, mb)?;
         if a_f32.len() != r * k_full || b_f32.len() != n_out * r {
             bail!(
                 "LoRA tensor byte length mismatch for {}: A={} (expected {}), B={} (expected {})",
@@ -330,27 +370,22 @@ pub fn load_peft_adapter(
         if let Some((ka, kb)) = find_pair(&metas, lid, "attn.wo_b")
             .or_else(|| find_pair(&metas, lid, "self_attn.wo_b"))
         {
-            let tgt = build_target(&mut f, &ka, &kb, wo_b_k_full, h, &mut alloc_guard.0, &mut total_gpu_bytes)?;
+            let tgt = build_target(&ka, &kb, wo_b_k_full, h, &mut alloc_guard.0, &mut total_gpu_bytes)?;
             layers[local_idx].wo_b = Some(tgt);
             num_tensors += 2;
         }
         if let Some((ka, kb)) = find_pair(&metas, lid, "mlp.shared_experts.w2")
             .or_else(|| find_pair(&metas, lid, "ffn.shared_experts.w2"))
         {
-            let tgt = build_target(&mut f, &ka, &kb, sh_w2_k_full, h, &mut alloc_guard.0, &mut total_gpu_bytes)?;
+            let tgt = build_target(&ka, &kb, sh_w2_k_full, h, &mut alloc_guard.0, &mut total_gpu_bytes)?;
             layers[local_idx].shared_w2 = Some(tgt);
             num_tensors += 2;
         }
     }
 
-    let name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("lora")
-        .to_string();
     Ok(LoraAdapterGpu {
-        name,
-        path: dir.to_string_lossy().into_owned(),
+        name: name.to_string(),
+        path: path_label.to_string(),
         rank_r: peft_cfg.r,
         alpha: peft_cfg.lora_alpha,
         num_tensors,

@@ -393,12 +393,14 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         if !sys_body.is_empty() {
             push_tokenized_with_images(tokenizer, &sys_body, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
         }
-        if prepared_images.is_empty() && ids.len() >= 256 {
-            shared_prefix_len = Some(ids.len() & !127);
+        if prepared_images.is_empty() && ids.len() >= 128 {
+            shared_prefix_len = Some(ids.len() & !1);
         }
     }
 
     let mut mi = 0usize;
+    let mut single_turn_doc_cp: Option<usize> = None;
+    let mut saw_assistant_or_tool = false;
     while mi < messages.len() {
         let m = &messages[mi];
         match m.role.as_str() {
@@ -410,10 +412,44 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 let txt = naizi_guard::neutralize_injected_control_tokens(
                     &extract_content_text_and_images(&m.content, None),
                 );
-                push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                // Generic Long-Document Q&A / RAG Shared-Prefix Checkpoint:
+                // For long text-only user turns (>= 16 KiB) with a paragraph break (`\n\n`) near the tail
+                // separating a reusable document/table from a short question, snapshot the exact even-aligned
+                // document prefix so follow-up queries over the same document hit 99%+ CoW KV cache!
+                let mut split_doc_at: Option<usize> = None;
+                if prepared_images.is_empty() && txt.len() >= 16 * 1024 && !txt.contains(IMG_SENTINEL) {
+                    let search_lo = txt.len().saturating_sub(2048);
+                    let search_hi = txt.len().saturating_sub(8);
+                    if search_hi > search_lo {
+                        if let Some(rel) = txt[search_lo..search_hi].rfind("\n\n") {
+                            let mut pos = search_lo + rel + 2;
+                            while pos < txt.len() && matches!(txt.as_bytes()[pos], b'\r' | b'\n') {
+                                pos += 1;
+                            }
+                            if pos >= 8192 && pos < txt.len() && txt.is_char_boundary(pos) {
+                                split_doc_at = Some(pos);
+                            }
+                        }
+                    }
+                }
+                if let Some(pos) = split_doc_at {
+                    push_tokenized_with_images(tokenizer, &txt[..pos], image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                    let doc_cp = ids.len() & !1;
+                    if doc_cp >= 128 {
+                        shared_prefix_len = Some(shared_prefix_len.map_or(doc_cp, |old| old.max(doc_cp)));
+                        if !saw_assistant_or_tool {
+                            single_turn_doc_cp = Some(doc_cp);
+                        }
+                    }
+                    push_tokenized_with_images(tokenizer, &txt[pos..], image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                } else {
+                    push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                }
                 mi += 1;
             }
             "tool" => {
+                saw_assistant_or_tool = true;
+                single_turn_doc_cp = None;
                 //Group consecutive tool responses into a single <｜User｜> turn so parallel tool_calls match cleanly!
                 ids.push(TOK_USER);
                 let mut combined = String::new();
@@ -443,6 +479,14 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 push_tokenized_with_images(tokenizer, &combined, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
             }
             "assistant" => {
+                saw_assistant_or_tool = true;
+                single_turn_doc_cp = None;
+                if enable_thinking && prepared_images.is_empty() && ids.len() >= 128 {
+                    let pre_asst_cp = ids.len() & !1;
+                    if pre_asst_cp >= 128 {
+                        shared_prefix_len = Some(shared_prefix_len.map_or(pre_asst_cp, |old| old.max(pre_asst_cp)));
+                    }
+                }
                 ids.push(TOK_ASSISTANT);
                 ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
                 let mut txt = extract_content_text_and_images(&m.content, None);
@@ -472,6 +516,13 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             _ => {
                 mi += 1;
             }
+        }
+    }
+
+    if single_turn_doc_cp.is_none() && enable_thinking && prepared_images.is_empty() && ids.len() >= 128 {
+        let pre_asst_cp = ids.len() & !1;
+        if pre_asst_cp >= 128 {
+            shared_prefix_len = Some(shared_prefix_len.map_or(pre_asst_cp, |old| old.max(pre_asst_cp)));
         }
     }
 
@@ -551,5 +602,31 @@ mod tests {
         assert_eq!(map_reasoning_effort_budget(Some(&json!(25))), 25);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(999))), 100);
         assert_eq!(map_reasoning_effort_budget(None), 75);
+    }
+
+    #[test]
+    fn long_doc_user_prompt_sets_exact_bpe_shared_prefix_checkpoint() {
+        let json = r#"{
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>":0,"foo":1,"bar":2,"naizi":3,"gb10":4},
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": {"type": "Whitespace"}
+        }"#;
+        let tok = tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap();
+        let doc = "foo bar naizi gb10\n".repeat(1000); // 19 KiB document
+        let q1 = format!("{}\n\nfoo bar naizi gb10 foo", doc);
+        let q2 = format!("{}\n\nbar foo gb10 naizi bar", doc);
+        let m1 = vec![ChatMessage { role: "user".into(), content: json!(q1), name: None, tool_call_id: None, tool_calls: None }];
+        let m2 = vec![ChatMessage { role: "user".into(), content: json!(q2), name: None, tool_call_id: None, tool_calls: None }];
+        let (ids1, cp1, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &m1, &[], None, None, None, true).unwrap();
+        let (ids2, cp2, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &m2, &[], None, None, None, true).unwrap();
+        let cp = cp1.expect("expected long-doc shared prefix checkpoint");
+        assert_eq!(cp1, cp2);
+        assert_eq!(cp & 1, 0);
+        assert!(cp >= 128 && cp < ids1.len() - 4);
+        assert_eq!(ids1[..cp], ids2[..cp]);
     }
 }

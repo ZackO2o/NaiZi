@@ -143,18 +143,20 @@ NaiZi/                              # 72,400+ LOC Pure Rust + CUDA (0 .py files,
 │   └── naizi_v1_0_benchmarks.jpg   # v1.0.0 Real-Silicon Certification Dashboard
 ├── crates/
 │   ├── naizi-core/                 # Model config, BF16 math, TP1..TP8 topology, 12-path FatalWatchdog
-│   ├── naizi-guard/                # RFC 8259 JSON FSM, thinking/loop guards, GB10 UMA/thermal guards
+│   ├── naizi-guard/                # RFC 8259 + UTF-8 JSON Schema FSM, thinking/loop guards, GB10 UMA/thermal guards
 │   ├── naizi-vision/               # Pure-Rust SOF0/1/2 JPEG/PNG/WebP/GIF/BMP + SSRF + Arc<[u16]> LRU cache
 │   ├── naizi-ffi/                  # Checked CUDA/RDMA FFI bindings + GPU-less CI stub mode
 │   ├── naizi-fabric/               # Dual-Rail 400GbE & Ring-4 800GbE CX-7 RoCEv2, Auto-GID, thermal backoff
 │   ├── naizi-engram/               # O_DIRECT + io_uring 189 GiB FP8 Engram streamer + S3-FIFO + 3-bit scales
 │   ├── naizi-kv/                   # 3-Tier hash-sharded KV store (L0 GPU FP4 / L2 RDMA / L3 NVMe)
-│   ├── naizi-engine/               # Orchestrator, Runner, RAII GpuScratch, modular forward/{mod,attn,moe_sp4,moe_std}
+│   ├── naizi-engine/               # Orchestrator, Runner, Native + EXL3 loaders, modular forward/{mod,attn,moe_sp4,moe_std}
 │   ├── naizi-serve/                # Axum HTTP/SSE server, modular scheduler/{mod,admission,prefill,spec_planner,decode}
-│   └── naizi-cli/                  # Unified CLI: probe | serve | worker | rank1 | bench
+│   └── naizi-cli/                  # Unified CLI: probe | serve | worker | rank1 | bench | bake-lora
 ├── cuda/
 │   ├── sm121/                      # Modular Blackwell kernels: primitives, mxfp8_linear, e4m3_pack, mxfp4_moe, lm_head, c_api
 │   ├── csa2/                       # Modular CSA2 attention: kv_commit, indexer (ball-cert), flash_attn, c_api
+│   ├── naizi_exl3_sm121.{h,cu}     # Blackwell sm_121a EXL3 decode/MoE/CERT-head kernels (2× GB10 TP2)
+│   ├── naizi_exl3_blackwell_prefill.cu # Blackwell sm_121a EXL3 grouped/MoE MXFP8 prefill kernels
 │   ├── naizi_rdma_ring4.cu         # 4-node 800GbE Ring-4 RoCEv2 collectives & fused mHC + Markov-256
 │   ├── naizi_mxfp8_cublaslt.cu     # Blackwell cuBLASLt Block-32 MXFP8 + fused Wq_b/RoPE & Wo_a/Wo_b
 │   ├── naizi_norm_mhc_rope.cu      # FP64 range-reduced RoPE, Sinkhorn-20 mHC, Engram gate-add, Top-6 router
@@ -221,7 +223,40 @@ sudo ./scripts/hw_tune.sh
   --host 0.0.0.0 --port 8100
 ```
 
-> Add `--lora-dir /path/to/lora-adapter` on Rank 0 to simultaneously serve the runtime-isolated Uncensored LoRA model alongside official base weights on the same cluster.
+> Add `--lora-dir /path/to/lora-adapter` on Rank 0 to simultaneously serve the runtime-isolated Uncensored LoRA model alongside official base weights on the same cluster (Rank 0 broadcasts adapter bytes inline to all worker ranks — zero local LoRA files needed on workers).
+
+### Launch Cluster — Compact 2-Node TP2 (`2× GB10`, Zero-Disk Rank 1 EXL3 Support)
+
+For compact `2× NVIDIA DGX Spark (GB10)` (`256 GiB` aggregate UMA) deployments using EXL3 safetensors checkpoints (auto-detected alongside native MXFP8+MXFP4+BF16 checkpoints):
+
+```bash
+# On Worker Node (Rank 1 — zero local model disk required for EXL3):
+./target/release/naizi rank1 \
+  --master <RANK0_RDMA_IP> \
+  --max-slots 16 --max-chunk 16384 --max-comp-len 1048576
+
+# On Master Node (Rank 0 — streams Rank 1 shard over 200GbE & serves OpenAI/Anthropic API on :8100):
+./target/release/naizi serve \
+  --parallel tp2 --bind-ip <RANK0_RDMA_IP> \
+  --model-dir /path/to/dsv41-1214-exl3 \
+  --engram-dir /path/to/dsv41-1214-engram \
+  --lora-dir /path/to/lora-adapter \
+  --max-slots 16 --max-chunk 16384 --max-comp-len 1048576 \
+  --host 0.0.0.0 --port 8100
+```
+
+### Pure-Rust Epistemic-Orthogonal LoRA Baker (`bake-lora`)
+
+Bake standard Hugging Face PEFT (`adapter_config.json` + `adapter_model.safetensors`) uncensored adapters with zero Python and exact Gram-Schmidt epistemic-abstention orthogonality (`wo_b` + `shared_experts.w2`):
+
+```bash
+./target/release/naizi bake-lora \
+  --parallel tp2 --bind-ip <RANK0_RDMA_IP> \
+  --model-dir /path/to/checkpoint \
+  --engram-dir /path/to/engram \
+  --output-base ./naizi-orthogonal-uncensored \
+  --layer-start 12 --layer-end 34
+```
 
 ### Health & Telemetry Endpoints
 

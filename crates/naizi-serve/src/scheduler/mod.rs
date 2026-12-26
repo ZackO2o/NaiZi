@@ -717,13 +717,21 @@ impl SchedulerLoop {
         src_sid: i32,
         prompt_tokens: &[i32],
         cache_salt: &Option<String>,
-        first_tok: i32,
+        first_tok: Option<i32>,
         dspark_valid: bool,
     ) {
-        if prompt_tokens.len() < 1024 || self.free_slots.len() < 4 {
+        if prompt_tokens.len() < 128 || self.free_slots.len() < 4 {
+            return;
+        }
+        if self.engine.kv_pool_used_pages() * 2 >= self.engine.kv_pool_total_pages() {
             return;
         }
         if !matches!(self.engine.parallel_mode, ParallelMode::Tp2 | ParallelMode::Tp4) {
+            return;
+        }
+        if self.free_slots.iter().any(|&sid| {
+            self.slot_cache_salt[sid as usize] == *cache_salt && self.slot_cache[sid as usize] == prompt_tokens
+        }) {
             return;
         }
         let pick_idx = self.free_slots
@@ -738,7 +746,7 @@ impl SchedulerLoop {
             self.slot_cache[cidx] = prompt_tokens.to_vec();
             self.slot_cache_salt[cidx] = cache_salt.clone();
             self.slot_image_sigs[cidx].clear();
-            self.slot_cached_first_tok[cidx] = Some(first_tok);
+            self.slot_cached_first_tok[cidx] = first_tok;
             self.slot_dspark_valid[cidx] = dspark_valid;
         } else {
             self.engine.reset_slot(cache_sid);
