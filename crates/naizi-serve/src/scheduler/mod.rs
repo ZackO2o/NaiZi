@@ -154,7 +154,7 @@ fn suffix_wide_max_k() -> usize {
 /// Balanced continuation chunk planner: when remaining tokens `prompt_len - st` exceed one
 /// `chunk_cap` by only a tiny non-SP4 tail (`< 1024`), re-split the last two chunks evenly into
 /// `128`-aligned fast chunks `ceil((chunk_cap + tail) / 2)` so the final chunk never falls off
-/// the fast SP4 / large-tile prefill path.
+/// the fast SP4 / large-tile prefill path while preserving full YOCO non-final chunks.
 fn balance_continuation_chunk_end(st: usize, prompt_len: usize, chunk_cap: usize) -> usize {
     let rem = prompt_len.saturating_sub(st);
     if rem <= chunk_cap || chunk_cap < 2048 {
@@ -196,12 +196,15 @@ fn mm_prefix_compatible(
 /// Original NaiZi Multi-Concurrency Marginal-Gain Waterfill Speculative Budget Allocator.
 ///
 /// Greedily assigns heterogeneous per-slot draft depths `k_i` across concurrent slots to maximize
-/// expected verified throughput `E[accepted_total] / T_ver(M)` within CUDA-Graph-aligned row buckets.
+/// expected verified throughput `E[accepted_total] / T_ver(M)` within CUDA-Graph-aligned row buckets,
+/// with optional straggler-tail weighting (`slot_weights`) so longer-remaining requests in a batch
+/// avoid finishing alone as a slow solo tail.
 fn compute_waterfill_k_budget<F: Fn(usize) -> f32>(
     slot_confs: &[Vec<f32>],
     max_k_per_slot: &[usize],
     calibs: &[f32],
     is_lookup: &[bool],
+    slot_weights: Option<&[f32]>,
     all_greedy: bool,
     conf_pow: f32,
     m_cap: usize,
@@ -234,9 +237,10 @@ fn compute_waterfill_k_budget<F: Fn(usize) -> f32>(
         .enumerate()
         .map(|(bi, v)| v.len().min(max_k_per_slot[bi]).saturating_sub(floor_vec[bi]))
         .sum();
-    let mut cands: Vec<(f32, usize)> = Vec::with_capacity(total_cands);
+    let mut cands: Vec<(f32, f32, usize)> = Vec::with_capacity(total_cands);
     for bi in 0..b {
         let calib = if is_lookup[bi] { 1.0f32 } else { calibs[bi] };
+        let w_slot = slot_weights.and_then(|sw| sw.get(bi).copied()).unwrap_or(1.0f32);
         let mut surv = 1.0f32;
         let lim = slot_confs[bi].len().min(max_k_per_slot[bi]);
         for j in 0..lim {
@@ -247,7 +251,7 @@ fn compute_waterfill_k_budget<F: Fn(usize) -> f32>(
                 base_gain += surv;
                 pred_gain[bi] += surv;
             } else {
-                cands.push((surv, bi));
+                cands.push((surv * w_slot, surv, bi));
             }
         }
     }
@@ -266,7 +270,7 @@ fn compute_waterfill_k_budget<F: Fn(usize) -> f32>(
         -1.0f32
     };
     let mut acc_gain = base_gain;
-    for (r_idx, &(p_surv, _)) in cands.iter().enumerate() {
+    for (r_idx, &(_, p_surv, _)) in cands.iter().enumerate() {
         acc_gain += p_surv;
         let q = base_q + r_idx + 1;
         if q > m_cap {
@@ -282,7 +286,7 @@ fn compute_waterfill_k_budget<F: Fn(usize) -> f32>(
         }
     }
     k_use.copy_from_slice(&floor_vec);
-    for &(p_surv, bi) in cands.iter().take(best_r) {
+    for &(_, p_surv, bi) in cands.iter().take(best_r) {
         k_use[bi] += 1;
         pred_gain[bi] += p_surv;
     }
@@ -1245,6 +1249,7 @@ mod tests {
             &max_k,
             &calibs,
             &is_lookup,
+            None,
             true,
             0.55,
             192,
@@ -1289,7 +1294,7 @@ mod tests {
         assert_eq!(en & 127, 0);
         assert!(16640 - en >= 1024);
 
-        // Exact fit or big tail stays at chunk_cap
+        // Exact fit or big tail stays at chunk_cap (preserves full 20-layer YOCO non-final chunks)
         assert_eq!(balance_continuation_chunk_end(0, 16384, 16384), 16384);
         assert_eq!(balance_continuation_chunk_end(0, 20000, 16384), 16384);
     }

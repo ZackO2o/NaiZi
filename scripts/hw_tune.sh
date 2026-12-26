@@ -49,8 +49,9 @@ case "$CLOCK_MODE" in
   *)         CLOCK_RANGE="2200,2200" ;;
 esac
 
-# 1. GB10 Unified Memory / ATS VM tuning (prevents false OOMs, kswapd storms & 64KB page-cache bloat)
+# 1. GB10 Unified Memory / ATS VM tuning (prevents false OOMs, kswapd storms, watermark boost loss & 64KB page-cache bloat)
 sysctl -w vm.min_free_kbytes=524288 >/dev/null 2>&1 || true
+sysctl -w vm.watermark_boost_factor=0 >/dev/null 2>&1 || true
 sysctl -w vm.watermark_scale_factor=10 >/dev/null 2>&1 || true
 sysctl -w vm.vfs_cache_pressure=200 >/dev/null 2>&1 || true
 sysctl -w vm.swappiness=1 >/dev/null 2>&1 || true

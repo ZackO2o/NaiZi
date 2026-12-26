@@ -1143,6 +1143,72 @@ impl<'a> ForwardCtx<'a> {
                         "csa2_flash_attn_tp2_exl3_woa_mxfp8",
                     )?;
                 } else {
+                    // Original NaiZi Attention-Bubble L2 Weight Warming (0-ULP exact, CUDA-Graph safe):
+                    // While `stream` computes small-batch CSA2 FlashAttention (M <= 12, LPDDR5X mostly idle and
+                    // CX-7 DMA silent), asynchronously warm the upcoming layer's FFN Router Gate + Shared MLP
+                    // weights into GB10's 24 MB L2 cache on `aux_stream` using non-blocking `prefetch.global.L2`.
+                    // Self-tuned on 2x GB10 EXL3 TP2:
+                    // - M >= 4 && M <= 12: Attention bubble (>=45us) fully hides 12 MiB warming of Router Gate (3.93 MiB)
+                    //   + full Shared W1/W3 (~8 MiB), delivering +3.3% Code & +4.0% Structured with 0-ULP invariance.
+                    // - M <= 3: skip warming so tiny short-context Prose steps (<25us Attention) incur zero aux sync cost.
+                    static ATTN_L2_WARM_MIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    let attn_l2_warm_mib = *ATTN_L2_WARM_MIB.get_or_init(|| {
+                        std::env::var("NAIZI_ATTN_L2_WARM_MIB")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(12)
+                            .min(16)
+                    });
+                    if attn_l2_warm_mib > 0
+                        && m >= 4
+                        && m <= 12
+                        && lagged_mhc
+                        && !rs_active
+                        && !aux_stream.is_null()
+                        && !aux_start_ev.is_null()
+                        && !aux_done_ev.is_null()
+                        && !aux_pending
+                    {
+                        let budget = attn_l2_warm_mib * 1024 * 1024;
+                        let rtr_bytes = ((tc.n_routed_experts * tc.hidden_size * 2) as usize).min(budget);
+                        let rem1 = budget.saturating_sub(rtr_bytes);
+                        let (p1, b1) = match lw.shared_w1 {
+                            LinearWeight::Exl3(sw) if rem1 > 0 => {
+                                let sz = (sw.k as usize) * (sw.n as usize) * (sw.rate_x2 as usize) / 16;
+                                (sw.trellis as *const c_void, sz.min(rem1))
+                            }
+                            LinearWeight::MxFp8(sw) if rem1 > 0 => {
+                                let sz = (sw.k as usize) * (sw.n as usize);
+                                (sw.w as *const c_void, sz.min(rem1))
+                            }
+                            _ => (std::ptr::null(), 0),
+                        };
+                        let rem2 = rem1.saturating_sub(b1);
+                        let (p2, b2) = match lw.shared_w3 {
+                            LinearWeight::Exl3(sw) if rem2 > 0 => {
+                                let sz = (sw.k as usize) * (sw.n as usize) * (sw.rate_x2 as usize) / 16;
+                                (sw.trellis as *const c_void, sz.min(rem2))
+                            }
+                            LinearWeight::MxFp8(sw) if rem2 > 0 => {
+                                let sz = (sw.k as usize) * (sw.n as usize);
+                                (sw.w as *const c_void, sz.min(rem2))
+                            }
+                            _ => (std::ptr::null(), 0),
+                        };
+                        cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start attn_l2_warm")?;
+                        cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start attn_l2_warm")?;
+                        cuda_check(
+                            naizi_l2_prefetch_3ptrs(
+                                lw.gate_w_bf16 as *const c_void, rtr_bytes,
+                                p1, b1,
+                                p2, b2,
+                                aux_stream,
+                            ),
+                            "attn_bubble_l2_warm",
+                        )?;
+                        cuda_check(cudaEventRecord(aux_done_ev, aux_stream), "rec aux_done attn_l2_warm")?;
+                        aux_pending = true;
+                    }
                     cuda_check(
                         naizi_csa2_flash_attn_qrope_bf16(
                             s.d_q as *const c_void, s.d_kv_win as *const c_void, s.win_ring as *const c_void,

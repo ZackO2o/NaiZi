@@ -576,11 +576,33 @@ impl SchedulerLoop {
                             pred_gain_vec[0] = best_gain;
                         } else {
                             let calibs: Vec<f32> = dec_indices.iter().map(|&idx| self.active[idx].conf_calib).collect();
+                            static TAIL_ALPHA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                            let tail_alpha = *TAIL_ALPHA.get_or_init(|| {
+                                std::env::var("NAIZI_WATERFILL_TAIL_ALPHA")
+                                    .ok()
+                                    .and_then(|s| s.parse::<f32>().ok())
+                                    .filter(|v| v.is_finite() && (0.0..=0.5).contains(v))
+                                    .unwrap_or(0.15f32)
+                            });
+                            let tail_weights: Option<Vec<f32>> = if b >= 2 && tail_alpha > 0.0 {
+                                let rems: Vec<usize> = dec_indices
+                                    .iter()
+                                    .map(|&idx| {
+                                        let s = &self.active[idx];
+                                        s.params.max_tokens.saturating_sub(s.generated_ids.len()).min(2048)
+                                    })
+                                    .collect();
+                                let max_rem = rems.iter().copied().max().unwrap_or(1).max(1) as f32;
+                                Some(rems.into_iter().map(|r| 1.0f32 + tail_alpha * ((r as f32) / max_rem)).collect())
+                            } else {
+                                None
+                            };
                             let (wf_k, wf_gain) = compute_waterfill_k_budget(
                                 &slot_confs,
                                 &max_k_per_slot,
                                 &calibs,
                                 &is_lookup_slot,
+                                tail_weights.as_deref(),
                                 all_greedy,
                                 dspark_conf_pow(),
                                 192,
