@@ -652,4 +652,24 @@ mod http_integration_tests {
         assert_eq!(j["usage"]["prompt_tokens"], 3);
         assert_eq!(j["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
     }
+
+    #[test]
+    fn default_thinking_short_cutoff_policy_matrix() {
+        use crate::handlers::resolve_default_thinking_with_cutoff as resolve;
+        // Default ON with cutoff=256:
+        assert!(resolve(None, None, true, 256));
+        assert!(resolve(None, Some(256), true, 256));
+        assert!(resolve(None, Some(400), true, 256));
+        assert!(resolve(None, Some(6144), true, 256));
+        assert!(!resolve(None, Some(60), true, 256));
+        assert!(!resolve(None, Some(255), true, 256));
+        // Explicit intent always overrides cutoff:
+        assert!(resolve(Some(true), Some(30), true, 256));
+        assert!(resolve(Some(true), Some(60), false, 256));
+        assert!(!resolve(Some(false), Some(8192), true, 256));
+        // cutoff=0 disables short-budget auto-skip:
+        assert!(resolve(None, Some(60), true, 0));
+        // Default OFF stays off unless explicitly enabled:
+        assert!(!resolve(None, Some(4096), false, 256));
+    }
 }

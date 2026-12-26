@@ -151,6 +151,9 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
         "waiting_requests": st.waiting_count.load(Ordering::Relaxed),
         "total_requests": st.req_counter.load(Ordering::Relaxed).saturating_sub(1),
         "thinking_forced_closes": st.thinking_forced_closes.load(Ordering::Relaxed),
+        "default_thinking": default_thinking_enabled(),
+        "default_thinking_min_max_tokens": default_thinking_min_max_tokens(),
+        "default_thinking_short_cutoff": default_thinking_short_cutoff(),
         "loop_breaks": st.loop_breaks.load(Ordering::Relaxed),
         "prefix_cache_hits": st.prefix_cache_hits.load(Ordering::Relaxed),
         "prefix_tokens_saved": st.prefix_tokens_saved.load(Ordering::Relaxed),
@@ -307,6 +310,52 @@ fn default_thinking_min_max_tokens() -> usize {
     })
 }
 
+fn default_thinking_short_cutoff() -> usize {
+    static CUTOFF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CUTOFF.get_or_init(|| {
+        std::env::var("NAIZI_DEFAULT_THINKING_SHORT_CUTOFF")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(256)
+    })
+}
+
+/// Resolve thinking mode from optional explicit caller intent and requested output token cap.
+/// Explicit caller intent always takes precedence; when `default_on` is true and no thinking
+/// parameter was supplied, tight explicit budgets (`max_tokens < short_cutoff`) skip default
+/// thinking so short-answer callers and legacy harnesses do not lose their answer budget to CoT.
+#[inline]
+pub(crate) fn resolve_default_thinking_with_cutoff(
+    explicit_thinking: Option<bool>,
+    requested_max_tokens: Option<usize>,
+    default_on: bool,
+    short_cutoff: usize,
+) -> bool {
+    if let Some(flag) = explicit_thinking {
+        return flag;
+    }
+    if !default_on {
+        return false;
+    }
+    match requested_max_tokens {
+        Some(mt) if short_cutoff > 0 && mt < short_cutoff => false,
+        _ => true,
+    }
+}
+
+#[inline]
+fn resolve_default_thinking(
+    explicit_thinking: Option<bool>,
+    requested_max_tokens: Option<usize>,
+) -> bool {
+    resolve_default_thinking_with_cutoff(
+        explicit_thinking,
+        requested_max_tokens,
+        default_thinking_enabled(),
+        default_thinking_short_cutoff(),
+    )
+}
+
 /// Shared admission check (queue cap + UMA OOM floor + model validation) across all inference endpoints.
 fn admit_and_resolve_model(
     st: &Arc<AppState>,
@@ -417,7 +466,7 @@ pub(crate) async fn chat_completions_handler(
         }),
         _ => None,
     });
-    let enable_thinking = thinking_obj_flag
+    let explicit_thinking = thinking_obj_flag
         .or(req.enable_thinking)
         .or_else(|| {
             req.chat_template_kwargs
@@ -434,8 +483,11 @@ pub(crate) async fn chat_completions_handler(
                 Value::Number(n) => n.as_u64().unwrap_or(0) > 0,
                 _ => false,
             })
-        })
-        .unwrap_or_else(default_thinking_enabled);
+        });
+    let enable_thinking = resolve_default_thinking(
+        explicit_thinking,
+        req.max_completion_tokens.or(req.max_tokens),
+    );
     let effort_budget = map_reasoning_effort_budget(req.reasoning_effort.as_ref());
     let tools_disabled = req
         .tool_choice
@@ -1083,12 +1135,12 @@ pub(crate) async fn anthropic_messages_handler(
     }
     all_msgs.extend(req.messages);
 
-    let enable_thinking = req
+    let explicit_thinking = req
         .thinking
         .as_ref()
         .and_then(|v| v.get("type").and_then(|t| t.as_str()))
-        .map(|t| t == "enabled")
-        .unwrap_or_else(default_thinking_enabled);
+        .map(|t| t == "enabled");
+    let enable_thinking = resolve_default_thinking(explicit_thinking, req.max_tokens);
     let explicit_budget = req
         .thinking
         .as_ref()
@@ -1519,9 +1571,9 @@ pub(crate) async fn responses_handler(
 
     let effort_val = req.reasoning.as_ref().and_then(|r| r.get("effort"));
     let effort = effort_val.and_then(|v| v.as_str());
-    let enable_thinking = effort
-        .map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off"))
-        .unwrap_or_else(default_thinking_enabled);
+    let explicit_thinking = effort
+        .map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off"));
+    let enable_thinking = resolve_default_thinking(explicit_thinking, req.max_output_tokens);
     let effort_budget = map_reasoning_effort_budget(effort_val);
     let prepared_images = match prepare_request_images(&st, collect_message_images(&msgs), false).await {
         Ok(v) => v,
