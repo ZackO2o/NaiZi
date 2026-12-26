@@ -82,9 +82,17 @@ fn infer_unique_tool_name(args_val: Option<&Value>, hints: &[ToolSchemaHint]) ->
     matched.map(String::from)
 }
 
-/// Strip orphan, post-invoke, and trailing truncated bare DSML wrapper openers (MiaAI-Lab #246).
+/// Strip orphan, post-invoke, and trailing truncated bare DSML / localized tool wrapper tags.
 pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
-    if !s.contains("DSML") && !s.contains("dsml:") && !s.contains("tool▁calls") {
+    if !s.contains("DSML")
+        && !s.contains("dsml:")
+        && !s.contains("tool▁calls")
+        && !s.contains("调用")
+        && !s.contains("｜invoke｜")
+        && !s.contains("|invoke|")
+        && !s.contains("｜tool_call｜")
+        && !s.contains("|tool_call|")
+    {
         return s.to_string();
     }
     let mut out = s.to_string();
@@ -106,13 +114,42 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
         "</dsml:invoke>", "</dsml: invoke>",
         "</dsml:parameter>", "</dsml: parameter>",
         "<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>",
+        "<｜调用｜>", "</｜调用｜>", "<|调用|>", "</|调用|>",
+        "< | 调用 | >", "</ | 调用 | >", "<｜ 调用 ｜>", "</｜ 调用 ｜>",
+        "<｜invoke｜>", "</｜invoke｜>", "<|invoke|>", "</|invoke|>",
+        "<｜tool_call｜>", "</｜tool_call｜>", "<|tool_call|>", "</|tool_call|>",
     ] {
         if out.contains(w) {
             out = out.replace(w, "");
         }
     }
+    // Strip dangling orphan DSML parameter tails (e.g. `<｜DSML｜parameter name="name" string="true">pwsh`
+    // emitted without an enclosing `<｜DSML｜invoke>`).
+    for orphan_param in [
+        "<｜DSML｜parameter",
+        "<｜DSML｜ parameter",
+        "<|DSML|parameter",
+        "<|DSML| parameter",
+        "< | DSML | parameter",
+        "<dsml:parameter",
+    ] {
+        if let Some(pos) = out.find(orphan_param) {
+            if !out[..pos].contains("invoke name=\"") {
+                out.truncate(pos);
+            }
+        }
+    }
     // Strip trailing truncated/bare DSML opener at token limit (e.g. `<｜DSML｜`, `<｜DSML｜invoke name="foo`)
-    for opener in ["<｜DSML｜", "</｜DSML｜", "<|DSML|", "</|DSML|", "<dsml:", "</dsml:"] {
+    for opener in [
+        "<｜DSML｜",
+        "</｜DSML｜",
+        "<|DSML|",
+        "</|DSML|",
+        "< | DSML |",
+        "</ | DSML |",
+        "<dsml:",
+        "</dsml:",
+    ] {
         if let Some(pos) = out.rfind(opener) {
             if !out[pos..].contains('>') {
                 out.truncate(pos);
@@ -122,9 +159,13 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
     out
 }
 
-/// Strip suppressed DSML or `<tool_call>` envelopes emitted when `tool_choice == "none"` (MiaAI-Lab #308).
+/// Strip suppressed DSML, `<tool_call>`, or localized `<｜调用｜>` envelopes emitted when `tool_choice == "none"`.
 pub(crate) fn strip_suppressed_dsml(text: &str) -> String {
-    if !text.contains("DSML") && !text.contains("dsml:") && !text.contains("<tool_call>") {
+    if !text.contains("DSML")
+        && !text.contains("dsml:")
+        && !text.contains("<tool_call>")
+        && !text.contains("调用")
+    {
         return text.to_string();
     }
     let mut out = text.to_string();
@@ -133,6 +174,8 @@ pub(crate) fn strip_suppressed_dsml(text: &str) -> String {
         ("<|DSML|function_calls>", "</|DSML|function_calls>"),
         ("<dsml:function_calls>", "</dsml:function_calls>"),
         ("<tool_call>", "</tool_call>"),
+        ("<｜调用｜>", "</｜调用｜>"),
+        ("<|调用|>", "</|调用|>"),
     ] {
         while let Some(s) = out.find(open) {
             if let Some(e_rel) = out[s..].find(close) {
@@ -143,8 +186,8 @@ pub(crate) fn strip_suppressed_dsml(text: &str) -> String {
             }
         }
     }
-    // Also strip any bare/truncated invoke block if outer function_calls wrapper was omitted
-    for opener in ["<｜DSML｜invoke", "<|DSML|invoke", "<dsml:invoke"] {
+    // Also strip any bare/truncated invoke or localized call block if outer wrapper was omitted
+    for opener in ["<｜DSML｜invoke", "<|DSML|invoke", "<dsml:invoke", "<｜调用｜>", "<|调用|>", "< | 调用 | >"] {
         if let Some(s) = out.find(opener) {
             out.truncate(s);
         }
@@ -186,11 +229,10 @@ fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
         let open_tag = &tail[tag_s..tag_s + gt_rel];
         let val_s = tag_s + gt_rel + 1;
         if open_tag.contains("name=\"name\"") {
-            if let Some(end_rel) = tail[val_s..].find('<') {
-                let nm = tail[val_s..val_s + end_rel].trim();
-                if !nm.is_empty() {
-                    return Some(nm.to_string());
-                }
+            let end_rel = tail[val_s..].find('<').unwrap_or(tail.len() - val_s);
+            let nm = tail[val_s..val_s + end_rel].trim();
+            if !nm.is_empty() {
+                return Some(nm.to_string());
             }
         }
         scan = val_s;
@@ -199,8 +241,18 @@ fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
 }
 
 fn parse_tool_json_with_recovery(raw: &str) -> (Option<Value>, Option<String>) {
-    // Handle mixed `<tool_call>{"arguments":{...}</｜DSML｜ parameter>...` tails cleanly.
-    let dsml_cut = ["</｜DSML｜", "</|DSML|", "<｜DSML｜", "<|DSML|", "</dsml:", "<dsml:"]
+    // Handle mixed `<tool_call>{"arguments":{...}</｜DSML｜ parameter>...` and
+    // `<｜调用｜>{"arguments":{...},"name":"pwsh"} <｜DSML｜parameter name="name" string="true">pwsh` tails cleanly.
+    let dsml_cut = [
+        "</｜DSML｜",
+        "</|DSML|",
+        "<｜DSML｜",
+        "<|DSML|",
+        "</ | DSML |",
+        "< | DSML |",
+        "</dsml:",
+        "<dsml:",
+    ]
         .iter()
         .filter_map(|tag| raw.find(tag))
         .min();
@@ -231,7 +283,31 @@ fn parse_tool_json_with_recovery(raw: &str) -> (Option<Value>, Option<String>) {
     (parsed, dsml_name)
 }
 
-///Parse one or multiple `<tool_call>...</tool_call>` blocks (supports parallel tool calling!).
+const JSON_TOOL_OPENERS: &[(&str, &str)] = &[
+    ("<tool_call>", "</tool_call>"),
+    ("<｜调用｜>", "</｜调用｜>"),
+    ("<|调用|>", "</|调用|>"),
+    ("< | 调用 | >", "</ | 调用 | >"),
+    ("<｜ 调用 ｜>", "</｜ 调用 ｜>"),
+    ("<｜invoke｜>", "</｜invoke｜>"),
+    ("<|invoke|>", "</|invoke|>"),
+    ("<｜tool_call｜>", "</｜tool_call｜>"),
+    ("<|tool_call|>", "</|tool_call|>"),
+];
+
+fn find_earliest_json_tool_opener(hay: &str) -> Option<(usize, &'static str, &'static str)> {
+    let mut best: Option<(usize, &'static str, &'static str)> = None;
+    for &(open, close) in JSON_TOOL_OPENERS {
+        if let Some(pos) = hay.find(open) {
+            if best.map_or(true, |(bp, _, _)| pos < bp) {
+                best = Some((pos, open, close));
+            }
+        }
+    }
+    best
+}
+
+///Parse one or multiple `<tool_call>...</tool_call>` or localized `<｜调用｜>{...}` blocks (supports parallel tool calling!).
 pub(crate) fn parse_tool_calls_from_text(text: &str) -> (String, Option<Value>) {
     parse_tool_calls_from_text_with_hints(text, &[])
 }
@@ -242,23 +318,29 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
     let mut cleaned = String::new();
     let mut cursor = 0usize;
     let ts = now_unix();
+    let fence_ranges = markdown_code_fence_ranges(text);
 
-    while let Some(rel_start) = text[cursor..].find("<tool_call>") {
+    while let Some((rel_start, open_tag, close_tag)) = find_earliest_json_tool_opener(&text[cursor..]) {
         let start = cursor + rel_start;
-        let after_open = start + 11;
+        if pos_inside_ranges(start, &fence_ranges) {
+            cleaned.push_str(&text[cursor..start + open_tag.len()]);
+            cursor = start + open_tag.len();
+            continue;
+        }
+        let after_open = start + open_tag.len();
         let rest = &text[after_open..];
-        let rel_close = rest.find("</tool_call>");
-        let rel_next = rest.find("<tool_call>");
-        //Determine segment end: earliest of `</tool_call>`, next `<tool_call>` (handles omitted closing tags or nested `<tool_call>`), or EOF.
+        let rel_close = rest.find(close_tag);
+        let rel_next = find_earliest_json_tool_opener(rest).map(|(p, _, _)| p);
+        //Determine segment end: earliest of closing tag, next opener (handles omitted closing tags or nested openers), or EOF.
         let (seg_end, next_cursor) = match (rel_close, rel_next) {
             (Some(c), Some(n)) if n < c => (after_open + n, after_open + n),
-            (Some(c), _) => (after_open + c, after_open + c + 12),
+            (Some(c), _) => (after_open + c, after_open + c + close_tag.len()),
             (None, Some(n)) => (after_open + n, after_open + n),
             (None, None) => (text.len(), text.len()),
         };
         let mut inner = text[after_open..seg_end].trim();
-        while let Some(nested) = inner.find("<tool_call>") {
-            inner = inner[nested + 11..].trim();
+        while let Some((nested, n_open, _)) = find_earliest_json_tool_opener(inner) {
+            inner = inner[nested + n_open.len()..].trim();
         }
         if inner.is_empty() {
             //Nested duplicate `<tool_call>\n<tool_call>`: keep preamble before outer tag, advance to inner tag.
@@ -302,7 +384,9 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
 
     if !formatted.is_empty() {
         cleaned.push_str(&text[cursor..]);
-        let cleaned = cleaned.replace("</tool_call>", "").replace("<tool_call>", "");
+        let cleaned = strip_dsml_wrapper_tags(&cleaned)
+            .replace("</tool_call>", "")
+            .replace("<tool_call>", "");
         return (cleaned.trim().to_string(), Some(Value::Array(formatted)));
     }
 
@@ -340,9 +424,9 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
     const DSML_OPEN_WRAPPERS: &[&str] = &[
         "<｜DSML｜",
         "<|DSML|",
+        "< | DSML |",
         "<dsml:",
     ];
-    let fence_ranges = markdown_code_fence_ranges(text);
     let mut dsml_calls = Vec::new();
     let first_dsml_pos = {
         let mut s_pos = 0usize;
@@ -584,10 +668,20 @@ pub(crate) struct ParsedToolCall {
 
 pub(crate) const STREAM_TOOL_TAGS_ALWAYS: &[&str] = &[
     "<tool_call>",
+    "<｜调用｜>",
+    "<|调用|>",
+    "< | 调用 | >",
+    "<｜ 调用 ｜>",
+    "<｜invoke｜>",
+    "<|invoke|>",
+    "<｜tool_call｜>",
+    "<|tool_call|>",
     "<｜DSML｜",
     "</｜DSML｜",
     "<|DSML|",
     "</|DSML|",
+    "< | DSML |",
+    "</ | DSML |",
     "<dsml:",
     "</dsml:",
     "<｜tool▁calls▁begin｜>",
@@ -1052,5 +1146,57 @@ mod tests {
         let (clean, calls) = parse_tool_calls_from_text(md);
         assert!(calls.is_none());
         assert!(clean.contains("<｜DSML｜function_calls>"));
+    }
+
+    #[test]
+    fn parses_localized_chinese_tool_call_with_trailing_dsml_parameter_streaming_and_non_streaming() {
+        // Reproduces exact production Vibe Coding / pwsh hybrid leak:
+        // `<｜调用｜>{"arguments":{...},"name":"pwsh"} <｜DSML｜parameter name="name" string="true">pwsh`
+        let payload = concat!(
+            "<｜调用｜>",
+            r#"{"arguments":{"command":"$env:PYTHONUTF8='1'; .venv\\Scripts\\pytest.exe -q","description":"Run final checks","timeoutMs":180000,"workdir":"D:\\My Dev\\HyattToken"},"name":"pwsh"}"#,
+            r#" <｜DSML｜parameter name="name" string="true">pwsh"#,
+        );
+        let (clean, calls) = parse_tool_calls_from_text(payload);
+        assert!(clean.is_empty(), "expected zero leaked text, got: {:?}", clean);
+        let arr = calls.expect("expected recovered tool call");
+        let arr = arr.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["function"]["name"], "pwsh");
+        let args: Value = serde_json::from_str(arr[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["timeoutMs"], 180000);
+        assert!(args["command"].as_str().unwrap().contains("pytest.exe"));
+
+        // Verify token-by-token streaming produces ZERO leaked markup into delta.content!
+        let mut p = StreamToolParser::new(false);
+        let mut out_text = String::new();
+        let mut out_calls = Vec::new();
+        for ch in [
+            "正在检查：",
+            "<｜调",
+            "用｜>",
+            r#"{"arguments":{"command":"pytest -q","timeoutMs":180000},"name":"pwsh"}"#,
+            r#" <｜DSML｜parameter name="name" string="true">pwsh"#,
+        ] {
+            let (t, c) = p.push_text(ch);
+            out_text.push_str(&t);
+            out_calls.extend(c);
+        }
+        let (t_end, c_end) = p.finish();
+        out_text.push_str(&t_end);
+        out_calls.extend(c_end);
+        assert_eq!(out_text.trim(), "正在检查：");
+        assert!(!out_text.contains("调用"));
+        assert!(!out_text.contains("DSML"));
+        assert_eq!(out_calls.len(), 1);
+        assert_eq!(out_calls[0].name, "pwsh");
+    }
+
+    #[test]
+    fn strips_orphan_dsml_parameter_tag_without_invoke() {
+        let orphan = r#"完成。<｜DSML｜parameter name="name" string="true">pwsh"#;
+        let (clean, calls) = parse_tool_calls_from_text(orphan);
+        assert!(calls.is_none());
+        assert_eq!(clean, "完成。");
     }
 }

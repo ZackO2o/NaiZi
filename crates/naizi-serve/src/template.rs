@@ -19,6 +19,34 @@ pub(crate) fn parse_image_url_str(url: &str) -> Option<naizi_vision::ImageSource
     }
 }
 
+/// Format a single tool call as DeepSeek-V4.1's native `<｜DSML｜invoke>` block so multi-turn
+/// assistant history stays 100% consistent with the model's native post-training format and avoids
+/// JSON-vs-DSML split-brain (e.g. `<｜调用｜>{...} <｜DSML｜parameter...>` hybrid leaks).
+pub(crate) fn format_dsml_invoke(name: &str, args_val: &Value) -> String {
+    let mut out = format!("<｜DSML｜invoke name=\"{}\">\n", name);
+    if let Some(obj) = args_val.as_object() {
+        for (k, v) in obj {
+            match v {
+                Value::String(s) => {
+                    out.push_str(&format!(
+                        "<｜DSML｜parameter name=\"{}\" string=\"true\">{}</｜DSML｜parameter>\n",
+                        k, s
+                    ));
+                }
+                other => {
+                    out.push_str(&format!(
+                        "<｜DSML｜parameter name=\"{}\" string=\"false\">{}</｜DSML｜parameter>\n",
+                        k,
+                        serde_json::to_string(other).unwrap_or_else(|_| "null".to_string())
+                    ));
+                }
+            }
+        }
+    }
+    out.push_str("</｜DSML｜invoke>");
+    out
+}
+
 pub(crate) fn extract_content_text_and_images(
     v: &Value,
     mut images_out: Option<&mut Vec<naizi_vision::ImageSource>>,
@@ -80,8 +108,10 @@ pub(crate) fn extract_content_text_and_images(
                     "tool_use" => {
                         let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
                         let inp = item.get("input").cloned().unwrap_or(json!({}));
-                        out.push_str(&format!("\n<tool_call>{{\"name\":{},\"arguments\":{}}}</tool_call>",
-                            serde_json::to_string(name).unwrap_or_default(), inp));
+                        out.push_str(&format!(
+                            "\n<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
+                            format_dsml_invoke(name, &inp)
+                        ));
                     }
                     "tool_result" => {
                         let cid = item.get("tool_use_id").and_then(|x| x.as_str()).unwrap_or("tool");
@@ -359,8 +389,10 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                     }
                 }
                 // Preserve Tools schema in the system prompt even on tool_choice="none" so KV prefix cache stays 100% hot!
+                // Use ONLY DeepSeek-V4.1's native DSML syntax (never dual-format `<tool_call>` JSON) so multi-turn
+                // coding agents never suffer JSON-vs-DSML split-brain or JSON-escaping failures on Windows/shell strings.
                 sys_parts.push(format!(
-                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using `<｜DSML｜function_calls><｜DSML｜invoke name=\"DECLARED_TOOL_NAME\"><｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>` (or `<tool_call>{{\"name\": \"DECLARED_TOOL_NAME\", \"arguments\": {{...}}}}</tool_call>`). When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
+                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name), using `<｜DSML｜function_calls><｜DSML｜invoke name=\"DECLARED_TOOL_NAME\"><｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>`. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
                     tc_note,
                     serde_json::to_string(ts).unwrap_or_default()
                 ));
@@ -506,21 +538,44 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 let mut txt = extract_content_text_and_images(&m.content, None);
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
-                        for item in arr {
-                            let fn_obj = item.get("function").unwrap_or(item);
-                            let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
-                            let args_val = match fn_obj.get("arguments") {
-                                Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone())),
-                                Some(other) => other.clone(),
-                                None => json!({}),
-                            };
+                        if !arr.is_empty() {
+                            let mut invokes = String::new();
+                            for item in arr {
+                                let fn_obj = item.get("function").unwrap_or(item);
+                                let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                                let args_val = match fn_obj.get("arguments") {
+                                    Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone())),
+                                    Some(other) => other.clone(),
+                                    None => json!({}),
+                                };
+                                if !invokes.is_empty() {
+                                    invokes.push('\n');
+                                }
+                                invokes.push_str(&format_dsml_invoke(name, &args_val));
+                            }
                             if !txt.is_empty() {
                                 txt.push('\n');
                             }
-                            txt.push_str(&format!("<tool_call>{}</tool_call>", json!({"name": name, "arguments": args_val})));
+                            txt.push_str(&format!(
+                                "<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
+                                invokes
+                            ));
                         }
                     } else if !tc.is_null() {
-                        txt.push_str(&format!("\n<tool_call>{}</tool_call>", tc));
+                        let fn_obj = tc.get("function").unwrap_or(tc);
+                        let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let args_val = match fn_obj.get("arguments") {
+                            Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone())),
+                            Some(other) => other.clone(),
+                            None => json!({}),
+                        };
+                        if !txt.is_empty() {
+                            txt.push('\n');
+                        }
+                        txt.push_str(&format!(
+                            "<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
+                            format_dsml_invoke(name, &args_val)
+                        ));
                     }
                 }
                 push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
@@ -680,5 +735,18 @@ mod tests {
         let cp = cp.expect("expected valid UTF-8 Chinese shared prefix checkpoint");
         assert_eq!(cp & 1, 0);
         assert!(cp >= 128 && cp < ids.len());
+    }
+
+    #[test]
+    fn format_dsml_invoke_serializes_typed_parameters_verbatim() {
+        let args = json!({
+            "command": r#"Get-ChildItem -LiteralPath 'D:\My Dev\HyattToken'"#,
+            "timeoutMs": 180000
+        });
+        let dsml = format_dsml_invoke("pwsh", &args);
+        assert!(dsml.starts_with("<｜DSML｜invoke name=\"pwsh\">\n"));
+        assert!(dsml.contains("<｜DSML｜parameter name=\"command\" string=\"true\">Get-ChildItem -LiteralPath 'D:\\My Dev\\HyattToken'</｜DSML｜parameter>"));
+        assert!(dsml.contains("<｜DSML｜parameter name=\"timeoutMs\" string=\"false\">180000</｜DSML｜parameter>"));
+        assert!(dsml.ends_with("</｜DSML｜invoke>"));
     }
 }
