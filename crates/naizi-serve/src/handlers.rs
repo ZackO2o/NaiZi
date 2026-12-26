@@ -7,7 +7,7 @@ use crate::template::{
 };
 use crate::tool_parser::{
     extract_tool_schema_hints, parse_tool_calls_from_text_with_hints,
-    strip_suppressed_dsml, ParsedToolCall, StreamToolParser,
+    strip_suppressed_dsml, StreamToolDelta, StreamToolParser,
 };
 use crate::types::{
     merge_lora_cache_salt, now_unix, parse_stop, resolve_lora_scale_q8, AnthropicCountTokensReq,
@@ -39,6 +39,55 @@ fn sse_no_buffer_response(resp: Response) -> Response {
         HeaderValue::from_static("no-cache"),
     );
     resp
+}
+
+/// Tokenize optional OpenAI Predicted Outputs (`prediction: {"type": "content", "content": ...}`)
+/// into a bounded token vector used solely as a lossless external speculative-copy oracle.
+fn extract_prediction_tokens(tokenizer: &tokenizers::Tokenizer, pred: Option<&Value>) -> Vec<i32> {
+    static MAX_PRED_TOKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max_toks = *MAX_PRED_TOKS.get_or_init(|| {
+        std::env::var("NAIZI_PREDICTION_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(65_536)
+    });
+    if max_toks == 0 {
+        return Vec::new();
+    }
+    let Some(v) = pred else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    match v {
+        Value::String(s) => text.push_str(s),
+        Value::Object(map) => {
+            if let Some(c) = map.get("content") {
+                match c {
+                    Value::String(s) => text.push_str(s),
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                                text.push_str(t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if text.is_empty() || text.len() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    if crate::template::encode_text_chunked_fast(tokenizer, &text, &mut ids).is_err() {
+        return Vec::new();
+    }
+    if ids.len() > max_toks {
+        ids.truncate(max_toks);
+    }
+    ids
 }
 
 /// Normalize Anthropic `tool_choice` (`{"type":"none"|"auto"|"any"|"tool","name":...}`) to OpenAI format.
@@ -178,6 +227,7 @@ pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl Into
         "thinking": true,
         "streaming": true,
         "json_mode": true,
+        "prediction": true,
     });
     let supported_thinking = json!([
         "thinking",
@@ -588,7 +638,8 @@ pub(crate) async fn chat_completions_handler(
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let p_tok_cnt = prompt_tokens.len() as u64;
-    if st.req_tx.send(PendingRequest { prompt_tokens, shared_prefix_len, cache_salt: eff_cache_salt, images, params, tx }).is_err() {
+    let prediction_tokens = extract_prediction_tokens(&st.tokenizer, req.prediction.as_ref());
+    if st.req_tx.send(PendingRequest { prompt_tokens, prediction_tokens, shared_prefix_len, cache_salt: eff_cache_salt, images, params, tx }).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Engine unavailable"}))).into_response();
     }
     drop(_tok_guard);
@@ -671,27 +722,43 @@ pub(crate) async fn chat_completions_handler(
                             }
                         } else if is_reasoning {
                             last_was_reasoning = true;
-                            let (emit_r, emit_calls) = parser.push_reasoning(&text_delta);
+                            let (emit_r, emit_deltas) = parser.push_reasoning_deltas(&text_delta);
                             if !emit_r.is_empty()
                                 && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": emit_r}), Value::Null, None, lp_json))).is_err()
                             {
                                 return;
                             }
-                            for tc in emit_calls {
-                                total_tool_calls += 1;
-                                let delta = json!({
-                                    "tool_calls": [{
-                                        "index": tc.index,
-                                        "id": tc.id,
-                                        "type": "function",
-                                        "function": {
-                                            "name": tc.name,
-                                            "arguments": tc.arguments
+                            for ev in emit_deltas {
+                                let delta_opt = match ev {
+                                    StreamToolDelta::Start { index, id, name } => {
+                                        total_tool_calls += 1;
+                                        Some(json!({
+                                            "tool_calls": [{
+                                                "index": index,
+                                                "id": id,
+                                                "type": "function",
+                                                "function": { "name": name, "arguments": "" }
+                                            }]
+                                        }))
+                                    }
+                                    StreamToolDelta::ArgsDelta { index, delta } => {
+                                        if delta.is_empty() {
+                                            None
+                                        } else {
+                                            Some(json!({
+                                                "tool_calls": [{
+                                                    "index": index,
+                                                    "function": { "arguments": delta }
+                                                }]
+                                            }))
                                         }
-                                    }]
-                                });
-                                if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                    return;
+                                    }
+                                    StreamToolDelta::End { .. } => None,
+                                };
+                                if let Some(delta) = delta_opt {
+                                    if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                         } else {
@@ -704,34 +771,50 @@ pub(crate) async fn chat_completions_handler(
                                     return;
                                 }
                             }
-                            let (emit_text, emit_calls) = parser.push_text(&text_delta);
+                            let (emit_text, emit_deltas) = parser.push_text_deltas(&text_delta);
                             if !emit_text.is_empty()
                                 && sse_tx.send(Ok(make_chunk(json!({"content": emit_text}), Value::Null, None, lp_json))).is_err()
                             {
                                 return;
                             }
-                            for tc in emit_calls {
-                                total_tool_calls += 1;
-                                let delta = json!({
-                                    "tool_calls": [{
-                                        "index": tc.index,
-                                        "id": tc.id,
-                                        "type": "function",
-                                        "function": {
-                                            "name": tc.name,
-                                            "arguments": tc.arguments
+                            for ev in emit_deltas {
+                                let delta_opt = match ev {
+                                    StreamToolDelta::Start { index, id, name } => {
+                                        total_tool_calls += 1;
+                                        Some(json!({
+                                            "tool_calls": [{
+                                                "index": index,
+                                                "id": id,
+                                                "type": "function",
+                                                "function": { "name": name, "arguments": "" }
+                                            }]
+                                        }))
+                                    }
+                                    StreamToolDelta::ArgsDelta { index, delta } => {
+                                        if delta.is_empty() {
+                                            None
+                                        } else {
+                                            Some(json!({
+                                                "tool_calls": [{
+                                                    "index": index,
+                                                    "function": { "arguments": delta }
+                                                }]
+                                            }))
                                         }
-                                    }]
-                                });
-                                if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                    return;
+                                    }
+                                    StreamToolDelta::End { .. } => None,
+                                };
+                                if let Some(delta) = delta_opt {
+                                    if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                         }
                     }
                     TokenEvent::PromptLogprobs { .. } => {}
                     TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
-                        let (tail_text, tail_calls) = parser.finish();
+                        let (tail_text, tail_deltas) = parser.finish_deltas();
                         if !tail_text.is_empty() {
                             let d = if last_was_reasoning {
                                 json!({"reasoning_content": tail_text})
@@ -742,21 +825,37 @@ pub(crate) async fn chat_completions_handler(
                                 return;
                             }
                         }
-                        for tc in tail_calls {
-                            total_tool_calls += 1;
-                            let delta = json!({
-                                "tool_calls": [{
-                                    "index": tc.index,
-                                    "id": tc.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc.name,
-                                        "arguments": tc.arguments
+                        for ev in tail_deltas {
+                            let delta_opt = match ev {
+                                StreamToolDelta::Start { index, id, name } => {
+                                    total_tool_calls += 1;
+                                    Some(json!({
+                                        "tool_calls": [{
+                                            "index": index,
+                                            "id": id,
+                                            "type": "function",
+                                            "function": { "name": name, "arguments": "" }
+                                        }]
+                                    }))
+                                }
+                                StreamToolDelta::ArgsDelta { index, delta } => {
+                                    if delta.is_empty() {
+                                        None
+                                    } else {
+                                        Some(json!({
+                                            "tool_calls": [{
+                                                "index": index,
+                                                "function": { "arguments": delta }
+                                            }]
+                                        }))
                                     }
-                                }]
-                            });
-                            if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                return;
+                                }
+                                StreamToolDelta::End { .. } => None,
+                            };
+                            if let Some(delta) = delta_opt {
+                                if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
+                                    return;
+                                }
                             }
                         }
                         let final_fr = if total_tool_calls > 0 {
@@ -1010,7 +1109,8 @@ pub(crate) async fn completions_handler(
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let p_tok_cnt = prompt_tokens.len() as u64;
-    if st.req_tx.send(PendingRequest { prompt_tokens, shared_prefix_len: None, cache_salt: eff_cache_salt, images: Vec::new(), params, tx }).is_err() {
+    let prediction_tokens = extract_prediction_tokens(&st.tokenizer, req.prediction.as_ref());
+    if st.req_tx.send(PendingRequest { prompt_tokens, prediction_tokens, shared_prefix_len: None, cache_salt: eff_cache_salt, images: Vec::new(), params, tx }).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Engine unavailable"}))).into_response();
     }
     drop(_tok_guard);
@@ -1223,7 +1323,8 @@ pub(crate) async fn anthropic_messages_handler(
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let p_tok_cnt = prompt_tokens.len() as u64;
-    if st.req_tx.send(PendingRequest { prompt_tokens, shared_prefix_len, cache_salt: eff_cache_salt, images, params, tx }).is_err() {
+    let prediction_tokens = extract_prediction_tokens(&st.tokenizer, req.prediction.as_ref());
+    if st.req_tx.send(PendingRequest { prompt_tokens, prediction_tokens, shared_prefix_len, cache_salt: eff_cache_salt, images, params, tx }).is_err() {
         return api_err(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "Engine unavailable", true);
     }
     drop(_tok_guard);
@@ -1301,28 +1402,42 @@ pub(crate) async fn anthropic_messages_handler(
                 send_ev("content_block_delta", json!({"type": "content_block_delta", "index": block_idx, "delta": d_obj}))
             };
 
-            let emit_tool_use = |tc: ParsedToolCall, open: &mut Option<(usize, &'static str)>, next_idx: &mut usize| -> bool {
-                if !close_open(open) {
-                    return false;
+            let emit_tool_delta = |ev: StreamToolDelta, open: &mut Option<(usize, &'static str)>, next_idx: &mut usize, total_tc: &mut usize| -> bool {
+                match ev {
+                    StreamToolDelta::Start { id, name, .. } => {
+                        if !close_open(open) {
+                            return false;
+                        }
+                        let idx = *next_idx;
+                        *next_idx += 1;
+                        *total_tc += 1;
+                        let tid = id.replace("call_nz_", "toolu_nz_");
+                        if !send_ev("content_block_start", json!({
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {"type": "tool_use", "id": tid, "name": name, "input": {}}
+                        })) {
+                            return false;
+                        }
+                        *open = Some((idx, "tool_use"));
+                        true
+                    }
+                    StreamToolDelta::ArgsDelta { delta, .. } => {
+                        if delta.is_empty() {
+                            return true;
+                        }
+                        if let Some((idx, "tool_use")) = *open {
+                            send_ev("content_block_delta", json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {"type": "input_json_delta", "partial_json": delta}
+                            }))
+                        } else {
+                            true
+                        }
+                    }
+                    StreamToolDelta::End { .. } => close_open(open),
                 }
-                let idx = *next_idx;
-                *next_idx += 1;
-                let tid = tc.id.replace("call_nz_", "toolu_nz_");
-                if !send_ev("content_block_start", json!({
-                    "type": "content_block_start",
-                    "index": idx,
-                    "content_block": {"type": "tool_use", "id": tid, "name": tc.name, "input": {}}
-                })) {
-                    return false;
-                }
-                if !send_ev("content_block_delta", json!({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": {"type": "input_json_delta", "partial_json": tc.arguments}
-                })) {
-                    return false;
-                }
-                send_ev("content_block_stop", json!({"type": "content_block_stop", "index": idx}))
             };
 
             let mut last_was_reasoning = false;
@@ -1349,14 +1464,24 @@ pub(crate) async fn anthropic_messages_handler(
                             }
                         } else if is_reasoning {
                             last_was_reasoning = true;
-                            let (emit_r, emit_calls) = parser.push_reasoning(&text_delta);
-                            if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
-                                return;
-                            }
-                            for tc in emit_calls {
-                                total_tool_calls += 1;
-                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
+                            let (emit_r, emit_deltas) = parser.push_reasoning_deltas(&text_delta);
+                            if matches!(open_block, Some((_, "tool_use"))) {
+                                for tev in emit_deltas {
+                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
+                                        return;
+                                    }
+                                }
+                                if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
                                     return;
+                                }
+                            } else {
+                                if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
+                                    return;
+                                }
+                                for tev in emit_deltas {
+                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
+                                        return;
+                                    }
                                 }
                             }
                         } else {
@@ -1367,14 +1492,24 @@ pub(crate) async fn anthropic_messages_handler(
                                     return;
                                 }
                             }
-                            let (emit_text, emit_calls) = parser.push_text(&text_delta);
-                            if !emit_text_or_thinking("text", &emit_text, &mut open_block, &mut next_block_idx) {
-                                return;
-                            }
-                            for tc in emit_calls {
-                                total_tool_calls += 1;
-                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
+                            let (emit_text, emit_deltas) = parser.push_text_deltas(&text_delta);
+                            if matches!(open_block, Some((_, "tool_use"))) {
+                                for tev in emit_deltas {
+                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
+                                        return;
+                                    }
+                                }
+                                if !emit_text_or_thinking("text", &emit_text, &mut open_block, &mut next_block_idx) {
                                     return;
+                                }
+                            } else {
+                                if !emit_text_or_thinking("text", &emit_text, &mut open_block, &mut next_block_idx) {
+                                    return;
+                                }
+                                for tev in emit_deltas {
+                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -1382,15 +1517,25 @@ pub(crate) async fn anthropic_messages_handler(
                     TokenEvent::PromptLogprobs { .. } => {}
                     TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
                         if allow_stream_tools {
-                            let (tail_text, tail_calls) = parser.finish();
+                            let (tail_text, tail_deltas) = parser.finish_deltas();
                             let tail_kind = if last_was_reasoning { "thinking" } else { "text" };
-                            if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
-                                return;
-                            }
-                            for tc in tail_calls {
-                                total_tool_calls += 1;
-                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
+                            if matches!(open_block, Some((_, "tool_use"))) {
+                                for tev in tail_deltas {
+                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
+                                        return;
+                                    }
+                                }
+                                if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
                                     return;
+                                }
+                            } else {
+                                if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
+                                    return;
+                                }
+                                for tev in tail_deltas {
+                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -1633,9 +1778,27 @@ pub(crate) async fn responses_handler(
         lora_scale_q8,
     };
 
+    // Accept `include: ["reasoning.encrypted_content"]` sent by OpenAI Responses-API clients (e.g. Pi/Codex).
+    if let Some(inc) = req.include.as_ref() {
+        if let Some(arr) = inc.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if s != "reasoning.encrypted_content" {
+                        return api_err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            format!("Unsupported responses include item `{}`", s),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
     let (tx, mut rx) = mpsc::unbounded_channel();
     let p_tok_cnt = prompt_tokens.len() as u64;
-    if st.req_tx.send(PendingRequest { prompt_tokens, shared_prefix_len, cache_salt: eff_cache_salt, images, params, tx }).is_err() {
+    let prediction_tokens = extract_prediction_tokens(&st.tokenizer, req.prediction.as_ref());
+    if st.req_tx.send(PendingRequest { prompt_tokens, prediction_tokens, shared_prefix_len, cache_salt: eff_cache_salt, images, params, tx }).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "Engine unavailable"}}))).into_response();
     }
     drop(_tok_guard);

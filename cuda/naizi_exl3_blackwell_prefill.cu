@@ -110,6 +110,18 @@ __device__ __forceinline__ void bw_l2_discard_128b(void* ptr) {
 #endif
 }
 
+__device__ __forceinline__ void bw_prefetch_l2_bulk(const void* ptr, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(ptr), "r"(bytes));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    (void)bytes;
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(ptr));
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
 __device__ __forceinline__ void cp_async_16b(void* smem_ptr, const void* glob_ptr) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
@@ -1749,6 +1761,14 @@ void moe_grouped_exl3_bw_kernel(
                 if (kp + 2 < pairs_k) {
                     int st_next = (cur == 0) ? 2 : (cur - 1);
                     prefetch(st_next, kp + 2);
+                }
+                if (kp + 4 < pairs_k && t < 2) {
+                    // Single-instruction Blackwell TMA bulk L2 prefetch 2 stages ahead (0 regs, 0-ULP exact)
+                    const int kb_la = ((kp + 4) << 1) + t;
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(
+                        B_trellis + (static_cast<size_t>(kb_la) * blocks_n + n_blk_base) * TILE_U16);
+                    constexpr uint32_t span_bytes = static_cast<uint32_t>(TILE_U16 * 16);
+                    bw_prefetch_l2_bulk(p, span_bytes);
                 }
 
                 FragB g0, g1, h0, h1;

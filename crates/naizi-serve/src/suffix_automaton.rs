@@ -362,6 +362,111 @@ impl NaiziSuffixIndex {
         }
         if ext.is_empty() { (Vec::new(), 0) } else { (ext, mlen) }
     }
+
+    /// Query this automaton (built over an external corpus such as OpenAI Predicted Outputs)
+    /// using the trailing suffix of `probe_tokens`, requiring an exact suffix match of length `>= min_match`.
+    pub(crate) fn query_external_corpus(
+        &mut self,
+        corpus: &[i32],
+        probe_tokens: &[i32],
+        min_match: usize,
+        max_k: usize,
+        eos: i32,
+        eot: i32,
+    ) -> (Vec<i32>, usize) {
+        let cn = corpus.len();
+        let pn = probe_tokens.len();
+        if cn < min_match + 1 || pn < min_match || max_k == 0 {
+            return (Vec::new(), 0);
+        }
+        if self.indexed_end != cn {
+            self.sync_until(corpus, cn);
+        }
+        let q_start = pn.saturating_sub(MAX_QUERY_LEN);
+        let mut st: i32 = 0;
+        let mut cur_len: usize = 0;
+        for &tok in &probe_tokens[q_start..pn] {
+            while st != -1 && self.nodes[st as usize].edges.get(tok).is_none() {
+                st = self.nodes[st as usize].link;
+                cur_len = if st >= 0 { self.nodes[st as usize].len as usize } else { 0 };
+            }
+            if st == -1 {
+                st = 0;
+                cur_len = 0;
+            } else if let Some(nxt) = self.nodes[st as usize].edges.get(tok) {
+                st = nxt as i32;
+                cur_len += 1;
+            }
+        }
+        if cur_len < min_match || st <= 0 {
+            return (Vec::new(), 0);
+        }
+        let mut best_pos: Option<(usize, usize, usize)> = None;
+        let mut walk_st = st;
+        let mut walk_len = cur_len;
+        let mut link_steps = 0usize;
+        while walk_st > 0 && walk_len >= min_match && link_steps < 5 {
+            let node = &self.nodes[walk_st as usize];
+            let p = node.last_end as usize;
+            let eff_len = walk_len.min(node.len as usize);
+            if eff_len >= min_match && p + 1 < cn && p + 1 >= eff_len {
+                if corpus[p + 1 - eff_len..=p] == probe_tokens[pn - eff_len..pn] {
+                    let avail = cn.saturating_sub(p + 1).min(max_k);
+                    if avail > 0 {
+                        let better = match best_pos {
+                            None => true,
+                            Some((_, bl, ba)) => (ba < 4 && avail >= 4) || (avail >= 4 && eff_len > bl),
+                        };
+                        if better {
+                            best_pos = Some((p, eff_len, avail));
+                        }
+                        if avail >= max_k.min(8) {
+                            break;
+                        }
+                    }
+                }
+            }
+            walk_st = node.link;
+            if walk_st > 0 {
+                walk_len = self.nodes[walk_st as usize].len as usize;
+            }
+            link_steps += 1;
+        }
+        let Some((p, mlen, _)) = best_pos else {
+            return (Vec::new(), 0);
+        };
+        let lim = (p + 1 + max_k).min(cn);
+        let mut out = Vec::with_capacity(lim.saturating_sub(p + 1));
+        for &tok in &corpus[p + 1..lim] {
+            if tok == eos || tok == eot {
+                break;
+            }
+            out.push(tok);
+        }
+        if out.is_empty() { (Vec::new(), 0) } else { (out, mlen) }
+    }
+}
+
+/// Lossless external Predicted-Outputs continuation oracle backed by `NaiziSuffixIndex`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NaiziPredictionOracle {
+    tokens: Vec<i32>,
+    sam: NaiziSuffixIndex,
+}
+
+impl NaiziPredictionOracle {
+    pub(crate) fn from_tokens(tokens: Vec<i32>) -> Option<Self> {
+        if tokens.len() < 4 {
+            return None;
+        }
+        let mut sam = NaiziSuffixIndex::new();
+        sam.sync_until(&tokens, tokens.len());
+        Some(Self { tokens, sam })
+    }
+
+    pub(crate) fn query(&mut self, probe_tokens: &[i32], max_k: usize, eos: i32, eot: i32) -> (Vec<i32>, usize) {
+        self.sam.query_external_corpus(&self.tokens, probe_tokens, 3, max_k, eos, eot)
+    }
 }
 
 #[cfg(test)]
@@ -451,5 +556,15 @@ mod tests {
         let (ext, mlen) = sam.query_tail_continuation(&history, &drafts, 4, 2, 3);
         assert_eq!(mlen, 4);
         assert_eq!(ext, vec![50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn prediction_oracle_matches_3_token_suffix_and_streams_predicted_continuation() {
+        let pred = vec![10, 20, 30, 40, 50, 60, 70, 80, 90];
+        let mut oracle = NaiziPredictionOracle::from_tokens(pred).unwrap();
+        let probe = vec![1, 2, 3, 20, 30, 40];
+        let (cont, mlen) = oracle.query(&probe, 4, 999, 998);
+        assert_eq!(mlen, 3);
+        assert_eq!(cont, vec![50, 60, 70, 80]);
     }
 }

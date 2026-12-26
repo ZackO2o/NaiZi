@@ -865,6 +865,29 @@ pub fn load_full_model_rank0_and_stream(
     let (r0_es, r0_ec) = (0, tc.n_routed_experts);
     let (r1_es, r1_ec) = (0, tc.n_routed_experts);
 
+    // Pipeline Rank 1 200GbE TCP transfers on a bounded background sender thread so Rank 0's NVMe
+    // staging + GPU materialization of layer `lid + 1` overlaps with Rank 1's wire + GPU copy of `lid`.
+    // Bounded capacity = 1 strictly caps extra host staging memory to a single layer (~2.4 GiB).
+    let (r1_tx, r1_handle): (
+        Option<std::sync::mpsc::SyncSender<(LayerArenaLayout, Vec<u8>)>>,
+        Option<std::thread::JoinHandle<Result<()>>>,
+    ) = if let Some(s) = rank1_stream.as_deref() {
+        let mut s_clone = s.try_clone().context("Failed cloning Rank 1 TCP stream for pipelined loader")?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(LayerArenaLayout, Vec<u8>)>(1);
+        let h = std::thread::Builder::new()
+            .name("naizi-r1-stream".to_string())
+            .spawn(move || -> Result<()> {
+                while let Ok((layout, slab)) = rx.recv() {
+                    send_framed_blob(&mut s_clone, &layout, &slab)?;
+                }
+                Ok(())
+            })
+            .context("Failed spawning Rank 1 pipelined sender thread")?;
+        (Some(tx), Some(h))
+    } else {
+        (None, None)
+    };
+
     for lid in 0..tc.num_hidden_layers {
         let prefix = format!("layers.{}", lid);
         let has_comp = cfg.is_kv_src(lid);
@@ -880,12 +903,14 @@ pub fn load_full_model_rank0_and_stream(
         drop(l0_slab);
         layers.push(lw);
 
-        if let Some(s) = rank1_stream.as_deref_mut() {
+        if let Some(ref tx) = r1_tx {
             let (l1_layout, l1_slab) = stage_layer_blob(
                 &mut store, ov_store.as_mut(), engram_dir, &prefix, has_comp, has_idx, has_eng,
                 r1_es, r1_ec, true, 1, world_size,
             )?;
-            send_framed_blob(s, &l1_layout, &l1_slab)?;
+            if tx.send((l1_layout, l1_slab)).is_err() {
+                bail!("Rank 1 pipelined sender channel closed unexpectedly at layer {}", lid);
+            }
         }
 
         store.evict_all_shards();
@@ -901,12 +926,16 @@ pub fn load_full_model_rank0_and_stream(
             eprintln!(
                 "[NaiZi Rank 0] Layer {:02}/{} loaded{} | GPU={:.2} GiB (Free {:.2} GiB) | {:.1}s",
                 lid + 1, tc.num_hidden_layers,
-                if rank1_stream.is_some() { " + streamed to Rank 1" } else { "" },
+                if r1_tx.is_some() { " + streamed to Rank 1" } else { "" },
                 total_gpu_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 free_b as f64 / (1024.0 * 1024.0 * 1024.0),
                 t0.elapsed().as_secs_f64()
             );
         }
+    }
+    drop(r1_tx);
+    if let Some(h) = r1_handle {
+        h.join().map_err(|_| anyhow::anyhow!("Rank 1 pipelined sender thread panicked"))??;
     }
 
     let (h0_layout, h0_slab) = stage_head_blob(&mut store, cfg, 0, world_size)?;
@@ -966,6 +995,10 @@ pub fn load_full_model_rank0_and_stream(
     } else {
         None
     };
+
+    #[cfg(target_os = "linux")]
+    // SAFETY: Returning freed temporary staging arenas to the OS after model load is always safe.
+    unsafe { libc::malloc_trim(0); }
 
     let hb = head_arena.dev_base;
     // SAFETY: All offsets reside strictly inside `head_arena`.
@@ -1173,6 +1206,10 @@ pub fn recv_full_model_rank1(stream: &mut TcpStream) -> Result<(ModelConfig, Ful
     } else {
         None
     };
+
+    #[cfg(target_os = "linux")]
+    // SAFETY: Returning freed temporary receive arenas to the OS after model load is always safe.
+    unsafe { libc::malloc_trim(0); }
 
     let hb = head_arena.dev_base;
     eprintln!(

@@ -3018,6 +3018,7 @@ int naizi_uma_alloc_mapped(size_t bytes, void** out_host_ptr, void** out_dev_ptr
             if (align >= 2 * 1024 * 1024) {
                 (void)madvise(h, alloc_bytes, MADV_HUGEPAGE);
             }
+            (void)madvise(h, alloc_bytes, MADV_DONTFORK);
             memset(h, 0, alloc_bytes);
             cudaError_t reg_err = cudaHostRegister(h, alloc_bytes, cudaHostRegisterMapped);
             if (reg_err == cudaSuccess) {

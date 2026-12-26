@@ -64,12 +64,15 @@ if [[ -f /sys/kernel/mm/transparent_hugepage/enabled ]]; then
   echo madvise > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
 fi
 
-# 2. Disable NVMe APST deep sleep (eliminates 8.5 ms wakeup cliffs on O_DIRECT Engram & L3 KV)
+# 2. Disable NVMe APST deep sleep & block-layer iostats overhead (eliminates 8.5 ms wakeup cliffs & atomic stat contention on O_DIRECT Engram/KV)
 if command -v nvme >/dev/null 2>&1; then
   for dev in /dev/nvme0 /dev/nvme1; do
     [[ -e "$dev" ]] && nvme set-feature "$dev" -f 0x0c -v 0 >/dev/null 2>&1 || true
   done
 fi
+for ios in /sys/block/nvme*/queue/iostats; do
+  [[ -f "$ios" ]] && echo 0 > "$ios" 2>/dev/null || true
+done
 
 # 3. ConnectX-7 PCIe MaxReadReq -> 4096B (eliminates small-burst PCIe read stalls on 200GbE RoCEv2)
 for bdf in $(lspci -D -d 15b3: 2>/dev/null | awk '{print $1}'); do

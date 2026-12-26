@@ -124,6 +124,7 @@ pub(crate) enum TokenEvent {
 
 pub(crate) struct PendingRequest {
     pub(crate) prompt_tokens: Vec<i32>,
+    pub(crate) prediction_tokens: Vec<i32>,
     pub(crate) shared_prefix_len: Option<usize>,
     pub(crate) cache_salt: Option<String>,
     pub(crate) images: Vec<(usize, naizi_vision::PreparedImage)>,
@@ -194,6 +195,8 @@ pub(crate) struct ChatCompletionReq {
     #[serde(default)]
     pub(crate) prompt_cache_key: Option<String>,
     #[serde(default)]
+    pub(crate) prediction: Option<Value>,
+    #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
 
@@ -238,6 +241,8 @@ pub(crate) struct RawCompletionReq {
     #[serde(default)]
     pub(crate) prompt_cache_key: Option<String>,
     #[serde(default)]
+    pub(crate) prediction: Option<Value>,
+    #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
 
@@ -270,6 +275,8 @@ pub(crate) struct AnthropicReq {
     pub(crate) cache_salt: Option<String>,
     #[serde(default)]
     pub(crate) prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub(crate) prediction: Option<Value>,
     #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
@@ -309,9 +316,13 @@ pub(crate) struct ResponsesReq {
     #[serde(default)]
     pub(crate) reasoning: Option<Value>,
     #[serde(default)]
+    pub(crate) include: Option<Value>,
+    #[serde(default)]
     pub(crate) cache_salt: Option<String>,
     #[serde(default)]
     pub(crate) prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub(crate) prediction: Option<Value>,
     #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }

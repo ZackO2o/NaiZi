@@ -672,4 +672,42 @@ mod http_integration_tests {
         // Default OFF stays off unless explicitly enabled:
         assert!(!resolve(None, Some(4096), false, 256));
     }
+
+    #[tokio::test]
+    async fn http_responses_accepts_reasoning_encrypted_content_and_rejects_unknown_include() {
+        let (addr, mut rx) = spawn_test_server().await;
+        tokio::spawn(async move {
+            if let Some(req) = rx.recv().await {
+                let _ = req.tx.send(TokenEvent::Token {
+                    _token_id: 3,
+                    text_delta: "OK".to_string(),
+                    is_reasoning: false,
+                    logprob: None,
+                });
+                let _ = req.tx.send(TokenEvent::Done {
+                    finish_reason: "stop".to_string(),
+                    prompt_tokens: req.prompt_tokens.len(),
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                });
+            }
+        });
+        let ok_payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "include": ["reasoning.encrypted_content"],
+            "max_output_tokens": 32
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/responses", Some(&ok_payload)).await.0, 200);
+
+        let bad_payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "include": ["unsupported.field"],
+            "max_output_tokens": 32
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/responses", Some(&bad_payload)).await.0, 400);
+    }
 }

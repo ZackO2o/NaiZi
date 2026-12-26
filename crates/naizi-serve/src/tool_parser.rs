@@ -666,6 +666,98 @@ pub(crate) struct ParsedToolCall {
     pub(crate) arguments: String,
 }
 
+/// Fine-grained incremental streaming tool-call events so OpenAI `delta.tool_calls` and Anthropic
+/// `input_json_delta` emit live argument chunks while DeepSeek DSML parameters are still decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamToolDelta {
+    Start { index: usize, id: String, name: String },
+    ArgsDelta { index: usize, delta: String },
+    End { index: usize },
+}
+
+#[derive(Debug, Clone)]
+enum ActiveDsmlParam {
+    StringStream,
+    BufferedTyped { key: String },
+}
+
+#[derive(Debug, Clone)]
+enum DsmlStreamState {
+    Idle,
+    InInvoke {
+        index: usize,
+        param_count: usize,
+        active_param: Option<ActiveDsmlParam>,
+    },
+}
+
+const STREAM_DSML_INVOKE_CLOSE: &[&str] = &[
+    "</｜DSML｜invoke>",
+    "</｜DSML｜ invoke>",
+    "</|DSML|invoke>",
+    "</|DSML| invoke>",
+    "</dsml:invoke>",
+    "</dsml: invoke>",
+];
+
+const STREAM_DSML_PARAM_CLOSE: &[&str] = &[
+    "</｜DSML｜parameter>",
+    "</｜DSML｜ parameter>",
+    "</|DSML|parameter>",
+    "</|DSML| parameter>",
+    "</dsml:parameter>",
+    "</dsml: parameter>",
+];
+
+fn find_earliest_tag_in<'a>(hay: &str, tags: &[&'a str]) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for &t in tags {
+        if let Some(pos) = hay.find(t) {
+            if best.map_or(true, |(bp, _)| pos < bp) {
+                best = Some((pos, t.len()));
+            }
+        }
+    }
+    best
+}
+
+fn longest_prefix_suffix(hay: &str, tags: &[&str]) -> usize {
+    let mut best = 0usize;
+    for &tag in tags {
+        let max_len = hay.len().min(tag.len().saturating_sub(1));
+        for k in (1..=max_len).rev() {
+            if k <= best {
+                break;
+            }
+            let start = hay.len() - k;
+            if hay.is_char_boundary(start) && tag.is_char_boundary(k) && &hay[start..] == &tag[..k] {
+                best = k;
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// JSON-escape raw string content without surrounding double quotes.
+fn json_escape_inner(s: &str) -> String {
+    let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    if quoted.len() >= 2 {
+        quoted[1..quoted.len() - 1].to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn stream_tool_args_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAIZI_STREAM_TOOL_ARGS")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
 pub(crate) const STREAM_TOOL_TAGS_ALWAYS: &[&str] = &[
     "<tool_call>",
     "<｜调用｜>",
@@ -733,6 +825,7 @@ pub(crate) struct StreamToolParser {
     pub(crate) next_call_idx: usize,
     pub(crate) ts: u64,
     pub(crate) hints: Vec<ToolSchemaHint>,
+    dsml_state: DsmlStreamState,
 }
 
 impl StreamToolParser {
@@ -750,7 +843,298 @@ impl StreamToolParser {
             next_call_idx: 0,
             ts: now_unix(),
             hints,
+            dsml_state: DsmlStreamState::Idle,
         }
+    }
+
+    fn emit_whole_calls_as_deltas(calls: Vec<ParsedToolCall>, out: &mut Vec<StreamToolDelta>) {
+        for tc in calls {
+            let idx = tc.index;
+            out.push(StreamToolDelta::Start {
+                index: idx,
+                id: tc.id,
+                name: tc.name,
+            });
+            out.push(StreamToolDelta::ArgsDelta {
+                index: idx,
+                delta: tc.arguments,
+            });
+            out.push(StreamToolDelta::End { index: idx });
+        }
+    }
+
+    fn drain_incremental_deltas(&mut self, emit_text: &mut String, out: &mut Vec<StreamToolDelta>) {
+        if !stream_tool_args_enabled() {
+            let mut whole = Vec::new();
+            self.drain_complete_xml_tool_calls(emit_text, &mut whole);
+            Self::emit_whole_calls_as_deltas(whole, out);
+            return;
+        }
+        loop {
+            match &mut self.dsml_state {
+                DsmlStreamState::Idle => {
+                    // 1. Complete `<tool_call>...</tool_call>` block (legacy JSON envelope)
+                    if let Some(close_rel) = self.tool_buf.find("</tool_call>") {
+                        if self.tool_buf[..close_rel].contains("<tool_call>") {
+                            let seg_end = close_rel + "</tool_call>".len();
+                            let (clean, parsed) = parse_tool_calls_from_text_with_hints(&self.tool_buf[..seg_end], &self.hints);
+                            if let Some(Value::Array(arr)) = parsed {
+                                if !arr.is_empty() {
+                                    if !clean.is_empty() {
+                                        emit_text.push_str(&clean);
+                                    }
+                                    let calls = self.convert_value_calls(&arr);
+                                    Self::emit_whole_calls_as_deltas(calls, out);
+                                    self.tool_buf.drain(..seg_end);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // 2. Live incremental DSML `<...invoke name="FN">` opener
+                    let open_match = {
+                        let mut scan = 0usize;
+                        let mut found: Option<(usize, usize, String)> = None;
+                        while let Some(rel) = self.tool_buf[scan..].find("invoke") {
+                            let inv_abs = scan + rel;
+                            let after_inv = &self.tool_buf[inv_abs + 6..];
+                            let trimmed = after_inv.trim_start();
+                            if !trimmed.starts_with("name=\"") {
+                                scan = inv_abs + 6;
+                                continue;
+                            }
+                            let ns = self.tool_buf.len() - trimmed.len() + 6;
+                            let Some(ne_rel) = self.tool_buf[ns..].find('"') else { break };
+                            let fn_name = self.tool_buf[ns..ns + ne_rel].trim().to_string();
+                            let after_q = ns + ne_rel + 1;
+                            let Some(gt_rel) = self.tool_buf[after_q..].find('>') else { break };
+                            let tag_start = self.tool_buf[..inv_abs].rfind('<').unwrap_or(inv_abs);
+                            let tag_end = after_q + gt_rel + 1;
+                            if !fn_name.is_empty() {
+                                found = Some((tag_start, tag_end, fn_name));
+                            }
+                            break;
+                        }
+                        found
+                    };
+                    if let Some((tag_start, tag_end, fn_name)) = open_match {
+                        if tag_start > 0 {
+                            let pre = strip_dsml_wrapper_tags(&self.tool_buf[..tag_start]);
+                            if !pre.trim().is_empty() {
+                                emit_text.push_str(&pre);
+                            }
+                        }
+                        let idx = self.next_call_idx;
+                        self.next_call_idx += 1;
+                        let id = next_tool_call_id(self.ts);
+                        out.push(StreamToolDelta::Start { index: idx, id, name: fn_name });
+                        out.push(StreamToolDelta::ArgsDelta { index: idx, delta: "{".to_string() });
+                        self.tool_buf.drain(..tag_end);
+                        self.dsml_state = DsmlStreamState::InInvoke {
+                            index: idx,
+                            param_count: 0,
+                            active_param: None,
+                        };
+                        continue;
+                    }
+                    break;
+                }
+                DsmlStreamState::InInvoke { index, param_count, active_param } => {
+                    let cur_idx = *index;
+                    match active_param {
+                        None => {
+                            let lead_ws = self.tool_buf.len() - self.tool_buf.trim_start().len();
+                            if lead_ws > 0 {
+                                self.tool_buf.drain(..lead_ws);
+                            }
+                            // Check if invoke closes
+                            if let Some((cpos, clen)) = find_earliest_tag_in(&self.tool_buf, STREAM_DSML_INVOKE_CLOSE) {
+                                // Only close if no earlier parameter opener precedes this close tag
+                                let earlier_param = self.tool_buf[..cpos].find("parameter");
+                                if earlier_param.is_none() {
+                                    out.push(StreamToolDelta::ArgsDelta { index: cur_idx, delta: "}".to_string() });
+                                    out.push(StreamToolDelta::End { index: cur_idx });
+                                    self.tool_buf.drain(..cpos + clen);
+                                    self.dsml_state = DsmlStreamState::Idle;
+                                    continue;
+                                }
+                            }
+                            // Look for a complete `<...parameter ... name="K" ...>` opener
+                            let param_open = {
+                                let mut found: Option<(usize, String, bool)> = None;
+                                if let Some(prel) = self.tool_buf.find("parameter") {
+                                    if let Some(gt_rel) = self.tool_buf[prel..].find('>') {
+                                        let open_tag = &self.tool_buf[prel..prel + gt_rel];
+                                        if let Some(n_rel) = open_tag.find("name=\"") {
+                                            let ns = n_rel + 6;
+                                            if let Some(ne) = open_tag[ns..].find('"') {
+                                                let pname = open_tag[ns..ns + ne].to_string();
+                                                let is_str = open_tag.contains("string=\"true\"");
+                                                found = Some((prel + gt_rel + 1, pname, is_str));
+                                            }
+                                        }
+                                    }
+                                }
+                                found
+                            };
+                            if let Some((body_start, pname, is_str)) = param_open {
+                                let comma = if *param_count > 0 { "," } else { "" };
+                                let jkey = serde_json::to_string(&pname).unwrap_or_else(|_| "\"\"".to_string());
+                                self.tool_buf.drain(..body_start);
+                                if is_str {
+                                    out.push(StreamToolDelta::ArgsDelta {
+                                        index: cur_idx,
+                                        delta: format!("{}{}:\"", comma, jkey),
+                                    });
+                                    *active_param = Some(ActiveDsmlParam::StringStream);
+                                } else {
+                                    *active_param = Some(ActiveDsmlParam::BufferedTyped { key: pname });
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(ActiveDsmlParam::StringStream) => {
+                            if let Some((cpos, clen)) = find_earliest_tag_in(&self.tool_buf, STREAM_DSML_PARAM_CLOSE) {
+                                let chunk = &self.tool_buf[..cpos];
+                                let mut delta = json_escape_inner(chunk);
+                                delta.push('"');
+                                out.push(StreamToolDelta::ArgsDelta { index: cur_idx, delta });
+                                self.tool_buf.drain(..cpos + clen);
+                                *param_count += 1;
+                                *active_param = None;
+                                continue;
+                            }
+                            // Flush safe prefix immediately while holding back only any suffix matching a close-tag prefix
+                            let hold = longest_prefix_suffix(&self.tool_buf, STREAM_DSML_PARAM_CLOSE);
+                            let safe = self.tool_buf.len().saturating_sub(hold);
+                            if safe > 0 {
+                                let escaped = json_escape_inner(&self.tool_buf[..safe]);
+                                if !escaped.is_empty() {
+                                    out.push(StreamToolDelta::ArgsDelta { index: cur_idx, delta: escaped });
+                                }
+                                self.tool_buf.drain(..safe);
+                            }
+                            break;
+                        }
+                        Some(ActiveDsmlParam::BufferedTyped { key }) => {
+                            if let Some((cpos, clen)) = find_earliest_tag_in(&self.tool_buf, STREAM_DSML_PARAM_CLOSE) {
+                                let raw_v = self.tool_buf[..cpos].trim();
+                                let jv = serde_json::from_str::<Value>(raw_v)
+                                    .unwrap_or_else(|_| Value::String(raw_v.to_string()));
+                                let comma = if *param_count > 0 { "," } else { "" };
+                                let jkey = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+                                out.push(StreamToolDelta::ArgsDelta {
+                                    index: cur_idx,
+                                    delta: format!("{}{}:{}", comma, jkey, jv),
+                                });
+                                self.tool_buf.drain(..cpos + clen);
+                                *param_count += 1;
+                                *active_param = None;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Reset buffering once back in Idle with no pending tool triggers
+        if matches!(self.dsml_state, DsmlStreamState::Idle)
+            && self.buffering_tools
+            && find_earliest_tool_trigger(&self.tool_buf, self.watch_fences).is_none()
+            && longest_tool_trigger_suffix(&self.tool_buf, self.watch_fences) == 0
+        {
+            if !self.tool_buf.is_empty() {
+                let cleaned = strip_dsml_wrapper_tags(&self.tool_buf);
+                if !cleaned.trim().is_empty() {
+                    emit_text.push_str(&cleaned);
+                }
+                self.tool_buf.clear();
+            }
+            self.buffering_tools = false;
+        }
+    }
+
+    pub(crate) fn push_reasoning_deltas(&mut self, delta: &str) -> (String, Vec<StreamToolDelta>) {
+        let mut emit_reasoning = String::new();
+        let mut emit_deltas = Vec::new();
+        if delta.is_empty() {
+            return (emit_reasoning, emit_deltas);
+        }
+        if !self.buffering_tools {
+            self.pending.push_str(delta);
+            if let Some(pos) = find_earliest_tool_trigger(&self.pending, false) {
+                emit_reasoning.push_str(&self.pending[..pos]);
+                self.tool_buf.push_str(&self.pending[pos..]);
+                self.pending.clear();
+                self.buffering_tools = true;
+                self.drain_incremental_deltas(&mut emit_reasoning, &mut emit_deltas);
+            } else {
+                let keep = longest_tool_trigger_suffix(&self.pending, false);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 {
+                    emit_reasoning.push_str(&self.pending[..flush_len]);
+                    self.pending.drain(..flush_len);
+                }
+            }
+        } else {
+            self.tool_buf.push_str(delta);
+            self.drain_incremental_deltas(&mut emit_reasoning, &mut emit_deltas);
+        }
+        (emit_reasoning, emit_deltas)
+    }
+
+    pub(crate) fn push_text_deltas(&mut self, delta: &str) -> (String, Vec<StreamToolDelta>) {
+        let mut emit_text = String::new();
+        let mut emit_deltas = Vec::new();
+        if delta.is_empty() {
+            return (emit_text, emit_deltas);
+        }
+        if !self.buffering_tools {
+            self.pending.push_str(delta);
+            if let Some(pos) = find_earliest_tool_trigger(&self.pending, self.watch_fences) {
+                emit_text.push_str(&self.pending[..pos]);
+                self.tool_buf.push_str(&self.pending[pos..]);
+                self.pending.clear();
+                self.buffering_tools = true;
+                self.drain_incremental_deltas(&mut emit_text, &mut emit_deltas);
+            } else {
+                let keep = longest_tool_trigger_suffix(&self.pending, self.watch_fences);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 {
+                    emit_text.push_str(&self.pending[..flush_len]);
+                    self.pending.drain(..flush_len);
+                }
+            }
+        } else {
+            self.tool_buf.push_str(delta);
+            self.drain_incremental_deltas(&mut emit_text, &mut emit_deltas);
+        }
+        (emit_text, emit_deltas)
+    }
+
+    pub(crate) fn finish_deltas(&mut self) -> (String, Vec<StreamToolDelta>) {
+        let mut out = Vec::new();
+        if let DsmlStreamState::InInvoke { index, active_param, .. } =
+            std::mem::replace(&mut self.dsml_state, DsmlStreamState::Idle)
+        {
+            if let Some(ActiveDsmlParam::StringStream) = active_param {
+                let rem = strip_dsml_wrapper_tags(&self.tool_buf);
+                let mut delta = json_escape_inner(&rem);
+                delta.push('"');
+                out.push(StreamToolDelta::ArgsDelta { index, delta });
+            }
+            out.push(StreamToolDelta::ArgsDelta { index, delta: "}".to_string() });
+            out.push(StreamToolDelta::End { index });
+            self.tool_buf.clear();
+            self.pending.clear();
+            self.buffering_tools = false;
+            return (String::new(), out);
+        }
+        let (tail_text, whole_calls) = self.finish();
+        Self::emit_whole_calls_as_deltas(whole_calls, &mut out);
+        (tail_text, out)
     }
 
     pub(crate) fn convert_value_calls(&mut self, arr: &[Value]) -> Vec<ParsedToolCall> {
@@ -836,7 +1220,7 @@ impl StreamToolParser {
         {
             if !self.tool_buf.is_empty() {
                 let cleaned = strip_dsml_wrapper_tags(&self.tool_buf);
-                if !cleaned.is_empty() {
+                if !cleaned.trim().is_empty() {
                     emit_text.push_str(&cleaned);
                 }
                 self.tool_buf.clear();
@@ -847,6 +1231,7 @@ impl StreamToolParser {
 
     /// Intercepts DSML / `<tool_call>` emitted while still inside thinking mode (before `</think>`),
     /// streaming clean reasoning text immediately while diverting tool markup into structured `tool_calls`.
+    #[cfg(test)]
     pub(crate) fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_reasoning = String::new();
         let mut emit_calls = Vec::new();
@@ -885,6 +1270,7 @@ impl StreamToolParser {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn push_text(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
@@ -1198,5 +1584,44 @@ mod tests {
         let (clean, calls) = parse_tool_calls_from_text(orphan);
         assert!(calls.is_none());
         assert_eq!(clean, "完成。");
+    }
+
+    #[test]
+    fn streams_dsml_string_and_typed_arguments_incrementally_as_valid_json() {
+        let mut p = StreamToolParser::new(false);
+        let chunks = [
+            "Running check.\n<｜DSML｜function_calls><｜DSML｜invoke name=\"pwsh\">",
+            "<｜DSML｜parameter name=\"command\" string=\"true\">Write-Output \"hello\\n",
+            "world\"; Get-Item 'D:\\My Dev'</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"timeoutMs\" string=\"false\">180000</｜DSML｜parameter>",
+            "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+        ];
+        let mut out_text = String::new();
+        let mut events = Vec::new();
+        for ch in chunks {
+            let (t, evs) = p.push_text_deltas(ch);
+            out_text.push_str(&t);
+            events.extend(evs);
+        }
+        let (t2, evs2) = p.finish_deltas();
+        out_text.push_str(&t2);
+        events.extend(evs2);
+
+        assert_eq!(out_text.trim(), "Running check.");
+        // Must emit Start + multiple live ArgsDelta chunks BEFORE the invoke closes!
+        let starts: Vec<_> = events.iter().filter(|e| matches!(e, StreamToolDelta::Start { .. })).collect();
+        let arg_chunks: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamToolDelta::ArgsDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert!(arg_chunks.len() >= 4, "expected incremental streaming deltas, got {:?}", arg_chunks);
+        let joined: String = arg_chunks.concat();
+        let parsed: Value = serde_json::from_str(&joined).expect("streamed args must form valid JSON");
+        assert_eq!(parsed["timeoutMs"], 180000);
+        assert_eq!(parsed["command"], "Write-Output \"hello\\nworld\"; Get-Item 'D:\\My Dev'");
     }
 }

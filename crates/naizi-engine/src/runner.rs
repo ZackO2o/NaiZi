@@ -28,6 +28,9 @@ pub(crate) struct LocalGpuRunner {
     pub(crate) graphs: HashMap<(i32, bool, HeadMode, u8, bool, bool), CudaGraphExec>,
     pub(crate) graph_lru: std::collections::VecDeque<(i32, bool, HeadMode, u8, bool, bool)>,
     pub(crate) graph_cap: usize,
+    pub(crate) graph_step_seq: u64,
+    pub(crate) graph_backoff_until: u64,
+    pub(crate) graph_consec_fails: u32,
     pub(crate) transient_graph_hits: HashMap<(i32, bool, HeadMode, u8, bool, bool), u8>,
     pub(crate) dspark_graphs: HashMap<(i32, i32, i32, i32), CudaGraphExec>,
     pub(crate) seed_dspark_graphs: HashMap<i32, CudaGraphExec>,
@@ -118,8 +121,11 @@ impl LocalGpuRunner {
             graph_cap: std::env::var("NAIZI_GRAPH_CAP")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(384)
+                .unwrap_or(48)
                 .max(8),
+            graph_step_seq: 0,
+            graph_backoff_until: 0,
+            graph_consec_fails: 0,
             transient_graph_hits: HashMap::new(),
             dspark_graphs: HashMap::new(),
             seed_dspark_graphs: HashMap::new(),
@@ -856,12 +862,16 @@ impl LocalGpuRunner {
                     }
                     self.graph_lru.push_back(key);
                     cuda_check(cudaGraphLaunch(ge, self.stream), "graphLaunch")?;
-                } else if is_transient_shape && {
-                    let h = self.transient_graph_hits.entry(key).or_insert(0);
-                    *h = h.saturating_add(1);
-                    *h < 2
+                } else if {
+                    let can_try_capture = self.graph_consec_fails < 8 && self.graph_step_seq >= self.graph_backoff_until;
+                    self.graph_step_seq = self.graph_step_seq.saturating_add(1);
+                    !can_try_capture || (is_transient_shape && {
+                        let h = self.transient_graph_hits.entry(key).or_insert(0);
+                        *h = h.saturating_add(1);
+                        *h < 2
+                    })
                 } {
-                    // Transient batch-drain M (e.g. M=31,30,29) runs ~22ms eager instead of ~65ms throwaway capture; captures on hit #2!
+                    // Transient batch-drain M (e.g. M=31,30,29) or capture-backoff window runs eager without disrupting held graphs!
                     emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, -1, 0, false, single_slot, graph_pos_sentinel, 0, self.weights.layers.len())?;
                 } else {
                     cuda_check(cudaStreamSynchronize(self.stream), "pre-cap sync")?;
@@ -875,27 +885,58 @@ impl LocalGpuRunner {
                             break;
                         }
                     }
-                    cuda_check(cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCap")?;
-                    let emit_res = emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, -1, 0, false, single_slot, graph_pos_sentinel, 0, self.weights.layers.len());
-                    let mut g: CudaGraph = std::ptr::null_mut();
-                    let end_rc = cudaStreamEndCapture(self.stream, &mut g);
-                    if let Err(e) = emit_res {
-                        if !g.is_null() {
-                            let _ = cudaGraphDestroy(g);
+                    let begin_rc = cudaStreamBeginCapture(self.stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+                    let cap_ok: std::result::Result<CudaGraphExec, i32> = if begin_rc != 0 {
+                        Err(begin_rc)
+                    } else {
+                        let emit_res = emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, -1, 0, false, single_slot, graph_pos_sentinel, 0, self.weights.layers.len());
+                        let mut g: CudaGraph = std::ptr::null_mut();
+                        let end_rc = cudaStreamEndCapture(self.stream, &mut g);
+                        if let Err(e) = emit_res {
+                            if !g.is_null() {
+                                let _ = cudaGraphDestroy(g);
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
+                        if end_rc != 0 || g.is_null() {
+                            if !g.is_null() {
+                                let _ = cudaGraphDestroy(g);
+                            }
+                            Err(if end_rc != 0 { end_rc } else { -1 })
+                        } else {
+                            let mut ge: CudaGraphExec = std::ptr::null_mut();
+                            let inst_rc = cudaGraphInstantiateWithFlags(&mut ge, g, 0);
+                            let _ = cudaGraphDestroy(g);
+                            if inst_rc != 0 || ge.is_null() {
+                                Err(if inst_rc != 0 { inst_rc } else { -1 })
+                            } else {
+                                Ok(ge)
+                            }
+                        }
+                    };
+                    match cap_ok {
+                        Ok(ge) => {
+                            self.graph_consec_fails = 0;
+                            self.graph_backoff_until = 0;
+                            self.graphs.insert(key, ge);
+                            self.graph_lru.push_back(key);
+                            if self.weights.rank == 0 {
+                                eprintln!("[NaiZi] Captured 40-Layer Dual-Rail RoCE CUDA Graph (M={}, engram={}, mode={:?}, ctx_b={}, cache={}/{})", m, use_engram, head_mode, ctx_bucket, self.graphs.len(), self.graph_cap);
+                            }
+                            cuda_check(cudaGraphLaunch(ge, self.stream), "graphLaunch")?;
+                        }
+                        Err(rc) => {
+                            self.graph_consec_fails = self.graph_consec_fails.saturating_add(1);
+                            let shift = self.graph_consec_fails.saturating_sub(1).min(6);
+                            let cool = 64u64 << shift;
+                            self.graph_backoff_until = self.graph_step_seq.saturating_add(cool);
+                            eprintln!(
+                                "[NaiZi] CUDA Graph capture transient error rc={} (M={}, fails={}/8, retry after {} steps); falling back to eager while keeping {} cached graphs active",
+                                rc, m, self.graph_consec_fails, cool, self.graphs.len()
+                            );
+                            emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, -1, 0, false, single_slot, graph_pos_sentinel, 0, self.weights.layers.len())?;
+                        }
                     }
-                    cuda_check(end_rc, "endCap")?;
-                    let mut ge: CudaGraphExec = std::ptr::null_mut();
-                    let inst_rc = cudaGraphInstantiateWithFlags(&mut ge, g, 0);
-                    let _ = cudaGraphDestroy(g);
-                    cuda_check(inst_rc, "instCap")?;
-                    self.graphs.insert(key, ge);
-                    self.graph_lru.push_back(key);
-                    if self.weights.rank == 0 {
-                        eprintln!("[NaiZi] Captured 40-Layer Dual-Rail RoCE CUDA Graph (M={}, engram={}, mode={:?}, ctx_b={}, cache={}/{})", m, use_engram, head_mode, ctx_bucket, self.graphs.len(), self.graph_cap);
-                    }
-                    cuda_check(cudaGraphLaunch(ge, self.stream), "graphLaunch")?;
                 }
             } else {
                 emit_40_layers_and_head(&self.weights, &self.scratch, self.rdma.as_ref(), &self.cfg, self.cublas, self.stream, self.aux_stream, self.aux_start_ev, self.aux_done_ev, m, use_engram, head_mode, yoco_keep, yoco_swa_min_pos, rs_half_staged, single_slot, max_batch_pos, 0, self.weights.layers.len())?;
