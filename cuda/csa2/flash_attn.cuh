@@ -176,11 +176,10 @@ __global__ void csa2_flash_attn_kernel(
 
         if (d_base >= (kHeadDim - 64)) {
             const int rope_pair_base = (d_base - (kHeadDim - 64)) >> 1;
-            const float fpos = static_cast<float>(pos);
             #pragma unroll
             for (int p = 0; p < 8; ++p) {
                 float s, c;
-                sincosf(fpos * inv_freqs[rope_pair_base + p], &s, &c);
+                csa_sincos_exact_f32(pos, __ldg(inv_freqs + rope_pair_base + p), &s, &c);
                 float x0 = final_o[2 * p];
                 float x1 = final_o[2 * p + 1];
                 final_o[2 * p]     = x0 * c + x1 * s;
@@ -270,7 +269,7 @@ void csa2_flash_attn_prefill_tc_gqa16_kernel(
         const int pair = tid & 31;
         const int h0 = tid >> 5;
         float s_r, c_r;
-        sincosf(static_cast<float>(pos) * __ldg(inv_freqs + pair), &s_r, &c_r);
+        csa_sincos_exact_f32(pos, __ldg(inv_freqs + pair), &s_r, &c_r);
         #pragma unroll
         for (int hp = 0; hp < 2; ++hp) {
             __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(&s_q[h0 + hp * 8][kHeadDim - 64 + pair * 2]);
@@ -473,7 +472,6 @@ void csa2_flash_attn_prefill_tc_gqa16_kernel(
 
     const float inv_l0 = 1.0f / s_l[gid];
     const float inv_l1 = 1.0f / s_l[gid + 8];
-    const float fpos = static_cast<float>(pos);
     __nv_bfloat16* out_row0 = out_bf16 + (static_cast<size_t>(m) * H_local + h_base + gid) * kHeadDim;
     __nv_bfloat16* out_row1 = out_bf16 + (static_cast<size_t>(m) * H_local + h_base + gid + 8) * kHeadDim;
 
@@ -487,7 +485,7 @@ void csa2_flash_attn_prefill_tc_gqa16_kernel(
         if (wid == 7) {
             const int rope_pair = nt * 4 + tid4;
             float s, c;
-            sincosf(fpos * inv_freqs[rope_pair], &s, &c);
+            csa_sincos_exact_f32(pos, __ldg(inv_freqs + rope_pair), &s, &c);
             float nr0 = r0 * c + r1 * s;
             float nr1 = -r0 * s + r1 * c;
             float nr2 = r2 * c + r3 * s;
@@ -572,7 +570,7 @@ void csa2_flash_attn_splitk_gqa16_kernel(
         const int pair = tid & 31;
         const int h0 = tid >> 5;
         float s_r, c_r;
-        sincosf(static_cast<float>(pos) * __ldg(inv_freqs + pair), &s_r, &c_r);
+        csa_sincos_exact_f32(pos, __ldg(inv_freqs + pair), &s_r, &c_r);
         #pragma unroll
         for (int hp = 0; hp < 2; ++hp) {
             __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(&s_q[h0 + hp * 8][kHeadDim - 64 + pair * 2]);
@@ -827,9 +825,9 @@ void csa2_flash_attn_splitk_reduce_gqa16_kernel(
     r1 *= inv_l;
 
     if (tid >= 224) {
-        const float fpos = static_cast<float>(positions[m]);
+        const int pos = positions[m];
         float s, c;
-        sincosf(fpos * inv_freqs[tid - 224], &s, &c);
+        csa_sincos_exact_f32(pos, __ldg(inv_freqs + (tid - 224)), &s, &c);
         float nr0 = r0 * c + r1 * s;
         float nr1 = -r0 * s + r1 * c;
         r0 = nr0; r1 = nr1;
@@ -1142,7 +1140,7 @@ void csa2_flash_attn_prefill_tc_gqa32_kernel(
     if (tid < 32) {
         s_m[tid] = attn_sink[h_base + tid] * kLog2E;
         s_l[tid] = 1.0f;
-        sincosf(static_cast<float>(pos) * __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
+        csa_sincos_exact_f32(pos, __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
     }
     if (fuse_q_rope) __syncthreads();
 
@@ -1543,7 +1541,6 @@ void csa2_flash_attn_sp4_mxfp8_woa_kernel(
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3;
 
     const int slot = slot_ids[m], pos = positions[m];
-    const float fpos = static_cast<float>(pos);
     constexpr float kLog2E = 1.4426950408889634f;
     const float scale = rsqrtf(static_cast<float>(kHeadDim)) * kLog2E;
     constexpr int kStrF8 = 512;
@@ -1566,7 +1563,7 @@ void csa2_flash_attn_sp4_mxfp8_woa_kernel(
     if (tid < 32) {
         s_m[tid] = attn_sink[h_base + tid] * kLog2E;
         s_l[tid] = 1.0f;
-        csa_sincos_exact_f32(fpos * __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
+        csa_sincos_exact_f32(pos, __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
     }
     const bool valid_slot = (slot >= 0);
     const int win_start = min(pos, max(swa_min_pos, pos - swa_window + 1));
@@ -1966,7 +1963,6 @@ void csa2_flash_attn_sp4_64h_db_mxfp8_woa_kernel(
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3;
 
     const int slot = slot_ids[m], pos = positions[m];
-    const float fpos = static_cast<float>(pos);
     constexpr float kLog2E = 1.4426950408889634f;
     const float scale = rsqrtf(static_cast<float>(kHeadDim)) * kLog2E;
 
@@ -1991,7 +1987,7 @@ void csa2_flash_attn_sp4_64h_db_mxfp8_woa_kernel(
         s_l[tid] = 1.0f;
     }
     if (tid < 32) {
-        csa_sincos_exact_f32(fpos * __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
+        csa_sincos_exact_f32(pos, __ldg(inv_freqs + tid), &s_sin[tid], &s_cos[tid]);
     }
     const bool valid_slot = (slot >= 0);
     const int win_start = min(pos, max(swa_min_pos, pos - swa_window + 1));

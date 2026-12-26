@@ -782,9 +782,9 @@ void csa2_indexer_1pass_8q_topk512_mxf4_kernel(
                 const int rq = tid >> 5;
                 const int rk = tid & 31;
                 if (rq < q_cnt) {
-                    const float pos_f = static_cast<float>(positions[m0 + rq]);
+                    const int pos_i = positions[m0 + rq];
                     float sv, cv;
-                    csa_sincos_exact_f32(pos_f * __ldg(inv_freqs + rk), &sv, &cv);
+                    csa_sincos_exact_f32(pos_i, __ldg(inv_freqs + rk), &sv, &cv);
                     s_sin[rq][rk] = sv;
                     s_cos[rq][rk] = cv;
                 }
@@ -1391,9 +1391,9 @@ void csa2_indexer_1pass_16q_topk512_mxf4_kernel(
         {
             if (inv_freqs != nullptr) {
                 if (wid < q_cnt) {
-                    const float pos_f = static_cast<float>(positions[m0 + wid]);
+                    const int pos_i = positions[m0 + wid];
                     float sv, cv;
-                    csa_sincos_exact_f32(pos_f * __ldg(inv_freqs + lane), &sv, &cv);
+                    csa_sincos_exact_f32(pos_i, __ldg(inv_freqs + lane), &sv, &cv);
                     s_sin[wid][lane] = sv;
                     s_cos[wid][lane] = cv;
                 }

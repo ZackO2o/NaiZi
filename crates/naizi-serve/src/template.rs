@@ -163,7 +163,9 @@ pub(crate) fn encode_text_chunked_fast(
             }
         }
         // Fallback for giant single-line payloads: cut BEFORE last ASCII whitespace so BPE word-leading
-        // spaces stay attached to the next token (matching single-shot tokenization), else UTF-8 char boundary.
+        // spaces stay attached to the next token (matching single-shot tokenization). If a >32 KiB span
+        // has neither newlines nor ASCII whitespace (e.g., minified single-line JSON or Base64), extend
+        // forward to the next safe newline/whitespace boundary (or end) so we never split mid-token!
         let end = match cut {
             Some(c) => c,
             None => {
@@ -172,21 +174,27 @@ pub(crate) fn encode_text_chunked_fast(
                     .rposition(|&b| b == b' ' || b == b'\t')
                 {
                     let pos = start + rel_ws;
-                    if pos > start { pos } else { target }
-                } else {
-                    let mut p = target;
-                    while p > start && !txt.is_char_boundary(p) {
-                        p -= 1;
-                    }
-                    if p == start {
-                        let mut q = target;
-                        while q < bytes.len() && !txt.is_char_boundary(q) {
-                            q += 1;
-                        }
-                        q
+                    if pos > start {
+                        pos
                     } else {
-                        p
+                        bytes[target..]
+                            .iter()
+                            .position(|&b| b == b'\n' || b == b' ' || b == b'\t')
+                            .map(|rel| {
+                                let p = target + rel;
+                                if bytes[p] == b'\n' { p + 1 } else { p }
+                            })
+                            .unwrap_or(bytes.len())
                     }
+                } else {
+                    bytes[target..]
+                        .iter()
+                        .position(|&b| b == b'\n' || b == b' ' || b == b'\t')
+                        .map(|rel| {
+                            let p = target + rel;
+                            if bytes[p] == b'\n' { p + 1 } else { p }
+                        })
+                        .unwrap_or(bytes.len())
                 }
             }
         };
@@ -521,6 +529,14 @@ mod tests {
         let mut chunked_ids = Vec::new();
         encode_text_chunked_fast(&tok, &big, &mut chunked_ids).unwrap();
         assert_eq!(chunked_ids, ref_ids);
+
+        // Single-line minified JSON (>40 KiB, zero newlines, zero spaces): must stay bit-exact with scalar encode!
+        let minified = "{\"k\":\"hello_world_naizi_gb10\"},".repeat(1600);
+        assert!(minified.len() > TOKENIZE_CHUNK_BYTES);
+        let ref_min: Vec<i32> = tok.encode(minified.as_str(), false).unwrap().get_ids().iter().map(|&x| x as i32).collect();
+        let mut chunked_min = Vec::new();
+        encode_text_chunked_fast(&tok, &minified, &mut chunked_min).unwrap();
+        assert_eq!(chunked_min, ref_min);
     }
 
     #[test]

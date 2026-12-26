@@ -76,9 +76,12 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_kernel(
 
     const int pos = __ldg(positions + row);
     if (tid < 32) {
-        const float angle = static_cast<float>(pos) * __ldg(freqs32 + tid);
+        constexpr double kInvTwoPi = 0.15915494309189533577;
+        constexpr double kTwoPi    = 6.28318530717958647693;
+        const double xd = static_cast<double>(pos) * static_cast<double>(__ldg(freqs32 + tid));
+        const float r   = static_cast<float>(xd - rint(xd * kInvTwoPi) * kTwoPi);
         float sn, cs;
-        sincosf(angle, &sn, &cs);
+        __sincosf(r, &sn, &cs);
         __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(sm_x + (kHeadDim - 64)) + tid;
         const float2 fv = __bfloat1622float2(*p2);
         *p2 = __floats2bfloat162_rn(fv.x * cs - fv.y * sn, fv.x * sn + fv.y * cs);
@@ -234,11 +237,14 @@ __global__ void dspark_bidir_flash_attn_kernel(
     if (d_base >= kHeadDim - 64) {
         const int pos = draft_positions[m_d];
         const int pair_base = (d_base - (kHeadDim - 64)) >> 1;
+        constexpr double kInvTwoPi = 0.15915494309189533577;
+        constexpr double kTwoPi    = 6.28318530717958647693;
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
-            const float angle = static_cast<float>(pos) * __ldg(freqs32 + pair_base + p);
+            const double xd = static_cast<double>(pos) * static_cast<double>(__ldg(freqs32 + pair_base + p));
+            const float r   = static_cast<float>(xd - rint(xd * kInvTwoPi) * kTwoPi);
             float sn, cs;
-            sincosf(angle, &sn, &cs);
+            __sincosf(r, &sn, &cs);
             const float x0 = o_acc[2 * p + 0];
             const float x1 = o_acc[2 * p + 1];
             //Inverse RoPE: conj(cos + i sin) = cos - i sin -> (x0*cs + x1*sn, -x0*sn + x1*cs)

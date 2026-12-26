@@ -1382,7 +1382,17 @@ __global__ void engram_gate_add_split4_kernel(
 //============================================================================
 //6. YaRN Interleaved Complex RoPE (Forward & Inverse + Compressed cpos)
 //============================================================================
-//1-CTA-per-token 256-thread Shared-SinCos Coalesced RoPE (32x fewer blocks & sincosf calls!)
+// Zero-Spill exact FP64 range-reduced sincos for RoPE up to 1M+ tokens (<1e-7 rad, STACK:0).
+__device__ __forceinline__ void rope_sincos_fp64_f32(int pos, float inv_freq, float* s, float* c) {
+    constexpr double kInvTwoPi = 0.15915494309189533577;
+    constexpr double kTwoPi    = 6.28318530717958647693;
+    const double xd = static_cast<double>(pos) * static_cast<double>(inv_freq);
+    const double q  = rint(xd * kInvTwoPi);
+    const float r   = static_cast<float>(xd - q * kTwoPi);
+    __sincosf(r, s, c);
+}
+
+//1-CTA-per-token 256-thread Shared-SinCos Coalesced RoPE (32x fewer blocks & sincos calls!)
 __global__ __launch_bounds__(256)
 void apply_rope_yarn_vec64_kernel(
     __nv_bfloat16* __restrict__ x,
@@ -1399,9 +1409,9 @@ void apply_rope_yarn_vec64_kernel(
     __shared__ float s_sin[32];
     __shared__ float s_cos[32];
     if (tid < 32) {
-        const float pos = static_cast<float>(positions[m]);
+        const int pos = positions[m];
         float s, c;
-        sincosf(pos * __ldg(inv_freqs + tid), &s, &c);
+        rope_sincos_fp64_f32(pos, __ldg(inv_freqs + tid), &s, &c);
         s_sin[tid] = inverse ? -s : s;
         s_cos[tid] = c;
     }
@@ -1430,10 +1440,9 @@ __global__ void apply_rope_yarn_kernel(
     const int k = threadIdx.x;
     if (m >= M || h >= num_heads || k >= (rope_dim >> 1)) return;
 
-    const float pos = static_cast<float>(positions[m]);
-    const float ang = pos * inv_freqs[k];
+    const int pos = positions[m];
     float s, c;
-    sincosf(ang, &s, &c);
+    rope_sincos_fp64_f32(pos, inv_freqs[k], &s, &c);
     if (inverse) s = -s;
 
     const int base = head_dim - rope_dim + 2 * k;

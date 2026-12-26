@@ -2191,9 +2191,12 @@ void r4_qkv_split4_unpack_norm_rope_kernel(
 
         const int pos = __ldg(positions + m);
         if (tid < 32) {
-            const float angle = static_cast<float>(pos) * __ldg(freqs32 + tid);
+            constexpr double kInvTwoPi = 0.15915494309189533577;
+            constexpr double kTwoPi    = 6.28318530717958647693;
+            const double xd = static_cast<double>(pos) * static_cast<double>(__ldg(freqs32 + tid));
+            const float r   = static_cast<float>(xd - rint(xd * kInvTwoPi) * kTwoPi);
             float sn, cs;
-            sincosf(angle, &sn, &cs);
+            __sincosf(r, &sn, &cs);
             __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(sm_x + 448) + tid;
             const float2 fv = __bfloat1622float2(*p2);
             *p2 = __floats2bfloat162_rn(fv.x * cs - fv.y * sn, fv.x * sn + fv.y * cs);

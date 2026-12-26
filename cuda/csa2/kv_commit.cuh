@@ -9,13 +9,13 @@
 
 using namespace naizi;
 
-// Zero-Spill exact range-reduced sincos for long-context RoPE (up to 1M+ tokens, <1e-7 rad, STACK:0).
-// Reduces large FP32 angles to [-pi, pi] in FP64 before hardware __sincosf, avoiding both __sincosf
-// 0.14-rad drift at 1M context AND __nv_sincosf ABI stack spills on sm_121a.
-__device__ __forceinline__ void csa_sincos_exact_f32(float x, float* s, float* c) {
+// Zero-Spill exact FP64 range-reduced sincos for long-context RoPE (up to 1M+ tokens, <1e-7 rad, STACK:0).
+// Multiplies `pos * inv_freq` in FP64 and reduces to [-pi, pi] before hardware __sincosf, avoiding both
+// FP32 angle rounding (~1.1 deg drift at 1M context) AND __nv_sincosf ABI stack spills on sm_121a.
+__device__ __forceinline__ void csa_sincos_exact_f32(int pos, float inv_freq, float* s, float* c) {
     constexpr double kInvTwoPi = 0.15915494309189533577;
     constexpr double kTwoPi    = 6.28318530717958647693;
-    const double xd = static_cast<double>(x);
+    const double xd = static_cast<double>(pos) * static_cast<double>(inv_freq);
     const double q  = rint(xd * kInvTwoPi);
     const float r   = static_cast<float>(xd - q * kTwoPi);
     __sincosf(r, s, c);
@@ -591,9 +591,8 @@ __global__ void csa2_ik_norm_rope_fp4_commit_kernel(
 
     if (d >= 64) {
         const int pair_k = (d - 64) >> 1;
-        const float ang = static_cast<float>(cpos * ratio) * __ldg(inv_freqs + pair_k);
         float s, c;
-        sincosf(ang, &s, &c);
+        csa_sincos_exact_f32(cpos * ratio, __ldg(inv_freqs + pair_k), &s, &c);
         const float partner = __shfl_xor_sync(0xFFFFFFFFu, v, 1);
         const float rv = ((d & 1) == 0) ? (v * c - partner * s) : (partner * s + v * c);
         v = __bfloat162float(__float2bfloat16(rv));
@@ -649,9 +648,8 @@ __global__ void csa2_kv_rope_fp4_commit_kernel(
     float v = __bfloat162float(latent_in[static_cast<size_t>(m) * kHeadDim + d]);
     if (d >= 448) {
         const int pair_k = (d - 448) >> 1;
-        const float ang = static_cast<float>(cpos * ratio) * __ldg(inv_freqs + pair_k);
         float s, c;
-        sincosf(ang, &s, &c);
+        csa_sincos_exact_f32(cpos * ratio, __ldg(inv_freqs + pair_k), &s, &c);
         const float partner = __shfl_xor_sync(0xFFFFFFFFu, v, 1);
         const float rv = ((d & 1) == 0) ? (v * c - partner * s) : (partner * s + v * c);
         v = __bfloat162float(__float2bfloat16(rv));

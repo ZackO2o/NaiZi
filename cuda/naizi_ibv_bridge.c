@@ -1443,6 +1443,10 @@ naizi_ring4_ctx_t* naizi_ring4_open(
     naizi_rail_endpoint_t* out_prev_eps,
     naizi_rail_endpoint_t* out_next_eps
 ) {
+    if (rank < 0 || rank > 3 || num_rails <= 0 || num_rails > NAIZI_MAX_RAILS) {
+        fprintf(stderr, "[NaiZi Ring4] Invalid rank=%d or num_rails=%d\n", rank, num_rails);
+        return NULL;
+    }
     naizi_ring4_ctx_t* c = (naizi_ring4_ctx_t*)calloc(1, sizeof(naizi_ring4_ctx_t));
     if (!c) return NULL;
     c->rank = rank;
@@ -1500,7 +1504,16 @@ naizi_ring4_ctx_t* naizi_ring4_open(
         }
         c->num_workers_spawned++;
     }
-    if (c->num_workers_spawned < RING4_NUM_WORKERS) c->pool_active = 0;
+    if (c->num_workers_spawned < RING4_NUM_WORKERS) {
+        c->pool_active = 0;
+        if (c->num_workers_spawned > 0) {
+            atomic_store_explicit(&c->stop_pool, 1, memory_order_release);
+            for (int i = 0; i < c->num_workers_spawned; ++i) {
+                pthread_join(c->workers[i], NULL);
+            }
+            c->num_workers_spawned = 0;
+        }
+    }
     return c;
 }
 

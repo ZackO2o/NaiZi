@@ -3,17 +3,49 @@
 # Run as root on each DGX Spark (GB10) node before launching the cluster.
 #
 # Usage:
-#   sudo ./scripts/hw_tune.sh              # Thermally stable 24/7 mode (default)
-#   sudo ./scripts/hw_tune.sh --max-clock  # Peak benchmark clock lock (2400 MHz)
-#   sudo ./scripts/hw_tune.sh --unlock     # Reset GPU clocks to driver default
+#   sudo ./scripts/hw_tune.sh                       # Thermally stable 2200 MHz lock; preserves existing NIC MTU
+#   sudo ./scripts/hw_tune.sh --mtu 9000            # Also set & verify jumbo MTU 9000 on CX-7 RoCEv2 NICs
+#   sudo ./scripts/hw_tune.sh --max-clock           # Peak benchmark clock lock (2400 MHz)
+#   sudo ./scripts/hw_tune.sh --unlock              # Reset GPU clocks to driver default
+#   NAIZI_HW_TUNE_MTU=9000 sudo -E ./scripts/hw_tune.sh
 set -euo pipefail
 
-CLOCK_MODE="${1:-stable}"
+CLOCK_MODE="stable"
+TARGET_MTU="${NAIZI_HW_TUNE_MTU:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --max-clock) CLOCK_MODE="max-clock"; shift ;;
+    --unlock)    CLOCK_MODE="unlock"; shift ;;
+    --mtu)
+      if [[ $# -lt 2 ]]; then
+        echo "[NaiZi hw-tune] ERROR: --mtu requires a numeric value (e.g. --mtu 9000)" >&2
+        exit 2
+      fi
+      TARGET_MTU="$2"; shift 2 ;;
+    --mtu=*)
+      TARGET_MTU="${1#--mtu=}"; shift ;;
+    -h|--help)
+      echo "Usage: $0 [--max-clock|--unlock] [--mtu <576..9216>]"
+      exit 0 ;;
+    *)
+      echo "[NaiZi hw-tune] ERROR: unknown option '$1'" >&2
+      exit 2 ;;
+  esac
+done
+
+if [[ -n "$TARGET_MTU" ]]; then
+  if ! [[ "$TARGET_MTU" =~ ^[0-9]+$ ]] || (( TARGET_MTU < 576 || TARGET_MTU > 9216 )); then
+    echo "[NaiZi hw-tune] ERROR: invalid MTU '$TARGET_MTU' (expected integer 576..9216)" >&2
+    exit 2
+  fi
+fi
+
 CLOCK_RANGE="2200,2200"
 case "$CLOCK_MODE" in
-  --max-clock) CLOCK_RANGE="2400,2400" ;;
-  --unlock)    CLOCK_RANGE="unlock" ;;
-  *)           CLOCK_RANGE="2200,2200" ;;
+  max-clock) CLOCK_RANGE="2400,2400" ;;
+  unlock)    CLOCK_RANGE="unlock" ;;
+  *)         CLOCK_RANGE="2200,2200" ;;
 esac
 
 # 1. GB10 Unified Memory / ATS VM tuning (prevents false OOMs, kswapd storms & 64KB page-cache bloat)
@@ -48,10 +80,19 @@ for bdf in $(lspci -D -d 15b3: 2>/dev/null | awk '{print $1}'); do
   fi
 done
 
-# 4. Jumbo frames (MTU 9000 -> active_mtu 4096) on ConnectX-7 RoCEv2 NICs
-for iface in $(ls /sys/class/net/ 2>/dev/null | grep -E '^en(p1s0f|P2p1s0f)' || true); do
-  ip link set dev "$iface" mtu 9000 2>/dev/null || true
-done
+# 4. ConnectX-7 RoCEv2 NIC MTU: preserve existing MTU by default (safe for MTU-1500 switched fabrics);
+#    when --mtu <val> or NAIZI_HW_TUNE_MTU is set, apply strictly and verify readback via `ip -o link show`.
+if [[ -n "$TARGET_MTU" ]]; then
+  for iface in $(ls /sys/class/net/ 2>/dev/null | grep -E '^en(p1s0f|P2p1s0f)' || true); do
+    ip link set dev "$iface" mtu "$TARGET_MTU"
+    actual_mtu=$(ip -o link show dev "$iface" | awk '{for (i=1; i<=NF; i++) if ($i=="mtu") {print $(i+1); exit}}')
+    if [[ "$actual_mtu" != "$TARGET_MTU" ]]; then
+      echo "[NaiZi hw-tune] ERROR: MTU readback mismatch on $iface (expected=$TARGET_MTU, actual=${actual_mtu:-none})" >&2
+      exit 1
+    fi
+    echo "[NaiZi hw-tune] NIC $iface MTU verified: $actual_mtu"
+  done
+fi
 
 # 5. Hybrid Grace ARM CPU Governor: performance on RDMA/scheduler cores, powersave on idle cores
 for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
@@ -64,7 +105,7 @@ for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   fi
 done
 
-# 6. GB10 GPU persistence mode & clock policy
+# 6. GB10 GPU persistence mode & clock policy (default 2200 MHz locked)
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi -pm 1 >/dev/null 2>&1 || true
   if [[ "$CLOCK_RANGE" == "unlock" ]]; then
@@ -74,4 +115,4 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   fi
 fi
 
-echo "[NaiZi hw-tune] Complete (clocks=$CLOCK_RANGE, min_free_kbytes=$(sysctl -n vm.min_free_kbytes 2>/dev/null || echo n/a))."
+echo "[NaiZi hw-tune] Complete (clocks=$CLOCK_RANGE, mtu=${TARGET_MTU:-preserved}, min_free_kbytes=$(sysctl -n vm.min_free_kbytes 2>/dev/null || echo n/a))."
