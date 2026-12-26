@@ -2355,9 +2355,9 @@ int naizi_compact_blk_rows_bf16(
 }
 
 __global__ void clamped_swiglu_kernel(
-    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* gate,
     const __nv_bfloat16* __restrict__ up,
-    __nv_bfloat16* __restrict__ out,
+    __nv_bfloat16* out,
     int n, float limit
 ) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

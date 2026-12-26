@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.0.0</h1>
+<h1 align="center">NaiZi v1.0.3</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
@@ -14,14 +14,14 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/release-v1.0.0-22d3ee?style=flat-square" alt="Release v1.0.0" />
+  <img src="https://img.shields.io/badge/release-v1.0.3-22d3ee?style=flat-square" alt="Release v1.0.3" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
   <img src="https://img.shields.io/badge/Prefill_Peak-17%2C045_tok%2Fs-06b6d4?style=flat-square" alt="17,045 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/Swarm_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K_Short_TTFT-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT" />
-  <img src="https://img.shields.io/badge/SASS_Audit-458%2F458_0--Spill-f59e0b?style=flat-square" alt="458/458 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/SASS_Audit-1134%2F1134_0--Spill-f59e0b?style=flat-square" alt="1134/1134 0-Spill SASS" />
   <img src="https://img.shields.io/badge/Zero_Python-Pure_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
 </p>
 
@@ -43,7 +43,7 @@
 | **長文キャッシュ即時再生** | **`5.43M tok/s`** | **`65.4 万` トークンを `0.12 秒`** で完全一致リプレイ | `654K` 完全再現 **`120.4 ms`** (`654,022/654,022`) · `362K` 温デコード **`54.1 tok/s`** (`192.1 ms` TTFT) |
 | **高負荷時の低遅延プリエンプション** | **`340.7 ms` P50** | 他ユーザが **36 万トークン** を読込中でも短文チャットは **`0.34 秒`** で即答 | `361,879` トークン読込中の並列短文 `16/16` 全完走 · `64.5K` 割込時 **P99 ITL `296.0 ms`** |
 | **ネイティブ 32 層 BF16 視覚** | **`95.4 ms` Warm** | 画像の追加質問は **`0.1 秒未満`**（**`4.8×`** 高速化）、画像間混線ゼロ | 初回 `459.4 ms` → 2 ターン目 **`95.4 ms`**（`92.7%` KV ヒット）· 衝突率 `0%` |
-| **無損失精度・24/7 連続稼働品質** | **`458/458` 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | **`0-ULP`** `logprobs` · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 エラー · `0` 新規 Xid |
+| **無損失精度・24/7 連続稼働品質** | **`1,134/1,134` 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | **`0-ULP`** `logprobs` · `MAX_REG=149` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 エラー · `0` 新規 Xid |
 
 ---
 
@@ -54,7 +54,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/DeepSeek-V4.1-Flash-1214
 
-# 2. ビルド・160 件の全テスト・0-Spill SASS 監査
+# 2. ビルド・165 件の全テスト・0-Spill SASS 監査
 RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo build --release
 bash scripts/audit_sass.sh target/release/naizi
@@ -74,7 +74,7 @@ sudo ./scripts/hw_tune.sh
   --host 0.0.0.0 --port 8100
 ```
 
-> 詳細なベンチマーク表・アーキテクチャ仕様は [README.md](README.md) および [ARCHITECTURE.md](ARCHITECTURE.md) をご覧ください。
+> 詳細なベンチマーク表、2× GB10 TP2 EXL3 ゼロディスク構成、`naizi bake-lora` およびアーキテクチャ仕様は [README.md](README.md) と [ARCHITECTURE.md](ARCHITECTURE.md) をご覧ください。
 
 ---
 

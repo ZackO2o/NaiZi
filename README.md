@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.0.0</h1>
+<h1 align="center">NaiZi v1.0.3</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,14 +14,14 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/release-v1.0.0-22d3ee?style=flat-square" alt="Release v1.0.0" />
+  <img src="https://img.shields.io/badge/release-v1.0.3-22d3ee?style=flat-square" alt="Release v1.0.3" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
   <img src="https://img.shields.io/badge/Prefill_Peak-17%2C045_tok%2Fs-06b6d4?style=flat-square" alt="17,045 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/Swarm_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K_Short_TTFT-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT During 362K Prefill" />
-  <img src="https://img.shields.io/badge/SASS_Audit-458%2F458_0--Spill-f59e0b?style=flat-square" alt="458/458 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/SASS_Audit-1134%2F1134_0--Spill-f59e0b?style=flat-square" alt="1134/1134 0-Spill SASS" />
   <img src="https://img.shields.io/badge/Zero_Python-Pure_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576_Tokens-a855f7?style=flat-square" alt="1M Context" />
 </p>
@@ -44,7 +44,7 @@
 | **Instant Context Memory Replay** | **`5.43M tok/s`** | Re-reads **`654,000` tokens in `0.12 s`** with exact zero-loss cache hit | `654K` exact replay **`120.4 ms`** (`654,022/654,022`) · `362K` warm decode **`54.1 tok/s`** (`192.1 ms` TTFT) |
 | **Zero-Lag Under Heavy Load** | **`340.7 ms` P50** | Short chats still reply in **`0.34 s`** even while another user loads a `362K`-token repo | `16/16` short requests preempt `361,879`-tok cold prefill cleanly · `64.5K` intruder **`296.0 ms` P99 ITL** |
 | **Native 32L BF16 Vision** | **`95.4 ms` Warm** | Follow-up image Q&A responds in **under `0.1 s`** (`4.8×` faster) with zero bleed | Cold `459.4 ms` → Turn-2 warm **`95.4 ms`** (`92.7%` KV hit) · `0%` cross-image cache collision |
-| **Exact Fidelity & 24/7 Stability** | **`458/458` `0-Spill`** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | **`0-ULP`** exact logprobs · `MAX_REG = 148` · `0` `LDL/STL` · `0 B` Swap · `0 MiB` page-cache bloat · `0` CX-7 err · `0` Xids |
+| **Exact Fidelity & 24/7 Stability** | **`1,134/1,134` `0-Spill`** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | **`0-ULP`** exact logprobs · `MAX_REG = 149` · `0` `LDL/STL` · `0 B` Swap · `0 MiB` page-cache bloat · `0` CX-7 err · `0` Xids |
 
 ---
 
@@ -59,7 +59,7 @@ NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** 
 - **100% Native Zero-Loss Numerical Contract**:
   - Native Block-32 **MXFP8** Attention & Shared MLP, Block-32 **MXFP4** 384-expert MoE (3-stage `cp.async` XOR-swizzled prefill + 128B-coalesced decode), exact **BF16** LM Head (`M <= 192` 2-stage certified Top-64 rescore), FP64 range-reduced RoPE (`< 1e-7 rad` to `1M`), branchless OCP UE8M0 `0x00` exact scaling, `189 GiB` lossless FP8 Conditional Engram, and `32L` native BF16 Vision.
   - **Dual-Model Serving with Runtime BF16 LoRA (`r <= 8`, Tiled32 Prefill)**: Serves official unmodified weights (`DeepSeek-V4.1-Flash-1214-0104`) and runtime-isolated LoRA (`DeepSeek-V4.1-Flash-1214-DGX0104-Uncensored`) concurrently on one cluster at **`1.00×` base prefill parity** with strict KV cache-salt isolation and drain-safe hot-swapping.
-- **Blackwell `sm_121a` Zero-Spill Kernel Suite (`458/458`, `0` Spills, `MAX_REG = 148`)**:
+- **Blackwell `sm_121a` Zero-Spill Kernel Suite (`1,134/1,134`, `0` Spills, `MAX_REG = 149`)**:
   - **Ring-4 800GbE SP4 Pipeline**: Overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, exact BF16 Ring-4 decode AllReduce across full `C=1` wide-jump (`M < 32`), 1-shot fused `allgather_qkv_unpack_norm_rope_bf16`, and 0-ULP Cauchy-Schwarz ball-bound CSA2 page pruning + sparse KV L2 prefetch.
   - **Batched `B = 1..32` Lossless Speculative Engine (`KL = 0`)**: Exact Maximal Coupling (EMC) for `T > 0`, 4-Branch Wide-Root Tree-DSpark (`K <= 8` + Chain-2) with draft-only MXFP4 dense projections, Pure-Rust `O(1)` incremental Blumer Suffix Automaton (`NaiziSuffixIndex`), 2-tier `SpecMem`, closed-form draft-width guard (`NaiziDraftWidthGuard`), and marginal-gain waterfill scheduler.
 - **Zero-Page-Cache `O_DIRECT` + `io_uring` Conditional Engram**:
@@ -127,7 +127,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 | **4-Turn Agentic Tool-Calling Loop** | `3.7K → 4.5K` multi-turn KV prefix reuse (`95.4%–97.3%` cached), TTFT `783 ms → 222 ms`, valid JSON args, `0` DSML leak | **PASS** |
 | **362K Cold Prefill + Concurrent Short-Req Preemption** | `16/16` short requests completed during live `361,879`-tok cold prefill: **TTFT P50 = `340.7 ms`**, **ITL P95 = `310.8 ms`**, `362K` Needle `exact = True` | **PASS** |
 | **Multimodal 32L BF16 Vision Isolation** | Turn 1 cold `459.4 ms` → Turn 2 warm **`95.4 ms` (`4.8×`, `92.7%` cached)** → Distinct Image B `0` cache hit, `0` cross-image bleed | **PASS** |
-| **0-ULP Numerical & `sm_121a` SASS Audit** | Exact bit-identical logprobs (`-15.860469818115234`) · **`458/458` `0-Spill` SASS** (`MAX_REG = 148`, `0` `LDL/STL`, `0` odd `desc[URn]`, `L2::evict_first = 187`) | **PASS** |
+| **0-ULP Numerical & `sm_121a` SASS Audit** | Exact bit-identical logprobs (`-15.860469818115234`) · **`1,134/1,134` `0-Spill` SASS** (`MAX_REG = 149`, `0` `LDL/STL`, `0` odd `desc[URn]`, `L2::evict_first = 2039`) | **PASS** |
 | **4-Node Hardware, `O_DIRECT` & CX-7 RoCEv2** | **`0 kB` Swap** · `buff/cache` delta `0–1 MiB` across `1.59M` tokens · **`16/16` CX-7 ports `packet_seq_err = 0`** · **`0` new Xids** · `active = 0, waiting = 0` | **PASS** |
 
 ---
@@ -135,8 +135,8 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ## 5. Modular Workspace Architecture
 
 ```text
-NaiZi/                              # 72,400+ LOC Pure Rust + CUDA (0 .py files, -D warnings)
-├── Cargo.toml                      # 10-crate Pure Rust workspace (v1.0.0, MITNC-1.0)
+NaiZi/                              # 91,600+ LOC Pure Rust + CUDA (0 .py files, -D warnings)
+├── Cargo.toml                      # 10-crate Pure Rust workspace (v1.0.3, MITNC-1.0)
 ├── ARCHITECTURE.md                 # Deep dive into sm_121a kernels, Ring-4 RDMA, Engram & KV pool
 ├── assets/
 │   ├── naizi_logo.png              # Official NaiZi emblem

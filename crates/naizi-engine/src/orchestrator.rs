@@ -2223,11 +2223,14 @@ impl NaiZiEngine {
         let v_local = self.runner.weights.vocab_local;
         let v_full = self.cfg.text_config.vocab_size;
         let mut r0_logits = vec![0.0f32; m * v_local];
-        let mut r1_logits = vec![0.0f32; m * v_local];
         self.runner.exec_step(
             slot_ids, positions, &embed_bf16, &engram_full, use_engram, false,
             HeadMode::AllRowsLogits, -1, 0, Some(&mut r0_logits), None,
         ).context("Rank 0 exec_step failed")?;
+        if self.parallel_mode.world_size() == 1 {
+            return Ok((r0_logits, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
+        }
+        let mut r1_logits = vec![0.0f32; m * v_local];
         if let Some(s) = self.workers.primary_mut() {
             read_f32_slice(s, &mut r1_logits).context("Rank 1 logits recv failed")?;
         }

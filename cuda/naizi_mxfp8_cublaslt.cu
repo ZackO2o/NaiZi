@@ -1049,6 +1049,7 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
 extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_tp2(cudaStream_t stream) {
     cudaError_t err = g_ctx.ensure_init();
     if (err != cudaSuccess) return static_cast<int>(err);
+    std::lock_guard<std::mutex> desc_lk(g_ctx.desc_mu);
     const int max_m = 8192, max_n = 25600, max_k = 6144;
     const int k_blk_pad = ((max_k >> 5) + 3) & ~3;
     const int m_pad = (max_m + 127) & ~127;
@@ -1061,9 +1062,9 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_tp2(cudaStream_t stream) 
     const size_t tmp_w_bytes = static_cast<size_t>(25600) * 6144ull;
     const size_t tmp_y_bytes = static_cast<size_t>(max_m) * 25600ull * 2ull;
     err = cudaMalloc(&d_tmp_w, tmp_w_bytes);
-    if (err != cudaSuccess) return static_cast<int>(err);
+    if (err != cudaSuccess) { (void)cudaGetLastError(); return 0; }
     err = cudaMalloc(&d_tmp_y, tmp_y_bytes);
-    if (err != cudaSuccess) { cudaFree(d_tmp_w); return static_cast<int>(err); }
+    if (err != cudaSuccess) { (void)cudaGetLastError(); cudaFree(d_tmp_w); return 0; }
     cudaMemsetAsync(g_ctx.d_a_q,  0,    static_cast<size_t>(max_m) * max_k, stream);
     cudaMemsetAsync(g_ctx.d_a_sf, 0x7F, static_cast<size_t>(m_pad) * k_blk_pad, stream);
     cudaMemsetAsync(g_ctx.d_w_sf, 0x7F, static_cast<size_t>(n_pad) * k_blk_pad, stream);

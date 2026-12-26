@@ -556,6 +556,7 @@ int naizi_qkv_half_unpack_norm_rope_bf16(
     int M, int n_qa, float eps, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
+    if (n_qa <= 0 || (n_qa & 1) != 0) return (int)cudaErrorInvalidValue;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(2, M);
     cfg.blockDim = dim3(256);
@@ -566,7 +567,7 @@ int naizi_qkv_half_unpack_norm_rope_bf16(
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    cudaLaunchKernelEx(
+    cudaError_t launch_err = cudaLaunchKernelEx(
         &cfg, qkv_half_unpack_norm_rope_kernel,
         reinterpret_cast<const __nv_bfloat16*>(qkv_lo_bf16),
         reinterpret_cast<const __nv_bfloat16*>(qkv_hi_bf16),
@@ -577,7 +578,7 @@ int naizi_qkv_half_unpack_norm_rope_bf16(
         reinterpret_cast<__nv_bfloat16*>(kv_out_bf16),
         M, n_qa, eps
     );
-    return (int)cudaGetLastError();
+    return (int)(launch_err != cudaSuccess ? launch_err : cudaGetLastError());
 }
 
 int naizi_dspark_kv_norm_rope_qdq_scatter_bf16(

@@ -449,9 +449,10 @@ struct BlackwellCtx {
     void* d_moe_w2_sorted = nullptr; size_t moe_w2_sorted_cap = 0;
     void* d_moe_w2_active = nullptr;
 
-    static constexpr int kCacheCap = 256;
+    static constexpr int kCacheCap = 512;
     AlgoCacheEntry cache[kCacheCap];
     int cache_len = 0;
+    std::mutex desc_mu;
 
     cudaError_t ensure_init() {
         if (initialized) return cudaSuccess;
@@ -568,22 +569,16 @@ struct BlackwellCtx {
         cublasLtMatrixLayout_t& out_layA,
         cublasLtMatrixLayout_t& out_layB,
         cublasLtMatrixLayout_t& out_layD,
-        cublasLtMatmulAlgo_t& out_algo
+        cublasLtMatmulAlgo_t& out_algo,
+        bool& out_cached
     ) {
-        for (int i = 0; i < cache_len; ++i) {
-            if (cache[i].valid && cache[i].M == M && cache[i].N == N && cache[i].K == K &&
-                cache[i].ldD == ldD && cache[i].use_nvfp4 == use_nvfp4) {
-                out_layA = cache[i].layA; out_layB = cache[i].layB; out_layD = cache[i].layD;
-                out_algo = cache[i].algo;
-                return true;
-            }
-        }
         std::lock_guard<std::mutex> lk(mu);
         for (int i = 0; i < cache_len; ++i) {
             if (cache[i].valid && cache[i].M == M && cache[i].N == N && cache[i].K == K &&
                 cache[i].ldD == ldD && cache[i].use_nvfp4 == use_nvfp4) {
                 out_layA = cache[i].layA; out_layB = cache[i].layB; out_layD = cache[i].layD;
                 out_algo = cache[i].algo;
+                out_cached = true;
                 return true;
             }
         }
@@ -670,6 +665,9 @@ struct BlackwellCtx {
         if (!reused_algo) out_algo = heur[best_idx].algo;
         if (cache_len < kCacheCap) {
             cache[cache_len++] = {M, N, K, ldD, use_nvfp4, layA, layB, layD, out_algo, true};
+            out_cached = true;
+        } else {
+            out_cached = false;
         }
         return true;
     }
@@ -1109,17 +1107,19 @@ static cudaError_t run_cublaslt_blockscaled_strided(
     int use_nvfp4,
     cudaStream_t stream
 ) {
+    std::lock_guard<std::mutex> desc_lk(g_ctx.desc_mu);
     cublasLtMatmulDesc_t desc = use_nvfp4 ? g_ctx.desc_nvf4 : g_ctx.desc_fp8;
     cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dW_sf, sizeof(dW_sf));
     cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dA_sf, sizeof(dA_sf));
 
     cublasLtMatrixLayout_t layA, layB, layD;
     cublasLtMatmulAlgo_t algo;
+    bool cached = false;
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
         if (!g_ctx.has_plan(M_eff, N, K, ldD, use_nvfp4)) return cudaErrorNotSupported;
     }
-    bool ok = g_ctx.find_or_tune_plan(M_eff, N, K, ldD, use_nvfp4, desc, dW_q, dA_q, dY_bf16, stream, layA, layB, layD, algo);
+    bool ok = g_ctx.find_or_tune_plan(M_eff, N, K, ldD, use_nvfp4, desc, dW_q, dA_q, dY_bf16, stream, layA, layB, layD, algo, cached);
     if (!ok) return cudaErrorNotSupported;
 
     float alpha = use_nvfp4 ? kNvf4Alpha : 1.0f;
@@ -1131,6 +1131,11 @@ static cudaError_t run_cublaslt_blockscaled_strided(
         dY_bf16, layD, dY_bf16, layD,
         &algo, ws_slice, BlackwellCtx::kWsSliceBytes, stream
     );
+    if (!cached) {
+        cublasLtMatrixLayoutDestroy(layA);
+        cublasLtMatrixLayoutDestroy(layB);
+        cublasLtMatrixLayoutDestroy(layD);
+    }
     return (st == CUBLAS_STATUS_SUCCESS) ? cudaSuccess : cudaErrorUnknown;
 }
 
@@ -1374,7 +1379,6 @@ void moe_gather_prehad_dual_quant_kernel(
     const int num_bk128 = hidden >> 7;
     const int pairs_k   = hidden >> 5;
     const int quads_k   = hidden >> 6;
-    const size_t total_slots_sz = static_cast<size_t>(M) * topk;
 
     auto quant_write = [&](float v0, float v1, float v2, float v3, int bk, int slot, uint8_t* q_base, uint8_t* sf_base) {
         warp_had128_f4(v0, v1, v2, v3, lane);
@@ -3478,11 +3482,7 @@ extern "C" int naizi_exl3_blackwell_moe_forward(
     dim3 grid_w13(2 * (inter / 128), max_grid_y);
     dim3 grid_w2(hidden / 128, max_grid_y);
 
-    // Pin sorted MoE activations in 18 MiB Persisting L2 while streaming 2.55 GB one-shot
-    // EXL3 routed experts with missProp=Streaming so weights never evict hot activations/plan!
-    const size_t w2_aq_bytes = use_nvfp4
-        ? (static_cast<size_t>(total_slots) * (inter >> 1))
-        : (static_cast<size_t>(total_slots) * inter);
+    // Stream one-shot EXL3 routed experts without evicting hot activations/plan.
 
     #define LAUNCH_MOE_PAIR(BITS, CB, HK, NVF4, BM_VAL) do { \
         bw_launch_pdl(grid_w13, dim3(256), stream, moe_grouped_exl3_bw_kernel<BITS, CB, HK, NVF4, false, false, BM_VAL>, \
@@ -3498,15 +3498,21 @@ extern "C" int naizi_exl3_blackwell_moe_forward(
             plan, sorted_orig_slot, topk_ids, reinterpret_cast<const __half* const*>(w2_suh_ptrs), \
             reinterpret_cast<uint8_t*>(g_ctx.d_moe_a1_q), reinterpret_cast<uint8_t*>(g_ctx.d_moe_a1_sf), \
             total_slots, inter, exp_start, swiglu_limit); \
-        /* No cudaStreamSetAttribute between PDL kernels — keeps hardware PREEXIT chain unbroken! */ \
-        if (use_direct_bf16_red) { \
-            bw_launch_pdl(grid_w2, dim3(256), stream, moe_grouped_exl3_bk128_nuclear_kernel<BITS, CB, HK, true, false, true>, \
-                plan, sorted_tok, sorted_orig_slot, topk_weights, \
-                reinterpret_cast<const uint8_t*>(g_ctx.d_moe_a1_q), reinterpret_cast<const uint8_t*>(g_ctx.d_moe_a1_sf), \
-                nullptr, nullptr, \
-                w2_trellis_ptrs, reinterpret_cast<const __half* const*>(w2_svh_ptrs), \
-                nullptr, nullptr, nullptr, nullptr, \
-                nullptr, y_accum_f32, hidden, inter, total_slots); \
+        /* Guard BK128 nuclear kernel at compile time to BITS <= 3 (BITS==4 exceeds 48 KiB static SMEM). */ \
+        bool launched_direct_bf16 = false; \
+        if constexpr ((BITS) <= 3) { \
+            if (use_direct_bf16_red) { \
+                bw_launch_pdl(grid_w2, dim3(256), stream, moe_grouped_exl3_bk128_nuclear_kernel<BITS, CB, HK, true, false, true>, \
+                    plan, sorted_tok, sorted_orig_slot, topk_weights, \
+                    reinterpret_cast<const uint8_t*>(g_ctx.d_moe_a1_q), reinterpret_cast<const uint8_t*>(g_ctx.d_moe_a1_sf), \
+                    nullptr, nullptr, \
+                    w2_trellis_ptrs, reinterpret_cast<const __half* const*>(w2_svh_ptrs), \
+                    nullptr, nullptr, nullptr, nullptr, \
+                    nullptr, y_accum_f32, hidden, inter, total_slots); \
+                launched_direct_bf16 = true; \
+            } \
+        } \
+        if (launched_direct_bf16) { \
         } else if (use_atomic_free_w2) { \
             bw_launch_pdl(grid_w2, dim3(256), stream, moe_grouped_exl3_bw_kernel<BITS, CB, HK, NVF4, true, true, BM_VAL>, \
                 plan, sorted_tok, sorted_orig_slot, topk_weights, \
@@ -3642,10 +3648,14 @@ extern "C" int naizi_exl3_blackwell_moe_forward(
         else           { LAUNCH_MOE_PAIR(BITS, CB, HK, NVF4, 64); }
 
     #define DISP_MOE_PREC(BITS, CB, HK) \
-        if (use_nvfp4)                          { DISP_MOE_BM(BITS, CB, HK, true) } \
-        else if (BM == 256)                     { LAUNCH_MOE_PAIR_256(BITS, CB, HK); } \
-        else if (BM == 128 && (BITS) <= 3)      { LAUNCH_MOE_PAIR_BK128(BITS, CB, HK); } \
-        else                                    { DISP_MOE_BM(BITS, CB, HK, false) }
+        if (use_nvfp4) { DISP_MOE_BM(BITS, CB, HK, true) } \
+        else if constexpr ((BITS) <= 3) { \
+            if (BM == 256)      { LAUNCH_MOE_PAIR_256(BITS, CB, HK); } \
+            else if (BM == 128) { LAUNCH_MOE_PAIR_BK128(BITS, CB, HK); } \
+            else                { DISP_MOE_BM(BITS, CB, HK, false) } \
+        } else { \
+            DISP_MOE_BM(BITS, CB, HK, false) \
+        }
 
     if (codebook == NAIZI_EXL3_CB_MUL1) {
         if      (rate_x2 == 5) { DISP_MOE_PREC(2, NAIZI_EXL3_CB_MUL1, true) }
@@ -3823,6 +3833,7 @@ extern "C" int naizi_exl3_blackwell_prewarm_tp2(cudaStream_t stream) {
         cudaMalloc(&d_a, max_a) != cudaSuccess ||
         cudaMalloc(&d_asf, max_asf) != cudaSuccess ||
         cudaMalloc(&d_d, max_d) != cudaSuccess) {
+        (void)cudaGetLastError();
         cleanup();
         return 0; // non-fatal: fall back to lazy tuning if UMA is tight
     }

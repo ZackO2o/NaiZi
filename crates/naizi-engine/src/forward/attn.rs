@@ -88,7 +88,7 @@ impl<'a> ForwardCtx<'a> {
             let tp2_split_qkv = {
                 static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *ON.get_or_init(|| std::env::var("NAIZI_SPLIT_QKV").map(|v| v == "1").unwrap_or(false))
-            } && w.world_size == 2 && rdma.is_some() && m >= 1 && m <= 64 && (wqa.n & 127) == 0 && wkv_e.n == 512;
+            } && w.world_size == 2 && rdma.is_some() && m >= 1 && m <= 64 && (wqa.n & 255) == 0 && wkv_e.n == 512;
             if tp2_split_qkv {
                 let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
                 let half_stride = ((wqa.n >> 1) + (wkv_e.n >> 1)) as usize;
@@ -402,7 +402,7 @@ impl<'a> ForwardCtx<'a> {
                 "wq_b_mxfp8",
             )?;
             prof_mark!(prof, stream, p_wqb);
-            let fuse_q_rope_attn = h_local == 16 && head_dim == 512 && rope_dim == 64;
+            let fuse_q_rope_attn = (h_local == 16 || h_local == 32) && head_dim == 512 && rope_dim == 64;
             if !fuse_q_rope_attn {
                 cuda_check(
                     naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
@@ -438,7 +438,7 @@ impl<'a> ForwardCtx<'a> {
                 "wq_b_mxfp8",
             )?;
             prof_mark!(prof, stream, p_wqb);
-            let fuse_q_rope_attn = h_local == 16 && head_dim == 512 && rope_dim == 64;
+            let fuse_q_rope_attn = (h_local == 16 || h_local == 32) && head_dim == 512 && rope_dim == 64;
             if !fuse_q_rope_attn {
                 cuda_check(
                     naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
@@ -1108,7 +1108,8 @@ impl<'a> ForwardCtx<'a> {
                 let tp2_fused_woa = {
                     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     *ON.get_or_init(|| std::env::var("NAIZI_TP2_FUSED_WOA").map(|v| v != "0").unwrap_or(true))
-                } && h_local == 32
+                } && !self.strict_det
+                    && h_local == 32
                     && g_local == 4
                     && self.head_dim == 512
                     && self.rope_dim == 64

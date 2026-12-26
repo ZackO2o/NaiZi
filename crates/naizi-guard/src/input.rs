@@ -251,4 +251,19 @@ mod tests {
         assert!(!safe.contains("</think>"));
         assert!(!safe.contains("<｜DSML｜invoke"));
     }
+
+    #[test]
+    fn uncensored_model_routing_supports_default_and_custom_names() {
+        assert!(is_uncensored_model(MODEL_UNCENSORED_ID));
+        assert!(is_uncensored_model("DeepSeek-V4.1-Flash-1214-TP2-Uncensored"));
+        assert!(!is_uncensored_model("DeepSeek-V4.1-Flash-1214-TP2"));
+        assert_eq!(
+            resolve_valid_model(
+                Some("DeepSeek-V4.1-Flash-1214-TP2-Uncensored"),
+                "DeepSeek-V4.1-Flash-1214-TP2"
+            )
+            .as_deref(),
+            Some("DeepSeek-V4.1-Flash-1214-TP2-Uncensored")
+        );
+    }
 }

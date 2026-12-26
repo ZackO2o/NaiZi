@@ -333,6 +333,9 @@ pub fn run_bake_lora(
     layer_start: usize,
     layer_end: usize,
 ) -> Result<()> {
+    if eng.parallel_mode == naizi_core::ParallelMode::Pp2 {
+        bail!("bake-lora requires tensor-parallel or single-node mode (tp1/tp2/tp4); pp2 is not supported");
+    }
     let num_layers = eng.cfg.text_config.num_hidden_layers;
     let hidden = eng.cfg.text_config.hidden_size;
     let k_wob = eng.cfg.text_config.o_groups * eng.cfg.text_config.o_lora_rank;

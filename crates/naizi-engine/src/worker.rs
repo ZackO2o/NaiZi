@@ -158,6 +158,9 @@ fn load_worker_weights(
     rpc: &mut TcpStream,
 ) -> Result<(ModelConfig, FullModelGpuWeights, Option<Vec<u16>>, Option<AsyncEngramWorker>)> {
     if let Some(mdir) = model_dir {
+        if !mdir.exists() {
+            bail!("Worker rank {} --model-dir does not exist: {}", rank, mdir.display());
+        }
         if is_native_mxfp_model_dir(mdir) {
             eprintln!(
                 "[NaiZi Rank {}/{}] Connected to Rank 0 at {}! Loading native lossless weights from {}...",
@@ -187,6 +190,16 @@ fn load_worker_weights(
                 load_native_mxfp_local(mdir, &cfg, rank, world_size, load_dspark)?
             };
             return Ok((cfg, weights, Some(embed_host), local_engram));
+        }
+        let is_exl3_dir = crate::loader::SafetensorsIndex::open_lazy(mdir)
+            .map(|idx| idx.has("layers.0.attn.wq_a.trellis"))
+            .unwrap_or(false);
+        if !is_exl3_dir {
+            bail!(
+                "Worker rank {} --model-dir {} contains neither official MXFP8+MXFP4+BF16 nor EXL3 safetensors weights",
+                rank,
+                mdir.display()
+            );
         }
     }
     if world_size != 2 {
@@ -398,6 +411,9 @@ pub fn run_worker_with_options(
                         write_f32_slice(&mut rpc, &logits_buf[..v_local])?;
                     }
                     HeadMode::AllRowsLogits => {
+                        if m * v_local > logits_buf.len() {
+                            bail!("AllRowsLogits m={} exceeds worker logits buffer capacity", m);
+                        }
                         runner.exec_step(&slot_ids, &positions, &embed_bf16, &engram_bf16, use_engram, use_cuda_graph && !has_img_mask, head_mode, yoco_keep, yoco_swa_min_pos, Some(&mut logits_buf[..m * v_local]), None)?;
                         write_f32_slice(&mut rpc, &logits_buf[..m * v_local])?;
                     }

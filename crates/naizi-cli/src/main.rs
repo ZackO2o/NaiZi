@@ -5,7 +5,7 @@ mod bake_lora;
 use anyhow::{bail, Result};
 use naizi_core::ParallelMode;
 use naizi_engine::{
-    default_ring4_rails_for_rank, run_rank1_worker, run_worker_with_options, NaiZiEngine, Ring4Rails,
+    default_ring4_rails_for_rank, run_worker_with_options, NaiZiEngine, Ring4Rails,
 };
 use naizi_serve::{run_http_server, ServerConfig};
 use std::path::PathBuf;
@@ -203,13 +203,25 @@ fn main() -> Result<()> {
                     .map(PathBuf::from)
                     .or_else(|| model_dir.clone())
             };
-            run_rank1_worker(
+            let engram_cache_mib: usize = arg_val(&args[2..], "--engram-cache-mib")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| std::env::var("NAIZI_ENGRAM_CACHE_MB").ok().and_then(|s| s.parse().ok()))
+                .unwrap_or(512);
+            let load_dspark = !has_flag(&args[2..], "--no-dspark");
+            let is_pp2_stage1 = parallel_mode == ParallelMode::Pp2;
+            run_worker_with_options(
+                1,
+                2,
                 &ctrl_addr,
                 &rdma_addr,
                 &rails,
                 &gids,
+                None,
                 model_dir.as_deref(),
                 engram_dir.as_deref(),
+                engram_cache_mib,
+                load_dspark,
+                is_pp2_stage1,
                 max_chunk,
                 max_slots,
                 max_comp_len,

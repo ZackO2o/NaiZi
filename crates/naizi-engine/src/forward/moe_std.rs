@@ -282,7 +282,11 @@ impl<'a> ForwardCtx<'a> {
                 _ => return Err(anyhow!("Mixed EXL3/MXFP8 shared MLP weights")),
             }
             if let Some(lt) = lora_sh_w2 {
-                let need_swiglu_materialize = if is_native_ffn { m > 192 } else { m > 96 };
+                let need_swiglu_materialize = if is_native_ffn {
+                    m > 192 || (m > 16 && sh_inter_local > 1280)
+                } else {
+                    m > 96
+                };
                 if need_swiglu_materialize {
                     cuda_check(
                         naizi_clamped_swiglu_bf16(

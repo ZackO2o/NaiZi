@@ -820,21 +820,23 @@ pub(crate) async fn completions_handler(
         }
         Value::String(s) => {
             prompt_tokens.reserve(s.len() / 4 + 8);
-            if req.add_special_tokens.unwrap_or(true) {
-                prompt_tokens.push(st.bos_id);
-            }
+            let add_bos = req.add_special_tokens.unwrap_or(true);
             if let Err(e) = crate::template::encode_text_chunked_fast(&st.tokenizer, s.as_str(), &mut prompt_tokens) {
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response();
+            }
+            if add_bos && prompt_tokens.first().copied() != Some(st.bos_id) {
+                prompt_tokens.insert(0, st.bos_id);
             }
         }
         Value::Array(arr) => {
             let s = arr.first().and_then(|v| v.as_str()).unwrap_or("");
             prompt_tokens.reserve(s.len() / 4 + 8);
-            if req.add_special_tokens.unwrap_or(true) {
-                prompt_tokens.push(st.bos_id);
-            }
+            let add_bos = req.add_special_tokens.unwrap_or(true);
             if let Err(e) = crate::template::encode_text_chunked_fast(&st.tokenizer, s, &mut prompt_tokens) {
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response();
+            }
+            if add_bos && prompt_tokens.first().copied() != Some(st.bos_id) {
+                prompt_tokens.insert(0, st.bos_id);
             }
         }
         _ => {
@@ -1032,7 +1034,7 @@ pub(crate) async fn anthropic_messages_handler(
         .as_ref()
         .and_then(|v| v.get("type").and_then(|t| t.as_str()))
         .map(|t| t == "enabled")
-        .unwrap_or(false);
+        .unwrap_or_else(default_thinking_enabled);
     let explicit_budget = req
         .thinking
         .as_ref()
@@ -1069,7 +1071,12 @@ pub(crate) async fn anthropic_messages_handler(
     }
 
     let avail = st.max_ctx.saturating_sub(prompt_tokens.len()).max(1);
-    let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_tokens, 1024, avail) {
+    let default_max_toks = if enable_thinking && default_thinking_enabled() {
+        default_thinking_min_max_tokens()
+    } else {
+        1024
+    };
+    let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_tokens, default_max_toks, avail) {
         Ok(v) => v,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), true),
     };
@@ -1426,7 +1433,9 @@ pub(crate) async fn responses_handler(
 
     let effort_val = req.reasoning.as_ref().and_then(|r| r.get("effort"));
     let effort = effort_val.and_then(|v| v.as_str());
-    let enable_thinking = effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")).unwrap_or(false);
+    let enable_thinking = effort
+        .map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off"))
+        .unwrap_or_else(default_thinking_enabled);
     let effort_budget = map_reasoning_effort_budget(effort_val);
     let prepared_images = match prepare_request_images(&st, collect_message_images(&msgs), false).await {
         Ok(v) => v,
@@ -1445,7 +1454,12 @@ pub(crate) async fn responses_handler(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e.to_string(), "type": "invalid_request_error", "code": "context_length_exceeded"}}))).into_response(),
     };
 
-    let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_output_tokens, 1024, avail) {
+    let default_max_toks = if enable_thinking && default_thinking_enabled() {
+        default_thinking_min_max_tokens()
+    } else {
+        1024
+    };
+    let max_tokens = match naizi_guard::validate_max_tokens_bounds(req.max_output_tokens, default_max_toks, avail) {
         Ok(v) => v,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(json!({

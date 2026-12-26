@@ -418,8 +418,14 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 // document prefix so follow-up queries over the same document hit 99%+ CoW KV cache!
                 let mut split_doc_at: Option<usize> = None;
                 if prepared_images.is_empty() && txt.len() >= 16 * 1024 && !txt.contains(IMG_SENTINEL) {
-                    let search_lo = txt.len().saturating_sub(2048);
-                    let search_hi = txt.len().saturating_sub(8);
+                    let mut search_lo = txt.len().saturating_sub(2048);
+                    while search_lo < txt.len() && !txt.is_char_boundary(search_lo) {
+                        search_lo += 1;
+                    }
+                    let mut search_hi = txt.len().saturating_sub(8);
+                    while search_hi > search_lo && !txt.is_char_boundary(search_hi) {
+                        search_hi -= 1;
+                    }
                     if search_hi > search_lo {
                         if let Some(rel) = txt[search_lo..search_hi].rfind("\n\n") {
                             let mut pos = search_lo + rel + 2;
@@ -519,7 +525,7 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         }
     }
 
-    if single_turn_doc_cp.is_none() && enable_thinking && prepared_images.is_empty() && ids.len() >= 128 {
+    if saw_assistant_or_tool && single_turn_doc_cp.is_none() && enable_thinking && prepared_images.is_empty() && ids.len() >= 128 {
         let pre_asst_cp = ids.len() & !1;
         if pre_asst_cp >= 128 {
             shared_prefix_len = Some(shared_prefix_len.map_or(pre_asst_cp, |old| old.max(pre_asst_cp)));
@@ -628,5 +634,30 @@ mod tests {
         assert_eq!(cp & 1, 0);
         assert!(cp >= 128 && cp < ids1.len() - 4);
         assert_eq!(ids1[..cp], ids2[..cp]);
+    }
+
+    #[test]
+    fn long_chinese_doc_user_prompt_snaps_utf8_boundaries_without_panic() {
+        let json = r#"{
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>":0,"测试":1,"问题":2,"内容":3},
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": {"type": "Whitespace"}
+        }"#;
+        let tok = tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap();
+        let mut doc = String::new();
+        for _ in 0..2400 {
+            doc.push_str("测试 内容 ");
+        }
+        doc.push_str("\n\n问题是什么？");
+        assert!(doc.len() >= 16 * 1024);
+        let msgs = vec![ChatMessage { role: "user".into(), content: json!(doc), name: None, tool_call_id: None, tool_calls: None }];
+        let (ids, cp, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &msgs, &[], None, None, None, false).unwrap();
+        let cp = cp.expect("expected valid UTF-8 Chinese shared prefix checkpoint");
+        assert_eq!(cp & 1, 0);
+        assert!(cp >= 128 && cp < ids.len());
     }
 }

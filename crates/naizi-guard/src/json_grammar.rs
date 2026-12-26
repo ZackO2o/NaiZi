@@ -110,7 +110,8 @@ impl CompiledSchema {
     }
 
     fn compile_node(root_doc: &Value, v: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> usize {
-        if depth >= MAX_SCHEMA_DEPTH {
+        const MAX_SCHEMA_NODES: usize = 4096;
+        if depth >= MAX_SCHEMA_DEPTH || nodes.len() >= MAX_SCHEMA_NODES {
             return 0;
         }
         let Some(obj) = v.as_object() else {
@@ -1259,5 +1260,31 @@ mod tests {
         assert!(ok.can_finish());
         assert!(st.try_advance_str("{\"状态\":\"未知\",\"分数\":100}").is_none());
         assert!(st.try_advance_str("{\"非法键\":1}").is_none());
+    }
+
+    #[test]
+    fn recursive_branching_ref_schema_is_bounded_without_oom() {
+        let rf = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "schema": {
+                    "$defs": {
+                        "Node": {
+                            "type": "object",
+                            "properties": {
+                                "left": {"$ref": "#/$defs/Node"},
+                                "right": {"$ref": "#/$defs/Node"}
+                            }
+                        }
+                    },
+                    "$ref": "#/$defs/Node"
+                }
+            }
+        });
+        let schema = CompiledSchema::from_response_format(Some(&rf)).unwrap();
+        assert!(schema.nodes.len() <= 4097);
+        let st = JsonGrammarState::from_schema(schema);
+        let ok = st.try_advance_str("{\"left\":{},\"right\":{}}").expect("valid bounded recursive json");
+        assert!(ok.can_finish());
     }
 }

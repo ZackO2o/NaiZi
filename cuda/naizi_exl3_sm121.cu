@@ -75,9 +75,13 @@ __device__ __forceinline__ void cp_async_16b(void* smem_ptr, const void* glob_pt
 }
 
 __device__ __forceinline__ uint64_t make_l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint64_t pol;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
     return pol;
+#else
+    return 0ull;
+#endif
 }
 
 __device__ __forceinline__ void cp_async_16b_evict_first(void* smem_ptr, const void* glob_ptr, uint64_t pol) {
