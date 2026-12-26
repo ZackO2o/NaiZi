@@ -146,6 +146,7 @@ impl SchedulerLoop {
                         self.slot_image_sigs[sid].clear();
                         self.slot_cached_first_tok[sid] = None;
                         self.slot_dspark_valid[sid] = false;
+                        self.slot_lineage[sid] = 0;
                         self.engine.reset_slot(finished.slot_id);
                     }
                     self.free_slots.push_back(finished.slot_id);

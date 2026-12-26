@@ -7,8 +7,8 @@
 /// Live EMA-driven Adaptive SP4 Prefill Slice Controller.
 ///
 /// When decoders are concurrently active, dynamically sizes each prefill slice to fit inside the
-/// target ITL budget (`NAIZI_INTERLEAVE_ITL_MS`, default `165 ms`) while preserving `128`-aligned
-/// SP4 fast-path efficiency (`1024 / 2048 / 4096 / 8192`).
+/// target ITL budget (`NAIZI_INTERLEAVE_ITL_MS`, default `1350 ms`) while preserving `128`-aligned
+/// SP4 fast-path efficiency (`1024 / 2048 / 4096 / 8192 / 16384`).
 #[derive(Debug)]
 pub struct NaiziSliceController {
     enabled: bool,
@@ -54,8 +54,8 @@ impl NaiziSliceController {
     /// Select the largest `128`-aligned SP4 prefill slice that fits within the active decode ITL budget.
     /// - `avg_accept_tokens` is the mean tokens emitted per decode step (`1 + accept_ema`), giving larger
     ///   safe slice slack when decoders produce multi-token speculative bursts.
-    /// - `n_prefilling` scales up cleanly to `8192`-tok throughput slices when `>= 2` long prompts are
-    ///   queued concurrently (avoiding staggered multi-prefill head-of-line inflation while keeping ITL bounded).
+    /// - `n_prefilling` scales up cleanly to `16384`-tok throughput slices (`NAIZI_MULTI_PREFILL_SLICE`)
+    ///   when `>= 2` long prompts are queued concurrently (avoiding staggered multi-prefill head-of-line inflation).
     pub fn select_interleave_chunk(
         &self,
         max_cap: usize,
@@ -100,10 +100,7 @@ impl NaiziSliceController {
 
     /// Number of decode steps to execute between interleaved prefill slices to keep client reserves healthy.
     pub fn decode_steps_per_slice(&self, _avg_accept_tokens: f32, _n_prefilling: usize, is_tp4: bool) -> usize {
-        if !self.enabled || !is_tp4 {
-            return if is_tp4 { 1 } else { 3 };
-        }
-        1
+        if is_tp4 { 1 } else { 3 }
     }
 }
 

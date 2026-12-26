@@ -239,6 +239,8 @@ pub(crate) struct AnthropicReq {
     #[serde(default)]
     pub(crate) tools: Option<Value>,
     #[serde(default)]
+    pub(crate) tool_choice: Option<Value>,
+    #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
 

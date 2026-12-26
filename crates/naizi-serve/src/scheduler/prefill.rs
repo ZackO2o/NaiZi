@@ -539,6 +539,7 @@ impl SchedulerLoop {
                                                     root_tok: -1,
                                                     dspark_seeded: ds_ok,
                                                     generated_ids: Vec::with_capacity(w_params.max_tokens.min(1024)),
+                                                    phase_tok_start: 0,
                                                     decoded_len: 0,
                                                     decode_tok_anchor: 0,
                                                     stop_tail: String::new(),

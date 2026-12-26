@@ -357,12 +357,12 @@ impl NaiziClusterDigest {
         h = Self::fnv1a_update(h, &[lora_active as u8]);
         for key in [
             "NAIZI_MOE_DET_SLOT",
-            "NAIZI_RING4_PAIRED_RS",
-            "NAIZI_RING4_SPARSE_SWA",
-            "NAIZI_CERT_LM_HEAD",
+            "NAIZI_CERT_HEAD",
+            "NAIZI_INTERVAL_CERT_HEAD",
             "NAIZI_L20_CAUSAL_PRUNE",
-            "NAIZI_ENGRAM_DOUBLE_BUF",
             "NAIZI_CSA2_BALL_MIN_PAGES",
+            "NAIZI_MOE_HYBRID_MIN_M",
+            "NAIZI_MOE_DEC_MIN_M",
         ] {
             h = Self::fnv1a_update(h, key.as_bytes());
             h = Self::fnv1a_update(h, b"=");

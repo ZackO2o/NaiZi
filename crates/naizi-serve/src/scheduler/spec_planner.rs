@@ -1410,14 +1410,15 @@ impl SchedulerLoop {
                         let b_tier = if b <= 3 { 2 } else if b <= 7 { 4 } else if b <= 15 { 8 } else if b <= 23 { 16 } else { 32 };
                         let tot_emit: usize = per_slot_res.iter().map(|&(km, _, _, _)| 1 + km).sum();
                         let step_ms = t_draft_est_ms + (ver_ms as f32) + 0.55f32;
-                        let obs_tps = (tot_emit as f32) / step_ms.max(1.0f32);
+                        let obs_tps_per_slot = (tot_emit as f32) / (step_ms.max(1.0f32) * (b as f32));
                         for &slot_b in &[b, b_tier] {
+                            let scaled_tps = obs_tps_per_slot * (slot_b as f32);
                             let n = self.spec_samples[mode_i][slot_b];
                             if n == 0 {
-                                self.spec_tps_ema[mode_i][slot_b] = obs_tps;
+                                self.spec_tps_ema[mode_i][slot_b] = scaled_tps;
                             } else {
                                 let alpha = if n <= 4 { 0.45f32 } else { 0.35f32 };
-                                self.spec_tps_ema[mode_i][slot_b] = (1.0f32 - alpha) * self.spec_tps_ema[mode_i][slot_b] + alpha * obs_tps;
+                                self.spec_tps_ema[mode_i][slot_b] = (1.0f32 - alpha) * self.spec_tps_ema[mode_i][slot_b] + alpha * scaled_tps;
                             }
                             self.spec_samples[mode_i][slot_b] = n.saturating_add(1);
                         }
@@ -1494,6 +1495,7 @@ impl SchedulerLoop {
                             self.slot_image_sigs[sid].clear();
                             self.slot_cached_first_tok[sid] = None;
                             self.slot_dspark_valid[sid] = false;
+                            self.slot_lineage[sid] = 0;
                             self.engine.reset_slot(finished.slot_id);
                         }
                         self.free_slots.push_back(finished.slot_id);

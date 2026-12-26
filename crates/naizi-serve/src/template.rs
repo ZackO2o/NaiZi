@@ -149,7 +149,7 @@ pub(crate) fn collect_message_images(messages: &[ChatMessage]) -> Vec<naizi_visi
     imgs
 }
 
-/// Chunk size threshold (32 KiB) for streaming `encode_fast` tokenization.
+/// Chunk size threshold (8 KiB) for streaming `encode_fast` tokenization.
 /// Avoids multi-hundred-MiB glibc arena spikes when encoding 1M-token prompts while
 /// preserving bit-for-bit DeepSeek BPE token identity by cutting only after complete
 /// `\r`/`\n` newline runs (an isolated split boundary in DeepSeek's regex pre-tokenizer).
@@ -293,15 +293,15 @@ pub(crate) fn push_tokenized_with_images(
     Ok(())
 }
 
-/// Map DeepSeek-V4.1 `reasoning_effort` (string or int 1..=100) to the official in-template budget `[1, 100]`.
+/// Map DeepSeek-V4.1 `reasoning_effort` (string or int 1..=100) to the official upstream
+/// `encoding/encoding.py` in-template budget `[1, 100]` (`low -> 50`, `medium/high -> 75`, `max -> 100`).
 pub(crate) fn map_reasoning_effort_budget(effort: Option<&Value>) -> u8 {
     match effort {
         Some(Value::Number(n)) => n.as_u64().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "minimal" | "low" => 50,
-            "medium" | "none" | "" => 75,
-            "high" | "xhigh" => 85,
-            "max" => 100,
+            "medium" | "high" | "none" | "" => 75,
+            "xhigh" | "max" => 100,
             other => other.parse::<u64>().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
         },
         _ => 75,
@@ -367,19 +367,36 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
     }
     if let Some(ts) = tools {
         let tc_is_none = tool_choice
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("none"))
+            .map(|v| {
+                v.as_str().map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+                    || v.get("type").and_then(|t| t.as_str()).map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+            })
             .unwrap_or(false);
         if tc_is_none {
             sys_parts.push("Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer the user directly in plain text.".to_string());
         } else if let Some(arr) = ts.as_array() {
             if !arr.is_empty() {
                 let mut tc_note = String::new();
-                let last_is_tool = messages.last().map(|m| m.role == "tool").unwrap_or(false);
+                let last_is_tool = messages
+                    .last()
+                    .map(|m| {
+                        m.role == "tool"
+                            || m.content
+                                .as_array()
+                                .map(|blocks| blocks.iter().any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result")))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
                 if let Some(tc) = tool_choice {
-                    if tc.as_str() == Some("required") && !last_is_tool {
+                    let tc_type = tc.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if (tc.as_str() == Some("required") || tc_type.eq_ignore_ascii_case("any")) && !last_is_tool {
                         tc_note = " You MUST call at least one tool now.".to_string();
-                    } else if let Some(fn_name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
+                    } else if let Some(fn_name) = tc
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .or_else(|| if tc_type.eq_ignore_ascii_case("tool") { tc.get("name").and_then(|n| n.as_str()) } else { None })
+                    {
                         if !last_is_tool {
                             tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
                         }
@@ -569,8 +586,8 @@ mod tests {
         assert_eq!(map_reasoning_effort_budget(Some(&json!("low"))), 50);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("minimal"))), 50);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("medium"))), 75);
-        assert_eq!(map_reasoning_effort_budget(Some(&json!("high"))), 85);
-        assert_eq!(map_reasoning_effort_budget(Some(&json!("xhigh"))), 85);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("high"))), 75);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("xhigh"))), 100);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(""))), 75);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("max"))), 100);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(25))), 25);

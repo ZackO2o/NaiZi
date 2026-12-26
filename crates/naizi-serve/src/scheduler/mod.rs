@@ -1008,8 +1008,10 @@ impl SchedulerLoop {
                     let ns_b = if self.nospec_samples[b] >= 1 { b } else { b_tier };
                     if !has_free_lk && self.spec_samples[mode_i][stat_b] >= 3 && !is_probe {
                         let t_nospec = self.nospec_ms_ema[ns_b].max(16.0f32);
-                        let u_nospec = (b as f32) / t_nospec;
-                        if u_nospec >= self.spec_tps_ema[mode_i][stat_b] * 1.02f32 {
+                        // Compare normalized per-slot throughput (tok/ms/slot) so b vs b_tier fallback never inflates u_nospec.
+                        let u_nospec_per_slot = 1.0f32 / t_nospec;
+                        let spec_per_slot = self.spec_tps_ema[mode_i][stat_b] / (stat_b as f32);
+                        if u_nospec_per_slot >= spec_per_slot * 1.02f32 {
                             bypass_spec = true;
                         }
                     }
@@ -1148,7 +1150,7 @@ pub(crate) fn spawn_scheduler_thread(
             }
         }),
         ver_ms_ema_b1: std::array::from_fn(|q| {
-            // Calibrated to 4x DGX Spark GB10 (2,200 MHz) Wave 7F Hybrid-TC (M>=6 hot_min=2) timings
+            // Calibrated to 4x DGX Spark GB10 (2,200 MHz) v1.1.0 Hybrid-TC (M>=12, hot_min=3) timings
             if q <= 1 {
                 18.8f32
             } else if q == 2 {

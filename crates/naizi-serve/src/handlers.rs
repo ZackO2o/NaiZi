@@ -564,11 +564,28 @@ pub(crate) async fn chat_completions_handler(
                         } else {
                             if last_was_reasoning {
                                 last_was_reasoning = false;
-                                let r_tail = parser.flush_reasoning_boundary();
+                                let (r_tail, r_calls) = parser.flush_reasoning_boundary();
                                 if !r_tail.is_empty()
                                     && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": r_tail}), Value::Null, None, None))).is_err()
                                 {
                                     return;
+                                }
+                                for tc in r_calls {
+                                    total_tool_calls += 1;
+                                    let delta = json!({
+                                        "tool_calls": [{
+                                            "index": tc.index,
+                                            "id": tc.id,
+                                            "type": "function",
+                                            "function": {
+                                                "name": tc.name,
+                                                "arguments": tc.arguments
+                                            }
+                                        }]
+                                    });
+                                    if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                             let (emit_text, emit_calls) = parser.push_text(&text_delta);
@@ -1017,7 +1034,7 @@ pub(crate) async fn anthropic_messages_handler(
         &all_msgs,
         &prepared_images,
         req.tools.as_ref(),
-        None,
+        req.tool_choice.as_ref(),
         None,
         enable_thinking,
     ) {
@@ -1074,12 +1091,21 @@ pub(crate) async fn anthropic_messages_handler(
 
     let msg_id = format!("msg_nz_{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
     let has_tools = req.tools.as_ref().and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
-    let tool_hints = extract_tool_schema_hints(req.tools.as_ref());
+    let tools_disabled = req
+        .tool_choice
+        .as_ref()
+        .map(|v| {
+            v.as_str().map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+                || v.get("type").and_then(|t| t.as_str()).map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let allow_tools = has_tools && !tools_disabled;
+    let tool_hints = if allow_tools { extract_tool_schema_hints(req.tools.as_ref()) } else { Vec::new() };
 
     if req.stream.unwrap_or(false) {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
-            let mut parser = StreamToolParser::with_hints(has_tools, tool_hints);
+            let mut parser = StreamToolParser::with_hints(allow_tools, tool_hints);
             let mut open_block: Option<(usize, &'static str)> = None;
             let mut next_block_idx = 0usize;
             let mut total_tool_calls = 0usize;
@@ -1179,7 +1205,12 @@ pub(crate) async fn anthropic_messages_handler(
                 };
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, .. } => {
-                        if is_reasoning {
+                        if !allow_tools {
+                            let kind = if is_reasoning { "thinking" } else { "text" };
+                            if !emit_text_or_thinking(kind, &text_delta, &mut open_block, &mut next_block_idx) {
+                                return;
+                            }
+                        } else if is_reasoning {
                             last_was_reasoning = true;
                             let (emit_r, emit_calls) = parser.push_reasoning(&text_delta);
                             if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
@@ -1194,9 +1225,15 @@ pub(crate) async fn anthropic_messages_handler(
                         } else {
                             if last_was_reasoning {
                                 last_was_reasoning = false;
-                                let r_tail = parser.flush_reasoning_boundary();
+                                let (r_tail, r_calls) = parser.flush_reasoning_boundary();
                                 if !emit_text_or_thinking("thinking", &r_tail, &mut open_block, &mut next_block_idx) {
                                     return;
+                                }
+                                for tc in r_calls {
+                                    total_tool_calls += 1;
+                                    if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
+                                        return;
+                                    }
                                 }
                             }
                             let (emit_text, emit_calls) = parser.push_text(&text_delta);
@@ -1213,15 +1250,17 @@ pub(crate) async fn anthropic_messages_handler(
                     }
                     TokenEvent::PromptLogprobs { .. } => {}
                     TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, .. } => {
-                        let (tail_text, tail_calls) = parser.finish();
-                        let tail_kind = if last_was_reasoning { "thinking" } else { "text" };
-                        if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
-                            return;
-                        }
-                        for tc in tail_calls {
-                            total_tool_calls += 1;
-                            if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
+                        if allow_tools {
+                            let (tail_text, tail_calls) = parser.finish();
+                            let tail_kind = if last_was_reasoning { "thinking" } else { "text" };
+                            if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
                                 return;
+                            }
+                            for tc in tail_calls {
+                                total_tool_calls += 1;
+                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
+                                    return;
+                                }
                             }
                         }
                         if !close_open(&mut open_block) {
@@ -1274,12 +1313,12 @@ pub(crate) async fn anthropic_messages_handler(
         }
     }
 
-    let (mut clean_text, mut parsed_tcs) = if has_tools {
+    let (mut clean_text, mut parsed_tcs) = if allow_tools {
         parse_tool_calls_from_text_with_hints(&text, &tool_hints)
     } else {
         (text.clone(), None)
     };
-    if has_tools && parsed_tcs.is_none() && !thinking.is_empty() {
+    if allow_tools && parsed_tcs.is_none() && !thinking.is_empty() {
         let (clean_th, r_calls) = parse_tool_calls_from_text_with_hints(&thinking, &tool_hints);
         if r_calls.is_some() {
             thinking = clean_th;
