@@ -45,6 +45,15 @@ int naizi_fp8_block32_mxfp8_swiglu_w2_bf16(
     int M, int N, int K, float swiglu_limit,
     cudaStream_t stream
 );
+int naizi_fp8_block32_mxfp8_swiglu_w2_bf16_keep_act(
+    void* gate_bf16_inout,
+    const void* up_bf16,
+    const uint8_t* w2_fp8,
+    const uint8_t* s2_blk32,
+    void* y_bf16,
+    int M, int N, int K, float swiglu_limit,
+    cudaStream_t stream
+);
 int naizi_fp8_block32_mxfp8_grouped_wo_a_prequant_bf16(
     const void* a_mxfp8_packed,
     const uint8_t* w_fp8,

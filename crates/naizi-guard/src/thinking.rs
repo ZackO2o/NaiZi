@@ -120,15 +120,23 @@ impl ThinkingGuard {
     }
 }
 
-/// Guarded repetition loop trigger combining exact cycle detection with short-visible protection.
+/// Guarded repetition loop trigger combining exact cycle detection, long-visible paraphrase
+/// spiral protection, and short-visible exemption.
 /// Inside `<think>`, loops are always caught so reasoning closes cleanly; in visible answer text,
 /// short completions (`max_tokens <= 1024`) are exempt so valid repetitive JSON/SQL/code templates
-/// are never prematurely terminated.
+/// are never prematurely terminated, while long completions (`max_tokens > 1024`) catch both
+/// exact cycles and severe low-entropy paraphrase spirals (`< 48` unique 3-grams over 384 tokens).
 pub fn should_break_repetition_loop(ids: &[i32], in_thinking: bool, max_tokens: usize) -> bool {
     if !in_thinking && max_tokens <= 1024 {
         return false;
     }
-    has_repetition_loop(ids, in_thinking)
+    if has_repetition_loop(ids, in_thinking) {
+        return true;
+    }
+    if !in_thinking && max_tokens > 1024 && ids.len() >= 512 {
+        return has_fuzzy_thinking_spiral(ids, 384, 48);
+    }
+    false
 }
 
 /// Detect exact periodic repetition loops (`period 1..=64`) over generated token IDs.
@@ -292,6 +300,16 @@ mod tests {
         assert!(!should_break_repetition_loop(&stutter, false, 1024));
         assert!(should_break_repetition_loop(&stutter, false, 2048));
         assert!(should_break_repetition_loop(&stutter, true, 400));
+        // Long visible fuzzy paraphrase spiral (like Collatz post-answer loop) caught at >=512 tokens.
+        let mut visible_spiral = Vec::with_capacity(560);
+        for i in 0..56 {
+            visible_spiral.extend_from_slice(&[100, 101, 102, 103, 104, 105, 106, 107, 108, 109 + (i % 3)]);
+        }
+        assert!(!should_break_repetition_loop(&visible_spiral, false, 1024));
+        assert!(should_break_repetition_loop(&visible_spiral, false, 8192));
+        // Diverse long visible output (e.g., SVG/code/prose) never false-triggers.
+        let diverse_long: Vec<i32> = (0..600).collect();
+        assert!(!should_break_repetition_loop(&diverse_long, false, 8192));
     }
 
     #[test]

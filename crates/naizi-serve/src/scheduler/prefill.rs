@@ -413,7 +413,6 @@ impl SchedulerLoop {
                                 && s.params.json_mode.is_none()
                                 && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
                                 && !forced_think
-                                && s.params.lora_scale_q8 == 0
                             {
                                 exact_first_tok = Some(first_tok);
                             }

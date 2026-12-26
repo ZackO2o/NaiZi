@@ -92,6 +92,7 @@ struct AlgoCacheEntry {
     int M, N, K, ldD;
     cublasLtMatrixLayout_t layA, layB, layD;
     cublasLtMatmulAlgo_t algo;
+    uint64_t last_use;
     bool valid;
 };
 
@@ -112,9 +113,10 @@ struct MxFp8LtCtx {
     void* d_a_sf = nullptr; size_t a_sf_cap = 0;
     void* d_y_tmp = nullptr; size_t y_tmp_cap = 0;
 
-    static constexpr int kCacheCap = 256;
+    static constexpr int kCacheCap = 2048;
     AlgoCacheEntry cache[kCacheCap];
     int cache_len = 0;
+    uint64_t access_clock = 0;
 
     cudaError_t ensure_init() {
         if (initialized) return cudaSuccess;
@@ -191,6 +193,7 @@ struct MxFp8LtCtx {
         std::lock_guard<std::mutex> lk(mu);
         for (int i = 0; i < cache_len; ++i) {
             if (cache[i].valid && cache[i].M == M && cache[i].N == N && cache[i].K == K && cache[i].ldD == ldD) {
+                cache[i].last_use = ++access_clock;
                 out_layA = cache[i].layA; out_layB = cache[i].layB; out_layD = cache[i].layD;
                 out_algo = cache[i].algo;
                 out_cached = true;
@@ -281,8 +284,28 @@ struct MxFp8LtCtx {
         bool cached = false;
         out_layA = layA; out_layB = layB; out_layD = layD;
         if (!reused_algo) out_algo = heur[best_idx].algo;
+        const uint64_t now_tick = ++access_clock;
         if (cache_len < kCacheCap) {
-            cache[cache_len++] = {M, N, K, ldD, layA, layB, layD, out_algo, true};
+            cache[cache_len++] = {M, N, K, ldD, layA, layB, layD, out_algo, now_tick, true};
+            cached = true;
+        } else {
+            // LRU eviction prevents long-running servers from locking out new (M, N, K, ldD) shapes
+            // (e.g. LoRA grouped_wo_a_prequant after thousands of varied-length base prompts).
+            int lru_i = 0;
+            uint64_t lru_t = cache[0].last_use;
+            for (int i = 1; i < kCacheCap; ++i) {
+                if (!cache[i].valid || cache[i].last_use < lru_t) {
+                    lru_t = cache[i].last_use;
+                    lru_i = i;
+                    if (!cache[i].valid) break;
+                }
+            }
+            if (cache[lru_i].valid) {
+                cublasLtMatrixLayoutDestroy(cache[lru_i].layA);
+                cublasLtMatrixLayoutDestroy(cache[lru_i].layB);
+                cublasLtMatrixLayoutDestroy(cache[lru_i].layD);
+            }
+            cache[lru_i] = {M, N, K, ldD, layA, layB, layD, out_algo, now_tick, true};
             cached = true;
         }
         out_cached = cached;
@@ -397,9 +420,10 @@ void quant_bf16_to_mxfp8_cublaslt_kernel(
     }
 }
 
+template <bool WRITE_GATE_OUT>
 __global__ __launch_bounds__(256)
 void swiglu_bf16_to_mxfp8_cublaslt_kernel(
-    const __nv_bfloat16* __restrict__ gate_bf16,
+    __nv_bfloat16* __restrict__ gate_bf16,
     const __nv_bfloat16* __restrict__ up_bf16,
     uint8_t* __restrict__ a_q,
     uint8_t* __restrict__ a_sf,
@@ -440,6 +464,19 @@ void swiglu_bf16_to_mxfp8_cublaslt_kernel(
             f[8 + 2 * i] = v2; f[8 + 2 * i + 1] = v3;
             amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
             amax = fmaxf(amax, fmaxf(fabsf(v2), fabsf(v3)));
+        }
+        if constexpr (WRITE_GATE_OUT) {
+            uint4 out0, out1;
+            __nv_bfloat162* po0 = reinterpret_cast<__nv_bfloat162*>(&out0);
+            __nv_bfloat162* po1 = reinterpret_cast<__nv_bfloat162*>(&out1);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                po0[i] = __floats2bfloat162_rn(f[2 * i + 0], f[2 * i + 1]);
+                po1[i] = __floats2bfloat162_rn(f[8 + 2 * i], f[8 + 2 * i + 1]);
+            }
+            uint4* dst4 = reinterpret_cast<uint4*>(gate_bf16 + off);
+            dst4[0] = out0;
+            dst4[1] = out1;
         }
     } else {
         #pragma unroll
@@ -1175,8 +1212,43 @@ extern "C" int naizi_fp8_block32_mxfp8_swiglu_w2_bf16(
     const void* w2_sf = get_or_expand_w_sf(s2_blk32, N, K, stream);
     if (!w2_sf) return cudaErrorMemoryAllocation;
     int q_blks = ((M * k_blk) + 127) >> 7;
-    swiglu_bf16_to_mxfp8_cublaslt_kernel<<<q_blks, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(gate_bf16),
+    swiglu_bf16_to_mxfp8_cublaslt_kernel<false><<<q_blks, 256, 0, stream>>>(
+        const_cast<__nv_bfloat16*>(reinterpret_cast<const __nv_bfloat16*>(gate_bf16)),
+        reinterpret_cast<const __nv_bfloat16*>(up_bf16),
+        reinterpret_cast<uint8_t*>(g_ctx.d_a_q), reinterpret_cast<uint8_t*>(g_ctx.d_a_sf),
+        M, M, K, k_blk_pad, swiglu_limit
+    );
+    err = run_cublaslt_mxfp8_strided(
+        w2_fp8, w2_sf, g_ctx.d_a_q, g_ctx.d_a_sf, y_bf16, M, N, K, N, stream
+    );
+    return (err == cudaSuccess) ? 0 : err;
+}
+
+extern "C" int naizi_fp8_block32_mxfp8_swiglu_w2_bf16_keep_act(
+    void* gate_bf16_inout,
+    const void* up_bf16,
+    const uint8_t* w2_fp8,
+    const uint8_t* s2_blk32,
+    void* y_bf16,
+    int M, int N, int K, float swiglu_limit,
+    cudaStream_t stream
+) {
+    if (M <= 0 || N <= 0 || K <= 0) return 0;
+    if ((M & 15) != 0 || (N & 127) != 0 || (K & 127) != 0) return cudaErrorInvalidValue;
+    cudaError_t err = g_ctx.ensure_init();
+    if (err != cudaSuccess) return err;
+
+    const int k_blk = K >> 5;
+    const int k_blk_pad = (k_blk + 3) & ~3;
+    const int m_pad = (M + 127) & ~127;
+    err = g_ctx.ensure_buf(g_ctx.d_a_q,  g_ctx.a_q_cap,  static_cast<size_t>(M) * K);             if (err != cudaSuccess) return err;
+    err = g_ctx.ensure_buf(g_ctx.d_a_sf, g_ctx.a_sf_cap, static_cast<size_t>(m_pad) * k_blk_pad); if (err != cudaSuccess) return err;
+
+    const void* w2_sf = get_or_expand_w_sf(s2_blk32, N, K, stream);
+    if (!w2_sf) return cudaErrorMemoryAllocation;
+    int q_blks = ((M * k_blk) + 127) >> 7;
+    swiglu_bf16_to_mxfp8_cublaslt_kernel<true><<<q_blks, 256, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(gate_bf16_inout),
         reinterpret_cast<const __nv_bfloat16*>(up_bf16),
         reinterpret_cast<uint8_t*>(g_ctx.d_a_q), reinterpret_cast<uint8_t*>(g_ctx.d_a_sf),
         M, M, K, k_blk_pad, swiglu_limit

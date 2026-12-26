@@ -150,6 +150,11 @@ impl<'a> ForwardCtx<'a> {
                 }
                 // 3. Full Shared MLP on m_q rows via cuBLASLt MXFP8 -> d_sp4_shared_out (overlapped with AllGather)
                 let sh_inter = tc.moe_intermediate_size as i32;
+                let lora_w2 = if s.active_lora.load(std::sync::atomic::Ordering::Relaxed) {
+                    w.lora.as_ref().and_then(|a| a.layers.get(local_lid)).and_then(|ll| ll.shared_w2.as_ref())
+                } else {
+                    None
+                };
                 if ffn_pre_done && (m_q & 15) == 0 && (sh_inter & 127) == 0 && (h & 127) == 0 {
                     let sh_x_fp8 = if direct_tx_done { x_act_my as *const u8 } else { s.d_sp4_x_fp8 as *const u8 };
                     cuda_check(
@@ -161,14 +166,74 @@ impl<'a> ForwardCtx<'a> {
                         ),
                         "shared_mlp_w13_sp4_prequant",
                     )?;
+                    if let Some(lt) = lora_w2 {
+                        cuda_check(
+                            naizi_fp8_block32_mxfp8_swiglu_w2_bf16_keep_act(
+                                s.d_sh_gate as *mut c_void, s.d_sh_up as *const c_void,
+                                sp4.shared_w2.w, sp4.shared_w2.s,
+                                s.d_sp4_shared_out as *mut c_void,
+                                m_q, h, sh_inter, tc.swiglu_limit, stream,
+                            ),
+                            "shared_mlp_w2_sp4_prequant_lora",
+                        )?;
+                        cuda_check(
+                            naizi_lora_add_sm121(
+                                s.d_sh_gate as *const c_void,
+                                lt.a_full as *const c_void,
+                                lt.b_t as *const c_void,
+                                s.d_lora_rows.add(my_start),
+                                s.d_lora_part,
+                                s.d_sp4_shared_out as *mut c_void,
+                                m_q, lt.k_full, lt.rank_r, lt.n_out, 0, stream,
+                            ),
+                            "shared_w2_sp4_lora",
+                        )?;
+                    } else {
+                        cuda_check(
+                            naizi_fp8_block32_mxfp8_swiglu_w2_bf16(
+                                s.d_sh_gate as *const c_void, s.d_sh_up as *const c_void,
+                                sp4.shared_w2.w, sp4.shared_w2.s,
+                                s.d_sp4_shared_out as *mut c_void,
+                                m_q, h, sh_inter, tc.swiglu_limit, stream,
+                            ),
+                            "shared_mlp_w2_sp4_prequant",
+                        )?;
+                    }
+                } else if let Some(lt) = lora_w2.filter(|_| (m_q & 15) == 0 && (sh_inter & 127) == 0 && (h & 127) == 0) {
                     cuda_check(
-                        naizi_fp8_block32_mxfp8_swiglu_w2_bf16(
-                            s.d_sh_gate as *const c_void, s.d_sh_up as *const c_void,
+                        naizi_mxfp8_linear_bf16_ex(
+                            x_my as *const c_void, sp4.shared_w1.w, sp4.shared_w1.s,
+                            s.d_sh_gate as *mut c_void, m_q, sh_inter, h, 0, 0, stream,
+                        ),
+                        "shared_mlp_w1_sp4_lora",
+                    )?;
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
+                            x_my as *const c_void, sp4.shared_w3.w, sp4.shared_w3.s,
+                            s.d_sh_up as *mut c_void, m_q, sh_inter, h, 0, 0, stream,
+                        ),
+                        "shared_mlp_w3_sp4_lora",
+                    )?;
+                    cuda_check(
+                        naizi_fp8_block32_mxfp8_swiglu_w2_bf16_keep_act(
+                            s.d_sh_gate as *mut c_void, s.d_sh_up as *const c_void,
                             sp4.shared_w2.w, sp4.shared_w2.s,
                             s.d_sp4_shared_out as *mut c_void,
                             m_q, h, sh_inter, tc.swiglu_limit, stream,
                         ),
-                        "shared_mlp_w2_sp4_prequant",
+                        "shared_mlp_w2_sp4_lora",
+                    )?;
+                    cuda_check(
+                        naizi_lora_add_sm121(
+                            s.d_sh_gate as *const c_void,
+                            lt.a_full as *const c_void,
+                            lt.b_t as *const c_void,
+                            s.d_lora_rows.add(my_start),
+                            s.d_lora_part,
+                            s.d_sp4_shared_out as *mut c_void,
+                            m_q, lt.k_full, lt.rank_r, lt.n_out, 0, stream,
+                        ),
+                        "shared_w2_sp4_lora_fallback",
                     )?;
                 } else {
                     cuda_check(
@@ -183,6 +248,20 @@ impl<'a> ForwardCtx<'a> {
                         ),
                         "shared_mlp_sp4",
                     )?;
+                    if let Some(lt) = lora_w2 {
+                        cuda_check(
+                            naizi_lora_add_sm121(
+                                s.d_sh_gate as *const c_void,
+                                lt.a_full as *const c_void,
+                                lt.b_t as *const c_void,
+                                s.d_lora_rows.add(my_start),
+                                s.d_lora_part,
+                                s.d_sp4_shared_out as *mut c_void,
+                                m_q, lt.k_full, lt.rank_r, lt.n_out, 0, stream,
+                            ),
+                            "shared_w2_sp4_lora_unaligned",
+                        )?;
+                    }
                 }
                 prof_mark!(prof, stream, p_rtr_sh);
 
