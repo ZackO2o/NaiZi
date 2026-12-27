@@ -15,8 +15,8 @@
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
   <img src="https://img.shields.io/badge/release-v1.2.0-22d3ee?style=flat-square" alt="Release v1.2.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_2.3-91.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 91.8" />
-  <img src="https://img.shields.io/badge/Quality-24.7_(12%2F12)-10b981?style=flat-square" alt="Quality 24.7 (12/12)" />
+  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8" />
+  <img src="https://img.shields.io/badge/Quality-23.7_(12%2F12)-10b981?style=flat-square" alt="Quality 23.7 (12/12)" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
@@ -40,7 +40,7 @@
 
 | Capability | Verified Result | What This Means in Plain English | Technical Scope & Evidence |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`91.8` (`+2.5`)** | **`#1` Quality (`24.7`, `12/12`) · `#1` Fidelity (`0.86942` NLL) · `#1` Concurrency (`7.3`)** | Single-session pure built-in defaults (`5cbd3dc`) · `24/24` needles · `6/6` capabilities PASS |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8`** (`90.76`) | **`12/12` Quality checks (`16.0/16.0`) · `#1` Fidelity (`0.86942` NLL) · `#1` Native Concurrency (`7.3`)** | Single-session pure built-in defaults (`5cbd3dc`) · `24/24` needles · `6/6` capabilities PASS |
 | **Cold Reading Speed (`cached = 0`)** | **`17,512 tok/s`** | Reads an entire **25,000-word book in `1.95 s`** from scratch (zero cache) | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
 | **Multi-User Swarm (`C=2 → C=24`)** | **`660.0 tok/s`** | Serves **8–16 users coding at once** at **`44+ tok/s` each** on 4 desktop nodes | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`** (`7.3` #1) · `C=16` peak **`660.0`** · `C=24 + RST` **`271.8`** |
 | **Single-User Typing Speed (`C=1`)** | **`133–142 tok/s`** | **`3×–4×` faster than human reading speed** for live JSON, code & prose | Protocol 5 `varied-v1` (Base): Code **`102.2`** · Prose **`72.8`** · Structured **`133.1`** (`5/5` all gates) · Staggered C4 **`14.98 s`** (`14.42 s` R3) |
@@ -130,7 +130,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 | **4-Turn Agentic Tool-Calling Loop** | `3.7K → 4.5K` multi-turn KV prefix reuse (`95.4%–97.3%` cached), TTFT `783 ms → 222 ms`, valid JSON args, `0` DSML leak | **PASS** |
 | **362K Cold Prefill + Concurrent Short-Req Preemption** | `16/16` short requests completed during live `361,879`-tok cold prefill: **TTFT P50 = `340.7 ms`**, **ITL P95 = `310.8 ms`**, `362K` Needle `exact = True` | **PASS** |
 | **Multimodal 32L BF16 Vision Isolation** | Turn 1 cold `459.4 ms` → Turn 2 warm **`95.4 ms` (`4.8×`, `92.7%` cached)** → Distinct Image B `0` cache hit, `0` cross-image bleed | **PASS** |
-| **0-ULP Numerical & `sm_121a` SASS Audit** | Exact prompt NLL **`0.86942`** (`0` non-finite) · `0-Spill` SASS across all Native + EXL3 kernels (`0` `LDL/STL`, `0` odd `desc[URn]`) | **PASS** |
+| **0-ULP Numerical & `sm_121a` SASS Audit** | Exact prompt NLL **`0.86942`** (`0` non-finite) · `0-Spill` SASS across all Native + EXL3 kernels (`MAX_REG <= 149`, `0` `LDL/STL`, `0` odd `desc[URn]`) | **PASS** |
 | **4-Node Hardware, `O_DIRECT` & CX-7 RoCEv2** | **`0 kB` Swap** · `buff/cache` delta `0–1 MiB` across `1.59M` tokens · **`16/16` CX-7 ports `packet_seq_err = 0`** · **`0` new Xids** · `active = 0, waiting = 0` | **PASS** |
 
 ---

@@ -18,6 +18,26 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+/// Enable strict reference-matching BF16 arithmetic across attention, Ring-4 collectives, and LM-head.
+/// Must be called once on the main thread at process startup before CUDA or engine initialization.
+fn apply_strict_mode() {
+    const STRICT_ENVS: &[(&str, &str)] = &[
+        ("NAIZI_STRICT_BF16_ATTN", "1"),
+        ("NAIZI_SP4_WQB_FP8", "0"),
+        ("NAIZI_SP4_FUSED_WOA", "0"),
+        ("NAIZI_SP4_WOA_FP8", "0"),
+        ("NAIZI_RING4_RS_FP8", "0"),
+        ("NAIZI_R4_MXFP8_MIN_M", "0"),
+        ("NAIZI_CERT_HEAD", "0"),
+    ];
+    for &(k, v) in STRICT_ENVS {
+        std::env::set_var(k, v);
+    }
+    eprintln!(
+        "[NaiZi Strict] Native BF16 attention (Q*K^T & P*V), BF16 Ring-4 collectives, and full-vocab BF16 LM-head enabled"
+    );
+}
+
 fn parse_csv_rails(args: &[String], rail_flag: &str, gid_flag: &str, def_rails: &[String], def_gids: &[i32]) -> (Vec<String>, Vec<i32>) {
     let rails: Vec<String> = match arg_val(args, rail_flag) {
         Some(s) => s.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect(),
@@ -81,15 +101,18 @@ fn main() -> Result<()> {
     if args.len() < 2 {
         eprintln!("Usage:");
         eprintln!("  naizi probe                                                          # Auto-discover ConnectX-7 HCAs & RoCEv2 IPv4 GIDs");
-        eprintln!("  naizi worker --rank 1 --world-size 2 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--gids auto]");
-        eprintln!("  naizi rank1 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--max-chunk 512] [--max-slots 8] [--max-comp-len 16384]");
-        eprintln!("  naizi bench --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--dspark] [--verify-dspark]");
-        eprintln!("  naizi serve --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--gids auto] [--port 8100]");
+        eprintln!("  naizi worker --rank 1 --world-size 2 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--gids auto] [--strict]");
+        eprintln!("  naizi rank1 --master 10.10.1.1 [--ctrl-port 29600] [--rdma-port 29500] [--max-chunk 512] [--max-slots 8] [--max-comp-len 16384] [--strict]");
+        eprintln!("  naizi bench --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--dspark] [--verify-dspark] [--strict]");
+        eprintln!("  naizi serve --model-dir <path> [--engram-dir <path>] [--parallel tp1|tp2|tp4|tp8|pp2] [--gids auto] [--port 8100] [--strict]");
         eprintln!("  naizi bake-lora --model-dir <path> [--engram-dir <path>] --output-base <path> [--layer-start 12] [--layer-end 34]");
         std::process::exit(1);
     }
 
     let sub = args[1].as_str();
+    if sub != "probe" && has_flag(&args[2..], "--strict") {
+        apply_strict_mode();
+    }
     let (rails, gids) = parse_rails(&args[2..]);
     let ctrl_port: u16 = arg_val(&args[2..], "--ctrl-port")
         .and_then(|s| s.parse().ok())
@@ -576,5 +599,13 @@ mod tests {
         assert_eq!(ParallelMode::parse("tp8").unwrap(), ParallelMode::Tp8);
         assert_eq!(ParallelMode::parse("pp2").unwrap(), ParallelMode::Pp2);
         assert!(ParallelMode::parse("tp3").is_err());
+    }
+
+    #[test]
+    fn cli_strict_flag_detection() {
+        let with_strict: Vec<String> = vec!["--parallel".into(), "tp4".into(), "--strict".into()];
+        let without_strict: Vec<String> = vec!["--parallel".into(), "tp4".into()];
+        assert!(has_flag(&with_strict, "--strict"));
+        assert!(!has_flag(&without_strict, "--strict"));
     }
 }
