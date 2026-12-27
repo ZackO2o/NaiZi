@@ -139,6 +139,21 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
             }
         }
     }
+    // Strip unclosed/truncated DSML invoke openers cut off by `max_tokens` (e.g.
+    // `<｜DSML｜ invoke name="pwsh">` or `<｜DSML｜invoke name="pwsh">\n<｜DSML｜parameter...`
+    // without a closing `</...invoke>` tag). Quoted markdown code blocks are excluded by callers.
+    for unclosed_invoke in [
+        "<｜DSML｜invoke",
+        "<｜DSML｜ invoke",
+        "<|DSML|invoke",
+        "<|DSML| invoke",
+        "< | DSML | invoke",
+        "<dsml:invoke",
+    ] {
+        if let Some(pos) = out.find(unclosed_invoke) {
+            out.truncate(pos);
+        }
+    }
     // Strip trailing truncated/bare DSML opener at token limit (e.g. `<｜DSML｜`, `<｜DSML｜invoke name="foo`)
     for opener in [
         "<｜DSML｜",
@@ -1513,6 +1528,10 @@ mod tests {
     fn strips_bare_truncated_dsml_opener_and_suppressed_dsml() {
         let bare = "Almost done.<｜DSML｜invoke name=\"write_file\"";
         assert_eq!(strip_dsml_wrapper_tags(bare), "Almost done.");
+        let spaced_cut = "\n\n\n<｜DSML｜ invoke name=\"pwsh\">";
+        assert_eq!(strip_dsml_wrapper_tags(spaced_cut).trim(), "");
+        let unclosed_body = "Checking.<｜DSML｜invoke name=\"pwsh\">\n<｜DSML｜parameter name=\"cmd\">ls";
+        assert_eq!(strip_dsml_wrapper_tags(unclosed_body), "Checking.");
         let suppressed = "Answer is 42.<｜DSML｜function_calls><｜DSML｜invoke name=\"calc\"><｜DSML｜parameter name=\"x\">1</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
         assert_eq!(strip_suppressed_dsml(suppressed), "Answer is 42.");
     }
