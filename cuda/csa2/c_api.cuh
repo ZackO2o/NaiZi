@@ -401,7 +401,11 @@ int naizi_csa2_flash_attn_qrope_bf16(
     const bool strict_det = (fuse_q_rope & 2) != 0;
     const bool short_ctx = (fuse_q_rope & 4) != 0;
     fuse_q_rope &= 1;
-    if (M > 16 && (H_local % 32 == 0)) {
+    static const int g_strict_bf16_attn = []() {
+        const char* v = getenv("NAIZI_STRICT_BF16_ATTN");
+        return (v && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+    }();
+    if (!g_strict_bf16_attn && M > 16 && (H_local % 32 == 0)) {
         static bool smem_configured = false;
         constexpr size_t dyn_bytes = (64 * 528) + 8192 + 4096 + 1024 + 512 + 128 + 64;
         if (!smem_configured) {
