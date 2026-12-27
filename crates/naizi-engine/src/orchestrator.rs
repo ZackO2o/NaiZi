@@ -253,7 +253,7 @@ impl NaiZiEngine {
                     engram.is_some(),
                     vision.is_some()
                 );
-                Ok(Self {
+                let mut eng = Self {
                     cfg,
                     tokenizer,
                     embed_host,
@@ -280,7 +280,11 @@ impl NaiZiEngine {
                     max_comp_len,
                     use_cuda_graph,
                     has_dspark,
-                })
+                };
+                if eng.use_cuda_graph && std::env::var("NAIZI_PREWARM_GRAPHS").map(|v| v != "0").unwrap_or(true) {
+                    eng.prewarm_tp4_decode_graphs();
+                }
+                Ok(eng)
             }
             ParallelMode::Tp8 => {
                 let sh_local = cfg.text_config.moe_intermediate_size / world_size;
@@ -460,6 +464,81 @@ impl NaiZiEngine {
                 })
             }
         }
+    }
+
+    /// Boot-time CUDA Graph pre-warm for TP4 decode (`ctx_b=0/1/2/3`, slot-count-invariant) and D-Spark (`tree`, `chain2`),
+    /// eliminating ~250-1400 ms of cold CUDA Graph capture jitter on the first requests after startup.
+    fn prewarm_tp4_decode_graphs(&mut self) {
+        if std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false) {
+            return;
+        }
+        let t0 = Instant::now();
+        let pad = self.cfg.pad_token_id;
+        let warm_tok = if pad == 1 { 2 } else { 1 };
+        let ctx0_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 28, 32, 40, 48, 56];
+        for &m in &ctx0_ms {
+            let slots = vec![0i32; m];
+            let toks = vec![warm_tok; m];
+            let pos: Vec<i32> = (0..m).map(|i| i as i32).collect();
+            let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+            let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
+        }
+        if self.has_dspark {
+            let seed_pos: Vec<i32> = (0..16).collect();
+            self.seed_dspark_from_last_batch(0, 0, &seed_pos);
+            let _ = self.draft_dspark_tree(0, warm_tok, 15, 3, DsparkSampleParams::greedy());
+            let _ = self.draft_dspark_tree(0, warm_tok, 15, 5, DsparkSampleParams::greedy());
+            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15)], 5, &[DsparkSampleParams::greedy()]);
+            let _ = self.draft_dspark_batch_chain2(&[(0, warm_tok, 15, 20)], &[DsparkSampleParams::greedy()]);
+            let _ = self.draft_dspark_batch_chain_round(&[(0, warm_tok, 15, 25)], &[DsparkSampleParams::greedy()], 3);
+            let _ = self.draft_dspark_batch_chain_round(&[(0, warm_tok, 15, 30)], &[DsparkSampleParams::greedy()], 4);
+            // Pre-warm B=2 & B=4 D-Spark graphs so Staggered C4 ramp has zero cold captures
+            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15), (0, warm_tok, 15)], 4, &[DsparkSampleParams::greedy(); 2]);
+            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15), (0, warm_tok, 15)], 5, &[DsparkSampleParams::greedy(); 2]);
+            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 4], 4, &[DsparkSampleParams::greedy(); 4]);
+            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 4], 5, &[DsparkSampleParams::greedy(); 4]);
+        }
+        // Populate 512 + 512 tokens on slot 0 (~110 ms) to pre-capture ctx_b=1 (`512..1023`), ctx_b=2 (`1024..8191`),
+        // and ctx_b=3 (`8192..24575`, tight L2-hot C4 16K bucket; freed cleanly by `reset_slot(0)`).
+        let pf_m = 512usize;
+        let pf_slots = vec![0i32; pf_m];
+        let pf_toks = vec![warm_tok; pf_m];
+        let pf_pos: Vec<i32> = (0..pf_m).map(|i| i as i32).collect();
+        let pf_ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; pf_m];
+        if self.forward_prefill_chunk_yoco(&pf_slots, &pf_toks, &pf_pos, &pf_ctx4, false, None, -1, 0).is_ok() {
+            let ctx1_ms = [2usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20];
+            for &m in &ctx1_ms {
+                let slots = vec![0i32; m];
+                let toks = vec![warm_tok; m];
+                let pos: Vec<i32> = (0..m).map(|i| 512 + i as i32).collect();
+                let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+                let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
+            }
+            let pf_pos2: Vec<i32> = (512..1024).map(|i| i as i32).collect();
+            if self.forward_prefill_chunk_yoco(&pf_slots, &pf_toks, &pf_pos2, &pf_ctx4, false, None, -1, 0).is_ok() {
+                let ctx2_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24];
+                for &m in &ctx2_ms {
+                    let slots = vec![0i32; m];
+                    let toks = vec![warm_tok; m];
+                    let pos: Vec<i32> = (0..m).map(|i| 1024 + i as i32).collect();
+                    let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+                    let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
+                }
+            }
+            let ctx3_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24];
+            for &m in &ctx3_ms {
+                let slots = vec![0i32; m];
+                let toks = vec![warm_tok; m];
+                let pos: Vec<i32> = (0..m).map(|i| 8192 + i as i32).collect();
+                let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+                let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
+            }
+        }
+        self.reset_slot(0);
+        eprintln!(
+            "[NaiZi Cluster] Pre-warmed TP4 decode CUDA Graphs (ctx_b=0/1/2/3 + DSpark B=1/2/4 Chain1-4) in {:.2}s!",
+            t0.elapsed().as_secs_f64()
+        );
     }
 
     pub fn is_engram_warm(&self) -> bool {
@@ -1003,12 +1082,11 @@ impl NaiZiEngine {
     }
 
     pub fn snapshot_kv(&mut self, slot_id: i32, base_pos: i32, snap_cnt: i32) {
-        for s in self.workers.iter_mut() {
-            if let Err(e) = send_rpc_snapshot_kv(s, &mut self.rpc_tx_buf, slot_id, base_pos, snap_cnt) {
-                let msg = format!("snapshot_kv worker rpc error: {}", e);
-                eprintln!("[NaiZi Engine] {}", msg);
-                self.watchdog.inspect_and_trip_if_fatal(&msg);
-            }
+        encode_rpc_snapshot_kv(&mut self.rpc_tx_buf, slot_id, base_pos, snap_cnt);
+        if let Err(e) = self.workers.broadcast_raw(&self.rpc_tx_buf) {
+            let msg = format!("snapshot_kv worker rpc error: {}", e);
+            eprintln!("[NaiZi Engine] {}", msg);
+            self.watchdog.inspect_and_trip_if_fatal(&msg);
         }
         if let Err(e) = self.runner.exec_snapshot_kv(slot_id, base_pos, snap_cnt) {
             let msg = format!("snapshot_kv rank0 error: {}", e);
@@ -1556,7 +1634,12 @@ impl NaiZiEngine {
             let (full, _wait_ms) = eng.take_or_fetch(ctx_slice);
             if let Some(nxt) = next_ctx4 {
                 if next_sp4 {
-                    eng.prefetch(nxt[..nxt.len() / 4].to_vec());
+                    let sub = nxt[..nxt.len() / 4].to_vec();
+                    if m_chunk < 128 && nxt.len() >= 1024 {
+                        eng.prefetch_split_l1_l14(sub);
+                    } else {
+                        eng.prefetch(sub);
+                    }
                 } else {
                     eng.prefetch(nxt);
                 }
@@ -2244,6 +2327,219 @@ impl NaiZiEngine {
 
     ///Exact Top-64 per-rank logit verify for T > 0 stochastic speculative decoding!
     ///Transfers only M * 512 B per rank (3 KB for M=6 vs 1.55 MB = 512x less D2H/TCP & 1000x faster CPU!)
+    /// Fire-and-forget L1 Engram cache pre-warm across all ranks while GPU runs D-Spark / Chain-2/3/4.
+    pub fn warm_engram_l1(&mut self, ctx4_batch: &[[i32; 4]]) {
+        if ctx4_batch.is_empty() || !self.use_local_token_rpc || self.engram.is_none() {
+            return;
+        }
+        static WARM_L1_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*WARM_L1_ON.get_or_init(|| {
+            std::env::var("NAIZI_ENGRAM_WARM_L1").map(|v| v != "0").unwrap_or(true)
+        }) {
+            return;
+        }
+        encode_rpc_warm_engram_l1(&mut self.rpc_tx_buf, ctx4_batch);
+        let _ = self.workers.broadcast_raw(&self.rpc_tx_buf);
+        if let Some(eng) = self.engram.as_ref() {
+            eng.warm_l1_async(ctx4_batch.to_vec());
+        }
+    }
+
+    /// Fused 1-RPC speculative verify (`set_tree_spec` + `snapshot_kv_batch` + `forward_all_rows_argmax`)
+    /// with early `start_split_l1_l14` launch BEFORE GPU prep on all 4 ranks (eliminates 2 TCP RPCs + L0 skew!).
+    pub fn verify_spec_step_argmax(
+        &mut self,
+        tree_spec: Option<(i32, i32, i32, i32, &[u32; 16], &[i32; 16])>,
+        snap_items: &[(i32, i32, i32)],
+        slot_ids: &[i32],
+        token_ids: &[i32],
+        positions: &[i32],
+        ctx4_batch: &[[i32; 4]],
+    ) -> Result<(Vec<i32>, f64, f64)> {
+        if !self.use_local_token_rpc {
+            if let Some((sl, bp, ka, kb, m16, b16)) = tree_spec {
+                self.set_tree_spec(true, sl, bp, ka, kb, m16, b16);
+            }
+            self.snapshot_kv_batch(snap_items.to_vec());
+            return self.forward_all_rows_argmax(slot_ids, token_ids, positions, ctx4_batch);
+        }
+        let m = token_ids.len();
+        self.last_yoco_tail_offset = 0;
+        let use_engram_cfg = self.engram.is_some();
+        static SPLIT_DEC_ENGRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_split_dec = use_engram_cfg
+            && m <= 192
+            && *SPLIT_DEC_ENGRAM.get_or_init(|| {
+                std::env::var("NAIZI_SPLIT_DECODE_ENGRAM").map(|v| v != "0").unwrap_or(true)
+            });
+        encode_rpc_verify_spec_step(
+            &mut self.rpc_tx_buf,
+            tree_spec,
+            snap_items,
+            slot_ids,
+            positions,
+            token_ids,
+            ctx4_batch,
+            use_engram_cfg,
+            self.use_cuda_graph,
+            HeadMode::AllRowsArgmax,
+            use_split_dec,
+        );
+        self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 fused verify argmax RPC broadcast failed")?;
+        let mut global_ids = vec![0i32; m];
+        if use_split_dec {
+            let h = self.cfg.text_config.hidden_size;
+            let vmax = (self.cfg.text_config.vocab_size - 1) as i32;
+            let eng = self.engram.as_mut().context("engram worker missing")?;
+            // Kick off L1/L14 NVMe fetch FIRST -> overlaps tree_set + snapshot_kv + stage_embed + L0!
+            eng.start_split_l1_l14(ctx4_batch.to_vec());
+            if let Some((sl, bp, ka, kb, m16, b16)) = tree_spec {
+                self.runner.exec_set_tree_spec(true, sl, bp, ka, kb, m16, b16)?;
+            }
+            for &(sl, bp, cnt) in snap_items {
+                self.runner.exec_snapshot_kv(sl, bp, cnt)?;
+            }
+            if self.rank0_emb_buf.len() < m * h {
+                self.rank0_emb_buf.resize(m * h, 0);
+            }
+            Self::stage_embed_only_parallel(&mut self.rank0_emb_buf[..m * h], &self.embed_host, h, vmax, token_ids);
+            let t_gpu = Instant::now();
+            let (eng_bufs, w0, w1) = self.runner.exec_step_split_engram(
+                slot_ids, positions, self.rank0_emb_buf.as_ptr(), self.use_cuda_graph,
+                HeadMode::AllRowsArgmax, Some(&mut global_ids), None,
+                || eng.recv_split_layer(),
+            ).context("Rank 0 TP4 fused verify split argmax failed")?;
+            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            self.recycle_engram(eng_bufs);
+            return Ok((global_ids, w0 + w1, gpu_ms));
+        }
+        if let Some((sl, bp, ka, kb, m16, b16)) = tree_spec {
+            self.runner.exec_set_tree_spec(true, sl, bp, ka, kb, m16, b16)?;
+        }
+        for &(sl, bp, cnt) in snap_items {
+            self.runner.exec_snapshot_kv(sl, bp, cnt)?;
+        }
+        let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
+        let t_gpu = Instant::now();
+        self.runner.exec_step(
+            slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+            HeadMode::AllRowsArgmax, -1, 0, None, Some(&mut global_ids),
+        ).context("Rank 0 TP4 fused verify argmax exec_step failed")?;
+        self.recycle_engram(engram_full);
+        Ok((global_ids, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// Fused 1-RPC speculative verify (`set_tree_spec` + `snapshot_kv_batch` + `forward_all_rows_top64`).
+    pub fn verify_spec_step_top64(
+        &mut self,
+        tree_spec: Option<(i32, i32, i32, i32, &[u32; 16], &[i32; 16])>,
+        snap_items: &[(i32, i32, i32)],
+        slot_ids: &[i32],
+        token_ids: &[i32],
+        positions: &[i32],
+        ctx4_batch: &[[i32; 4]],
+    ) -> Result<(Vec<Vec<(i32, f32)>>, f64, f64)> {
+        if !self.use_local_token_rpc {
+            if let Some((sl, bp, ka, kb, m16, b16)) = tree_spec {
+                self.set_tree_spec(true, sl, bp, ka, kb, m16, b16);
+            }
+            self.snapshot_kv_batch(snap_items.to_vec());
+            return self.forward_all_rows_top64(slot_ids, token_ids, positions, ctx4_batch);
+        }
+        let m = token_ids.len();
+        self.last_yoco_tail_offset = 0;
+        let use_engram_cfg = self.engram.is_some();
+        static SPLIT_DEC_ENGRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_split_dec = use_engram_cfg
+            && m <= 192
+            && *SPLIT_DEC_ENGRAM.get_or_init(|| {
+                std::env::var("NAIZI_SPLIT_DECODE_ENGRAM").map(|v| v != "0").unwrap_or(true)
+            });
+        encode_rpc_verify_spec_step(
+            &mut self.rpc_tx_buf,
+            tree_spec,
+            snap_items,
+            slot_ids,
+            positions,
+            token_ids,
+            ctx4_batch,
+            use_engram_cfg,
+            self.use_cuda_graph,
+            HeadMode::AllRowsTop64,
+            use_split_dec,
+        );
+        self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 fused verify top64 RPC broadcast failed")?;
+        let mut r0_pairs = vec![ValIdPair::default(); m * 64];
+        let (engram_ms, gpu_ms) = if use_split_dec {
+            let h = self.cfg.text_config.hidden_size;
+            let vmax = (self.cfg.text_config.vocab_size - 1) as i32;
+            let eng = self.engram.as_mut().context("engram worker missing")?;
+            eng.start_split_l1_l14(ctx4_batch.to_vec());
+            if let Some((sl, bp, ka, kb, m16, b16)) = tree_spec {
+                self.runner.exec_set_tree_spec(true, sl, bp, ka, kb, m16, b16)?;
+            }
+            for &(sl, bp, cnt) in snap_items {
+                self.runner.exec_snapshot_kv(sl, bp, cnt)?;
+            }
+            if self.rank0_emb_buf.len() < m * h {
+                self.rank0_emb_buf.resize(m * h, 0);
+            }
+            Self::stage_embed_only_parallel(&mut self.rank0_emb_buf[..m * h], &self.embed_host, h, vmax, token_ids);
+            let t_gpu = Instant::now();
+            let (eng_bufs, w0, w1) = self.runner.exec_step_split_engram(
+                slot_ids, positions, self.rank0_emb_buf.as_ptr(), self.use_cuda_graph,
+                HeadMode::AllRowsTop64, None, Some(&mut r0_pairs),
+                || eng.recv_split_layer(),
+            ).context("Rank 0 TP4 fused verify split top64 failed")?;
+            let g_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            self.recycle_engram(eng_bufs);
+            (w0 + w1, g_ms)
+        } else {
+            if let Some((sl, bp, ka, kb, m16, b16)) = tree_spec {
+                self.runner.exec_set_tree_spec(true, sl, bp, ka, kb, m16, b16)?;
+            }
+            for &(sl, bp, cnt) in snap_items {
+                self.runner.exec_snapshot_kv(sl, bp, cnt)?;
+            }
+            let (embed_bf16, engram_full, use_engram, ems) = self.prepare_inputs(token_ids, ctx4_batch);
+            let t_gpu = Instant::now();
+            self.runner.exec_step_top64(
+                slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+                &mut r0_pairs,
+            ).context("Rank 0 TP4 fused verify exec_step_top64 failed")?;
+            let g_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            self.recycle_engram(engram_full);
+            (ems, g_ms)
+        };
+        let n_workers = self.workers.len();
+        let mut merged: Vec<Vec<(i32, f32)>> = (0..m)
+            .map(|r| {
+                let mut row = Vec::with_capacity((1 + n_workers) * 64);
+                for p in &r0_pairs[r * 64..(r + 1) * 64] {
+                    row.push((p.id, p.val));
+                }
+                row
+            })
+            .collect();
+        let mut rx_pairs = vec![ValIdPair::default(); m * 64];
+        for s in self.workers.iter_mut() {
+            // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut(
+                    rx_pairs.as_mut_ptr() as *mut u8,
+                    rx_pairs.len() * std::mem::size_of::<ValIdPair>(),
+                )
+            };
+            s.read_exact(raw).context("TP4 worker fused verify top64 recv failed")?;
+            for r in 0..m {
+                for p in &rx_pairs[r * 64..(r + 1) * 64] {
+                    merged[r].push((p.id, p.val));
+                }
+            }
+        }
+        Ok((merged, engram_ms, gpu_ms))
+    }
+
     pub fn forward_all_rows_top64(
         &mut self,
         slot_ids: &[i32],
@@ -2255,7 +2551,13 @@ impl NaiZiEngine {
         self.last_yoco_tail_offset = 0;
         if self.use_local_token_rpc {
             let use_engram_cfg = self.engram.is_some();
-            encode_rpc_step_tokens(
+            static SPLIT_DEC_ENGRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_split_dec = use_engram_cfg
+                && m <= 192
+                && *SPLIT_DEC_ENGRAM.get_or_init(|| {
+                    std::env::var("NAIZI_SPLIT_DECODE_ENGRAM").map(|v| v != "0").unwrap_or(true)
+                });
+            encode_rpc_step_tokens_split(
                 &mut self.rpc_tx_buf,
                 slot_ids,
                 positions,
@@ -2266,16 +2568,39 @@ impl NaiZiEngine {
                 HeadMode::AllRowsTop64,
                 -1,
                 0,
+                use_split_dec,
             );
             self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 top64 RPC broadcast failed")?;
-            let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
-            let t_gpu = Instant::now();
             let mut r0_pairs = vec![ValIdPair::default(); m * 64];
-            self.runner.exec_step_top64(
-                slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
-                &mut r0_pairs,
-            ).context("Rank 0 TP4 exec_step_top64 failed")?;
-            self.recycle_engram(engram_full);
+            let (engram_ms, gpu_ms) = if use_split_dec {
+                let h = self.cfg.text_config.hidden_size;
+                let vmax = (self.cfg.text_config.vocab_size - 1) as i32;
+                let eng = self.engram.as_mut().context("engram worker missing")?;
+                eng.start_split_l1_l14(ctx4_batch.to_vec());
+                if self.rank0_emb_buf.len() < m * h {
+                    self.rank0_emb_buf.resize(m * h, 0);
+                }
+                Self::stage_embed_only_parallel(&mut self.rank0_emb_buf[..m * h], &self.embed_host, h, vmax, token_ids);
+                let t_gpu = Instant::now();
+                let (eng_bufs, w0, w1) = self.runner.exec_step_split_engram(
+                    slot_ids, positions, self.rank0_emb_buf.as_ptr(), self.use_cuda_graph,
+                    HeadMode::AllRowsTop64, None, Some(&mut r0_pairs),
+                    || eng.recv_split_layer(),
+                ).context("Rank 0 TP4 split top64 failed")?;
+                let g_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                self.recycle_engram(eng_bufs);
+                (w0 + w1, g_ms)
+            } else {
+                let (embed_bf16, engram_full, use_engram, ems) = self.prepare_inputs(token_ids, ctx4_batch);
+                let t_gpu = Instant::now();
+                self.runner.exec_step_top64(
+                    slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
+                    &mut r0_pairs,
+                ).context("Rank 0 TP4 exec_step_top64 failed")?;
+                let g_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                self.recycle_engram(engram_full);
+                (ems, g_ms)
+            };
             let n_workers = self.workers.len();
             let mut merged: Vec<Vec<(i32, f32)>> = (0..m)
                 .map(|r| {
@@ -2302,7 +2627,7 @@ impl NaiZiEngine {
                     }
                 }
             }
-            return Ok((merged, engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0));
+            return Ok((merged, engram_ms, gpu_ms));
         }
         let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
         let t_gpu = Instant::now();
@@ -2369,7 +2694,13 @@ impl NaiZiEngine {
         self.last_yoco_tail_offset = 0;
         if self.use_local_token_rpc {
             let use_engram_cfg = self.engram.is_some();
-            encode_rpc_step_tokens(
+            static SPLIT_DEC_ENGRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_split_dec = use_engram_cfg
+                && m <= 192
+                && *SPLIT_DEC_ENGRAM.get_or_init(|| {
+                    std::env::var("NAIZI_SPLIT_DECODE_ENGRAM").map(|v| v != "0").unwrap_or(true)
+                });
+            encode_rpc_step_tokens_split(
                 &mut self.rpc_tx_buf,
                 slot_ids,
                 positions,
@@ -2380,11 +2711,31 @@ impl NaiZiEngine {
                 HeadMode::AllRowsArgmax,
                 -1,
                 0,
+                use_split_dec,
             );
             self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 argmax RPC broadcast failed")?;
+            let mut global_ids = vec![0i32; m];
+            if use_split_dec {
+                let h = self.cfg.text_config.hidden_size;
+                let vmax = (self.cfg.text_config.vocab_size - 1) as i32;
+                let eng = self.engram.as_mut().context("engram worker missing")?;
+                eng.start_split_l1_l14(ctx4_batch.to_vec());
+                if self.rank0_emb_buf.len() < m * h {
+                    self.rank0_emb_buf.resize(m * h, 0);
+                }
+                Self::stage_embed_only_parallel(&mut self.rank0_emb_buf[..m * h], &self.embed_host, h, vmax, token_ids);
+                let t_gpu = Instant::now();
+                let (eng_bufs, w0, w1) = self.runner.exec_step_split_engram(
+                    slot_ids, positions, self.rank0_emb_buf.as_ptr(), self.use_cuda_graph,
+                    HeadMode::AllRowsArgmax, Some(&mut global_ids), None,
+                    || eng.recv_split_layer(),
+                ).context("Rank 0 TP4 split argmax failed")?;
+                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                self.recycle_engram(eng_bufs);
+                return Ok((global_ids, w0 + w1, gpu_ms));
+            }
             let (embed_bf16, engram_full, use_engram, engram_ms) = self.prepare_inputs(token_ids, ctx4_batch);
             let t_gpu = Instant::now();
-            let mut global_ids = vec![0i32; m];
             self.runner.exec_step(
                 slot_ids, positions, &embed_bf16, &engram_full, use_engram, self.use_cuda_graph,
                 HeadMode::AllRowsArgmax, -1, 0, None, Some(&mut global_ids),
@@ -2577,9 +2928,8 @@ impl NaiZiEngine {
         mask_16: &[u32; 16],
         b_idx_16: &[i32; 16],
     ) {
-        for s in self.workers.iter_mut() {
-            let _ = send_rpc_set_tree_spec(s, &mut self.rpc_tx_buf, active, slot_id, base_pos, k_a, k_b, mask_16, b_idx_16);
-        }
+        encode_rpc_set_tree_spec(&mut self.rpc_tx_buf, active, slot_id, base_pos, k_a, k_b, mask_16, b_idx_16);
+        let _ = self.workers.broadcast_raw(&self.rpc_tx_buf);
         let _ = self.runner.exec_set_tree_spec(active, slot_id, base_pos, k_a, k_b, mask_16, b_idx_16);
     }
 
@@ -2766,6 +3116,16 @@ impl NaiZiEngine {
         items: &[(i32, i32, i32, i32)],
         sample_params: &[DsparkSampleParams],
     ) -> Result<(Vec<i32>, Vec<f32>, Vec<ValIdPair>, f64)> {
+        self.draft_dspark_batch_chain_round(items, sample_params, 1)
+    }
+
+    /// Multi-round D-Spark chain drafting (`chain_mode`: 1 = Round-2 [K=10], 3 = Round-3 [K=15], 4 = Round-4 [K=20]).
+    pub fn draft_dspark_batch_chain_round(
+        &mut self,
+        items: &[(i32, i32, i32, i32)],
+        sample_params: &[DsparkSampleParams],
+        chain_mode: i32,
+    ) -> Result<(Vec<i32>, Vec<f32>, Vec<ValIdPair>, f64)> {
         let tc = &self.cfg.text_config;
         let b = items.len();
         let blk = tc.dspark_block_size;
@@ -2803,15 +3163,15 @@ impl NaiZiEngine {
         if self.use_local_token_rpc {
             encode_rpc_draft_dspark_local(
                 &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
-                &draft_positions, &prev_toks, blk as i32, k as i32, 1, self.use_cuda_graph, sample_params,
+                &draft_positions, &prev_toks, blk as i32, k as i32, chain_mode, self.use_cuda_graph, sample_params,
             );
-            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 DraftDsparkChain2 broadcast failed")?;
+            self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 DraftDsparkChain broadcast failed")?;
         } else {
             for s in self.workers.iter_mut() {
                 send_rpc_draft_dspark(
                     s, &mut self.rpc_tx_buf, &slot_ids, &win_start, &win_count,
-                    &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, 1, self.use_cuda_graph, sample_params,
-                ).context("Rank 0 DraftDsparkChain2 RPC failed")?;
+                    &draft_positions, &prev_toks, &embed_bf16, blk as i32, k as i32, chain_mode, self.use_cuda_graph, sample_params,
+                ).context("Rank 0 DraftDsparkChain RPC failed")?;
             }
         }
         let mut out_draft = vec![0i32; b * k];
@@ -2819,10 +3179,10 @@ impl NaiZiEngine {
         let mut out_top32 = if need_top32 { vec![ValIdPair::default(); b * k * 32] } else { Vec::new() };
         self.runner.exec_draft_dspark(
             &slot_ids, &win_start, &win_count, &draft_positions, &prev_toks,
-            &embed_bf16, blk as i32, k as i32, 1, self.use_cuda_graph, sample_params,
+            &embed_bf16, blk as i32, k as i32, chain_mode, self.use_cuda_graph, sample_params,
             Some(&mut out_draft), Some(&mut out_conf),
             if need_top32 { Some(&mut out_top32) } else { None },
-        ).context("Rank 0 exec_draft_dspark chain2 failed")?;
+        ).context("Rank 0 exec_draft_dspark chain failed")?;
         Ok((out_draft, out_conf, out_top32, t0.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -2835,10 +3195,9 @@ impl NaiZiEngine {
             self.snapshot_kv(sl, bp, cnt);
             return;
         }
-        for s in self.workers.iter_mut() {
-            if let Err(e) = send_rpc_snapshot_kv_batch(s, &mut self.rpc_tx_buf, &items) {
-                self.watchdog.inspect_and_trip_if_fatal(&format!("snapshot_kv_batch rpc failed: {}", e));
-            }
+        encode_rpc_snapshot_kv_batch(&mut self.rpc_tx_buf, &items);
+        if let Err(e) = self.workers.broadcast_raw(&self.rpc_tx_buf) {
+            self.watchdog.inspect_and_trip_if_fatal(&format!("snapshot_kv_batch rpc failed: {}", e));
         }
         for (sl, base_pos, snap_cnt) in items {
             if let Err(e) = self.runner.exec_snapshot_kv(sl, base_pos, snap_cnt) {

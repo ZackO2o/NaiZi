@@ -153,7 +153,16 @@ impl DualRailRdmaAllReduce {
             bail!("naizi_rdma_open failed for rails {:?}", rail_devs);
         }
 
-        let remote_eps = exchange_endpoints_tcp_pub(rank, master_addr, &local_eps)?;
+        let remote_eps = match exchange_endpoints_tcp_pub(rank, master_addr, &local_eps) {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    naizi_rdma_close(rdma_ctx);
+                    naizi_uma_free_mapped(uma_host);
+                }
+                return Err(e);
+            }
+        };
         // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
         let rc = unsafe { naizi_rdma_connect(rdma_ctx, remote_eps.as_ptr()) };
         if rc != 0 {
@@ -165,11 +174,15 @@ impl DualRailRdmaAllReduce {
         }
 
         //Second tiny TCP sync ensures both QPs are in RTS before any RDMA_WRITE fires
-        let _ = exchange_endpoints_tcp_pub(
-            rank,
-            &add_port_offset(master_addr, 1)?,
-            &local_eps[..1],
-        )?;
+        let sync_res = add_port_offset(master_addr, 1)
+            .and_then(|addr| exchange_endpoints_tcp_pub(rank, &addr, &local_eps[..1]));
+        if let Err(e) = sync_res {
+            unsafe {
+                naizi_rdma_close(rdma_ctx);
+                naizi_uma_free_mapped(uma_host);
+            }
+            return Err(e);
+        }
 
         // SAFETY: Pointer and FFI invariants are upheld by the owning struct's lifecycle and bounds checks.
         let ctrl_host = unsafe { (uma_host as *mut u8).add(ctrl_off) as *mut NaiZiRdmaCtrl };
@@ -402,7 +415,17 @@ impl DualRailRdmaAllReduce {
         let mut local_pair = Vec::with_capacity(num_rails * 2);
         local_pair.extend_from_slice(&out_next_eps);
         local_pair.extend_from_slice(&out_prev_eps);
-        let remote_pair = rendezvous_ring_endpoints_tcp(rank, 4, num_rails, master_addr, &local_pair)?;
+        let remote_pair = match rendezvous_ring_endpoints_tcp(rank, 4, num_rails, master_addr, &local_pair) {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: Clean up Ring-4 RDMA handle and mapped UMA slab on rendezvous failure.
+                unsafe {
+                    naizi_ring4_close(ring4_ctx);
+                    naizi_uma_free_mapped(uma_host);
+                }
+                return Err(e);
+            }
+        };
         let remote_next_eps = &remote_pair[0..num_rails];
         let remote_prev_eps = &remote_pair[num_rails..2 * num_rails];
 
@@ -418,13 +441,16 @@ impl DualRailRdmaAllReduce {
         }
 
         // Synchronized 4-rank RTS barrier before any RDMA_WRITE fires
-        let _ = rendezvous_ring_endpoints_tcp(
-            rank,
-            4,
-            num_rails,
-            &add_port_offset(master_addr, 1)?,
-            &local_pair,
-        )?;
+        let sync_res = add_port_offset(master_addr, 1)
+            .and_then(|addr| rendezvous_ring_endpoints_tcp(rank, 4, num_rails, &addr, &local_pair));
+        if let Err(e) = sync_res {
+            // SAFETY: Clean up handles on post-connect barrier failure.
+            unsafe {
+                naizi_ring4_close(ring4_ctx);
+                naizi_uma_free_mapped(uma_host);
+            }
+            return Err(e);
+        }
 
         // SAFETY: Offsets lie strictly within `total_bytes`.
         let ctrl_host = unsafe { (uma_host as *mut u8).add(ctrl_off) as *mut NaiZiRdmaCtrl };

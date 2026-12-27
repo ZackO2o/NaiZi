@@ -984,13 +984,10 @@ __device__ __forceinline__ uint64_t idx_l2_evict_first_policy() {
 }
 
 __device__ __forceinline__ void idx_cp_async16_ef(void* smem_ptr, const void* glob_ptr, uint64_t pol) {
-    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" :: "r"(smem_addr), "l"(glob_ptr), "l"(pol));
-#else
+    // Avoid sm_121a odd-UR LDGSTS hazard from cp.async .L2::cache_hint
     (void)pol;
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
-#endif
 }
 
 // ============================================================================

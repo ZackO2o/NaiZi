@@ -93,31 +93,26 @@ case "$CMD" in
   up)
     echo "[NaiZi] Launching ${WORLD_SIZE}-node cluster (mode=$PARALLEL, model=$MODEL_DIR, gids=auto)..."
     mkdir -p "$LOG_DIR"
-    WORKER_ENGRAM_FLAGS=""
+    ENGRAM_FLAGS=""
     if [[ -n "$ENGRAM_DIR" ]]; then
-      WORKER_ENGRAM_FLAGS="--engram-dir '$ENGRAM_DIR'"
+      ENGRAM_FLAGS="$ENGRAM_FLAGS --engram-dir '$ENGRAM_DIR'"
     elif [[ "$NO_ENGRAM" == "1" ]]; then
-      WORKER_ENGRAM_FLAGS="--no-engram"
+      ENGRAM_FLAGS="$ENGRAM_FLAGS --no-engram"
+    fi
+    EXTRA_FLAGS="$ENGRAM_FLAGS"
+    if [[ -n "$LORA_DIR" ]]; then
+      EXTRA_FLAGS="$EXTRA_FLAGS --lora-dir '$LORA_DIR'"
     fi
     for ((r=1; r<WORLD_SIZE; r++)); do
       echo "  -> Starting Rank $r Worker on ${NODES[$r]}..."
       ssh_run "${NODES[$r]}" "mkdir -p '$LOG_DIR'; pkill -x naizi 2>/dev/null || true; sleep 0.3; \
         nohup '$REMOTE_BIN' worker --parallel '$PARALLEL' --rank $r --world-size $WORLD_SIZE --master '$BIND_IP' \
           --ctrl-port '$CTRL_PORT' --rdma-port '$RDMA_PORT' --gids auto \
-          --model-dir '$MODEL_DIR' $WORKER_ENGRAM_FLAGS \
+          --model-dir '$MODEL_DIR' $ENGRAM_FLAGS \
           --max-slots '$MAX_SLOTS' --max-chunk '$MAX_CHUNK' --max-comp-len '$MAX_CTX' \
           >'$LOG_DIR/rank${r}.log' 2>&1 </dev/null &"
     done
     sleep 1.5
-    EXTRA_FLAGS=""
-    if [[ -n "$ENGRAM_DIR" ]]; then
-      EXTRA_FLAGS="$EXTRA_FLAGS --engram-dir '$ENGRAM_DIR'"
-    elif [[ "$NO_ENGRAM" == "1" ]]; then
-      EXTRA_FLAGS="$EXTRA_FLAGS --no-engram"
-    fi
-    if [[ -n "$LORA_DIR" ]]; then
-      EXTRA_FLAGS="$EXTRA_FLAGS --lora-dir '$LORA_DIR'"
-    fi
     echo "  -> Starting Rank 0 Head on ${NODE0} (http://${HTTP_HOST}:${HTTP_PORT})..."
     ssh_run "$NODE0" "mkdir -p '$LOG_DIR'; pkill -x naizi 2>/dev/null || true; sleep 0.3; \
       nohup '$BIN' serve --parallel '$PARALLEL' --bind-ip '$BIND_IP' \

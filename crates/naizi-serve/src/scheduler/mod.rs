@@ -108,6 +108,8 @@ struct SpeculativeBatch {
     k_d_use: usize,
     tree_mask_16: [u32; 16],
     tree_bidx_16: [i32; 16],
+    snap_items: Vec<(i32, i32, i32)>,
+    tree_spec: Option<(i32, i32, i32, i32)>,
 }
 
 fn extract_q_slice(top32: &[ValIdPair], slot_idx: usize) -> Vec<(i32, f32)> {
@@ -311,19 +313,19 @@ fn c1_dual_cutoff_cfg() -> (bool, f32, f32, f32) {
     *CFG.get_or_init(|| {
         let on = std::env::var("NAIZI_C1_DUAL_CUTOFF")
             .ok()
-            .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
-            .unwrap_or(true);
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false);
         let c_th = std::env::var("NAIZI_C1_DUAL_C")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            .unwrap_or(0.08f32);
+            .unwrap_or(0.05f32);
         let p_th = std::env::var("NAIZI_C1_DUAL_P")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            .unwrap_or(0.50f32);
-        // Accurate empirical GB10 marginal cost pricing for sibling fork rows (prevents truncating primary ka to 2!).
+            .unwrap_or(0.42f32);
+        // Accurate empirical GB10 marginal cost pricing for sibling fork rows (prevents over-forking prose).
         let fork_ratio = std::env::var("NAIZI_C1_FORK_COST_RATIO")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
@@ -364,11 +366,11 @@ pub(crate) fn naizi_dual_conf_prefix_limit(confs: &[f32], lim: usize, c_th: f32,
 /// maximizing expected verified tokens per millisecond `E[emit] / T_eff(ka, kb, kc, kd)`.
 fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_cost_ms: F) -> (usize, usize, usize, usize, f32) {
     let (dual_on, c_th, p_th, fork_ratio) = c1_dual_cutoff_cfg();
-    let raw_lim = inp.lim_a.min(10);
+    let raw_lim = inp.lim_a.min(19);
     let cpow = dspark_conf_pow();
     // Calibrate pre-target draft confidences BEFORE dual-confidence prefix cutoff so high-acceptance
     // code/JSON chains are never prematurely pruned by uncalibrated raw head probabilities.
-    let mut cal_confs = [0.0f32; 10];
+    let mut cal_confs = [0.0f32; 19];
     for j in 0..raw_lim {
         let base = inp.slot_confs[j];
         cal_confs[j] = if base.is_finite() && base >= 0.0 {
@@ -382,7 +384,7 @@ fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_
     } else {
         raw_lim
     };
-    let mut gain_a = [0.0f32; 11];
+    let mut gain_a = [0.0f32; 20];
     let mut surv_a = 1.0f32;
     for j in 0..lim_a {
         surv_a *= cal_confs[j].clamp(0.0, 0.995f32);
@@ -894,8 +896,8 @@ impl SchedulerLoop {
                 std::env::var("NAIZI_BURST_DEDUP_MS")
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|v| v.min(12))
-                    .unwrap_or(4)
+                    .map(|v| v.min(16))
+                    .unwrap_or(6)
             })
         };
         if woke_idle
@@ -954,27 +956,35 @@ impl SchedulerLoop {
                 continue;
             }
             let max_dspark_b = if self.engine.parallel_mode == ParallelMode::Tp4 { 32 } else { 16 };
-            if self.use_dspark
-                && dec_indices.len() <= max_dspark_b
-                && dec_indices.iter().all(|&idx| {
-                    let s = &self.active[idx];
-                    s.dspark_seeded
-                        && !s.params.logprobs
-                        && s.params.max_tokens > 8
-                        && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
-                        && s.json_grammar.is_none()
-                })
-            {
+            // Partition normal D-Spark-eligible slots from constrained slots (JSON grammar / logprobs / rep_penalty)
+            // so a single constrained tenant NEVER knocks concurrent normal slots out of speculative decoding!
+            let mut spec_indices: Vec<usize> = Vec::with_capacity(dec_indices.len());
+            let mut std_indices: Vec<usize> = Vec::new();
+            for &idx in &dec_indices {
+                let s = &self.active[idx];
+                let ok_spec = self.use_dspark
+                    && s.dspark_seeded
+                    && !s.params.logprobs
+                    && s.params.max_tokens > 8
+                    && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
+                    && s.json_grammar.is_none();
+                if ok_spec {
+                    spec_indices.push(idx);
+                } else {
+                    std_indices.push(idx);
+                }
+            }
+            if !spec_indices.is_empty() && spec_indices.len() <= max_dspark_b {
                 // Exact Observed-Throughput Dinkelbach Auto-Bypass for B>=2 Sparse-MoE Continuous Batching:
                 // Compares REAL measured direct M=B throughput `b / ver_ms_ema[b]` against REAL measured
                 // speculative throughput `spec_tps_ema[b]` = `(b + sum(k_match)) / (d_ms + ver_ms + 0.55)`.
                 // Automatically bypasses DSpark + snapshot/rollback on low-acceptance Prose (+50..70% C=8/16!)
                 // while periodically probing (every 48 steps) to re-enable DSpark immediately on Code/Copy.
-                let b = dec_indices.len();
+                let b = spec_indices.len();
                 let mut bypass_spec = false;
                 if self.dinkelbach_bypass_on && b >= 2 && b <= max_dspark_b {
-                    let all_greedy_b = dec_indices.iter().all(|&idx| self.active[idx].params.temperature <= 0.01);
-                    let mean_temp: f32 = dec_indices.iter().map(|&idx| self.active[idx].params.temperature).sum::<f32>() / (b as f32);
+                    let all_greedy_b = spec_indices.iter().all(|&idx| self.active[idx].params.temperature <= 0.01);
+                    let mean_temp: f32 = spec_indices.iter().map(|&idx| self.active[idx].params.temperature).sum::<f32>() / (b as f32);
                     let mode_i = if all_greedy_b { 2usize } else if mean_temp < 0.45f32 { 1usize } else { 0usize };
                     self.bypass_step_cnt = self.bypass_step_cnt.wrapping_add(1);
                     let is_probe = (self.bypass_step_cnt % 48) == 0;
@@ -982,7 +992,7 @@ impl SchedulerLoop {
                     // Never bypass when ANY slot has a 4-gram Suffix/SpecMem hit (0-ms free draft!)
                     let has_free_lk = self.lookup_on && {
                         let mut found = false;
-                        for &idx in &dec_indices {
+                        for &idx in &spec_indices {
                             let (lk_hit, tail4_opt) = {
                                 let sl = &mut self.active[idx];
                                 let (lk0, is4_0, _) = sl.lookup_draft(4, self.eos);
@@ -1012,15 +1022,43 @@ impl SchedulerLoop {
                     let ns_b = if self.nospec_samples[b] >= 1 { b } else { b_tier };
                     if !has_free_lk && self.spec_samples[mode_i][stat_b] >= 3 && !is_probe {
                         let t_nospec = self.nospec_ms_ema[ns_b].max(16.0f32);
-                        let u_nospec = (b as f32) / t_nospec;
-                        if u_nospec >= self.spec_tps_ema[mode_i][stat_b] * 1.02f32 {
+                        // Compare normalized per-slot throughput (tok/ms/slot) so b vs b_tier fallback never inflates u_nospec.
+                        let u_nospec_per_slot = 1.0f32 / t_nospec;
+                        let spec_per_slot = self.spec_tps_ema[mode_i][stat_b] / (stat_b as f32);
+                        if u_nospec_per_slot >= spec_per_slot * 1.02f32 {
                             bypass_spec = true;
                         }
                     }
                 }
                 if !bypass_spec {
-                    if let Some(batch) = self.prepare_dspark_speculative_batch(&dec_indices) {
-                        self.verify_and_commit_speculative(&dec_indices, batch);
+                    if let Some(batch) = self.prepare_dspark_speculative_batch(&spec_indices) {
+                        self.verify_and_commit_speculative(&spec_indices, batch);
+                    }
+                    if !std_indices.is_empty() {
+                        // Refresh indices of remaining constrained slots in case spec commit removed finished slots
+                        let rem_std: Vec<usize> = self
+                            .active
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, s)| {
+                                if !s.is_prefilling()
+                                    && !s.tx.is_closed()
+                                    && !(self.use_dspark
+                                        && s.dspark_seeded
+                                        && !s.params.logprobs
+                                        && s.params.max_tokens > 8
+                                        && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
+                                        && s.json_grammar.is_none())
+                                {
+                                    Some(idx)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !rem_std.is_empty() {
+                            self.run_standard_decode_step(&rem_std);
+                        }
                     }
                     continue;
                 }
@@ -1101,15 +1139,17 @@ pub(crate) fn spawn_scheduler_thread(
             if q <= 1 {
                 18.5f32
             } else if q <= 8 {
-                18.5f32 + 1.90f32 * ((q - 1) as f32)
+                18.5f32 + 2.15f32 * ((q - 1) as f32)
             } else if q <= 16 {
-                31.8f32 + 1.45f32 * ((q - 8) as f32)
+                33.55f32 + 1.80f32 * ((q - 8) as f32)
+            } else if q <= 24 {
+                47.95f32 + 1.55f32 * ((q - 16) as f32)
             } else if q <= 48 {
-                43.4f32 + 0.58f32 * ((q - 16) as f32)
+                60.35f32 + 0.65f32 * ((q - 24) as f32)
             } else if q <= 192 {
-                61.96f32 + 0.45f32 * ((q - 48) as f32)
+                75.95f32 + 0.45f32 * ((q - 48) as f32)
             } else {
-                188.49f32 + 0.55f32 * ((q - 192) as f32)
+                140.75f32 + 0.55f32 * ((q - 192) as f32)
             }
         }),
         ver_ms_ema_greedy: std::array::from_fn(|q| {
@@ -1126,13 +1166,15 @@ pub(crate) fn spawn_scheduler_thread(
             }
         }),
         ver_ms_ema_b1: std::array::from_fn(|q| {
-            // Calibrated to 4x DGX Spark GB10 (sm_121a) single-stream silicon timings (M=1..32 wide-jump)
-            if q <= 2 {
-                21.5f32
-            } else if q <= 16 {
-                21.5f32 + 2.05f32 * ((q - 2) as f32)
+            // Calibrated to exact measured 4x DGX Spark GB10 (2,200 MHz) Wave 8B/8D Hybrid-TC (M>=12, hot_min=3) timings
+            const PRIOR: [f32; 17] = [
+                19.8, 19.8, 22.0, 24.8, 27.6, 30.2, 33.2, 35.8,
+                38.4, 40.8, 42.4, 42.8, 43.2, 44.3, 45.4, 46.5, 47.6,
+            ];
+            if q < PRIOR.len() {
+                PRIOR[q]
             } else {
-                50.2f32 + 1.25f32 * ((q - 16) as f32)
+                PRIOR[16] + 1.15f32 * ((q - 16) as f32)
             }
         }),
         nospec_ms_ema: std::array::from_fn(|b| {

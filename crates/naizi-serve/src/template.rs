@@ -152,7 +152,7 @@ pub(crate) fn collect_message_images(messages: &[ChatMessage]) -> Vec<naizi_visi
     imgs
 }
 
-/// Chunk size threshold (32 KiB) for streaming `encode_fast` tokenization.
+/// Chunk size threshold (8 KiB) for streaming `encode_fast` tokenization.
 /// Avoids multi-hundred-MiB glibc arena spikes when encoding 1M-token prompts while
 /// preserving bit-for-bit DeepSeek BPE token identity by cutting only after complete
 /// `\r`/`\n` newline runs (an isolated split boundary in DeepSeek's regex pre-tokenizer).
@@ -486,15 +486,15 @@ pub(crate) fn push_tokenized_with_images(
     Ok(())
 }
 
-/// Map DeepSeek-V4.1 `reasoning_effort` (string or int 1..=100) to the official in-template budget `[1, 100]`.
+/// Map DeepSeek-V4.1 `reasoning_effort` (string or int 1..=100) to the official upstream
+/// `encoding/encoding.py` in-template budget `[1, 100]` (`low -> 50`, `medium/high -> 75`, `max -> 100`).
 pub(crate) fn map_reasoning_effort_budget(effort: Option<&Value>) -> u8 {
     match effort {
         Some(Value::Number(n)) => n.as_u64().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "minimal" | "low" => 50,
-            "medium" | "none" | "" => 75,
-            "high" | "xhigh" => 85,
-            "max" => 100,
+            "medium" | "high" | "none" | "" => 75,
+            "xhigh" | "max" => 100,
             other => other.parse::<u64>().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
         },
         _ => 75,
@@ -559,30 +559,46 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         }
     }
     if let Some(ts) = tools {
-        if let Some(arr) = ts.as_array() {
+        let tc_is_none = tool_choice
+            .map(|v| {
+                v.as_str().map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+                    || v.get("type").and_then(|t| t.as_str()).map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if tc_is_none {
+            sys_parts.push("Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer the user directly in plain text.".to_string());
+        } else if let Some(arr) = ts.as_array() {
             if !arr.is_empty() {
-                let tc_is_none = tool_choice
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.eq_ignore_ascii_case("none"))
-                    .unwrap_or(false);
                 let mut tc_note = String::new();
-                let last_is_tool = messages.last().map(|m| m.role == "tool").unwrap_or(false);
-                if !tc_is_none {
-                    if let Some(tc) = tool_choice {
-                        if tc.as_str() == Some("required") && !last_is_tool {
-                            tc_note = " You MUST call at least one tool now.".to_string();
-                        } else if let Some(fn_name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
-                            if !last_is_tool {
-                                tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
-                            }
+                let last_is_tool = messages
+                    .last()
+                    .map(|m| {
+                        m.role == "tool"
+                            || m.content
+                                .as_array()
+                                .map(|blocks| blocks.iter().any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result")))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if let Some(tc) = tool_choice {
+                    let tc_type = tc.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if (tc.as_str() == Some("required") || tc_type.eq_ignore_ascii_case("any")) && !last_is_tool {
+                        tc_note = " You MUST call at least one tool now.".to_string();
+                    } else if let Some(fn_name) = tc
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .or_else(|| if tc_type.eq_ignore_ascii_case("tool") { tc.get("name").and_then(|n| n.as_str()) } else { None })
+                    {
+                        if !last_is_tool {
+                            tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
                         }
                     }
                 }
-                // Preserve Tools schema in the system prompt even on tool_choice="none" so KV prefix cache stays 100% hot!
                 // Use ONLY DeepSeek-V4.1's native DSML syntax (never dual-format `<tool_call>` JSON) so multi-turn
                 // coding agents never suffer JSON-vs-DSML split-brain or JSON-escaping failures on Windows/shell strings.
                 sys_parts.push(format!(
-                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name), using `<｜DSML｜function_calls><｜DSML｜invoke name=\"DECLARED_TOOL_NAME\"><｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>`. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
+                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using native DSML format:\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"DECLARED_TOOL_NAME\">\n<｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\nSet string=\"true\" for string parameters and string=\"false\" for JSON numbers, booleans, arrays, or objects. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
                     tc_note,
                     serde_json::to_string(ts).unwrap_or_default()
                 ));
@@ -699,13 +715,6 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                         safe_tool_body
                     ));
                     mi += 1;
-                }
-                let force_tool_required = matches!(
-                    tool_choice.and_then(|v| v.as_str()),
-                    Some("required")
-                );
-                if !force_tool_required {
-                    combined.push_str("\nThe tool calls above have already completed. Answer the user's original question directly and concisely in plain text using these results.");
                 }
                 push_tokenized_with_images(tokenizer, &combined, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
             }
@@ -867,8 +876,8 @@ mod tests {
         assert_eq!(map_reasoning_effort_budget(Some(&json!("low"))), 50);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("minimal"))), 50);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("medium"))), 75);
-        assert_eq!(map_reasoning_effort_budget(Some(&json!("high"))), 85);
-        assert_eq!(map_reasoning_effort_budget(Some(&json!("xhigh"))), 85);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("high"))), 75);
+        assert_eq!(map_reasoning_effort_budget(Some(&json!("xhigh"))), 100);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(""))), 75);
         assert_eq!(map_reasoning_effort_budget(Some(&json!("max"))), 100);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(25))), 25);
@@ -938,5 +947,25 @@ mod tests {
         assert!(dsml.contains("<｜DSML｜parameter name=\"command\" string=\"true\">Get-ChildItem -LiteralPath 'D:\\My Dev\\HyattToken'</｜DSML｜parameter>"));
         assert!(dsml.contains("<｜DSML｜parameter name=\"timeoutMs\" string=\"false\">180000</｜DSML｜parameter>"));
         assert!(dsml.ends_with("</｜DSML｜invoke>"));
+    }
+
+    #[test]
+    fn format_dsml_invoke_emits_pure_native_dsml_without_tool_call_conflict() {
+        let dsml = format_dsml_invoke(
+            "pwsh",
+            &json!({"command": "pytest -q", "timeoutMs": 180000}),
+        );
+        assert!(dsml.starts_with("<｜DSML｜invoke name=\"pwsh\">"));
+        assert!(dsml.contains("<｜DSML｜parameter name=\"command\" string=\"true\">pytest -q</｜DSML｜parameter>"));
+        assert!(dsml.contains("<｜DSML｜parameter name=\"timeoutMs\" string=\"false\">180000</｜DSML｜parameter>"));
+        assert!(dsml.ends_with("</｜DSML｜invoke>"));
+        assert!(!dsml.contains("<tool_call>"));
+
+        // Anthropic `tool_use` content block also serializes as native DSML
+        let tu = json!([{"type": "tool_use", "id": "toolu_1", "name": "pwsh", "input": {"command": "dir"}}]);
+        let rendered = extract_content_text_and_images(&tu, None);
+        assert!(rendered.contains("<｜DSML｜function_calls>"));
+        assert!(rendered.contains("<｜DSML｜invoke name=\"pwsh\">"));
+        assert!(!rendered.contains("<tool_call>"));
     }
 }

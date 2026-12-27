@@ -928,25 +928,10 @@ pub fn run_worker_with_options(
                 }
             }
             RPC_TAG_KV_IMPORT_STAGING => {
-                let slot_id = read_i32(&mut rpc)?;
-                let seq_len = read_u32(&mut rpc)? as usize;
-                let kvr = kv_rdma.as_ref().ok_or_else(|| anyhow::anyhow!("KV RDMA pool not initialized on worker"))?;
-                runner.exec_import_slot_kv(slot_id, seq_len, kvr.staging_ptr(), kvr.staging_dev_ptr())?;
-                rpc.write_all(&[0xB5u8])?;
+                handle_worker_kv_import_staging(&mut rpc, &mut runner, kv_rdma.as_ref())?;
             }
             RPC_TAG_KV_IMPORT_LOCAL_PAGES => {
-                let slot_id = read_i32(&mut rpc)?;
-                let seq_len = read_u32(&mut rpc)? as usize;
-                let total_bytes = read_u32(&mut rpc)? as usize;
-                let num_pages = read_u32(&mut rpc)? as usize;
-                let mut pages = Vec::with_capacity(num_pages);
-                for _ in 0..num_pages {
-                    pages.push(read_u32(&mut rpc)?);
-                }
-                let kvr = kv_rdma.as_ref().ok_or_else(|| anyhow::anyhow!("KV RDMA pool not initialized on worker"))?;
-                kvr.copy_local_pages_to_staging(&pages, total_bytes);
-                runner.exec_import_slot_kv(slot_id, seq_len, kvr.staging_ptr(), kvr.staging_dev_ptr())?;
-                rpc.write_all(&[0xB5u8])?;
+                handle_worker_kv_import_local_pages(&mut rpc, &mut runner, kv_rdma.as_ref())?;
             }
             RPC_TAG_STEP_TOKENS => {
                 handle_worker_step_tokens(
@@ -968,11 +953,73 @@ pub fn run_worker_with_options(
                     &mut slot_ids, &mut win_start, &mut win_count, &mut prev_toks, &mut positions, &mut embed_bf16,
                 )?;
             }
+            RPC_TAG_WARM_ENGRAM_L1 => {
+                handle_worker_warm_engram_l1(&mut rpc, local_engram.as_ref(), &mut ctx4_flat_rx)?;
+            }
+            RPC_TAG_VERIFY_SPEC_STEP => {
+                handle_worker_verify_spec_step(
+                    h, vmax, &mut rpc, &mut runner, local_embed_host.as_deref(),
+                    &mut local_engram, &mut slot_ids, &mut positions, &mut token_ids_rx,
+                    &mut ctx4_flat_rx, &mut embed_bf16, &engram_bf16,
+                )?;
+            }
             RPC_TAG_SHUTDOWN => {
                 eprintln!("[NaiZi Rank {}] Clean shutdown.", rank);
                 break;
             }
             tag => bail!("Unknown binary RPC tag: {}", tag),
+        }
+    }
+    Ok(())
+}
+
+fn handle_worker_kv_import_staging(
+    rpc: &mut TcpStream,
+    runner: &mut LocalGpuRunner,
+    kv_rdma: Option<&KvRdmaTransport>,
+) -> Result<()> {
+    let slot_id = read_i32(rpc)?;
+    let seq_len = read_u32(rpc)? as usize;
+    let kvr = kv_rdma.ok_or_else(|| anyhow::anyhow!("KV RDMA pool not initialized on worker"))?;
+    runner.exec_import_slot_kv(slot_id, seq_len, kvr.staging_ptr(), kvr.staging_dev_ptr())?;
+    rpc.write_all(&[0xB5u8])?;
+    Ok(())
+}
+
+fn handle_worker_kv_import_local_pages(
+    rpc: &mut TcpStream,
+    runner: &mut LocalGpuRunner,
+    kv_rdma: Option<&KvRdmaTransport>,
+) -> Result<()> {
+    let slot_id = read_i32(rpc)?;
+    let seq_len = read_u32(rpc)? as usize;
+    let total_bytes = read_u32(rpc)? as usize;
+    let num_pages = read_u32(rpc)? as usize;
+    let mut pages = Vec::with_capacity(num_pages);
+    for _ in 0..num_pages {
+        pages.push(read_u32(rpc)?);
+    }
+    let kvr = kv_rdma.ok_or_else(|| anyhow::anyhow!("KV RDMA pool not initialized on worker"))?;
+    kvr.copy_local_pages_to_staging(&pages, total_bytes);
+    runner.exec_import_slot_kv(slot_id, seq_len, kvr.staging_ptr(), kvr.staging_dev_ptr())?;
+    rpc.write_all(&[0xB5u8])?;
+    Ok(())
+}
+
+fn handle_worker_warm_engram_l1(
+    rpc: &mut TcpStream,
+    local_engram: Option<&AsyncEngramWorker>,
+    ctx4_flat_rx: &mut Vec<i32>,
+) -> Result<()> {
+    let n = read_u32(rpc)? as usize;
+    if n > 0 {
+        read_i32_vec(rpc, ctx4_flat_rx, n * 4)?;
+        if let Some(eng) = local_engram {
+            // SAFETY: `ctx4_flat_rx` has `n * 4` contiguous i32s with alignment >= 4.
+            let ctx4_slice: &[[i32; 4]] = unsafe {
+                std::slice::from_raw_parts(ctx4_flat_rx.as_ptr() as *const [i32; 4], n)
+            };
+            eng.warm_l1_async(ctx4_slice.to_vec());
         }
     }
     Ok(())
@@ -1035,6 +1082,139 @@ fn handle_worker_draft_dspark_local(
     )
 }
 
+fn handle_worker_verify_spec_step(
+    h: usize,
+    vmax: i32,
+    rpc: &mut TcpStream,
+    runner: &mut LocalGpuRunner,
+    local_embed_host: Option<&[u16]>,
+    local_engram: &mut Option<AsyncEngramWorker>,
+    slot_ids: &mut Vec<i32>,
+    positions: &mut Vec<i32>,
+    token_ids_rx: &mut Vec<i32>,
+    ctx4_flat_rx: &mut Vec<i32>,
+    embed_bf16: &mut Vec<u16>,
+    engram_bf16: &[Vec<u16>; 2],
+) -> Result<()> {
+    let m = read_u32(rpc)? as usize;
+    let flags = read_u8(rpc)?;
+    let use_engram = (flags & 1) != 0;
+    let use_cuda_graph = (flags & 2) != 0;
+    let head_mode = HeadMode::from_u8((flags >> 2) & 7)?;
+    let has_tree = (flags & 32) != 0;
+    let split_l0_engram = (flags & 128) != 0;
+
+    let n_snap = read_u32(rpc)? as usize;
+    let mut snap_items = Vec::with_capacity(n_snap);
+    for _ in 0..n_snap {
+        let sl = read_i32(rpc)?;
+        let bp = read_i32(rpc)?;
+        let cnt = read_i32(rpc)?;
+        snap_items.push((sl, bp, cnt));
+    }
+    let tree_spec = if has_tree {
+        let t_sl = read_i32(rpc)?;
+        let t_bp = read_i32(rpc)?;
+        let t_ka = read_i32(rpc)?;
+        let t_kb = read_i32(rpc)?;
+        let mut mask_16 = [0xFFFFFFFFu32; 16];
+        let mut b_idx_16 = [-1i32; 16];
+        for mv in mask_16.iter_mut() { *mv = read_u32(rpc)?; }
+        for bi in b_idx_16.iter_mut() { *bi = read_i32(rpc)?; }
+        Some((t_sl, t_bp, t_ka, t_kb, mask_16, b_idx_16))
+    } else {
+        None
+    };
+    read_i32_vec(rpc, slot_ids, m)?;
+    read_i32_vec(rpc, positions, m)?;
+    read_i32_vec(rpc, token_ids_rx, m)?;
+    if use_engram {
+        read_i32_vec(rpc, ctx4_flat_rx, m * 4)?;
+    }
+
+    let emb_host = local_embed_host
+        .ok_or_else(|| anyhow::anyhow!("RPC_TAG_VERIFY_SPEC_STEP requires local embed_host on worker"))?;
+    if split_l0_engram && use_engram && matches!(head_mode, HeadMode::AllRowsArgmax | HeadMode::AllRowsTop64) {
+        let eng = local_engram
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("RPC_TAG_VERIFY_SPEC_STEP split_l0_engram missing local Engram"))?;
+        // Start L1/L14 Engram NVMe fetch FIRST so it overlaps tree_set + snapshot_kv + gather_embed + Layer 0!
+        // SAFETY: `ctx4_flat_rx` has `m * 4` contiguous i32s with alignment >= 4.
+        let ctx4_slice: &[[i32; 4]] = unsafe {
+            std::slice::from_raw_parts(ctx4_flat_rx.as_ptr() as *const [i32; 4], m)
+        };
+        eng.start_split_l1_l14(ctx4_slice.to_vec());
+        if let Some((t_sl, t_bp, t_ka, t_kb, ref mask_16, ref b_idx_16)) = tree_spec {
+            runner.exec_set_tree_spec(true, t_sl, t_bp, t_ka, t_kb, mask_16, b_idx_16)?;
+        }
+        for &(sl, bp, cnt) in &snap_items {
+            runner.exec_snapshot_kv(sl, bp, cnt)?;
+        }
+        embed_bf16.resize(m * h, 0);
+        gather_embed_local(&mut embed_bf16[..m * h], emb_host, h, vmax, &token_ids_rx[..m]);
+        let eng_bufs = match head_mode {
+            HeadMode::AllRowsTop64 => {
+                let mut t64 = vec![ValIdPair::default(); m * 64];
+                let (bufs, _, _) = runner.exec_step_split_engram(
+                    slot_ids, positions, embed_bf16.as_ptr(), use_cuda_graph,
+                    HeadMode::AllRowsTop64, None, Some(&mut t64),
+                    || eng.recv_split_layer(),
+                )?;
+                // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+                let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
+                rpc.write_all(raw)?;
+                bufs
+            }
+            _ => {
+                let (bufs, _, _) = runner.exec_step_split_engram(
+                    slot_ids, positions, embed_bf16.as_ptr(), use_cuda_graph,
+                    HeadMode::AllRowsArgmax, None, None,
+                    || eng.recv_split_layer(),
+                )?;
+                bufs
+            }
+        };
+        eng.recycle(eng_bufs);
+        return Ok(());
+    }
+
+    if let Some((t_sl, t_bp, t_ka, t_kb, ref mask_16, ref b_idx_16)) = tree_spec {
+        runner.exec_set_tree_spec(true, t_sl, t_bp, t_ka, t_kb, mask_16, b_idx_16)?;
+    }
+    for &(sl, bp, cnt) in &snap_items {
+        runner.exec_snapshot_kv(sl, bp, cnt)?;
+    }
+    embed_bf16.resize(m * h, 0);
+    gather_embed_local(&mut embed_bf16[..m * h], emb_host, h, vmax, &token_ids_rx[..m]);
+    let mut local_eng_opt: Option<[Vec<u16>; 2]> = None;
+    let engram_ref: &[Vec<u16>; 2] = if use_engram {
+        let eng = local_engram
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("RPC_TAG_VERIFY_SPEC_STEP requested Engram but worker has none"))?;
+        // SAFETY: `ctx4_flat_rx` has `m * 4` contiguous i32s with alignment >= 4.
+        let ctx4_slice: &[[i32; 4]] = unsafe {
+            std::slice::from_raw_parts(ctx4_flat_rx.as_ptr() as *const [i32; 4], m)
+        };
+        let (full, _) = eng.take_or_fetch(ctx4_slice);
+        &*local_eng_opt.insert(full)
+    } else {
+        engram_bf16
+    };
+    if head_mode == HeadMode::AllRowsTop64 {
+        let mut t64 = vec![ValIdPair::default(); m * 64];
+        runner.exec_step_top64(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, &mut t64)?;
+        // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+        let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
+        rpc.write_all(raw)?;
+    } else {
+        runner.exec_step(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, head_mode, -1, 0, None, None)?;
+    }
+    if let (Some(eng), Some(full)) = (local_engram.as_ref(), local_eng_opt) {
+        eng.recycle(full);
+    }
+    Ok(())
+}
+
 fn handle_worker_step_tokens(
     rank: usize,
     h: usize,
@@ -1062,6 +1242,7 @@ fn handle_worker_step_tokens(
     let head_mode = HeadMode::from_u8((flags >> 2) & 7)?;
     let has_next_pf = (flags & 32) != 0;
     let next_is_sp4 = (flags & 64) != 0;
+    let split_l0_engram = (flags & 128) != 0;
     read_i32_vec(rpc, slot_ids, m)?;
     read_i32_vec(rpc, positions, m)?;
     read_i32_vec(rpc, token_ids_rx, m)?;
@@ -1095,6 +1276,42 @@ fn handle_worker_step_tokens(
     };
     let emb_host = local_embed_host
         .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS requires local embed_host on worker"))?;
+    if split_l0_engram && use_engram && !sp4_staged && matches!(head_mode, HeadMode::AllRowsArgmax | HeadMode::AllRowsTop64) {
+        let eng = local_engram
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS split_l0_engram requested but worker has no local Engram"))?;
+        // SAFETY: `ctx4_flat_rx` has `m * 4` contiguous i32s with alignment >= 4.
+        let ctx4_slice: &[[i32; 4]] = unsafe {
+            std::slice::from_raw_parts(ctx4_flat_rx.as_ptr() as *const [i32; 4], m)
+        };
+        eng.start_split_l1_l14(ctx4_slice.to_vec());
+        embed_bf16.resize(m * h, 0);
+        gather_embed_local(&mut embed_bf16[..m * h], emb_host, h, vmax, &token_ids_rx[..m]);
+        let eng_bufs = match head_mode {
+            HeadMode::AllRowsTop64 => {
+                let mut t64 = vec![ValIdPair::default(); m * 64];
+                let (bufs, _, _) = runner.exec_step_split_engram(
+                    slot_ids, positions, embed_bf16.as_ptr(), use_cuda_graph,
+                    HeadMode::AllRowsTop64, None, Some(&mut t64),
+                    || eng.recv_split_layer(),
+                )?;
+                // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+                let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
+                rpc.write_all(raw)?;
+                bufs
+            }
+            _ => {
+                let (bufs, _, _) = runner.exec_step_split_engram(
+                    slot_ids, positions, embed_bf16.as_ptr(), use_cuda_graph,
+                    HeadMode::AllRowsArgmax, None, None,
+                    || eng.recv_split_layer(),
+                )?;
+                bufs
+            }
+        };
+        eng.recycle(eng_bufs);
+        return Ok(());
+    }
     embed_bf16.resize(stage_rows * h, 0);
     gather_embed_local(&mut embed_bf16[..stage_rows * h], emb_host, h, vmax, &token_ids_rx[r_start..r_start + stage_rows]);
     let mut local_eng_opt: Option<[Vec<u16>; 2]> = None;
@@ -1119,7 +1336,12 @@ fn handle_worker_step_tokens(
             } else {
                 (0, next_m)
             };
-            eng.prefetch(next_slice[nr_start..nr_start + n_rows].to_vec());
+            let nxt_vec = next_slice[nr_start..nr_start + n_rows].to_vec();
+            if m < 128 && next_is_sp4 && next_m >= 1024 {
+                eng.prefetch_split_l1_l14(nxt_vec);
+            } else {
+                eng.prefetch(nxt_vec);
+            }
         }
         local_eng_opt = Some(full);
         local_eng_opt.as_ref().unwrap_or(engram_bf16)

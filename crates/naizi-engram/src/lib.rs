@@ -1081,7 +1081,9 @@ impl UringEngramReader {
         assert_eq!(hd, 256);
         assert_eq!(out_bf16.len(), row_ids.len() * hd);
 
-        let mut miss_positions: Vec<(usize, usize)> = Vec::new();
+        let mut unique_misses: Vec<usize> = Vec::new();
+        let mut miss_row_to_u: FastU64Map<usize> = FastU64Map::default();
+        let mut copy_targets: Vec<(usize, usize)> = Vec::new(); //(u_idx, out_idx)
         for (i, &r) in row_ids.iter().enumerate() {
             let dst = &mut out_bf16[i * hd..(i + 1) * hd];
             if r >= table.num_rows {
@@ -1093,12 +1095,21 @@ impl UringEngramReader {
                 dst.copy_from_slice(cached);
                 self.cache_hits += 1;
             } else {
-                miss_positions.push((i, r));
+                let u_idx = match miss_row_to_u.get(&(r as u64)) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = unique_misses.len();
+                        unique_misses.push(r);
+                        miss_row_to_u.insert(r as u64, idx);
+                        idx
+                    }
+                };
+                copy_targets.push((u_idx, i));
                 self.cache_misses += 1;
             }
         }
 
-        if miss_positions.is_empty() {
+        if unique_misses.is_empty() {
             return Ok(());
         }
         self.ensure_apst_keepalive(table);
@@ -1106,42 +1117,151 @@ impl UringEngramReader {
             ka.touch_io();
         }
 
-        //Batch O_DIRECT reads (with 3-bit packed scales in RAM, only 1 weight SQE per miss!)
+        // Sort unique misses by row_id so misses sharing a 4KB NVMe page coalesce into 1 SQE!
+        let mut order: Vec<(usize, usize)> = unique_misses
+            .iter()
+            .enumerate()
+            .map(|(u_idx, &r)| (r, u_idx))
+            .collect();
+        order.sort_unstable_by_key(|&(r, _)| r);
+
+        let mut decoded_unique: Vec<[u16; 256]> = vec![[0u16; 256]; unique_misses.len()];
         let has_packed = table.packed_scales.is_some();
+        static PAR_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let par_min = *PAR_MIN.get_or_init(|| {
+            std::env::var("NAIZI_ENGRAM_PAR_MIN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(24)
+                .clamp(16, 1024)
+        });
+        // Parallel Cortex-X925 io_uring dispatch for decode misses >= par_min (small batches run 0-wakeup single-ring!)
+        if order.len() >= par_min {
+            let n_w = PARALLEL_ENGRAM_WORKERS.min((order.len() + 15) / 16).max(2);
+            let per_w = (order.len() + n_w - 1) / n_w;
+            let ps0 = table.packed_scales.as_ref().map(|p| p.raw_parts());
+            let mut active_w = 0usize;
+            for wi in 0..n_w {
+                let st = wi * per_w;
+                if st >= order.len() {
+                    break;
+                }
+                let en = (st + per_w).min(order.len());
+                let mut items = Vec::with_capacity(en - st);
+                for &(r, u_idx) in &order[st..en] {
+                    items.push((u_idx, 0usize, r));
+                }
+                let job = ParallelUringJob {
+                    fd0: table.fd,
+                    w_off0: table.w_file_off,
+                    s_off0: table.s_file_off,
+                    ps0,
+                    fd1: table.fd,
+                    w_off1: table.w_file_off,
+                    s_off1: table.s_file_off,
+                    ps1: ps0,
+                    items,
+                };
+                self.par_pool.req_txs[wi]
+                    .send(job)
+                    .map_err(|_| anyhow::anyhow!("parallel uring worker {} closed", wi))?;
+                active_w += 1;
+            }
+            let mut first_err: Option<anyhow::Error> = None;
+            for wi in 0..active_w {
+                match self.par_pool.resp_rxs[wi].recv() {
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(anyhow::anyhow!("parallel uring worker {} recv closed", wi));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Ok(Ok(part)) => {
+                        for (u_idx, decoded) in part {
+                            let r = unique_misses[u_idx];
+                            decoded_unique[u_idx] = decoded;
+                            self.hot_cache.insert((table_tag << 40) | (r as u64), decoded);
+                        }
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            for (u_idx, out_idx) in copy_targets {
+                out_bf16[out_idx * hd..(out_idx + 1) * hd].copy_from_slice(&decoded_unique[u_idx]);
+            }
+            return Ok(());
+        }
         let batch_rows = if has_packed { 512 } else { 256 };
         let mut offsets = Vec::with_capacity(512);
         let mut lengths = Vec::with_capacity(512);
         let mut bufs: Vec<*mut c_void> = Vec::with_capacity(512);
         let mut w_rel_offs = Vec::with_capacity(batch_rows);
         let mut s_rel_offs = Vec::with_capacity(batch_rows);
+        let mut w_buf_slots = Vec::with_capacity(batch_rows);
+        let mut s_buf_slots = Vec::with_capacity(batch_rows);
 
-        for chunk in miss_positions.chunks(batch_rows) {
+        for chunk in order.chunks(batch_rows) {
             offsets.clear();
             lengths.clear();
             bufs.clear();
             w_rel_offs.clear();
             s_rel_offs.clear();
+            w_buf_slots.clear();
+            s_buf_slots.clear();
 
-            for (k, &(_out_idx, r)) in chunk.iter().enumerate() {
-                //Weight read (256B, 4KB-aligned)
+            let mut next_slot = 0usize;
+            let mut last_w: (u64, u32) = (u64::MAX, 0);
+            let mut last_w_slot = 0usize;
+            let mut last_s: (u64, u32) = (u64::MAX, 0);
+            let mut last_s_slot = 0usize;
+
+            for &(r, _u_idx) in chunk.iter() {
                 let w_abs = table.w_file_off + (r as u64) * (hd as u64);
                 let w_aligned = w_abs & !((DIRECT_ALIGN as u64) - 1);
                 let w_rel = (w_abs - w_aligned) as usize;
-                let w_len = if w_rel + hd <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 };
-                offsets.push(w_aligned);
-                lengths.push(w_len as u32);
-                bufs.push(self.pool.slot_ptr(if has_packed { k } else { k * 2 }));
+                let w_len = (if w_rel + hd <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 }) as u32;
+                let w_slot = if (w_aligned, w_len) == last_w {
+                    last_w_slot
+                } else {
+                    let sl = next_slot;
+                    next_slot += 1;
+                    offsets.push(w_aligned);
+                    lengths.push(w_len);
+                    bufs.push(self.pool.slot_ptr(sl));
+                    last_w = (w_aligned, w_len);
+                    last_w_slot = sl;
+                    sl
+                };
+                w_buf_slots.push(w_slot);
                 w_rel_offs.push(w_rel);
 
-                if !has_packed {
-                    //Scale read (8B, 4KB-aligned)
+                if has_packed {
+                    s_buf_slots.push(usize::MAX);
+                    s_rel_offs.push(0);
+                } else {
                     let s_abs = table.s_file_off + (r as u64) * (sc as u64);
                     let s_aligned = s_abs & !((DIRECT_ALIGN as u64) - 1);
                     let s_rel = (s_abs - s_aligned) as usize;
-                    let s_len = if s_rel + sc <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 };
-                    offsets.push(s_aligned);
-                    lengths.push(s_len as u32);
-                    bufs.push(self.pool.slot_ptr(k * 2 + 1));
+                    let s_len = (if s_rel + sc <= DIRECT_ALIGN { DIRECT_ALIGN } else { DIRECT_ALIGN * 2 }) as u32;
+                    let s_slot = if (s_aligned, s_len) == last_s {
+                        last_s_slot
+                    } else {
+                        let sl = next_slot;
+                        next_slot += 1;
+                        offsets.push(s_aligned);
+                        lengths.push(s_len);
+                        bufs.push(self.pool.slot_ptr(sl));
+                        last_s = (s_aligned, s_len);
+                        last_s_slot = sl;
+                        sl
+                    };
+                    s_buf_slots.push(s_slot);
                     s_rel_offs.push(s_rel);
                 }
             }
@@ -1161,19 +1281,21 @@ impl UringEngramReader {
                 bail!("naizi_uring_pread_batch failed with code {}", rc);
             }
 
-            for (k, &(out_idx, r)) in chunk.iter().enumerate() {
-                let w_slot = if has_packed { k } else { k * 2 };
-                let w_slice = &self.pool.slot_slice(w_slot)[w_rel_offs[k]..w_rel_offs[k] + hd];
+            for (k, &(r, u_idx)) in chunk.iter().enumerate() {
+                let w_slice = &self.pool.slot_slice(w_buf_slots[k])[w_rel_offs[k]..w_rel_offs[k] + hd];
                 let s_arr: [u8; 8] = if let Some(ref ps) = table.packed_scales {
                     ps.unpack_row(r)
                 } else {
-                    let s_slice = &self.pool.slot_slice(k * 2 + 1)[s_rel_offs[k]..s_rel_offs[k] + sc];
+                    let s_slice = &self.pool.slot_slice(s_buf_slots[k])[s_rel_offs[k]..s_rel_offs[k] + sc];
                     [s_slice[0], s_slice[1], s_slice[2], s_slice[3], s_slice[4], s_slice[5], s_slice[6], s_slice[7]]
                 };
                 let decoded = decode_fp8_row_to_bf16(w_slice, &s_arr, &self.fp8_lut, &self.ue8m0_lut);
-                out_bf16[out_idx * hd..(out_idx + 1) * hd].copy_from_slice(&decoded);
+                decoded_unique[u_idx] = decoded;
                 self.hot_cache.insert((table_tag << 40) | (r as u64), decoded);
             }
+        }
+        for (u_idx, out_idx) in copy_targets {
+            out_bf16[out_idx * hd..(out_idx + 1) * hd].copy_from_slice(&decoded_unique[u_idx]);
         }
         Ok(())
     }
@@ -1718,6 +1840,22 @@ impl UringEngramEngine {
         } else {
             self.reader.gather_rows_bf16(&self.tables[engram_idx], engram_idx as u64, &row_ids, out_bf16)
         }
+    }
+
+    /// Pre-warm L1 Engram `hot_cache` for upcoming speculative verify tokens while GPU runs D-Spark / Chain-2/3/4.
+    /// Zero output allocation when all rows already hit RAM; misses populate `hot_cache` before Layer 1.
+    pub fn warm_l1_cache(&mut self, ctx4_batch: &[[i32; 4]]) -> Result<()> {
+        let m = ctx4_batch.len();
+        if m == 0 {
+            return Ok(());
+        }
+        let mut row_ids = Vec::with_capacity(m * 24);
+        for &c4 in ctx4_batch {
+            let r24 = self.hash_4gram(0, c4);
+            row_ids.extend_from_slice(&r24);
+        }
+        let mut scratch = vec![0u16; row_ids.len() * 256];
+        self.reader.gather_rows_bf16(&self.tables[0], 0u64, &row_ids, &mut scratch)
     }
 
     /// Start the background 7 ms NVMe APST keepalive on the Engram shard fd (idempotent).

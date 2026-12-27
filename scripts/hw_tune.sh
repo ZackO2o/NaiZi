@@ -99,11 +99,12 @@ if [[ -n "$TARGET_MTU" ]]; then
   done
 fi
 
-# 5. Hybrid Grace ARM CPU Governor: performance on RDMA/scheduler cores, powersave on idle cores
+# 5. Hybrid Grace ARM CPU Governor: performance on RDMA poller (core 5), scheduler, and all
+#    Cortex-X925 Engram coordinator/io_uring cores (5..9, 15..19); powersave on remaining idle cores.
 for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   [[ -e "$cpu" ]] || continue
   cid=$(basename "$(dirname "$(dirname "$cpu")")" | sed 's/cpu//')
-  if (( cid <= 6 || (cid >= 10 && cid <= 14) )); then
+  if (( (cid >= 5 && cid <= 9) || (cid >= 15 && cid <= 19) || cid <= 4 )); then
     echo performance > "$cpu" 2>/dev/null || true
   else
     echo powersave > "$cpu" 2>/dev/null || true

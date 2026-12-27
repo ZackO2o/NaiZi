@@ -909,13 +909,10 @@ __device__ __forceinline__ void csa_cp_async_16b(void* smem_ptr, const void* glo
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
 }
 __device__ __forceinline__ void csa_cp_async_el_16b(void* smem_ptr, const void* glob_ptr, uint64_t pol) {
-    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" :: "r"(smem_addr), "l"(glob_ptr), "l"(pol));
-#else
+    // Avoid sm_121a odd-UR LDGSTS hazard from cp.async .L2::cache_hint
     (void)pol;
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
-#endif
 }
 __device__ __forceinline__ void csa_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));

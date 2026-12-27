@@ -96,16 +96,31 @@ struct AlgoCacheEntry {
     bool valid;
 };
 
+struct DescKey {
+    const void* w_sf;
+    const void* a_sf;
+    bool operator==(const DescKey& o) const { return w_sf == o.w_sf && a_sf == o.a_sf; }
+};
+
+struct DescKeyHash {
+    size_t operator()(const DescKey& k) const {
+        uintptr_t a = reinterpret_cast<uintptr_t>(k.w_sf);
+        uintptr_t b = reinterpret_cast<uintptr_t>(k.a_sf);
+        return (a * 11400714819323198485ull) ^ (b * 14029467366897019727ull >> 7);
+    }
+};
+
 struct MxFp8LtCtx {
     std::mutex mu;
     std::mutex desc_mu;
     bool initialized = false;
     cublasLtHandle_t lt = nullptr;
     cublasLtMatmulDesc_t desc_fp8 = nullptr;
+    std::unordered_map<DescKey, cublasLtMatmulDesc_t, DescKeyHash> desc_cache;
     void* lt_ws = nullptr;
     size_t lt_ws_bytes = 64 * 1024 * 1024;
-    static constexpr size_t kWsSliceBytes = 32 * 1024 * 1024;
-    static constexpr uint32_t kWsSlices = 2;
+    static constexpr size_t kWsSliceBytes = 8 * 1024 * 1024;
+    static constexpr uint32_t kWsSlices = 8;
     uint32_t ws_ring_idx = 0;
 
     void* d_w_sf = nullptr; size_t w_sf_cap = 0;
@@ -165,6 +180,30 @@ struct MxFp8LtCtx {
         return cudaSuccess;
     }
 
+    cublasLtMatmulDesc_t get_or_create_desc(const void* dW_sf, const void* dA_sf) {
+        DescKey key{dW_sf, dA_sf};
+        std::lock_guard<std::mutex> lk(desc_mu);
+        auto it = desc_cache.find(key);
+        if (it != desc_cache.end()) return it->second;
+        if (desc_cache.size() >= 4096) {
+            cublasLtMatmulDescSetAttribute(desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dW_sf, sizeof(dW_sf));
+            cublasLtMatmulDescSetAttribute(desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dA_sf, sizeof(dA_sf));
+            return desc_fp8;
+        }
+        cublasLtMatmulDesc_t d = nullptr;
+        cublasLtMatmulDescCreate(&d, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+        int32_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dW_sf, sizeof(dW_sf));
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dA_sf, sizeof(dA_sf));
+        desc_cache.emplace(key, d);
+        return d;
+    }
+
     inline void* next_ws_slice() {
         uint32_t slot = (ws_ring_idx++) & (kWsSlices - 1);
         return reinterpret_cast<uint8_t*>(lt_ws) + static_cast<size_t>(slot) * kWsSliceBytes;
@@ -222,11 +261,18 @@ struct MxFp8LtCtx {
         }
 
         int best_idx = 0;
+        static int force_retune = -1;
+        if (force_retune < 0) {
+            const char* e = getenv("NAIZI_LT_RETUNE");
+            force_retune = (e && e[0] == '1') ? 1 : 0;
+        }
         bool is_tune_m = (M >= 512) && (((M & (M - 1)) == 0) || ((M & 511) == 0));
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap_st);
         bool reused_algo = false;
-        if (!is_tune_m && M >= 512) {
+        // Reuse any compatible prewarmed/cached M>=512 algo for the same (N, K, ldD) to eliminate
+        // 150-540 ms live cuBLASLt autotune stalls on arbitrary prompt lengths (e.g. M=3856 / 4608).
+        if (!force_retune && M >= 512) {
             int best_ci = -1;
             int best_diff = 1 << 30;
             for (int i = 0; i < cache_len; ++i) {
@@ -322,10 +368,8 @@ static cudaError_t run_cublaslt_mxfp8_strided(
     int M_eff, int N, int K, int ldD,
     cudaStream_t stream
 ) {
-    std::lock_guard<std::mutex> desc_lk(g_ctx.desc_mu);
-    cublasLtMatmulDesc_t desc = g_ctx.desc_fp8;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dW_sf, sizeof(dW_sf));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dA_sf, sizeof(dA_sf));
+    // Immutable per-(dW_sf, dA_sf) MatmulDesc eliminates per-call SetAttribute mutations & lock contention!
+    cublasLtMatmulDesc_t desc = g_ctx.get_or_create_desc(dW_sf, dA_sf);
 
     cublasLtMatrixLayout_t layA, layB, layD;
     cublasLtMatmulAlgo_t algo;
@@ -1012,12 +1056,13 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sf, sizeof(w_sf));
     cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_sf, sizeof(a_sf));
     const int ms[6] = {8192, 4096, 3840, 2048, 1024, 512};
-    const int shapes[9][3] = {
+    const int shapes[10][3] = {
         {1280,  5120, 1280},
         {512,   5120, 512},
         {8192,  1280, 8192},
         {4096,  1280, 4096},
         {5120,  4096, 5120},
+        {5120,  8192, 5120},
         {25600, 6144, 25600},
         {10240, 1280, 10240},
         {2304,  5120, 2304},
@@ -1026,7 +1071,7 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     cublasLtMatrixLayout_t layA, layB, layD;
     cublasLtMatmulAlgo_t algo;
     for (int mi = 0; mi < 6; ++mi) {
-        for (int si = 0; si < 9; ++si) {
+        for (int si = 0; si < 10; ++si) {
             bool cached = false;
             bool ok = g_ctx.find_or_tune_plan(
                 ms[mi], shapes[si][0], shapes[si][1], shapes[si][2],

@@ -82,7 +82,8 @@ fn infer_unique_tool_name(args_val: Option<&Value>, hints: &[ToolSchemaHint]) ->
     matched.map(String::from)
 }
 
-/// Strip orphan, post-invoke, and trailing truncated bare DSML / localized tool wrapper tags.
+/// Strip orphan, post-invoke, and trailing truncated bare DSML / localized tool wrapper tags
+/// (including spaced/unclosed `<｜DSML｜ parameter ...>` and `<｜DSML｜ invoke ...>` tails) without touching normal prose.
 pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
     if !s.contains("DSML")
         && !s.contains("dsml:")
@@ -92,6 +93,10 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
         && !s.contains("|invoke|")
         && !s.contains("｜tool_call｜")
         && !s.contains("|tool_call|")
+        && !s.contains("invoke｜>")
+        && !s.contains("call｜>")
+        && !s.contains("invoke|>")
+        && !s.contains("call|>")
     {
         return s.to_string();
     }
@@ -99,10 +104,17 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
     for w in [
         "<｜DSML｜function_calls>", "</｜DSML｜function_calls>",
         "<｜DSML｜ function_calls>", "</｜DSML｜ function_calls>",
+        "< | DSML | function_calls>", "</ | DSML | function_calls>",
+        "< ｜DSML｜ function_calls>", "</ ｜DSML｜ function_calls>",
         "<｜DSML｜calls>", "</｜DSML｜calls>",
         "<｜DSML｜ calls>", "</｜DSML｜ calls>",
+        "< | DSML | calls>", "</ | DSML | calls>",
         "</｜DSML｜invoke>", "</｜DSML｜ invoke>",
+        "</ | DSML | invoke>", "</ | DSML |invoke>",
+        "</ ｜DSML｜invoke>", "</ ｜DSML｜ invoke>",
         "</｜DSML｜parameter>", "</｜DSML｜ parameter>",
+        "</ | DSML | parameter>", "</ | DSML |parameter>",
+        "</ ｜DSML｜parameter>", "</ ｜DSML｜ parameter>",
         "<|DSML|function_calls>", "</|DSML|function_calls>",
         "<|DSML| function_calls>", "</|DSML| function_calls>",
         "<|DSML|calls>", "</|DSML|calls>",
@@ -123,20 +135,9 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
             out = out.replace(w, "");
         }
     }
-    // Strip dangling orphan DSML parameter tails (e.g. `<｜DSML｜parameter name="name" string="true">pwsh`
-    // emitted without an enclosing `<｜DSML｜invoke>`).
-    for orphan_param in [
-        "<｜DSML｜parameter",
-        "<｜DSML｜ parameter",
-        "<|DSML|parameter",
-        "<|DSML| parameter",
-        "< | DSML | parameter",
-        "<dsml:parameter",
-    ] {
-        if let Some(pos) = out.find(orphan_param) {
-            if !out[..pos].contains("invoke name=\"") {
-                out.truncate(pos);
-            }
+    for &w in HYBRID_JSON_OPEN_TAGS.iter().chain(HYBRID_JSON_CLOSE_TAGS.iter()) {
+        if w != "</tool_call>" && out.contains(w) {
+            out = out.replace(w, "");
         }
     }
     // Strip unclosed/truncated DSML invoke openers cut off by `max_tokens` (e.g.
@@ -148,27 +149,40 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
         "<|DSML|invoke",
         "<|DSML| invoke",
         "< | DSML | invoke",
+        "< ｜DSML｜invoke",
+        "< ｜DSML｜ invoke",
         "<dsml:invoke",
     ] {
         if let Some(pos) = out.find(unclosed_invoke) {
             out.truncate(pos);
         }
     }
-    // Strip trailing truncated/bare DSML opener at token limit (e.g. `<｜DSML｜`, `<｜DSML｜invoke name="foo`)
-    for opener in [
-        "<｜DSML｜",
-        "</｜DSML｜",
-        "<|DSML|",
-        "</|DSML|",
-        "< | DSML |",
-        "</ | DSML |",
-        "<dsml:",
-        "</dsml:",
-    ] {
-        if let Some(pos) = out.rfind(opener) {
-            if !out[pos..].contains('>') {
-                out.truncate(pos);
+    // Strip remaining orphan/truncated DSML parameter or opener fragments e.g. `<｜DSML｜ parameter name="name" string="true">pwsh`
+    const ORPHAN_DSML_PREFIXES: &[&str] = &[
+        "<｜DSML｜", "</｜DSML｜", "<|DSML|", "</|DSML|",
+        "< | DSML |", "</ | DSML |", "< ｜DSML｜", "</ ｜DSML｜",
+        "<dsml:", "</dsml:",
+    ];
+    loop {
+        let earliest = ORPHAN_DSML_PREFIXES
+            .iter()
+            .filter_map(|p| out.find(p))
+            .min();
+        let Some(pos) = earliest else { break };
+        if let Some(gt_rel) = out[pos..].find('>') {
+            let tag_end = pos + gt_rel + 1;
+            let tag_str = &out[pos..tag_end];
+            if !tag_str.starts_with("</") && tag_str.contains("parameter") {
+                let val_end_rel = out[tag_end..]
+                    .find(|c: char| c == '<' || c == '\n')
+                    .unwrap_or(out.len() - tag_end);
+                out.replace_range(pos..tag_end + val_end_rel, "");
+            } else {
+                out.replace_range(pos..tag_end, "");
             }
+        } else {
+            out.truncate(pos);
+            break;
         }
     }
     out
@@ -244,7 +258,9 @@ fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
         let open_tag = &tail[tag_s..tag_s + gt_rel];
         let val_s = tag_s + gt_rel + 1;
         if open_tag.contains("name=\"name\"") {
-            let end_rel = tail[val_s..].find('<').unwrap_or(tail.len() - val_s);
+            let end_rel = tail[val_s..]
+                .find(|c: char| c == '<' || c == '\n' || c == '\r')
+                .unwrap_or(tail.len() - val_s);
             let nm = tail[val_s..val_s + end_rel].trim();
             if !nm.is_empty() {
                 return Some(nm.to_string());
@@ -256,24 +272,27 @@ fn extract_trailing_dsml_name(tail: &str) -> Option<String> {
 }
 
 fn parse_tool_json_with_recovery(raw: &str) -> (Option<Value>, Option<String>) {
-    // Handle mixed `<tool_call>{"arguments":{...}</｜DSML｜ parameter>...` and
-    // `<｜调用｜>{"arguments":{...},"name":"pwsh"} <｜DSML｜parameter name="name" string="true">pwsh` tails cleanly.
+    // Handle mixed `<tool_call>` / `<｜调用｜>` JSON + trailing DSML fragments cleanly.
+    // First try balanced JSON extraction (string/escape-aware) so valid JSON payloads containing
+    // literal `<｜DSML｜` or `<dsml:` inside a string value are never sliced mid-string!
+    let trimmed = raw.trim();
+    if let Some(end) = balanced_json_end(trimmed) {
+        if let Ok(v) = serde_json::from_str::<Value>(&trimmed[..end]) {
+            let dsml_name = extract_trailing_dsml_name(&trimmed[end..]);
+            return (Some(v), dsml_name);
+        }
+    }
     let dsml_cut = [
-        "</｜DSML｜",
-        "</|DSML|",
-        "<｜DSML｜",
-        "<|DSML|",
-        "</ | DSML |",
-        "< | DSML |",
-        "</dsml:",
-        "<dsml:",
+        "</｜DSML｜", "</|DSML|", "<｜DSML｜", "<|DSML|",
+        "</ | DSML |", "< | DSML |", "</ ｜DSML｜", "< ｜DSML｜",
+        "</dsml:", "<dsml:",
     ]
-        .iter()
-        .filter_map(|tag| raw.find(tag))
-        .min();
+    .iter()
+    .filter_map(|tag| trimmed.find(tag))
+    .min();
     let (json_part, dsml_name) = match dsml_cut {
-        Some(pos) => (raw[..pos].trim(), extract_trailing_dsml_name(&raw[pos..])),
-        None => (raw.trim(), None),
+        Some(pos) => (trimmed[..pos].trim(), extract_trailing_dsml_name(&trimmed[pos..])),
+        None => (trimmed, None),
     };
     let parsed = serde_json::from_str::<Value>(json_part)
         .ok()
@@ -304,10 +323,16 @@ const JSON_TOOL_OPENERS: &[(&str, &str)] = &[
     ("<|调用|>", "</|调用|>"),
     ("< | 调用 | >", "</ | 调用 | >"),
     ("<｜ 调用 ｜>", "</｜ 调用 ｜>"),
+    ("<｜调用｜ >", "</｜调用｜>"),
+    ("< ｜调用｜>", "</｜调用｜>"),
     ("<｜invoke｜>", "</｜invoke｜>"),
     ("<|invoke|>", "</|invoke|>"),
+    ("<｜call｜>", "</｜call｜>"),
+    ("<|call|>", "</|call|>"),
     ("<｜tool_call｜>", "</｜tool_call｜>"),
     ("<|tool_call|>", "</|tool_call|>"),
+    ("<｜function_call｜>", "</｜function_call｜>"),
+    ("<|function_call|>", "</|function_call|>"),
 ];
 
 fn find_earliest_json_tool_opener(hay: &str) -> Option<(usize, &'static str, &'static str)> {
@@ -320,6 +345,87 @@ fn find_earliest_json_tool_opener(hay: &str) -> Option<(usize, &'static str, &'s
         }
     }
     best
+}
+
+const HYBRID_JSON_OPEN_TAGS: &[&str] = &[
+    "<｜调用｜>",
+    "<|调用|>",
+    "< | 调用 | >",
+    "<｜ 调用 ｜>",
+    "<｜调用｜ >",
+    "< ｜调用｜>",
+    "<｜invoke｜>",
+    "<|invoke|>",
+    "<｜call｜>",
+    "<|call|>",
+    "<｜tool_call｜>",
+    "<|tool_call|>",
+    "<｜function_call｜>",
+    "<|function_call|>",
+];
+
+const HYBRID_JSON_CLOSE_TAGS: &[&str] = &[
+    "</｜调用｜>",
+    "</|调用|>",
+    "</ | 调用 | >",
+    "</｜ 调用 ｜>",
+    "</｜invoke｜>",
+    "</|invoke|>",
+    "</｜call｜>",
+    "</|call|>",
+    "</｜tool_call｜>",
+    "</|tool_call|>",
+    "</｜function_call｜>",
+    "</|function_call|>",
+    "</tool_call>",
+];
+
+fn find_first_in_list(hay: &str, tags: &[&str]) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for &t in tags {
+        if let Some(pos) = hay.find(t) {
+            if best.map_or(true, |(bp, _)| pos < bp) {
+                best = Some((pos, t.len()));
+            }
+        }
+    }
+    best
+}
+
+/// Find end byte offset of a single complete balanced JSON object/array starting at `s[0]` (`{` or `[`).
+fn balanced_json_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let open = *bytes.first()?;
+    if open != b'{' && open != b'[' {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 ///Parse one or multiple `<tool_call>...</tool_call>` or localized `<｜调用｜>{...}` blocks (supports parallel tool calling!).
@@ -405,6 +511,65 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         return (cleaned.trim().to_string(), Some(Value::Array(formatted)));
     }
 
+    //Fallback 0b: Hybrid DeepSeek `<｜调用｜>{...}` / `< | 调用 | >{...}` / `<｜invoke｜>{...}` / `<｜call｜>{...}`
+    //(including optional trailing orphan DSML parameter tags like `<｜DSML｜ parameter name="name" string="true">pwsh`).
+    let mut hybrid_calls = Vec::new();
+    let mut hcleaned = String::new();
+    let mut hcur = 0usize;
+    while let Some((rel_s, open_len)) = find_first_in_list(&text[hcur..], HYBRID_JSON_OPEN_TAGS) {
+        let start = hcur + rel_s;
+        let after_open = start + open_len;
+        let rest = &text[after_open..];
+        let rel_close = find_first_in_list(rest, HYBRID_JSON_CLOSE_TAGS);
+        let rel_next = find_first_in_list(rest, HYBRID_JSON_OPEN_TAGS);
+        let (seg_end, next_cursor) = match (rel_close, rel_next) {
+            (Some((c, _)), Some((n, _))) if n < c => (after_open + n, after_open + n),
+            (Some((c, clen)), _) => (after_open + c, after_open + c + clen),
+            (None, Some((n, _))) => (after_open + n, after_open + n),
+            (None, None) => (text.len(), text.len()),
+        };
+        let inner = text[after_open..seg_end].trim();
+        let (parsed, dsml_name) = parse_tool_json_with_recovery(inner);
+        if let Some(v) = parsed {
+            let calls = if v.is_array() { v.as_array().cloned().unwrap_or_default() } else { vec![v] };
+            let mut added = 0usize;
+            for c in calls {
+                let resolved_name = c
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| dsml_name.clone())
+                    .or_else(|| infer_unique_tool_name(c.get("arguments"), hints));
+                if let Some(name) = resolved_name {
+                    let args = match c.get("arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+                        None => "{}".to_string(),
+                    };
+                    hybrid_calls.push(json!({
+                        "id": next_tool_call_id(ts),
+                        "type": "function",
+                        "function": { "name": name, "arguments": args }
+                    }));
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                hcleaned.push_str(&text[hcur..start]);
+                hcur = next_cursor;
+                continue;
+            }
+        }
+        hcleaned.push_str(&text[hcur..next_cursor]);
+        hcur = next_cursor;
+    }
+    if !hybrid_calls.is_empty() {
+        hcleaned.push_str(&text[hcur..]);
+        let clean_out = strip_dsml_wrapper_tags(&hcleaned);
+        return (clean_out.trim().to_string(), Some(Value::Array(hybrid_calls)));
+    }
+
     //Fallback 1: Native DeepSeek-V4.1 DSML (`<｜DSML｜function_calls>`, `<｜DSML｜invoke name="...">`, `<dsml:invoke ...>`, ASCII `|DSML|`)
     //UTF-8 safe (uses exact matched tag `.len()`, respects `string="true"` vs `string="false"`, preserves clean pre-DSML prose!).
     let find_first_tag = |hay: &str, tags: &[&str]| -> Option<(usize, usize)> {
@@ -423,6 +588,10 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         "</｜DSML｜ invoke>",
         "</|DSML|invoke>",
         "</|DSML| invoke>",
+        "</ | DSML | invoke>",
+        "</ | DSML |invoke>",
+        "</ ｜DSML｜invoke>",
+        "</ ｜DSML｜ invoke>",
         "</dsml:invoke>",
         "</dsml: invoke>",
     ];
@@ -432,6 +601,10 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         "</｜DSML｜ parameter>",
         "</|DSML|parameter>",
         "</|DSML| parameter>",
+        "</ | DSML | parameter>",
+        "</ | DSML |parameter>",
+        "</ ｜DSML｜parameter>",
+        "</ ｜DSML｜ parameter>",
         "</dsml:parameter>",
         "</dsml: parameter>",
     ];
@@ -440,6 +613,7 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         "<｜DSML｜",
         "<|DSML|",
         "< | DSML |",
+        "< ｜DSML｜",
         "<dsml:",
     ];
     let mut dsml_calls = Vec::new();
@@ -475,7 +649,7 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
         let after_quote = name_start + name_end_rel + 1;
         let Some(open_gt) = text[after_quote..].find('>') else { break };
         let body_start = after_quote + open_gt + 1;
-        // Prefer DSML-prefixed close tag so literal `</invoke>` inside code parameter values doesn't truncate (MiaAI-Lab #273).
+        // Prefer DSML-prefixed close tag so literal `</invoke>` inside code parameter values doesn't truncate.
         let dsml_close = find_first_tag(&text[body_start..], INVOKE_CLOSE_DSML)
             .or_else(|| find_first_tag(&text[body_start..], INVOKE_CLOSE_BARE));
         let has_explicit_close = dsml_close.is_some();
@@ -514,7 +688,7 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
             let pname = &open_tag[ns..ns + ne];
             let force_string = open_tag.contains("string=\"true\"");
             let val_s = tag_s + gt_rel + 1;
-            // Prefer DSML-prefixed parameter close tag so literal `</parameter>` inside code values doesn't truncate!
+            // Prefer DSML-prefixed parameter close tag so literal `</parameter>` inside code values doesn't truncate.
             let pclose = find_first_tag(&body[val_s..], PARAM_CLOSE_DSML)
                 .or_else(|| find_first_tag(&body[val_s..], PARAM_CLOSE_BARE));
             let Some((val_e_rel, pclose_len)) = pclose else {
@@ -711,6 +885,10 @@ const STREAM_DSML_INVOKE_CLOSE: &[&str] = &[
     "</｜DSML｜ invoke>",
     "</|DSML|invoke>",
     "</|DSML| invoke>",
+    "</ | DSML | invoke>",
+    "</ | DSML |invoke>",
+    "</ ｜DSML｜invoke>",
+    "</ ｜DSML｜ invoke>",
     "</dsml:invoke>",
     "</dsml: invoke>",
 ];
@@ -779,21 +957,31 @@ pub(crate) const STREAM_TOOL_TAGS_ALWAYS: &[&str] = &[
     "<|调用|>",
     "< | 调用 | >",
     "<｜ 调用 ｜>",
+    "<｜调用｜ >",
+    "< ｜调用｜>",
     "<｜invoke｜>",
     "<|invoke|>",
+    "<｜call｜>",
+    "<|call|>",
     "<｜tool_call｜>",
     "<|tool_call|>",
+    "<｜function_call｜>",
+    "<|function_call|>",
     "<｜DSML｜",
     "</｜DSML｜",
     "<|DSML|",
     "</|DSML|",
     "< | DSML |",
     "</ | DSML |",
+    "< ｜DSML｜",
+    "</ ｜DSML｜",
     "<dsml:",
     "</dsml:",
     "<｜tool▁calls▁begin｜>",
     "<｜tool▁call▁begin｜>",
 ];
+
+const STREAM_TOOL_TAGS_FENCE: &[&str] = &["```json", "```JSON", "```\n", "```\r\n"];
 
 // Do NOT trigger streaming tool buffering on ordinary markdown fences (` ```json ` / ` ```\n `) because
 // `drain_complete_xml_tool_calls` only drains XML/DSML calls — watching fences stalls SSE streaming on every
@@ -1203,6 +1391,10 @@ impl StreamToolParser {
                 "</｜DSML｜ invoke>",
                 "</|DSML|invoke>",
                 "</|DSML| invoke>",
+                "</ | DSML | invoke>",
+                "</ | DSML |invoke>",
+                "</ ｜DSML｜invoke>",
+                "</ ｜DSML｜ invoke>",
                 "</dsml:invoke>",
                 "</dsml: invoke>",
             ]
@@ -1225,6 +1417,137 @@ impl StreamToolParser {
                         }
                     }
                 }
+            }
+            //2b. Complete hybrid `<｜调用｜>{...}` / `< | 调用 | >{...}` / `<｜invoke｜>{...}` balanced JSON call
+            if let Some((open_pos, open_len)) = find_first_in_list(&self.tool_buf, HYBRID_JSON_OPEN_TAGS) {
+                let after_open = open_pos + open_len;
+                let trimmed_ws = self.tool_buf[after_open..].len()
+                    - self.tool_buf[after_open..].trim_start().len();
+                let json_start = after_open + trimmed_ws;
+                if let Some(jend_rel) = balanced_json_end(&self.tool_buf[json_start..]) {
+                    let jend = json_start + jend_rel;
+                    // Only drain mid-stream if the JSON already carries a resolvable tool name (or schema match);
+                    // otherwise hold until `finish()` so a trailing `<｜DSML｜ parameter name="name">` can supply it!
+                    let candidate = &self.tool_buf[open_pos..jend];
+                    let (clean, parsed) = parse_tool_calls_from_text_with_hints(candidate, &self.hints);
+                    if let Some(Value::Array(arr)) = parsed {
+                        if !arr.is_empty() {
+                            if open_pos > 0 {
+                                let pre = strip_dsml_wrapper_tags(&self.tool_buf[..open_pos]);
+                                if !pre.is_empty() {
+                                    emit_text.push_str(&pre);
+                                }
+                            }
+                            if !clean.is_empty() {
+                                emit_text.push_str(&clean);
+                            }
+                            let calls = self.convert_value_calls(&arr);
+                            emit_calls.extend(calls);
+                            // Also consume an immediately-following closing tag if present
+                            let mut drain_to = jend;
+                            let tail_ws = self.tool_buf[drain_to..].len()
+                                - self.tool_buf[drain_to..].trim_start().len();
+                            if let Some((0, clen)) = find_first_in_list(&self.tool_buf[drain_to + tail_ws..], HYBRID_JSON_CLOSE_TAGS) {
+                                drain_to += tail_ws + clen;
+                            }
+                            self.tool_buf.drain(..drain_to);
+                            continue;
+                        }
+                    }
+                }
+            }
+            //3. Complete fenced ```json / ```\n / ```\r\n block: parse tool call OR release non-tool markdown immediately!
+            if self.watch_fences {
+                let earliest_fence = STREAM_TOOL_TAGS_FENCE
+                    .iter()
+                    .filter_map(|&tag| self.tool_buf.find(tag).map(|pos| (pos, tag)))
+                    .min_by_key(|&(pos, _)| pos);
+                if let Some((fence_start, fence_tag)) = earliest_fence {
+                    let body_start = if fence_tag.ends_with('\n') {
+                        Some(fence_start + fence_tag.len())
+                    } else {
+                        let after_open = fence_start + fence_tag.len();
+                        self.tool_buf[after_open..].find('\n').map(|nl| after_open + nl + 1)
+                    };
+                    if let Some(body_start) = body_start {
+                        let body = &self.tool_buf[body_start..];
+                        // Scan JSON string/escape state so ``` inside a string literal never prematurely closes the fence.
+                        let mut in_str = false;
+                        let mut esc = false;
+                        let mut fence_end: Option<usize> = None;
+                        let bytes = body.as_bytes();
+                        let mut i = 0usize;
+                        while i < bytes.len() {
+                            let b = bytes[i];
+                            if in_str {
+                                if esc {
+                                    esc = false;
+                                } else if b == b'\\' {
+                                    esc = true;
+                                } else if b == b'"' {
+                                    in_str = false;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            if b == b'"' {
+                                in_str = true;
+                                i += 1;
+                                continue;
+                            }
+                            if b == b'`' && i + 2 < bytes.len() && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
+                                let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+                                if at_line_start {
+                                    let mut end_i = i + 3;
+                                    while end_i < bytes.len() && (bytes[end_i] == b' ' || bytes[end_i] == b'\r') {
+                                        end_i += 1;
+                                    }
+                                    if end_i < bytes.len() && bytes[end_i] == b'\n' {
+                                        end_i += 1;
+                                    }
+                                    fence_end = Some(body_start + end_i);
+                                    break;
+                                }
+                            }
+                            i += 1;
+                        }
+                        if let Some(seg_end) = fence_end {
+                            let (clean, parsed) = parse_tool_calls_from_text_with_hints(&self.tool_buf[..seg_end], &self.hints);
+                            if let Some(Value::Array(arr)) = parsed {
+                                if !arr.is_empty() {
+                                    if !clean.is_empty() {
+                                        emit_text.push_str(&clean);
+                                    }
+                                    let calls = self.convert_value_calls(&arr);
+                                    emit_calls.extend(calls);
+                                    self.tool_buf.drain(..seg_end);
+                                    continue;
+                                }
+                            }
+                            // Normal markdown code/JSON block (not a tool call) — flush verbatim immediately!
+                            emit_text.push_str(&self.tool_buf[..seg_end]);
+                            self.tool_buf.drain(..seg_end);
+                            continue;
+                        }
+                    }
+                }
+            }
+            //4. Runaway silent-buffer safety cap (16 KiB unclosed header / 256 KiB unclosed block)
+            const MAX_UNCLOSED_HEADER: usize = 16 * 1024;
+            const MAX_UNCLOSED_BLOCK: usize = 256 * 1024;
+            let runaway = self.tool_buf.len() > MAX_UNCLOSED_BLOCK
+                || (self.tool_buf.len() > MAX_UNCLOSED_HEADER
+                    && !self.tool_buf.contains("<tool_call>")
+                    && !self.tool_buf.contains("invoke name=\"")
+                    && !self.tool_buf.contains("```json")
+                    && find_first_in_list(&self.tool_buf, HYBRID_JSON_OPEN_TAGS).is_none());
+            if runaway {
+                let cleaned = strip_dsml_wrapper_tags(&self.tool_buf);
+                if !cleaned.is_empty() {
+                    emit_text.push_str(&cleaned);
+                }
+                self.tool_buf.clear();
+                self.buffering_tools = false;
             }
             break;
         }
@@ -1276,12 +1599,30 @@ impl StreamToolParser {
         (emit_reasoning, emit_calls)
     }
 
-    ///Flush any buffered non-tool reasoning suffix when transitioning from thinking -> normal content.
-    pub(crate) fn flush_reasoning_boundary(&mut self) -> String {
-        if !self.buffering_tools && !self.pending.is_empty() {
-            std::mem::take(&mut self.pending)
+    /// Flush any buffered reasoning text or unfinished tool markup at the `</think>` boundary so
+    /// reasoning-phase mentions of `<｜DSML｜` / `<tool_call>` never stall or leak into visible content!
+    pub(crate) fn flush_reasoning_boundary(&mut self) -> (String, Vec<ParsedToolCall>) {
+        if self.buffering_tools {
+            let mut emit_r = String::new();
+            let mut emit_calls = Vec::new();
+            let buf = std::mem::take(&mut self.tool_buf);
+            self.buffering_tools = false;
+            if !buf.is_empty() {
+                let (clean, parsed) = parse_tool_calls_from_text_with_hints(&buf, &self.hints);
+                if let Some(Value::Array(arr)) = parsed {
+                    if !arr.is_empty() {
+                        emit_r = clean;
+                        emit_calls = self.convert_value_calls(&arr);
+                        return (emit_r, emit_calls);
+                    }
+                }
+                emit_r = strip_dsml_wrapper_tags(&buf);
+            }
+            (emit_r, emit_calls)
+        } else if !self.pending.is_empty() {
+            (std::mem::take(&mut self.pending), Vec::new())
         } else {
-            String::new()
+            (String::new(), Vec::new())
         }
     }
 
@@ -1555,8 +1896,6 @@ mod tests {
 
     #[test]
     fn parses_localized_chinese_tool_call_with_trailing_dsml_parameter_streaming_and_non_streaming() {
-        // Reproduces exact production Vibe Coding / pwsh hybrid leak:
-        // `<｜调用｜>{"arguments":{...},"name":"pwsh"} <｜DSML｜parameter name="name" string="true">pwsh`
         let payload = concat!(
             "<｜调用｜>",
             r#"{"arguments":{"command":"$env:PYTHONUTF8='1'; .venv\\Scripts\\pytest.exe -q","description":"Run final checks","timeoutMs":180000,"workdir":"D:\\My Dev\\HyattToken"},"name":"pwsh"}"#,
@@ -1572,7 +1911,6 @@ mod tests {
         assert_eq!(args["timeoutMs"], 180000);
         assert!(args["command"].as_str().unwrap().contains("pytest.exe"));
 
-        // Verify token-by-token streaming produces ZERO leaked markup into delta.content!
         let mut p = StreamToolParser::new(false);
         let mut out_text = String::new();
         let mut out_calls = Vec::new();
@@ -1627,7 +1965,6 @@ mod tests {
         events.extend(evs2);
 
         assert_eq!(out_text.trim(), "Running check.");
-        // Must emit Start + multiple live ArgsDelta chunks BEFORE the invoke closes!
         let starts: Vec<_> = events.iter().filter(|e| matches!(e, StreamToolDelta::Start { .. })).collect();
         let arg_chunks: Vec<&str> = events
             .iter()
@@ -1642,5 +1979,86 @@ mod tests {
         let parsed: Value = serde_json::from_str(&joined).expect("streamed args must form valid JSON");
         assert_eq!(parsed["timeoutMs"], 180000);
         assert_eq!(parsed["command"], "Write-Output \"hello\\nworld\"; Get-Item 'D:\\My Dev'");
+    }
+
+    #[test]
+    fn parses_and_streams_chinese_hybrid_call_tag_with_trailing_dsml_parameter() {
+        let payloads = [
+            "<｜调用｜>{\"arguments\":{\"command\":\"ruff check\",\"description\":\"Run final checks\",\"timeoutMs\":180000,\"workdir\":\"/workspace/repo\"},\"name\":\"pwsh\"} <｜DSML｜ parameter name=\"name\" string=\"true\">pwsh",
+            "< | 调用 | >{\"arguments\":{\"command\":\"ruff check\",\"description\":\"Run final checks\",\"timeoutMs\":180000,\"workdir\":\"/workspace/repo\"},\"name\":\"pwsh\"} < | DSML | parameter name=\"name\" string=\"true\">pwsh",
+        ];
+        for raw in payloads {
+            let (clean, calls) = parse_tool_calls_from_text(raw);
+            assert!(clean.is_empty(), "leaked text in non-streaming: {:?}", clean);
+            let arr = calls.expect("expected parsed tool call");
+            assert_eq!(arr.as_array().unwrap().len(), 1);
+            assert_eq!(arr[0]["function"]["name"], "pwsh");
+            let args: Value = serde_json::from_str(arr[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args["command"], "ruff check");
+            assert_eq!(args["timeoutMs"], 180000);
+
+            let mut p = StreamToolParser::new(true);
+            let mut out_text = String::new();
+            let mut out_calls = Vec::new();
+            let chars: Vec<char> = raw.chars().collect();
+            for chunk in chars.chunks(3) {
+                let s: String = chunk.iter().collect();
+                let (t, c) = p.push_text(&s);
+                out_text.push_str(&t);
+                out_calls.extend(c);
+            }
+            let (t_end, c_end) = p.finish();
+            out_text.push_str(&t_end);
+            out_calls.extend(c_end);
+            assert!(out_text.trim().is_empty(), "leaked text in streaming: {:?}", out_text);
+            assert_eq!(out_calls.len(), 1);
+            assert_eq!(out_calls[0].name, "pwsh");
+            let sargs: Value = serde_json::from_str(&out_calls[0].arguments).unwrap();
+            assert_eq!(sargs["command"], "ruff check");
+        }
+
+        let no_name = "<｜调用｜>{\"arguments\":{\"command\":\"pytest -q\"}} <｜DSML｜ parameter name=\"name\" string=\"true\">pwsh";
+        let (clean2, calls2) = parse_tool_calls_from_text(no_name);
+        assert!(clean2.is_empty(), "leaked text: {:?}", clean2);
+        let arr2 = calls2.expect("expected recovered tool call");
+        assert_eq!(arr2[0]["function"]["name"], "pwsh");
+        assert!(arr2[0]["function"]["arguments"].as_str().unwrap().contains("pytest -q"));
+    }
+
+    #[test]
+    fn parses_spaced_dsml_and_json_containing_dsml_and_fences_and_reasoning_boundary() {
+        let spaced = "Running tool.< | DSML | function_calls>< | DSML | invoke name=\"read_file\">< | DSML | parameter name=\"path\" string=\"true\">src/main.rs</ | DSML | parameter></ | DSML | invoke></ | DSML | function_calls>";
+        let (clean, calls) = parse_tool_calls_from_text(spaced);
+        assert_eq!(clean, "Running tool.");
+        let arr = calls.expect("expected spaced DSML tool call");
+        assert_eq!(arr[0]["function"]["name"], "read_file");
+        let a: Value = serde_json::from_str(arr[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a["path"], "src/main.rs");
+
+        let with_literal = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"parser.rs\",\"content\":\"strip <｜DSML｜invoke> tags\"}}</tool_call>";
+        let (clean_lit, calls_lit) = parse_tool_calls_from_text(with_literal);
+        assert!(clean_lit.is_empty(), "unexpected text: {:?}", clean_lit);
+        let arr_lit = calls_lit.expect("expected intact JSON tool call");
+        let a_lit: Value = serde_json::from_str(arr_lit[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a_lit["content"], "strip <｜DSML｜invoke> tags");
+
+        let mut pf = StreamToolParser::new(true);
+        let (t1, c1) = pf.push_text("Example:\n```\nfn main() {}\n```\nDone.");
+        assert!(c1.is_empty());
+        assert!(t1.contains("fn main() {}"), "untagged fence stalled: {:?}", t1);
+        assert!(!pf.buffering_tools);
+
+        let mut pr = StreamToolParser::new(true);
+        let (r1, rc1) = pr.push_reasoning("I should avoid emitting <｜DSML｜function_calls> raw.");
+        assert!(rc1.is_empty());
+        assert!(pr.buffering_tools);
+        let (r_flush, rc_flush) = pr.flush_reasoning_boundary();
+        assert!(rc_flush.is_empty());
+        assert!(!pr.buffering_tools, "buffering_tools must reset across </think>");
+        assert!((r1 + &r_flush).contains("I should avoid emitting"));
+        let (vis, vc) = pr.push_text("Here is the final answer.");
+        let (vis2, vc2) = pr.finish();
+        assert!(vc.is_empty() && vc2.is_empty());
+        assert_eq!(vis + &vis2, "Here is the final answer.");
     }
 }

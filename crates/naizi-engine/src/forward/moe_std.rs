@@ -446,17 +446,23 @@ impl<'a> ForwardCtx<'a> {
                     && !(use_engram && cfg.engram_idx(next_lid).is_some() && w.layers[local_lid + 1].engram.is_some());
                 if lagged_mhc && self.l2_prefetch && (local_lid + 1) < w.layers.len() {
                     let lw_next = &w.layers[local_lid + 1];
-                    let (wqa_ptr, wqa_bytes) = match lw_next.wq_a {
-                        LinearWeight::MxFp8(f) => (f.w as *const c_void, (f.k as usize) * (f.n as usize)),
-                        LinearWeight::Exl3(e) => (e.trellis as *const c_void, ((e.k as usize) * (e.n as usize) * (e.rate_x2 as usize)) / 16),
+                    let lin_ptr_bytes = |lin: LinearWeight| -> (*const c_void, usize) {
+                        match lin {
+                            LinearWeight::MxFp8(f) => (f.w as *const c_void, (f.k as usize) * (f.n as usize)),
+                            LinearWeight::Exl3(e) => (e.trellis as *const c_void, ((e.k as usize) * (e.n as usize) * (e.rate_x2 as usize)) / 16),
+                        }
                     };
+                    let (wqa_ptr, wqa_bytes) = lin_ptr_bytes(lw_next.wq_a);
+                    let (wkv_ptr, wkv_bytes) = lin_ptr_bytes(lw_next.wkv);
+                    let (wqb_ptr, wqb_raw) = lin_ptr_bytes(lw_next.wq_b);
+                    let wqb_bytes = wqb_raw.min(4 * 1024 * 1024);
                     cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start pf_attn")?;
                     cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start pf_attn")?;
                     cuda_check(
                         naizi_l2_prefetch_3ptrs(
                             wqa_ptr, wqa_bytes,
-                            std::ptr::null(), 0,
-                            std::ptr::null(), 0,
+                            wkv_ptr, wkv_bytes,
+                            wqb_ptr, wqb_bytes,
                             aux_stream,
                         ),
                         "l2_prefetch_next_attn",

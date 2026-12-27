@@ -203,8 +203,10 @@ pub(crate) const RPC_TAG_DRAFT_DSPARK_LOCAL: u8 = 24;
 pub(crate) const RPC_TAG_STEP_TOKENS_COMPACT: u8 = 25;
 pub(crate) const RPC_TAG_SET_LORA_MASK: u8 = 26;
 pub(crate) const RPC_TAG_SWAP_LORA: u8 = 27;
-pub(crate) const RPC_TAG_SWAP_LORA_BYTES: u8 = 28;
-pub(crate) const RPC_TAG_PROJECT_WOB: u8 = 29;
+pub(crate) const RPC_TAG_WARM_ENGRAM_L1: u8 = 28;
+pub(crate) const RPC_TAG_VERIFY_SPEC_STEP: u8 = 29;
+pub(crate) const RPC_TAG_SWAP_LORA_BYTES: u8 = 30;
+pub(crate) const RPC_TAG_PROJECT_WOB: u8 = 31;
 
 #[inline]
 pub(crate) fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -341,7 +343,7 @@ pub(crate) fn encode_rpc_step_tokens_compact_for_rank(
     }
 }
 
-pub(crate) fn encode_rpc_step_tokens_with_prefetch(
+pub(crate) fn encode_rpc_step_tokens_ex(
     tx: &mut Vec<u8>,
     slot_ids: &[i32],
     positions: &[i32],
@@ -354,6 +356,7 @@ pub(crate) fn encode_rpc_step_tokens_with_prefetch(
     yoco_swa_min_pos: i32,
     next_ctx4: Option<&[[i32; 4]]>,
     next_is_sp4: bool,
+    split_l0_engram: bool,
 ) {
     let m = slot_ids.len() as u32;
     let has_next_pf = use_engram && next_ctx4.map(|n| !n.is_empty()).unwrap_or(false);
@@ -361,7 +364,8 @@ pub(crate) fn encode_rpc_step_tokens_with_prefetch(
         | ((use_cuda_graph as u8) << 1)
         | ((head_mode as u8) << 2)
         | ((has_next_pf as u8) << 5)
-        | (((has_next_pf && next_is_sp4) as u8) << 6);
+        | (((has_next_pf && next_is_sp4) as u8) << 6)
+        | (((use_engram && split_l0_engram) as u8) << 7);
     tx.clear();
     tx.push(RPC_TAG_STEP_TOKENS);
     push_u32(tx, m);
@@ -384,6 +388,108 @@ pub(crate) fn encode_rpc_step_tokens_with_prefetch(
     }
 }
 
+pub(crate) fn encode_rpc_step_tokens_with_prefetch(
+    tx: &mut Vec<u8>,
+    slot_ids: &[i32],
+    positions: &[i32],
+    token_ids: &[i32],
+    ctx4_batch: &[[i32; 4]],
+    use_engram: bool,
+    use_cuda_graph: bool,
+    head_mode: HeadMode,
+    yoco_keep: i32,
+    yoco_swa_min_pos: i32,
+    next_ctx4: Option<&[[i32; 4]]>,
+    next_is_sp4: bool,
+) {
+    encode_rpc_step_tokens_ex(
+        tx, slot_ids, positions, token_ids, ctx4_batch,
+        use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos,
+        next_ctx4, next_is_sp4, false,
+    );
+}
+
+pub(crate) fn encode_rpc_step_tokens_split(
+    tx: &mut Vec<u8>,
+    slot_ids: &[i32],
+    positions: &[i32],
+    token_ids: &[i32],
+    ctx4_batch: &[[i32; 4]],
+    use_engram: bool,
+    use_cuda_graph: bool,
+    head_mode: HeadMode,
+    yoco_keep: i32,
+    yoco_swa_min_pos: i32,
+    split_l0_engram: bool,
+) {
+    encode_rpc_step_tokens_ex(
+        tx, slot_ids, positions, token_ids, ctx4_batch,
+        use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos,
+        None, false, split_l0_engram,
+    );
+}
+
+pub(crate) fn encode_rpc_warm_engram_l1(tx: &mut Vec<u8>, ctx4_batch: &[[i32; 4]]) {
+    tx.clear();
+    tx.push(RPC_TAG_WARM_ENGRAM_L1);
+    push_u32(tx, ctx4_batch.len() as u32);
+    if !ctx4_batch.is_empty() {
+        // SAFETY: `[i32; 4]` is contiguous POD with alignment 4 and size 16 bytes.
+        let flat = unsafe { std::slice::from_raw_parts(ctx4_batch.as_ptr() as *const i32, ctx4_batch.len() * 4) };
+        push_i32_slice(tx, flat);
+    }
+}
+
+pub(crate) fn encode_rpc_verify_spec_step(
+    tx: &mut Vec<u8>,
+    tree_spec: Option<(i32, i32, i32, i32, &[u32; 16], &[i32; 16])>,
+    snap_items: &[(i32, i32, i32)],
+    slot_ids: &[i32],
+    positions: &[i32],
+    token_ids: &[i32],
+    ctx4_batch: &[[i32; 4]],
+    use_engram: bool,
+    use_cuda_graph: bool,
+    head_mode: HeadMode,
+    split_l0_engram: bool,
+) {
+    let m = slot_ids.len() as u32;
+    let has_tree = tree_spec.is_some();
+    let flags: u8 = (use_engram as u8)
+        | ((use_cuda_graph as u8) << 1)
+        | ((head_mode as u8) << 2)
+        | ((has_tree as u8) << 5)
+        | (((use_engram && split_l0_engram) as u8) << 7);
+    tx.clear();
+    tx.push(RPC_TAG_VERIFY_SPEC_STEP);
+    push_u32(tx, m);
+    tx.push(flags);
+    push_u32(tx, snap_items.len() as u32);
+    for &(sl, bp, cnt) in snap_items {
+        push_i32(tx, sl);
+        push_i32(tx, bp);
+        push_i32(tx, cnt);
+    }
+    if let Some((t_sl, t_bp, t_ka, t_kb, mask_16, b_idx_16)) = tree_spec {
+        push_i32(tx, t_sl);
+        push_i32(tx, t_bp);
+        push_i32(tx, t_ka);
+        push_i32(tx, t_kb);
+        for &mv in mask_16 {
+            push_u32(tx, mv);
+        }
+        push_i32_slice(tx, b_idx_16);
+    }
+    push_i32_slice(tx, slot_ids);
+    push_i32_slice(tx, positions);
+    push_i32_slice(tx, token_ids);
+    if use_engram {
+        // SAFETY: `[i32; 4]` is contiguous POD with alignment 4 and size 16 bytes.
+        let flat = unsafe { std::slice::from_raw_parts(ctx4_batch.as_ptr() as *const i32, ctx4_batch.len() * 4) };
+        push_i32_slice(tx, flat);
+    }
+}
+
 pub(crate) fn encode_rpc_step_tokens(
     tx: &mut Vec<u8>,
     slot_ids: &[i32],
@@ -396,10 +502,10 @@ pub(crate) fn encode_rpc_step_tokens(
     yoco_keep: i32,
     yoco_swa_min_pos: i32,
 ) {
-    encode_rpc_step_tokens_with_prefetch(
+    encode_rpc_step_tokens_ex(
         tx, slot_ids, positions, token_ids, ctx4_batch,
         use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos,
-        None, false,
+        None, false, false,
     );
 }
 
@@ -550,11 +656,10 @@ pub(crate) fn send_rpc_seed_dspark_batch(
     Ok(())
 }
 
-pub(crate) fn send_rpc_snapshot_kv_batch(
-    stream: &mut TcpStream,
+pub(crate) fn encode_rpc_snapshot_kv_batch(
     tx: &mut Vec<u8>,
     items: &[(i32, i32, i32)],
-) -> Result<()> {
+) {
     tx.clear();
     tx.push(RPC_TAG_SNAPSHOT_KV_BATCH);
     push_u32(tx, items.len() as u32);
@@ -563,8 +668,6 @@ pub(crate) fn send_rpc_snapshot_kv_batch(
         push_i32(tx, bp);
         push_i32(tx, cnt);
     }
-    stream.write_all(tx)?;
-    Ok(())
 }
 
 pub(crate) fn send_rpc_rollback_kv_batch(
@@ -643,14 +746,12 @@ pub(crate) fn send_rpc_draft_dspark(
     Ok(())
 }
 
-pub(crate) fn send_rpc_snapshot_kv(stream: &mut TcpStream, tx: &mut Vec<u8>, slot_id: i32, base_pos: i32, snap_cnt: i32) -> Result<()> {
+pub(crate) fn encode_rpc_snapshot_kv(tx: &mut Vec<u8>, slot_id: i32, base_pos: i32, snap_cnt: i32) {
     tx.clear();
     tx.push(RPC_TAG_SNAPSHOT_KV);
     push_i32(tx, slot_id);
     push_i32(tx, base_pos);
     push_i32(tx, snap_cnt);
-    stream.write_all(tx)?;
-    Ok(())
 }
 
 pub(crate) fn send_rpc_rollback_kv(stream: &mut TcpStream, tx: &mut Vec<u8>, slot_id: i32, base_pos: i32, new_len: i32, restore_cnt: i32) -> Result<()> {
@@ -682,8 +783,7 @@ pub(crate) fn send_rpc_fork_slot_kv(stream: &mut TcpStream, tx: &mut Vec<u8>, sr
     Ok(())
 }
 
-pub(crate) fn send_rpc_set_tree_spec(
-    stream: &mut TcpStream,
+pub(crate) fn encode_rpc_set_tree_spec(
     tx: &mut Vec<u8>,
     active: bool,
     slot_id: i32,
@@ -692,7 +792,7 @@ pub(crate) fn send_rpc_set_tree_spec(
     k_b: i32,
     mask_16: &[u32; 16],
     b_idx_16: &[i32; 16],
-) -> Result<()> {
+) {
     tx.clear();
     tx.push(RPC_TAG_SET_TREE_SPEC);
     tx.push(active as u8);
@@ -708,8 +808,6 @@ pub(crate) fn send_rpc_set_tree_spec(
             push_i32(tx, bi);
         }
     }
-    stream.write_all(tx)?;
-    Ok(())
 }
 
 pub(crate) fn send_rpc_commit_tree_b(

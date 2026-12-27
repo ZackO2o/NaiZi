@@ -51,76 +51,28 @@ impl SchedulerLoop {
                     let mut t_draft_est_ms: f32 = 0.0;
 
                     if all_lookup_hit {
-                        // 0.0 ms Draft Cost! Very long Suffix Automaton hits (mlen>=16) or prompt-scoped SpecMem unlock wide-jump K<=23;
-                        // medium matches (mlen=6..15) stay at the exact M=16 Pareto sweet spot (K<=15)!
-                        for bi in 0..b {
-                            let (ref lk, is4, is_same_sm, mlen) = lk_drafts[bi];
-                            let mut lk_cap = if b == 1 {
-                                if is_same_sm || mlen >= 16 {
-                                    lk.len().min(wide_k)
-                                } else if mlen >= 10 {
-                                    lk.len().min(11usize.min(wide_k))
-                                } else if mlen >= 6 {
-                                    lk.len().min(9usize.min(wide_k))
-                                } else if is4 {
-                                    lk.len().min(7)
-                                } else {
-                                    lk.len().min(4)
-                                }
-                            } else if is4 {
-                                lk.len().min(max_lk)
-                            } else {
-                                lk.len().min(4)
-                            };
-                            // Never speculate past max_tokens or thinking budget (prevents wasted verify rows and thinking overshoot!)
-                            let s_lk = &self.active[dec_indices[bi]];
-                            let rem_tok_budget = s_lk
-                                .params
-                                .max_tokens
-                                .saturating_sub(s_lk.generated_ids.len() + 1);
-                            let rem_think_budget = s_lk.remaining_thinking_budget().unwrap_or(usize::MAX);
-                            lk_cap = lk_cap.min(rem_tok_budget).min(rem_think_budget);
-                            // Bucket wide B=1 jumps (>15) onto 4-row CUDA Graph boundaries (M=20/24/28/32 -> K=19/23/27/31)
-                            if b == 1 && lk_cap > 15 {
-                                let m_tot = lk_cap + 1;
-                                let aligned_m = (m_tot & !3).max(16);
-                                lk_cap = aligned_m - 1;
-                            }
-                            slot_drafts[bi] = lk[..lk_cap].to_vec();
-                            let p_step = if is_same_sm || mlen >= 10 {
-                                0.96f32
-                            } else if mlen >= 6 {
-                                0.94f32
-                            } else if is4 {
-                                0.90f32
-                            } else {
-                                0.86f32
-                            };
-                            slot_confs[bi] = vec![p_step; lk_cap];
-                            is_lookup_slot[bi] = true;
-                        }
-                        // For B >= 8 Swarm lockstep, bucket total_m_ver cleanly to a multiple of 8 to avoid odd CUDA Graph thrash!
-                        if b >= 8 {
-                            let tot: usize = slot_drafts.iter().map(|v| v.len() + 1).sum();
-                            let rem = tot & 7;
-                            if rem != 0 {
-                                let mut drop = rem;
-                                for bi in (0..b).rev() {
-                                    if drop == 0 {
-                                        break;
-                                    }
-                                    if slot_drafts[bi].len() > 3 {
-                                        slot_drafts[bi].pop();
-                                        slot_confs[bi].pop();
-                                        drop -= 1;
-                                    }
-                                }
-                            }
-                        }
+                        self.plan_all_lookup_hit_drafts(
+                            dec_indices,
+                            &lk_drafts,
+                            wide_k,
+                            max_lk,
+                            &mut slot_drafts,
+                            &mut slot_confs,
+                            &mut is_lookup_slot,
+                        );
                     } else if tree_dspark_on
                         && b == 1
                         && k_spec == 5
                         && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4)
+                        && (!all_greedy || self.active[dec_indices[0]].accept_ema < {
+                            static TREE_MAX_EMA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                            *TREE_MAX_EMA.get_or_init(|| {
+                                std::env::var("NAIZI_TREE_MAX_EMA")
+                                    .ok()
+                                    .and_then(|v| v.parse::<f32>().ok())
+                                    .unwrap_or(99.0f32)
+                            })
+                        })
                     {
                         static MAX_K_TREE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                         let max_k_tree = *MAX_K_TREE.get_or_init(|| {
@@ -136,9 +88,11 @@ impl SchedulerLoop {
                         let ema0 = self.active[idx0].accept_ema;
                         let k_tree: usize = if ema0 < k_tree_thresh {
                             3
-                        } else if ema0 < 2.1f32 {
+                        } else if chain2_on {
+                            // Keep exact trained dspark_block_size=5 so in-distribution Chain-2 (5+5=10)
+                            // fires cleanly on Code/Structured/Prose instead of out-of-distribution single-pass K=7..8!
                             5
-                        } else if chain2_on && ema0 >= 4.2f32 {
+                        } else if ema0 < 2.1f32 {
                             5
                         } else if ema0 < 3.6f32 {
                             7usize.min(max_k_tree)
@@ -156,6 +110,11 @@ impl SchedulerLoop {
                                 s0.params.top_k,
                             )
                         };
+                        // Overlap root token L1 Engram NVMe fetch behind 2.65 ms D-Spark Tree GPU draft!
+                        {
+                            let c0 = Self::slot_root_ctx4(&self.active[idx0], pad, img_tok);
+                            self.engine.warm_engram_l1(&[c0]);
+                        }
                         let (td, tc, td_top32, d_ms_raw) = try_step!(self, None, self.engine.draft_dspark_tree(
                             self.active[idx0].slot_id,
                             self.active[idx0].root_tok,
@@ -175,11 +134,11 @@ impl SchedulerLoop {
                             let mut cap = lk.len().min(if is_same_sm || mlen >= 16 {
                                 wide_k
                             } else if mlen >= 10 {
-                                11usize.min(wide_k)
+                                13usize.min(wide_k)
                             } else if mlen >= 6 {
                                 9usize.min(wide_k)
                             } else {
-                                7
+                                6
                             });
                             if cap > 15 {
                                 let aligned_m = ((cap + 1) & !3).max(16);
@@ -218,24 +177,53 @@ impl SchedulerLoop {
                                 (shaped * calib).min(0.995f32)
                             };
                             let mut surv = 1.0f32;
-                            for &cf in &slot_confs[0] {
-                                surv *= map_c(cf);
+                            let mut cal5 = [0.0f32; 5];
+                            for (j, &cf) in slot_confs[0].iter().enumerate() {
+                                let mc = map_c(cf);
+                                if j < 5 {
+                                    cal5[j] = mc;
+                                }
+                                surv *= mc;
                             }
+                            let (dual_on_c2, c_th_c2, p_th_c2, _) = c1_dual_cutoff_cfg();
+                            let prefix_unpruned = !dual_on_c2
+                                || naizi_dual_conf_prefix_limit(&cal5, 5, c_th_c2, p_th_c2) >= 5;
                             let last_tok = *slot_drafts[0].last().unwrap_or(&-1);
+                            static CHAIN2_MIN_EMA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                            let chain2_min_ema = *CHAIN2_MIN_EMA.get_or_init(|| {
+                                std::env::var("NAIZI_CHAIN2_MIN_EMA")
+                                    .ok()
+                                    .and_then(|v| v.parse::<f32>().ok())
+                                    .unwrap_or(2.0f32)
+                            });
+                            static CHAIN2_THRESH_T0: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                            let c2_t0 = *CHAIN2_THRESH_T0.get_or_init(|| {
+                                std::env::var("NAIZI_CHAIN2_THRESH")
+                                    .ok()
+                                    .and_then(|v| v.parse::<f32>().ok())
+                                    .unwrap_or(0.36f32)
+                            });
                             let c2_thresh = if self.active[idx0].params.temperature <= 0.01 {
-                                if self.active[idx0].accept_ema >= 2.8f32 { 0.22f32 } else { 0.30f32 }
+                                c2_t0
                             } else if self.active[idx0].params.temperature <= 0.35 {
-                                0.58f32
+                                (c2_t0 + 0.14f32).min(0.60f32)
                             } else {
-                                0.72f32
+                                (c2_t0 + 0.26f32).min(0.72f32)
                             };
-                            if chain2_on && k_tree == 5 && last_tok != eos && last_tok != TOK_EOT && surv >= c2_thresh {
-                                let c2_items = vec![(
-                                    self.active[idx0].slot_id,
-                                    last_tok,
-                                    self.active[idx0].apos,
-                                    self.active[idx0].apos + 5,
-                                )];
+                            if chain2_on
+                                && k_tree == 5
+                                && self.active[idx0].accept_ema >= chain2_min_ema
+                                && prefix_unpruned
+                                && last_tok != eos
+                                && last_tok != TOK_EOT
+                                && surv >= c2_thresh
+                            {
+                                // Overlap Round-1 a0..a4 L1 Engram NVMe fetch behind 2.9 ms Chain-2 GPU draft!
+                                let warm_r1 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 0, 5, pad, img_tok);
+                                self.engine.warm_engram_l1(&warm_r1);
+                                let slot_id0 = self.active[idx0].slot_id;
+                                let orig_apos0 = self.active[idx0].apos;
+                                let c2_items = [(slot_id0, last_tok, orig_apos0, orig_apos0 + 5)];
                                 let sp2 = {
                                     let s0 = &self.active[idx0];
                                     DsparkSampleParams::coupled_for(
@@ -247,15 +235,128 @@ impl SchedulerLoop {
                                         s0.params.top_k,
                                     )
                                 };
-                                let (r2_drafts, r2_confs, r2_top32, _) = try_step!(self, None, self.engine.draft_dspark_batch_chain2(&c2_items, &[sp2]), "dspark_chain2");
-                                t_draft_est_ms += 2.85f32;
+                                let (r2_drafts, r2_confs, r2_top32, c2_ms) = try_step!(
+                                    self, None,
+                                    self.engine.draft_dspark_batch_chain2(&c2_items, &[sp2]),
+                                    "dspark_tree_chain2"
+                                );
+                                t_draft_est_ms += (c2_ms as f32).clamp(1.2f32, 4.5f32);
                                 slot_drafts[0].extend_from_slice(&r2_drafts[0..5]);
+                                let mut surv_c2 = 1.0f32;
                                 for &cf in &r2_confs[0..5] {
-                                    slot_confs[0].push((cf * 0.96f32).clamp(0.0, 1.0));
+                                    let adj = (cf * 0.98f32).clamp(0.0, 1.0);
+                                    slot_confs[0].push(adj);
+                                    surv_c2 *= map_c(adj);
                                 }
                                 if !r2_top32.is_empty() {
                                     for j in 0..5 {
                                         slot_draft_q[0].push(extract_q_slice(&r2_top32, j));
+                                    }
+                                }
+                                // Adaptive Chain-3 (K=15 -> M=16 Hybrid TC!) & Chain-4 (K=19 -> M=20) on high-survival Code/Structured!
+                                static CHAIN3_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                let chain3_on = *CHAIN3_ON.get_or_init(|| {
+                                    std::env::var("NAIZI_CHAIN3").map(|v| v != "0").unwrap_or(true)
+                                });
+                                static CHAIN3_THRESH_T0: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                                let c3_t0 = *CHAIN3_THRESH_T0.get_or_init(|| {
+                                    std::env::var("NAIZI_CHAIN3_THRESH")
+                                        .ok()
+                                        .and_then(|v| v.parse::<f32>().ok())
+                                        .unwrap_or(0.42f32)
+                                });
+                                let c3_thresh = if self.active[idx0].params.temperature <= 0.01 {
+                                    c3_t0
+                                } else {
+                                    (c3_t0 + 0.16f32).min(0.68f32)
+                                };
+                                let last_tok2 = *slot_drafts[0].last().unwrap_or(&-1);
+                                let rem_for_c3 = self.active[idx0]
+                                    .params
+                                    .max_tokens
+                                    .saturating_sub(self.active[idx0].generated_ids.len() + 1);
+                                if chain3_on
+                                    && rem_for_c3 >= 12
+                                    && last_tok2 != eos
+                                    && last_tok2 != TOK_EOT
+                                    && surv_c2 >= c3_thresh
+                                {
+                                    // Overlap Round-2 a5..a9 L1 Engram NVMe fetch behind ~2.8 ms Chain-3 GPU draft!
+                                    let warm_r2 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 5, 10, pad, img_tok);
+                                    self.engine.warm_engram_l1(&warm_r2);
+                                    let c3_items = [(slot_id0, last_tok2, orig_apos0, orig_apos0 + 10)];
+                                    let sp3 = {
+                                        let s0 = &self.active[idx0];
+                                        DsparkSampleParams::coupled_for(
+                                            b,
+                                            s0.params.seed,
+                                            s0.apos + 12,
+                                            s0.params.temperature,
+                                            s0.params.top_p,
+                                            s0.params.top_k,
+                                        )
+                                    };
+                                    let (r3_drafts, r3_confs, r3_top32, c3_ms) = try_step!(
+                                        self, None,
+                                        self.engine.draft_dspark_batch_chain_round(&c3_items, &[sp3], 3),
+                                        "dspark_tree_chain3"
+                                    );
+                                    t_draft_est_ms += (c3_ms as f32).clamp(1.2f32, 4.5f32);
+                                    slot_drafts[0].extend_from_slice(&r3_drafts[0..5]);
+                                    let mut surv_c3 = 1.0f32;
+                                    for &cf in &r3_confs[0..5] {
+                                        let adj = (cf * 0.96f32).clamp(0.0, 1.0);
+                                        slot_confs[0].push(adj);
+                                        surv_c3 *= map_c(adj);
+                                    }
+                                    if !r3_top32.is_empty() {
+                                        for j in 0..5 {
+                                            slot_draft_q[0].push(extract_q_slice(&r3_top32, j));
+                                        }
+                                    }
+                                    // Chain-4 (K=19 -> M=20) on ultra-high-survival Structured JSON / boilerplate Code!
+                                    static CHAIN4_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                    let chain4_on = *CHAIN4_ON.get_or_init(|| {
+                                        std::env::var("NAIZI_CHAIN4").map(|v| v != "0").unwrap_or(true)
+                                    });
+                                    let last_tok3 = *slot_drafts[0].last().unwrap_or(&-1);
+                                    if chain4_on
+                                        && self.active[idx0].params.temperature <= 0.01
+                                        && rem_for_c3 >= 18
+                                        && last_tok3 != eos
+                                        && last_tok3 != TOK_EOT
+                                        && surv_c3 >= 0.48f32
+                                    {
+                                        // Overlap Round-3 a10..a14 L1 Engram NVMe fetch behind ~2.8 ms Chain-4 GPU draft!
+                                        let warm_r3 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 10, 15, pad, img_tok);
+                                        self.engine.warm_engram_l1(&warm_r3);
+                                        let c4_items = [(slot_id0, last_tok3, orig_apos0, orig_apos0 + 15)];
+                                        let sp4 = {
+                                            let s0 = &self.active[idx0];
+                                            DsparkSampleParams::coupled_for(
+                                                b,
+                                                s0.params.seed,
+                                                s0.apos + 17,
+                                                s0.params.temperature,
+                                                s0.params.top_p,
+                                                s0.params.top_k,
+                                            )
+                                        };
+                                        let (r4_drafts, r4_confs, r4_top32, c4_ms) = try_step!(
+                                            self, None,
+                                            self.engine.draft_dspark_batch_chain_round(&c4_items, &[sp4], 4),
+                                            "dspark_tree_chain4"
+                                        );
+                                        t_draft_est_ms += (c4_ms as f32).clamp(1.2f32, 4.5f32);
+                                        slot_drafts[0].extend_from_slice(&r4_drafts[0..4]);
+                                        for &cf in &r4_confs[0..4] {
+                                            slot_confs[0].push((cf * 0.94f32).clamp(0.0, 1.0));
+                                        }
+                                        if !r4_top32.is_empty() {
+                                            for j in 0..4 {
+                                                slot_draft_q[0].push(extract_q_slice(&r4_top32, j));
+                                            }
+                                        }
                                     }
                                 }
                             } else {
@@ -305,191 +406,23 @@ impl SchedulerLoop {
                             }
                         }
                     } else {
-                        let draft_items: Vec<(i32, i32, i32)> = dec_indices
-                            .iter()
-                            .map(|&idx| {
-                                let s = &self.active[idx];
-                                (s.slot_id, s.root_tok, s.apos)
-                            })
-                            .collect();
-                        let mut k_draft = if narrow_dspark_on
-                            && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4)
-                        {
-                            if b == 1 {
-                                static WIDTH_GUARD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                                let use_guard = *WIDTH_GUARD_ON.get_or_init(|| {
-                                    std::env::var("NAIZI_DRAFT_WIDTH_GUARD").map(|v| v != "0").unwrap_or(true)
-                                });
-                                if use_guard {
-                                    self.active[dec_indices[0]].draft_width_guard.current_k(k_spec)
-                                } else {
-                                    let ema = self.active[dec_indices[0]].accept_ema;
-                                    if ema < 1.35f32 {
-                                        2usize.min(k_spec)
-                                    } else if ema < 2.05f32 {
-                                        3usize.min(k_spec)
-                                    } else {
-                                        k_spec
-                                    }
-                                }
-                            } else {
-                                let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
-                                if mean_ema < 2.15f32 {
-                                    3usize.min(k_spec)
-                                } else {
-                                    k_spec
-                                }
-                            }
-                        } else {
-                            k_spec
-                        };
-                        // Single-pass K=6..7 horizon on B=2..8 (stays inside Tier-1 MoE M<=144!) and K=3..5 on B=9..32!
-                        if b >= 2 {
-                            static BATCH_MAX_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-                            let batch_max_k = *BATCH_MAX_K.get_or_init(|| {
-                                std::env::var("NAIZI_DSPARK_BATCH_MAX_K")
-                                    .ok()
-                                    .and_then(|v| v.parse::<usize>().ok())
-                                    .unwrap_or(7)
-                                    .clamp(5, 8)
-                            });
-                            let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
-                            let max_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).fold(0.0f32, f32::max);
-                            // Size 3L D-Spark draft horizon using blend of mean + max EMA so heterogeneous Code+Prose batches
-                            // feed full candidates into the Waterfill allocator, which trims weak slots before 40L verify!
-                            let draft_ema = 0.55f32 * mean_ema + 0.45f32 * max_ema;
-                            if b <= 4 {
-                                k_draft = if draft_ema >= 2.8f32 {
-                                    7usize.min(batch_max_k)
-                                } else if draft_ema >= 1.8f32 {
-                                    6usize.min(batch_max_k)
-                                } else {
-                                    4usize
-                                };
-                            } else if b <= 8 {
-                                // Blackwell Hybrid Cold/Hot TC dec16_kw2_e4m3 MoE (M>=18) -> unlock K=4..6 on C8!
-                                k_draft = if draft_ema >= 2.3f32 {
-                                    6usize.min(batch_max_k)
-                                } else if draft_ema >= 1.5f32 {
-                                    5usize
-                                } else {
-                                    4usize
-                                };
-                            } else if b <= 16 {
-                                let cap_k = if draft_ema < 1.45f32 { 3usize } else if draft_ema < 2.2f32 { 4usize } else { 5usize };
-                                k_draft = k_draft.min(cap_k);
-                            } else {
-                                // B=17..32 (TP4 C=32): full K=5 on greedy Swarm from step 0; K=2 on Prose, K=3..5 on Code!
-                                let cap_k = if all_greedy {
-                                    5usize
-                                } else if mean_ema < 1.75f32 {
-                                    2usize
-                                } else if mean_ema < 2.25f32 {
-                                    3usize
-                                } else if mean_ema < 2.75f32 {
-                                    4usize
-                                } else {
-                                    5usize
-                                };
-                                k_draft = k_draft.min(cap_k);
-                            }
-                        }
-                        let sp_vec: Vec<DsparkSampleParams> = dec_indices
-                            .iter()
-                            .map(|&idx| {
-                                let s = &self.active[idx];
-                                DsparkSampleParams::coupled_for(
-                                    b,
-                                    s.params.seed,
-                                    s.apos + 2,
-                                    s.params.temperature,
-                                    s.params.top_p,
-                                    s.params.top_k,
-                                )
-                            })
-                            .collect();
-                        let (r1_drafts, r1_confs, r1_top32, d_ms_raw) = try_step!(self, None, self.engine.draft_dspark_batch_k_sampled(&draft_items, k_draft, &sp_vec), "dspark_batch_k");
-                        let b_slot = b.min(32);
-                        let d_ms = d_ms_raw as f32;
-                        if d_ms < 50.0f32 {
-                            self.draft_ms_ema[b_slot] = 0.78f32 * self.draft_ms_ema[b_slot] + 0.22f32 * d_ms;
-                        }
-                        t_draft_est_ms = self.draft_ms_ema[b_slot];
-
-                        let mut want_chain2 = false;
-                        for (bi, &idx) in dec_indices.iter().enumerate() {
-                            let (ref lk, is4, is_same_sm, _) = lk_drafts[bi];
-                            let d1 = &r1_drafts[bi * k_draft..(bi + 1) * k_draft];
-                            let c1 = &r1_confs[bi * k_draft..(bi + 1) * k_draft];
-                            let lk_agrees = is4 && lk.len() >= 3 && (is_same_sm || (!d1.is_empty() && lk[0] == d1[0]));
-                            if lookup_on && lk_agrees {
-                                slot_drafts[bi] = lk.clone();
-                                slot_confs[bi] = vec![0.94f32; lk.len()];
-                                is_lookup_slot[bi] = true;
-                            } else {
-                                slot_drafts[bi].extend_from_slice(d1);
-                                slot_confs[bi].extend_from_slice(c1);
-                                if !r1_top32.is_empty() {
-                                    for j in 0..k_draft {
-                                        slot_draft_q[bi].push(extract_q_slice(&r1_top32, bi * k_draft + j));
-                                    }
-                                }
-                                if chain2_on && k_draft == k_spec && b == 1 && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4) {
-                                    let calib = self.active[idx].conf_calib;
-                                    let mut surv = 1.0f32;
-                                    for &cf in c1 {
-                                        surv *= (cf.clamp(0.0, 1.0) * calib).min(0.995f32);
-                                    }
-                                    let last_tok = d1[k_draft - 1];
-                                    if last_tok != eos && last_tok != TOK_EOT && surv >= 0.48f32 {
-                                        want_chain2 = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        if want_chain2 {
-                            let c2_items: Vec<(i32, i32, i32, i32)> = dec_indices
-                                .iter()
-                                .enumerate()
-                                .map(|(bi, &idx)| {
-                                    let s = &self.active[idx];
-                                    let r1_last = r1_drafts[bi * k_draft + k_draft - 1];
-                                    (s.slot_id, r1_last, s.apos, s.apos + k_draft as i32)
-                                })
-                                .collect();
-                            let sp2_vec: Vec<DsparkSampleParams> = dec_indices
-                                .iter()
-                                .map(|&idx| {
-                                    let s = &self.active[idx];
-                                    DsparkSampleParams::coupled_for(
-                                        b,
-                                        s.params.seed,
-                                        s.apos + 2 + k_draft as i32,
-                                        s.params.temperature,
-                                        s.params.top_p,
-                                        s.params.top_k,
-                                    )
-                                })
-                                .collect();
-                            let (r2_drafts, r2_confs, r2_top32, _) = try_step!(self, None, self.engine.draft_dspark_batch_chain2(&c2_items, &sp2_vec), "dspark_chain2");
-                            t_draft_est_ms += 2.6f32 + 0.25f32 * (b as f32);
-                            for bi in 0..b {
-                                if !is_lookup_slot[bi] {
-                                    let d2 = &r2_drafts[bi * k_spec..(bi + 1) * k_spec];
-                                    let c2 = &r2_confs[bi * k_spec..(bi + 1) * k_spec];
-                                    slot_drafts[bi].extend_from_slice(d2);
-                                    for &cf in c2 {
-                                        slot_confs[bi].push((cf * 0.96f32).clamp(0.0, 1.0));
-                                    }
-                                    if !r2_top32.is_empty() {
-                                        for j in 0..k_spec {
-                                            slot_draft_q[bi].push(extract_q_slice(&r2_top32, bi * k_spec + j));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        t_draft_est_ms = self.plan_batch_dspark_drafts(
+                            dec_indices,
+                            &lk_drafts,
+                            k_spec,
+                            wide_k,
+                            narrow_dspark_on,
+                            lookup_on,
+                            chain2_on,
+                            all_greedy,
+                            pad,
+                            eos,
+                            img_tok,
+                            &mut slot_drafts,
+                            &mut slot_confs,
+                            &mut slot_draft_q,
+                            &mut is_lookup_slot,
+                        )?;
                     }
 
                     // 4a1b. NaiZi Hybrid Speculation: rejection-posterior feedback & post-draft suffix tail extension.
@@ -499,8 +432,6 @@ impl SchedulerLoop {
                         &mut slot_drafts,
                         &mut slot_confs,
                         tree_has_b,
-                        tree_has_c,
-                        tree_has_d,
                         &tree_b_toks,
                         &mut tree_b_confs,
                         lookup_on,
@@ -509,116 +440,28 @@ impl SchedulerLoop {
                     );
 
                     // 4a2. Online Confidence Calibration + Marginal-Gain Waterfill AdaptiveDraftHorizon (+ 2-Level Tree A/B/C/D for B==1!)
-                    let max_k_per_slot: Vec<usize> = (0..b)
-                        .map(|bi| {
-                            let s = &self.active[dec_indices[bi]];
-                            let rem_budget = s.params.max_tokens.saturating_sub(s.generated_ids.len() + 1);
-                            let rem_think = s.remaining_thinking_budget().unwrap_or(usize::MAX);
-                            let base_cap = if b == 1 {
-                                if is_lookup_slot[0] { wide_k } else { 10usize }
-                            } else if is_lookup_slot[bi] {
-                                if b <= 4 { 12usize.min(wide_k) } else if b <= 8 { 10usize.min(wide_k) } else { 6usize }
-                            } else if b <= 4 {
-                                7usize
-                            } else if b <= 8 {
-                                6usize
-                            } else {
-                                5usize
-                            };
-                            base_cap.min(rem_budget).min(rem_think)
-                        })
-                        .collect();
-                    let mut k_use_vec: Vec<usize> = slot_drafts
-                        .iter()
-                        .enumerate()
-                        .map(|(bi, v)| v.len().min(max_k_per_slot[bi]))
-                        .collect();
-                    let mut k_b_use: usize = 0;
-                    let mut k_c_use: usize = 0;
-                    let mut k_d_use: usize = 0;
-                    let mut pred_gain_vec = vec![0.0f32; b];
-                    if adaptive_on && !all_lookup_hit {
-                        let use_greedy_ema = all_greedy && b >= 8;
-                        let step_cost_ms = |q: usize| -> f32 {
-                            let t_ver = if b == 1 && q < self.ver_ms_ema_b1.len() {
-                                self.ver_ms_ema_b1[q]
-                            } else if use_greedy_ema && q < self.ver_ms_ema_greedy.len() {
-                                self.ver_ms_ema_greedy[q]
-                            } else if q == b && b < self.nospec_ms_ema.len() {
-                                self.ver_ms_ema[q].max(self.nospec_ms_ema[b])
-                            } else if q < self.ver_ms_ema.len() {
-                                self.ver_ms_ema[q]
-                            } else {
-                                self.ver_ms_ema[192] + 0.45f32 * ((q - 192) as f32)
-                            };
-                            let fixed_post_ms = if b == 1 { 1.15f32 } else { 0.85f32 };
-                            t_draft_est_ms + fixed_post_ms + t_ver
-                        };
-                        if (tree_has_b || tree_has_c || tree_has_d) && b == 1 && !is_lookup_slot[0] && max_k_per_slot[0] > 0 {
-                            let idx0 = dec_indices[0];
-                            let is_greedy0 = self.active[idx0].params.temperature <= 0.01;
-                            let inp = TreeHorizonInput {
-                                slot_confs: &slot_confs[0],
-                                lim_a: slot_drafts[0].len().min(max_k_per_slot[0]),
-                                calib: self.active[idx0].conf_calib,
-                                is_greedy: is_greedy0,
-                                tree_has_b: tree_has_b && max_k_per_slot[0] >= 3,
-                                tree_b_toks,
-                                tree_b_confs,
-                                tree_has_c: tree_has_c && max_k_per_slot[0] >= 3,
-                                tree_c_confs,
-                                tree_has_d: tree_has_d && max_k_per_slot[0] >= 1,
-                                tree_d_conf,
-                                eos,
-                            };
-                            let (best_ka, best_kb, best_kc, best_kd, best_gain) = select_b1_tree_horizon(&inp, step_cost_ms);
-                            let cap0 = max_k_per_slot[0];
-                            k_use_vec[0] = best_ka.min(cap0);
-                            k_b_use = best_kb.min(cap0);
-                            k_c_use = best_kc.min(cap0.saturating_sub(1));
-                            k_d_use = best_kd.min(cap0);
-                            pred_gain_vec[0] = best_gain;
-                        } else {
-                            let calibs: Vec<f32> = dec_indices.iter().map(|&idx| self.active[idx].conf_calib).collect();
-                            static TAIL_ALPHA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-                            let tail_alpha = *TAIL_ALPHA.get_or_init(|| {
-                                std::env::var("NAIZI_WATERFILL_TAIL_ALPHA")
-                                    .ok()
-                                    .and_then(|s| s.parse::<f32>().ok())
-                                    .filter(|v| v.is_finite() && (0.0..=0.5).contains(v))
-                                    .unwrap_or(0.15f32)
-                            });
-                            let tail_weights: Option<Vec<f32>> = if b >= 2 && tail_alpha > 0.0 {
-                                let rems: Vec<usize> = dec_indices
-                                    .iter()
-                                    .map(|&idx| {
-                                        let s = &self.active[idx];
-                                        s.params.max_tokens.saturating_sub(s.generated_ids.len()).min(2048)
-                                    })
-                                    .collect();
-                                let max_rem = rems.iter().copied().max().unwrap_or(1).max(1) as f32;
-                                Some(rems.into_iter().map(|r| 1.0f32 + tail_alpha * ((r as f32) / max_rem)).collect())
-                            } else {
-                                None
-                            };
-                            let (wf_k, wf_gain) = compute_waterfill_k_budget(
-                                &slot_confs,
-                                &max_k_per_slot,
-                                &calibs,
-                                &is_lookup_slot,
-                                tail_weights.as_deref(),
-                                all_greedy,
-                                dspark_conf_pow(),
-                                192,
-                                step_cost_ms,
-                            );
-                            k_use_vec = wf_k;
-                            pred_gain_vec = wf_gain;
-                        }
-                    }
+                    let (k_use_vec, k_b_use, k_c_use, k_d_use, pred_gain_vec) = self.select_speculative_horizon(
+                        dec_indices,
+                        &slot_drafts,
+                        &slot_confs,
+                        &is_lookup_slot,
+                        wide_k,
+                        adaptive_on,
+                        all_lookup_hit,
+                        all_greedy,
+                        t_draft_est_ms,
+                        tree_has_b,
+                        tree_has_c,
+                        tree_has_d,
+                        tree_b_toks,
+                        tree_b_confs,
+                        tree_c_confs,
+                        tree_d_conf,
+                        eos,
+                    );
 
-                    //4b & 4c. Snapshot main-model SWA-128 ring + build variable-length verify batch (100% CUDA Graph!)
-                    let (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16) =
+                    //4b & 4c. Build variable-length verify inputs + fused snapshot/tree metadata (1-RPC verify!)
+                    let (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16, snap_items, tree_spec) =
                         self.build_spec_verify_inputs(
                             dec_indices,
                             &k_use_vec,
@@ -661,7 +504,525 @@ impl SchedulerLoop {
             k_d_use,
             tree_mask_16,
             tree_bidx_16,
+            snap_items,
+            tree_spec,
         })
+    }
+
+    fn plan_batch_dspark_drafts(
+        &mut self,
+        dec_indices: &[usize],
+        lk_drafts: &[(Vec<i32>, bool, bool, usize)],
+        k_spec: usize,
+        wide_k: usize,
+        narrow_dspark_on: bool,
+        lookup_on: bool,
+        chain2_on: bool,
+        all_greedy: bool,
+        pad: i32,
+        eos: i32,
+        img_tok: i32,
+        slot_drafts: &mut [Vec<i32>],
+        slot_confs: &mut [Vec<f32>],
+        slot_draft_q: &mut [Vec<Vec<(i32, f32)>>],
+        is_lookup_slot: &mut [bool],
+    ) -> Option<f32> {
+        let b = dec_indices.len();
+        let draft_items: Vec<(i32, i32, i32)> = dec_indices
+            .iter()
+            .map(|&idx| {
+                let s = &self.active[idx];
+                (s.slot_id, s.root_tok, s.apos)
+            })
+            .collect();
+        let mut k_draft = if narrow_dspark_on
+            && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4)
+        {
+            if b == 1 {
+                static WIDTH_GUARD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_guard = *WIDTH_GUARD_ON.get_or_init(|| {
+                    std::env::var("NAIZI_DRAFT_WIDTH_GUARD").map(|v| v != "0").unwrap_or(true)
+                });
+                if use_guard {
+                    self.active[dec_indices[0]].draft_width_guard.current_k(k_spec)
+                } else {
+                    let ema = self.active[dec_indices[0]].accept_ema;
+                    if ema < 1.35f32 {
+                        2usize.min(k_spec)
+                    } else if ema < 2.05f32 {
+                        3usize.min(k_spec)
+                    } else {
+                        k_spec
+                    }
+                }
+            } else {
+                let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
+                if mean_ema < 2.15f32 {
+                    3usize.min(k_spec)
+                } else {
+                    k_spec
+                }
+            }
+        } else {
+            k_spec
+        };
+        if b >= 2 {
+            static BATCH_MAX_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let batch_max_k = *BATCH_MAX_K.get_or_init(|| {
+                std::env::var("NAIZI_DSPARK_BATCH_MAX_K")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(7)
+                    .clamp(5, 8)
+            });
+            let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
+            let max_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).fold(0.0f32, f32::max);
+            let draft_ema = 0.55f32 * mean_ema + 0.45f32 * max_ema;
+            let max_b_pos = dec_indices.iter().map(|&idx| self.active[idx].apos).max().unwrap_or(0);
+            static C4_LONG_CTX_CAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let c4_long_ctx_cap = *C4_LONG_CTX_CAP.get_or_init(|| {
+                std::env::var("NAIZI_C4_LONG_CTX_CAP").map(|v| v != "0").unwrap_or(true)
+            });
+            static C4_MAX_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let c4_max_k = *C4_MAX_K.get_or_init(|| {
+                std::env::var("NAIZI_C4_MAX_K")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(4)
+                    .clamp(2, 7)
+            });
+            if b <= 4 {
+                if c4_long_ctx_cap && b >= 3 && max_b_pos >= 4096 {
+                    k_draft = k_draft.min(c4_max_k);
+                } else {
+                    k_draft = if draft_ema >= 2.8f32 {
+                        7usize.min(batch_max_k)
+                    } else if draft_ema >= 1.8f32 {
+                        6usize.min(batch_max_k)
+                    } else {
+                        4usize
+                    };
+                }
+            } else if b <= 8 {
+                k_draft = if draft_ema >= 2.3f32 {
+                    6usize.min(batch_max_k)
+                } else if draft_ema >= 1.5f32 {
+                    5usize
+                } else {
+                    4usize
+                };
+            } else if b <= 16 {
+                let cap_k = if draft_ema < 1.45f32 { 3usize } else if draft_ema < 2.2f32 { 4usize } else { 5usize };
+                k_draft = k_draft.min(cap_k);
+            } else {
+                let cap_k = if all_greedy {
+                    5usize
+                } else if mean_ema < 1.75f32 {
+                    2usize
+                } else if mean_ema < 2.25f32 {
+                    3usize
+                } else if mean_ema < 2.75f32 {
+                    4usize
+                } else {
+                    5usize
+                };
+                k_draft = k_draft.min(cap_k);
+            }
+        }
+        let sp_vec: Vec<DsparkSampleParams> = dec_indices
+            .iter()
+            .map(|&idx| {
+                let s = &self.active[idx];
+                DsparkSampleParams::coupled_for(
+                    b,
+                    s.params.seed,
+                    s.apos + 2,
+                    s.params.temperature,
+                    s.params.top_p,
+                    s.params.top_k,
+                )
+            })
+            .collect();
+        {
+            let root_ctx4: Vec<[i32; 4]> = dec_indices
+                .iter()
+                .map(|&idx| Self::slot_root_ctx4(&self.active[idx], pad, img_tok))
+                .collect();
+            self.engine.warm_engram_l1(&root_ctx4);
+        }
+        let (r1_drafts, r1_confs, r1_top32, d_ms_raw) = try_step!(self, None, self.engine.draft_dspark_batch_k_sampled(&draft_items, k_draft, &sp_vec), "dspark_batch_k");
+        let b_slot = b.min(32);
+        let d_ms = d_ms_raw as f32;
+        if d_ms < 50.0f32 {
+            self.draft_ms_ema[b_slot] = 0.78f32 * self.draft_ms_ema[b_slot] + 0.22f32 * d_ms;
+        }
+        let mut t_draft_est_ms = self.draft_ms_ema[b_slot];
+
+        let mut want_chain2 = false;
+        for (bi, &idx) in dec_indices.iter().enumerate() {
+            let (ref lk, is4, is_same_sm, mlen) = lk_drafts[bi];
+            let d1 = &r1_drafts[bi * k_draft..(bi + 1) * k_draft];
+            let c1 = &r1_confs[bi * k_draft..(bi + 1) * k_draft];
+            let lk_agrees = is4 && lk.len() >= 3 && (is_same_sm || (!d1.is_empty() && lk[0] == d1[0]));
+            if lookup_on && lk_agrees {
+                let mut cap = if b == 1 {
+                    lk.len().min(if is_same_sm || mlen >= 16 {
+                        wide_k
+                    } else if mlen >= 10 {
+                        13usize.min(wide_k)
+                    } else if mlen >= 6 {
+                        9usize.min(wide_k)
+                    } else {
+                        6
+                    })
+                } else {
+                    lk.len()
+                };
+                if b == 1 && cap > 15 {
+                    let aligned_m = ((cap + 1) & !3).max(16);
+                    cap = aligned_m - 1;
+                }
+                slot_drafts[bi] = lk[..cap].to_vec();
+                slot_confs[bi] = vec![if mlen >= 10 || is_same_sm { 0.96f32 } else { 0.94f32 }; cap];
+                is_lookup_slot[bi] = true;
+            } else {
+                slot_drafts[bi].extend_from_slice(d1);
+                slot_confs[bi].extend_from_slice(c1);
+                if !r1_top32.is_empty() {
+                    for j in 0..k_draft {
+                        slot_draft_q[bi].push(extract_q_slice(&r1_top32, bi * k_draft + j));
+                    }
+                }
+                if chain2_on && k_draft == k_spec && b == 1 && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4) {
+                    let calib = self.active[idx].conf_calib;
+                    let cpow = dspark_conf_pow();
+                    let mut surv = 1.0f32;
+                    for &cf in c1 {
+                        let shaped = cf.clamp(0.0, 1.0).powf(cpow);
+                        surv *= (shaped * calib).min(0.995f32);
+                    }
+                    let last_tok = d1[k_draft - 1];
+                    let c2_th = if self.active[idx].params.temperature <= 0.01 { 0.36f32 } else { 0.54f32 };
+                    if last_tok != eos && last_tok != TOK_EOT && surv >= c2_th {
+                        want_chain2 = true;
+                    }
+                }
+            }
+        }
+
+        if want_chain2 {
+            let c2_items: Vec<(i32, i32, i32, i32)> = dec_indices
+                .iter()
+                .enumerate()
+                .map(|(bi, &idx)| {
+                    let s = &self.active[idx];
+                    let r1_last = r1_drafts[bi * k_draft + k_draft - 1];
+                    (s.slot_id, r1_last, s.apos, s.apos + k_draft as i32)
+                })
+                .collect();
+            let sp2_vec: Vec<DsparkSampleParams> = dec_indices
+                .iter()
+                .map(|&idx| {
+                    let s = &self.active[idx];
+                    DsparkSampleParams::coupled_for(
+                        b,
+                        s.params.seed,
+                        s.apos + 2 + k_draft as i32,
+                        s.params.temperature,
+                        s.params.top_p,
+                        s.params.top_k,
+                    )
+                })
+                .collect();
+            let (r2_drafts, r2_confs, r2_top32, _) = try_step!(self, None, self.engine.draft_dspark_batch_chain2(&c2_items, &sp2_vec), "dspark_chain2");
+            t_draft_est_ms += 2.6f32 + 0.25f32 * (b as f32);
+            for bi in 0..b {
+                if !is_lookup_slot[bi] {
+                    let d2 = &r2_drafts[bi * k_spec..(bi + 1) * k_spec];
+                    let c2 = &r2_confs[bi * k_spec..(bi + 1) * k_spec];
+                    slot_drafts[bi].extend_from_slice(d2);
+                    for &cf in c2 {
+                        slot_confs[bi].push((cf * 0.96f32).clamp(0.0, 1.0));
+                    }
+                    if !r2_top32.is_empty() {
+                        for j in 0..k_spec {
+                            slot_draft_q[bi].push(extract_q_slice(&r2_top32, bi * k_spec + j));
+                        }
+                    }
+                }
+            }
+        }
+        Some(t_draft_est_ms)
+    }
+
+    fn plan_all_lookup_hit_drafts(
+        &self,
+        dec_indices: &[usize],
+        lk_drafts: &[(Vec<i32>, bool, bool, usize)],
+        wide_k: usize,
+        max_lk: usize,
+        slot_drafts: &mut [Vec<i32>],
+        slot_confs: &mut [Vec<f32>],
+        is_lookup_slot: &mut [bool],
+    ) {
+        let b = dec_indices.len();
+        for bi in 0..b {
+            let (ref lk, is4, is_same_sm, mlen) = lk_drafts[bi];
+            let mut lk_cap = if b == 1 {
+                if is_same_sm || mlen >= 16 {
+                    lk.len().min(wide_k)
+                } else if mlen >= 10 {
+                    lk.len().min(15usize.min(wide_k))
+                } else if mlen >= 6 {
+                    lk.len().min(9usize.min(wide_k))
+                } else if is4 {
+                    lk.len().min(6)
+                } else {
+                    lk.len().min(4)
+                }
+            } else if is4 {
+                lk.len().min(max_lk)
+            } else {
+                lk.len().min(4)
+            };
+            let s_lk = &self.active[dec_indices[bi]];
+            let rem_tok_budget = s_lk
+                .params
+                .max_tokens
+                .saturating_sub(s_lk.generated_ids.len() + 1);
+            let rem_think_budget = s_lk.remaining_thinking_budget().unwrap_or(usize::MAX);
+            lk_cap = lk_cap.min(rem_tok_budget).min(rem_think_budget);
+            if b == 1 && lk_cap > 15 {
+                let m_tot = lk_cap + 1;
+                let aligned_m = (m_tot & !3).max(16);
+                lk_cap = aligned_m - 1;
+            }
+            slot_drafts[bi] = lk[..lk_cap].to_vec();
+            let p_step = if is_same_sm || mlen >= 10 {
+                0.96f32
+            } else if mlen >= 6 {
+                0.94f32
+            } else if is4 {
+                0.90f32
+            } else {
+                0.86f32
+            };
+            slot_confs[bi] = vec![p_step; lk_cap];
+            is_lookup_slot[bi] = true;
+        }
+        if b >= 8 {
+            let tot: usize = slot_drafts.iter().map(|v| v.len() + 1).sum();
+            let rem = tot & 7;
+            if rem != 0 {
+                let mut drop = rem;
+                for bi in (0..b).rev() {
+                    if drop == 0 {
+                        break;
+                    }
+                    if slot_drafts[bi].len() > 3 {
+                        slot_drafts[bi].pop();
+                        slot_confs[bi].pop();
+                        drop -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn select_speculative_horizon(
+        &self,
+        dec_indices: &[usize],
+        slot_drafts: &[Vec<i32>],
+        slot_confs: &[Vec<f32>],
+        is_lookup_slot: &[bool],
+        wide_k: usize,
+        adaptive_on: bool,
+        all_lookup_hit: bool,
+        all_greedy: bool,
+        t_draft_est_ms: f32,
+        tree_has_b: bool,
+        tree_has_c: bool,
+        tree_has_d: bool,
+        tree_b_toks: [i32; 3],
+        tree_b_confs: [f32; 3],
+        tree_c_confs: [f32; 2],
+        tree_d_conf: f32,
+        eos: i32,
+    ) -> (Vec<usize>, usize, usize, usize, Vec<f32>) {
+        let b = dec_indices.len();
+        let max_b_pos_cap = dec_indices.iter().map(|&idx| self.active[idx].apos).max().unwrap_or(0);
+        static C4_LONG_CTX_CAP_WF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let long_c4_m16 = b >= 3
+            && b <= 4
+            && max_b_pos_cap >= 4096
+            && *C4_LONG_CTX_CAP_WF.get_or_init(|| {
+                std::env::var("NAIZI_C4_LONG_CTX_CAP").map(|v| v != "0").unwrap_or(true)
+            });
+        let c4_max_k_cap: usize = {
+            static C4K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *C4K.get_or_init(|| {
+                std::env::var("NAIZI_C4_MAX_K")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(4)
+                    .clamp(2, 7)
+            })
+        };
+        let max_k_per_slot: Vec<usize> = (0..b)
+            .map(|bi| {
+                let s = &self.active[dec_indices[bi]];
+                let rem_budget = s.params.max_tokens.saturating_sub(s.generated_ids.len() + 1);
+                let rem_think = s.remaining_thinking_budget().unwrap_or(usize::MAX);
+                let base_cap = if b == 1 {
+                    if is_lookup_slot[0] { wide_k } else { 19usize }
+                } else if is_lookup_slot[bi] {
+                    if long_c4_m16 { 8usize.min(wide_k) } else if b <= 4 { 12usize.min(wide_k) } else if b <= 8 { 10usize.min(wide_k) } else { 6usize }
+                } else if long_c4_m16 {
+                    c4_max_k_cap
+                } else if b <= 4 {
+                    7usize
+                } else if b <= 8 {
+                    6usize
+                } else {
+                    5usize
+                };
+                base_cap.min(rem_budget).min(rem_think)
+            })
+            .collect();
+        let mut k_use_vec: Vec<usize> = slot_drafts
+            .iter()
+            .enumerate()
+            .map(|(bi, v)| v.len().min(max_k_per_slot[bi]))
+            .collect();
+        let mut k_b_use: usize = 0;
+        let mut k_c_use: usize = 0;
+        let mut k_d_use: usize = 0;
+        let mut pred_gain_vec = vec![0.0f32; b];
+        if adaptive_on && !all_lookup_hit {
+            let use_greedy_ema = all_greedy && b >= 8;
+            let step_cost_ms = |q: usize| -> f32 {
+                let t_ver = if b == 1 && q < self.ver_ms_ema_b1.len() {
+                    self.ver_ms_ema_b1[q]
+                } else if use_greedy_ema && q < self.ver_ms_ema_greedy.len() {
+                    self.ver_ms_ema_greedy[q]
+                } else if q == b && b < self.nospec_ms_ema.len() {
+                    self.ver_ms_ema[q].max(self.nospec_ms_ema[b])
+                } else if q < self.ver_ms_ema.len() {
+                    self.ver_ms_ema[q]
+                } else {
+                    self.ver_ms_ema[192] + 0.45f32 * ((q - 192) as f32)
+                };
+                let fixed_post_ms = if b == 1 { 0.55f32 } else { 0.65f32 };
+                t_draft_est_ms + fixed_post_ms + t_ver
+            };
+            if (tree_has_b || tree_has_c || tree_has_d) && b == 1 && !is_lookup_slot[0] && max_k_per_slot[0] > 0 {
+                let idx0 = dec_indices[0];
+                let is_greedy0 = self.active[idx0].params.temperature <= 0.01;
+                let inp = TreeHorizonInput {
+                    slot_confs: &slot_confs[0],
+                    lim_a: slot_drafts[0].len().min(max_k_per_slot[0]),
+                    calib: self.active[idx0].conf_calib,
+                    is_greedy: is_greedy0,
+                    tree_has_b: tree_has_b && max_k_per_slot[0] >= 3,
+                    tree_b_toks,
+                    tree_b_confs,
+                    tree_has_c: tree_has_c && max_k_per_slot[0] >= 3,
+                    tree_c_confs,
+                    tree_has_d: tree_has_d && max_k_per_slot[0] >= 1,
+                    tree_d_conf,
+                    eos,
+                };
+                let (best_ka, best_kb, best_kc, best_kd, best_gain) = select_b1_tree_horizon(&inp, step_cost_ms);
+                let cap0 = max_k_per_slot[0];
+                k_use_vec[0] = best_ka.min(cap0);
+                k_b_use = best_kb.min(cap0);
+                k_c_use = best_kc.min(cap0.saturating_sub(1));
+                k_d_use = best_kd.min(cap0);
+                pred_gain_vec[0] = best_gain;
+            } else {
+                let calibs: Vec<f32> = dec_indices.iter().map(|&idx| self.active[idx].conf_calib).collect();
+                static TAIL_ALPHA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                let tail_alpha = *TAIL_ALPHA.get_or_init(|| {
+                    std::env::var("NAIZI_WATERFILL_TAIL_ALPHA")
+                        .ok()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && (0.0..=0.5).contains(v))
+                        .unwrap_or(0.15f32)
+                });
+                let tail_weights: Option<Vec<f32>> = if b >= 2 && tail_alpha > 0.0 {
+                    let rems: Vec<usize> = dec_indices
+                        .iter()
+                        .map(|&idx| {
+                            let s = &self.active[idx];
+                            s.params.max_tokens.saturating_sub(s.generated_ids.len()).min(2048)
+                        })
+                        .collect();
+                    let max_rem = rems.iter().copied().max().unwrap_or(1).max(1) as f32;
+                    Some(rems.into_iter().map(|r| 1.0f32 + tail_alpha * ((r as f32) / max_rem)).collect())
+                } else {
+                    None
+                };
+                let (wf_k, wf_gain) = compute_waterfill_k_budget(
+                    slot_confs,
+                    &max_k_per_slot,
+                    &calibs,
+                    is_lookup_slot,
+                    tail_weights.as_deref(),
+                    all_greedy,
+                    dspark_conf_pow(),
+                    192,
+                    step_cost_ms,
+                );
+                k_use_vec = wf_k;
+                pred_gain_vec = wf_gain;
+            }
+        }
+        (k_use_vec, k_b_use, k_c_use, k_d_use, pred_gain_vec)
+    }
+
+    #[inline]
+    fn slot_root_ctx4(s: &ActiveSlot, pad: i32, img_tok: i32) -> [i32; 4] {
+        let base_len = s.all_tokens.len().saturating_sub(1);
+        let get_h = |back: usize| -> i32 {
+            if back == 0 {
+                s.root_tok
+            } else if base_len >= back {
+                let t = s.all_tokens[base_len - back];
+                if s.has_images && t == img_tok { pad } else { t }
+            } else {
+                pad
+            }
+        };
+        [get_h(0), get_h(1), get_h(2), get_h(3)]
+    }
+
+    fn slot_draft_span_ctx4(s: &ActiveSlot, drafts: &[i32], from: usize, to: usize, pad: i32, img_tok: i32) -> Vec<[i32; 4]> {
+        let end = to.min(drafts.len());
+        if from >= end {
+            return Vec::new();
+        }
+        let base_len = s.all_tokens.len().saturating_sub(1);
+        let get_tok = |rel_j: isize| -> i32 {
+            if rel_j < 0 {
+                let abs_i = (base_len as isize) + rel_j;
+                if abs_i < 0 {
+                    pad
+                } else {
+                    let t = s.all_tokens[abs_i as usize];
+                    if s.has_images && t == img_tok { pad } else { t }
+                }
+            } else if rel_j == 0 {
+                s.root_tok
+            } else {
+                drafts[(rel_j as usize) - 1]
+            }
+        };
+        let mut out = Vec::with_capacity(end - from);
+        for d_idx in from..end {
+            let j = (d_idx + 1) as isize;
+            out.push([get_tok(j), get_tok(j - 1), get_tok(j - 2), get_tok(j - 3)]);
+        }
+        out
     }
 
     fn apply_hybrid_speculation_adjustments(
@@ -671,8 +1032,6 @@ impl SchedulerLoop {
         slot_drafts: &mut [Vec<i32>],
         slot_confs: &mut [Vec<f32>],
         tree_has_b: bool,
-        tree_has_c: bool,
-        tree_has_d: bool,
         tree_b_toks: &[i32; 3],
         tree_b_confs: &mut [f32; 3],
         lookup_on: bool,
@@ -714,17 +1073,19 @@ impl SchedulerLoop {
                 }
             }
         }
-        if tail_ext_on && lookup_on && b <= 2 && all_greedy {
+        if tail_ext_on && lookup_on && b <= 8 {
             for bi in 0..b {
-                let allow_ext = !is_lookup_slot[bi]
+                let slot_greedy = self.active[dec_indices[bi]].params.temperature <= 0.01;
+                let allow_ext = (all_greedy || slot_greedy)
+                    && !is_lookup_slot[bi]
                     && slot_drafts[bi].len() >= 3
-                    && slot_drafts[bi].len() <= 8
-                    && (bi > 0 || (!tree_has_b && !tree_has_c && !tree_has_d));
+                    && slot_drafts[bi].len() <= 14;
                 if allow_ext {
-                    let (ext, mlen) = self.active[dec_indices[bi]].lookup_post_draft_tail(&slot_drafts[bi], 4, eos);
-                    if mlen >= 4 && !ext.is_empty() {
-                        let p_ext = if mlen >= 8 { 0.92f32 } else { 0.86f32 };
-                        for &t in &ext {
+                    let max_add = 15usize.saturating_sub(slot_drafts[bi].len());
+                    let (ext, mlen) = self.active[dec_indices[bi]].lookup_post_draft_tail(&slot_drafts[bi], max_add.min(6), eos);
+                    if mlen >= 4 && !ext.is_empty() && max_add > 0 {
+                        let p_ext = if mlen >= 8 { 0.94f32 } else { 0.88f32 };
+                        for &t in ext.iter().take(max_add) {
                             slot_drafts[bi].push(t);
                             slot_confs[bi].push(p_ext);
                         }
@@ -746,7 +1107,7 @@ impl SchedulerLoop {
             std::env::var("NAIZI_PLD_BYPASS_MIN_MATCH")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(5)
+                .unwrap_or(10)
         });
         let b = dec_indices.len();
         let mut lk_drafts: Vec<(Vec<i32>, bool, bool, usize)> = Vec::with_capacity(b);
@@ -819,7 +1180,7 @@ impl SchedulerLoop {
         k_d_use: usize,
         pad: i32,
         img_tok: i32,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<i32>, Vec<[i32; 4]>, Vec<u8>, Vec<usize>, [u32; 16], [i32; 16]) {
+    ) -> (usize, Vec<i32>, Vec<i32>, Vec<i32>, Vec<[i32; 4]>, Vec<u8>, Vec<usize>, [u32; 16], [i32; 16], Vec<(i32, i32, i32)>, Option<(i32, i32, i32, i32)>) {
         let b = dec_indices.len();
         let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
         let snap_items: Vec<(i32, i32, i32)> = dec_indices
@@ -836,7 +1197,6 @@ impl SchedulerLoop {
                 (s.slot_id, s.apos + 1, span as i32)
             })
             .collect();
-        self.engine.snapshot_kv_batch(snap_items);
 
         let total_m_ver: usize = k_use_vec.iter().map(|&ku| ku + 1).sum::<usize>() + k_b_use + k_c_use + k_d_use;
         let mut v_slots = Vec::with_capacity(total_m_ver);
@@ -847,6 +1207,7 @@ impl SchedulerLoop {
         let mut v_offs = Vec::with_capacity(b);
         let mut tree_mask_16 = [0xFFFFFFFFu32; 16];
         let mut tree_bidx_16 = [-1i32; 16];
+        let mut tree_spec: Option<(i32, i32, i32, i32)> = None;
 
         for (bi, &idx) in dec_indices.iter().enumerate() {
             v_offs.push(v_slots.len());
@@ -882,7 +1243,7 @@ impl SchedulerLoop {
                 }
             }
             if bi == 0 && tree_active {
-                self.append_tree_spec_branches(
+                let ts = self.append_tree_spec_branches(
                     idx,
                     base_len,
                     base_pos,
@@ -904,6 +1265,7 @@ impl SchedulerLoop {
                     &mut tree_mask_16,
                     &mut tree_bidx_16,
                 );
+                tree_spec = Some(ts);
             }
             let lq = self.active[idx].params.lora_scale_q8;
             let target_rows = v_slots.len();
@@ -911,7 +1273,7 @@ impl SchedulerLoop {
                 v_lora_rows.push(lq);
             }
         }
-        (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16)
+        (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16, snap_items, tree_spec)
     }
 
     fn append_tree_spec_branches(
@@ -936,7 +1298,7 @@ impl SchedulerLoop {
         v_ctx4: &mut Vec<[i32; 4]>,
         tree_mask_16: &mut [u32; 16],
         tree_bidx_16: &mut [i32; 16],
-    ) {
+    ) -> (i32, i32, i32, i32) {
         let slot_id = {
             let s = &self.active[idx];
             let get_hist = |off_back: usize| -> i32 {
@@ -991,15 +1353,7 @@ impl SchedulerLoop {
             }
             s.slot_id
         };
-        self.engine.set_tree_spec(
-            true,
-            slot_id,
-            base_pos + 1,
-            k_a_use,
-            (k_b_use + k_c_use + k_d_use) as i32,
-            tree_mask_16,
-            tree_bidx_16,
-        );
+        (slot_id, base_pos + 1, k_a_use, (k_b_use + k_c_use + k_d_use) as i32)
     }
 
     pub(super) fn verify_and_commit_speculative(&mut self, dec_indices: &[usize], batch: SpeculativeBatch) {
@@ -1032,6 +1386,8 @@ impl SchedulerLoop {
             k_d_use,
             tree_mask_16,
             tree_bidx_16,
+            snap_items,
+            tree_spec,
         } = batch;
         let b = dec_indices.len();
         let eos = self.eos;
@@ -1043,27 +1399,35 @@ impl SchedulerLoop {
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
         let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
         let use_emc = !all_greedy && DsparkSampleParams::emc_enabled_for(b);
+        let ts_arg = tree_spec.map(|(sl, bp, ka, kb)| (sl, bp, ka, kb, &tree_mask_16, &tree_bidx_16));
 
-                    //4d. ONE 40-layer Main Model Verify CUDA Graph (Greedy Argmax or Exact Top-64 for EMC / Gumbel-Max!)
+                    //4d. ONE fused 1-RPC 40-layer Main Model Verify CUDA Graph (tree_set + snapshot_kv + early L1 Engram + Verify!)
+                    let t_ver_start = if trace_dec { Some(std::time::Instant::now()) } else { None };
                     try_step!(self, (), self.engine.set_lora_rows(&v_lora_rows), "spec_verify_lora");
-                    let (target_toks, all_top64_opt, ver_ms): (Vec<i32>, Option<Vec<Vec<(i32, f32)>>>, f64) = if all_greedy {
-                        let (toks, _, vms) = try_step!(self, (), self.engine.forward_all_rows_argmax(
+                    let (target_toks, all_top64_opt, eng_ms, ver_ms): (Vec<i32>, Option<Vec<Vec<(i32, f32)>>>, f64, f64) = if all_greedy {
+                        let (toks, ems, vms) = try_step!(self, (), self.engine.verify_spec_step_argmax(
+                            ts_arg,
+                            &snap_items,
                             &v_slots,
                             &v_toks,
                             &v_pos,
                             &v_ctx4,
                         ), "dspark_verify_argmax");
-                        (toks, None, vms)
+                        (toks, None, ems, vms)
                     } else if use_emc {
-                        let (all_top64, _, vms) = try_step!(self, (), self.engine.forward_all_rows_top64(
+                        let (all_top64, ems, vms) = try_step!(self, (), self.engine.verify_spec_step_top64(
+                            ts_arg,
+                            &snap_items,
                             &v_slots,
                             &v_toks,
                             &v_pos,
                             &v_ctx4,
                         ), "dspark_verify_top64");
-                        (Vec::new(), Some(all_top64), vms)
+                        (Vec::new(), Some(all_top64), ems, vms)
                     } else {
-                        let (all_top64, _, vms) = try_step!(self, (), self.engine.forward_all_rows_top64(
+                        let (all_top64, ems, vms) = try_step!(self, (), self.engine.verify_spec_step_top64(
+                            ts_arg,
+                            &snap_items,
                             &v_slots,
                             &v_toks,
                             &v_pos,
@@ -1094,8 +1458,9 @@ impl SchedulerLoop {
                                 }
                             }
                         }
-                        (sampled, None, vms)
+                        (sampled, None, ems, vms)
                     };
+                    let ver_call_ms = t_ver_start.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
 
                     if tree_active {
                         self.tree_steps_cnt += 1;
@@ -1107,6 +1472,16 @@ impl SchedulerLoop {
                             let max_ok = (self.ver_ms_ema_b1[total_m_ver] * 1.85f32).min(95.0f32);
                             if vms > 1.0f32 && vms < max_ok {
                                 self.ver_ms_ema_b1[total_m_ver] = 0.78f32 * self.ver_ms_ema_b1[total_m_ver] + 0.22f32 * vms;
+                                // Light isotonic smoothing prevents single-step NVMe jitter bumps from trapping Waterfill.
+                                if total_m_ver >= 3 && total_m_ver + 1 < self.ver_ms_ema_b1.len() {
+                                    let mid = 0.5f32 * (self.ver_ms_ema_b1[total_m_ver - 1] + self.ver_ms_ema_b1[total_m_ver + 1]);
+                                    self.ver_ms_ema_b1[total_m_ver] = 0.75f32 * self.ver_ms_ema_b1[total_m_ver] + 0.25f32 * mid;
+                                }
+                                for q in 2..self.ver_ms_ema_b1.len() {
+                                    if self.ver_ms_ema_b1[q] < self.ver_ms_ema_b1[q - 1] + 0.4f32 {
+                                        self.ver_ms_ema_b1[q] = self.ver_ms_ema_b1[q - 1] + 0.4f32;
+                                    }
+                                }
                             }
                         }
                     } else if all_greedy && b >= 8 && total_m_ver < self.ver_ms_ema_greedy.len() {
@@ -1123,8 +1498,8 @@ impl SchedulerLoop {
                         self.trace_step_cnt += 1;
                         if self.trace_step_cnt <= 25 || (self.trace_step_cnt % 15) == 0 {
                             eprintln!(
-                                "[DEC-TRACE step={} B={} M={} k_use={:?} kb={} kc={} kd={}] ver_ms={:.2} ema={:.2} draft_est={:.2} lk={} wins=(b={},c={},d={})/{}",
-                                self.trace_step_cnt, b, total_m_ver, &k_use_vec, k_b_use, k_c_use, k_d_use, ver_ms,
+                                "[DEC-TRACE step={} B={} M={} k_use={:?} kb={} kc={} kd={}] ver_ms={:.2} call_ms={:.2} eng_ms={:.2} ema={:.2} draft_est={:.2} lk={} wins=(b={},c={},d={})/{}",
+                                self.trace_step_cnt, b, total_m_ver, &k_use_vec, k_b_use, k_c_use, k_d_use, ver_ms, ver_call_ms, eng_ms,
                                 if b == 1 && total_m_ver < self.ver_ms_ema_b1.len() { self.ver_ms_ema_b1[total_m_ver] } else if all_greedy && b >= 8 { self.ver_ms_ema_greedy[total_m_ver.min(192)] } else { self.ver_ms_ema[total_m_ver.min(192)] },
                                 t_draft_est_ms, all_lookup_hit,
                                 self.tree_b_wins_cnt, self.tree_c_wins_cnt, self.tree_d_wins_cnt, self.tree_steps_cnt
@@ -1337,14 +1712,15 @@ impl SchedulerLoop {
                         let b_tier = if b <= 3 { 2 } else if b <= 7 { 4 } else if b <= 15 { 8 } else if b <= 23 { 16 } else { 32 };
                         let tot_emit: usize = per_slot_res.iter().map(|&(km, _, _, _)| 1 + km).sum();
                         let step_ms = t_draft_est_ms + (ver_ms as f32) + 0.55f32;
-                        let obs_tps = (tot_emit as f32) / step_ms.max(1.0f32);
+                        let obs_tps_per_slot = (tot_emit as f32) / (step_ms.max(1.0f32) * (b as f32));
                         for &slot_b in &[b, b_tier] {
+                            let scaled_tps = obs_tps_per_slot * (slot_b as f32);
                             let n = self.spec_samples[mode_i][slot_b];
                             if n == 0 {
-                                self.spec_tps_ema[mode_i][slot_b] = obs_tps;
+                                self.spec_tps_ema[mode_i][slot_b] = scaled_tps;
                             } else {
                                 let alpha = if n <= 4 { 0.45f32 } else { 0.35f32 };
-                                self.spec_tps_ema[mode_i][slot_b] = (1.0f32 - alpha) * self.spec_tps_ema[mode_i][slot_b] + alpha * obs_tps;
+                                self.spec_tps_ema[mode_i][slot_b] = (1.0f32 - alpha) * self.spec_tps_ema[mode_i][slot_b] + alpha * scaled_tps;
                             }
                             self.spec_samples[mode_i][slot_b] = n.saturating_add(1);
                         }

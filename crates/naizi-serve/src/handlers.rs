@@ -792,11 +792,28 @@ pub(crate) async fn chat_completions_handler(
                         } else {
                             if last_was_reasoning {
                                 last_was_reasoning = false;
-                                let r_tail = parser.flush_reasoning_boundary();
+                                let (r_tail, r_calls) = parser.flush_reasoning_boundary();
                                 if !r_tail.is_empty()
                                     && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": r_tail}), Value::Null, None, None))).is_err()
                                 {
                                     return;
+                                }
+                                for tc in r_calls {
+                                    total_tool_calls += 1;
+                                    let delta = json!({
+                                        "tool_calls": [{
+                                            "index": tc.index,
+                                            "id": tc.id,
+                                            "type": "function",
+                                            "function": {
+                                                "name": tc.name,
+                                                "arguments": tc.arguments
+                                            }
+                                        }]
+                                    });
+                                    if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                             let (emit_text, emit_deltas) = parser.push_text_deltas(&text_delta);
@@ -1367,7 +1384,7 @@ pub(crate) async fn anthropic_messages_handler(
 
     let msg_id = format!("msg_nz_{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
     let has_tools = !tools_disabled && req.tools.as_ref().and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
-    let tool_hints = if tools_disabled { Vec::new() } else { extract_tool_schema_hints(req.tools.as_ref()) };
+    let tool_hints = if has_tools { extract_tool_schema_hints(req.tools.as_ref()) } else { Vec::new() };
 
     if req.stream.unwrap_or(false) {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
@@ -1522,9 +1539,29 @@ pub(crate) async fn anthropic_messages_handler(
                         } else {
                             if last_was_reasoning {
                                 last_was_reasoning = false;
-                                let r_tail = parser.flush_reasoning_boundary();
+                                let (r_tail, r_calls) = parser.flush_reasoning_boundary();
                                 if !emit_text_or_thinking("thinking", &r_tail, &mut open_block, &mut next_block_idx) {
                                     return;
+                                }
+                                for tc in r_calls {
+                                    if !emit_tool_delta(
+                                        StreamToolDelta::Start { index: tc.index, id: tc.id, name: tc.name },
+                                        &mut open_block,
+                                        &mut next_block_idx,
+                                        &mut total_tool_calls,
+                                    ) || !emit_tool_delta(
+                                        StreamToolDelta::ArgsDelta { index: tc.index, delta: tc.arguments },
+                                        &mut open_block,
+                                        &mut next_block_idx,
+                                        &mut total_tool_calls,
+                                    ) || !emit_tool_delta(
+                                        StreamToolDelta::End { index: tc.index },
+                                        &mut open_block,
+                                        &mut next_block_idx,
+                                        &mut total_tool_calls,
+                                    ) {
+                                        return;
+                                    }
                                 }
                             }
                             let (emit_text, emit_deltas) = parser.push_text_deltas(&text_delta);

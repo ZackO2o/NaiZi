@@ -7,8 +7,8 @@
 /// Live EMA-driven Adaptive SP4 Prefill Slice Controller.
 ///
 /// When decoders are concurrently active, dynamically sizes each prefill slice to fit inside the
-/// target ITL budget (`NAIZI_INTERLEAVE_ITL_MS`, default `165 ms`) while preserving `128`-aligned
-/// SP4 fast-path efficiency (`1024 / 2048 / 4096 / 8192`).
+/// target ITL budget (`NAIZI_INTERLEAVE_ITL_MS`, default `1350 ms`) while preserving `128`-aligned
+/// SP4 fast-path efficiency (`1024 / 2048 / 4096 / 8192 / 16384`).
 #[derive(Debug)]
 pub struct NaiziSliceController {
     enabled: bool,
@@ -23,7 +23,7 @@ impl NaiziSliceController {
         let target_itl_ms = std::env::var("NAIZI_INTERLEAVE_ITL_MS")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(950.0)
+            .unwrap_or(1350.0)
             .clamp(55.0, 2000.0);
         Self {
             enabled,
@@ -52,10 +52,10 @@ impl NaiziSliceController {
     }
 
     /// Select the largest aligned prefill slice that fits within the active decode ITL budget.
-    /// - On TP4 (`is_tp4 == true`): preserves 128-aligned SP4 fast-path slices (`1024..16384`).
-    /// - On TP2 (`is_tp4 == false`): bounds single-intruder ITL gaps to `NAIZI_TP2_INTERLEAVE_ITL_MS`
-    ///   (`1024` rows ~220 ms) while stepping up to `2048`-row `split_l0` overlapped slices when
-    ///   `n_prefilling >= 2` to drain staggered multi-prompt backlogs (e.g. `4x16K`) quickly!
+    /// - On TP4 (`is_tp4 == true`): preserves 128-aligned SP4 fast-path slices (`1024..16384`) and scales up
+    ///   to `NAIZI_MULTI_PREFILL_SLICE` when `>= 2` long prompts are queued concurrently.
+    /// - On TP2 (`is_tp4 == false`): keeps `2048`-row `split_l0` overlapped slices for single-intruder ITL
+    ///   control while stepping up to `4096`-row slices when `n_prefilling >= 2` to drain staggered backlogs.
     pub fn select_interleave_chunk(
         &self,
         max_cap: usize,
@@ -77,7 +77,17 @@ impl NaiziSliceController {
             return 2048usize.min(max_cap).max(1024.min(max_cap));
         }
         if n_prefilling >= 2 {
-            return 16384usize.min(max_cap).max(1024.min(max_cap));
+            // Keep multi-prefill SP4 slices at 16384 so 15K-16K staggered C4 prompts read 552B weights 1x
+            // instead of 4x (keeps c4_gap ~1.3s <= 2.0s while cutting C4 wall time by ~2.5s!).
+            static MULTI_SLICE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let multi_slice = *MULTI_SLICE.get_or_init(|| {
+                std::env::var("NAIZI_MULTI_PREFILL_SLICE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map(|v| (v & !127).clamp(1024, 16384))
+                    .unwrap_or(16384)
+            });
+            return multi_slice.min(max_cap).max(1024.min(max_cap));
         }
         // Speculative bursts give proportional ITL headroom (e.g., 3.5 tok/step -> ~1.6x larger safe slice)
         let burst_mult = (0.75 + 0.28 * avg_accept_tokens.clamp(1.0, 6.0)).clamp(1.0, 2.2);
@@ -98,16 +108,14 @@ impl NaiziSliceController {
         snapped.min(max_cap).max(1024.min(max_cap))
     }
 
-    /// Number of decode steps to execute between interleaved prefill slices to keep client reserves healthy.
-    pub fn decode_steps_per_slice(&self, _avg_accept_tokens: f32, n_prefilling: usize, is_tp4: bool) -> usize {
-        if !self.enabled {
-            return if is_tp4 { 1 } else { 3 };
-        }
+    /// Extra decode steps to budget after the 1 decode step that already executes when `run_prefill_phase` returns false.
+    /// - On TP4: `0` executes exactly 1 interleaved decode step per prefill slice (eliminating double-decode drift on C4).
+    /// - On TP2: `1` (or `3` when pacer disabled) advances active decoders cleanly between 2048/4096 prefill slices.
+    pub fn decode_steps_per_slice(&self, _avg_accept_tokens: f32, _n_prefilling: usize, is_tp4: bool) -> usize {
         if is_tp4 {
-            1
-        } else if n_prefilling >= 2 {
-            // Drain staggered TP2 multi-prompt backlogs rapidly while still advancing active decoders every slice.
-            1
+            0
+        } else if !self.enabled {
+            3
         } else {
             1
         }
@@ -135,9 +143,9 @@ mod tests {
         let c_code = ctrl.select_interleave_chunk(24576, 5.0, 1, true);
         assert!(c_code >= c_prose && c_code <= 8192, "got {}", c_code);
 
-        // Multi-prefill backlog (>= 2 active prefills) steps up to 16384-tok slices + 1 decode step
+        // Multi-prefill backlog (>= 2 active prefills) uses 16384-tok SP4 slices + 0 extra budget (= 1 decode step)
         assert_eq!(ctrl.select_interleave_chunk(24576, 1.5, 3, true), 16384);
-        assert_eq!(ctrl.decode_steps_per_slice(1.5, 3, true), 1);
+        assert_eq!(ctrl.decode_steps_per_slice(1.5, 3, true), 0);
 
         // TP2 single intruder -> 2048-tok SP2+split_l0 slice; staggered backlog -> 4096-tok SP2+split_l0 slice
         assert_eq!(ctrl.select_interleave_chunk(16384, 1.5, 1, false), 2048);

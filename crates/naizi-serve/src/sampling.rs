@@ -100,6 +100,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) root_tok: i32,
     pub(crate) dspark_seeded: bool,
     pub(crate) generated_ids: Vec<i32>,
+    pub(crate) phase_tok_start: usize,
     pub(crate) decoded_len: usize,
     pub(crate) decode_tok_anchor: usize,
     pub(crate) stop_tail: String,
@@ -490,10 +491,10 @@ impl ActiveSlot {
     ) -> i32 {
         if !self.in_thinking && self.json_grammar.is_some() {
             let rp = self.params.repetition_penalty;
-            let apply_rp = (rp - 1.0).abs() > 1e-3 && !self.all_tokens.is_empty();
+            let apply_rp = (rp - 1.0).abs() > 1e-3 && !self.generated_ids.is_empty();
             let mut seen_sorted: Vec<i32> = if apply_rp {
-                let start = self.all_tokens.len().saturating_sub(256);
-                let mut v = self.all_tokens[start..].to_vec();
+                let start = self.generated_ids.len().saturating_sub(256);
+                let mut v = self.generated_ids[start..].to_vec();
                 v.sort_unstable();
                 v.dedup();
                 v
@@ -990,6 +991,7 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             self.force_close_think = false;
             self.generated_ids.push(tok);
             self.all_tokens.push(tok);
+            self.phase_tok_start = self.generated_ids.len();
             self.decode_tok_anchor = self.generated_ids.len();
             self.decoded_len = 0;
             if self.generated_ids.len() >= self.params.max_tokens || self.all_tokens.len() >= max_ctx {
@@ -1022,6 +1024,7 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             self.force_close_think = false;
             self.generated_ids.push(tok);
             self.all_tokens.push(tok);
+            self.phase_tok_start = self.generated_ids.len();
             self.decode_tok_anchor = self.generated_ids.len();
             self.decoded_len = 0;
             self.stop_tail.clear();
@@ -1160,10 +1163,13 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             });
         }
 
-        // Anti-infinite-repetition & anti-fuzzy-thinking-spiral guard (with short-visible exemption <= 1024 tok).
+        // Anti-infinite-repetition & anti-fuzzy-thinking-spiral guard (scoped to current phase so
+        // thinking-phase spiral history never falsely kills the first visible token right after `</think>`!).
         if !(self.in_thinking && self.force_close_think) {
+            let phase_start = self.phase_tok_start.min(self.generated_ids.len());
+            let phase_ids = &self.generated_ids[phase_start..];
             if naizi_guard::should_break_repetition_loop(
-                &self.generated_ids,
+                phase_ids,
                 self.in_thinking,
                 self.params.max_tokens,
             ) {
@@ -1172,6 +1178,20 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
                     //Force-exit thinking on next token so model recovers cleanly with a final answer!
                     self.force_close_think = true;
                 } else {
+                    let flush_start = prefix_bytes + self.decoded_len;
+                    if !fully_flushed && tail_text.len() > flush_start && tail_text.is_char_boundary(flush_start) {
+                        let tail = tail_text[flush_start..].replace('\u{fffd}', "");
+                        if !tail.is_empty() {
+                            let _ = self.tx.send(TokenEvent::Token {
+                                _token_id: tok,
+                                text_delta: tail,
+                                is_reasoning: false,
+                                logprob: logprob.take(),
+                            });
+                        }
+                        self.decode_tok_anchor = self.generated_ids.len();
+                        self.decoded_len = 0;
+                    }
                     let _ = self.tx.send(TokenEvent::Done {
                         finish_reason: "stop".to_string(),
                         prompt_tokens: self.prompt_len,
@@ -1180,7 +1200,7 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
                     });
                     return true;
                 }
-            } else if self.in_thinking && (self.thinking_tokens >= 256 && naizi_guard::has_fuzzy_thinking_spiral(&self.generated_ids, 256, 48)) {
+            } else if self.in_thinking && (self.thinking_tokens >= 256 && naizi_guard::has_fuzzy_thinking_spiral(phase_ids, 256, 48)) {
                 loop_breaks.fetch_add(1, Ordering::Relaxed);
                 self.force_close_think = true;
             }
@@ -1282,6 +1302,7 @@ mod tests {
             root_tok: 40,
             dspark_seeded: false,
             generated_ids: vec![50],
+            phase_tok_start: 0,
             decoded_len: 0,
             decode_tok_anchor: 0,
             stop_tail: String::new(),

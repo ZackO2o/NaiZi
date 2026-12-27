@@ -199,7 +199,9 @@ impl SchedulerLoop {
                     if req.tx.is_closed() {
                         continue;
                     }
-                    // Refresh LoRA cache salt against live lora_epoch while preserving any user tenant prefix!
+                    // Refresh LoRA cache salt against live lora_epoch so requests queued prior to a
+                    // hot-swap never match warm KV slots generated under the previous LoRA adapter,
+                    // while preserving any user tenant `cache_salt` prefix (e.g. `tenantA|lora:2:100`).
                     if req.params.lora_scale_q8 > 0 {
                         let live_epoch = self.lora_epoch.load(Ordering::Relaxed);
                         let expected_tag = format!("lora:{}:{}", live_epoch, req.params.lora_scale_q8);
@@ -431,7 +433,7 @@ impl SchedulerLoop {
                                     clear_slot_meta_at(slot_cache, slot_cache_salt, slot_image_sigs, slot_cached_first_tok, slot_dspark_valid, slot_lineage, dst_sid);
                                 }
                                 if let Some(shared_pgs) = engine.fork_slot_kv(warm_sid, dst_sid, best_hit_len) {
-                                    // Preserve hot shared-prefix LRU order (MiaAI-Lab #245): move warm_sid to MRU tail!
+                                    // Preserve hot shared-prefix LRU order: move warm_sid to MRU tail.
                                     if let Some(w_pos) = free_slots.iter().position(|&s| s == warm_sid) {
                                         free_slots.remove(w_pos);
                                         free_slots.push_back(warm_sid);
@@ -579,6 +581,7 @@ impl SchedulerLoop {
                         root_tok: -1,
                         dspark_seeded: dspark_ok,
                         generated_ids: Vec::with_capacity(slot_params.max_tokens.min(1024)),
+                        phase_tok_start: 0,
                         decoded_len: 0,
                         decode_tok_anchor: 0,
                         stop_tail: String::new(),
@@ -676,6 +679,7 @@ impl SchedulerLoop {
                                         root_tok: -1,
                                         dspark_seeded: ds_ok,
                                         generated_ids: Vec::with_capacity(w_params.max_tokens.min(1024)),
+                                        phase_tok_start: 0,
                                         decoded_len: 0,
                                         decode_tok_anchor: 0,
                                         stop_tail: String::new(),
@@ -700,6 +704,7 @@ impl SchedulerLoop {
                                     });
                                     continue;
                                 } else {
+                                    clear_slot_meta_at(slot_cache, slot_cache_salt, slot_image_sigs, slot_cached_first_tok, slot_dspark_valid, slot_lineage, dst_sid);
                                     engine.reset_slot(dst_sid);
                                     free_slots.push_back(dst_sid);
                                 }
