@@ -65,13 +65,13 @@ impl<'a> ForwardCtx<'a> {
                 let b0 = (m_q as usize * hu) as u32;
                 let b1 = (m_q as usize * (hu >> 5)) as u32;
                 let b2 = (m_q as usize * topk_u * 4) as u32;
+                let rs_fp8 = {
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *ON.get_or_init(|| std::env::var("NAIZI_RING4_RS_FP8").map(|v| v != "0").unwrap_or(true))
+                };
                 let sp4_2half_rs = {
                     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *ON.get_or_init(|| {
-                        let rs_fp8 = std::env::var("NAIZI_RING4_RS_FP8").map(|v| v != "0").unwrap_or(true);
-                        let two_half = std::env::var("NAIZI_SP4_2HALF_RS").map(|v| v != "0").unwrap_or(true);
-                        rs_fp8 && two_half
-                    })
+                    *ON.get_or_init(|| std::env::var("NAIZI_SP4_2HALF_RS").map(|v| v != "0").unwrap_or(true))
                 };
                 let (rs_tx_prev, rs_tx_next, rs_tx_opp, rs_ctrl, rs_tx_half_bytes) = r.rs_tx_ptrs_and_ctrl();
                 let h0_cfg: i32 = {
@@ -84,14 +84,24 @@ impl<'a> ForwardCtx<'a> {
                     ((m_q / 2) + 15) & !15
                 };
                 let h1 = m_q - h0;
-                let half_wire_bytes = (h0.max(h1) as usize) * (hu + (hu >> 5));
-                let use_2half_rs = sp4_2half_rs
+                let row_wire_bytes = if rs_fp8 { hu + (hu >> 5) } else { hu * 2 };
+                let max_slice_rows = ((rs_tx_half_bytes / row_wire_bytes) & !15) as i32;
+                let half_wire_bytes = (h0.max(h1) as usize) * row_wire_bytes;
+                let use_bf16_ov_rs = !rs_fp8
+                    && sp4_2half_rs
+                    && m_q >= 512
+                    && (m_q & 15) == 0
+                    && (h & 31) == 0
+                    && max_slice_rows >= 256;
+                let use_2half_rs = (rs_fp8
+                    && sp4_2half_rs
                     && m_q >= 512
                     && (m_q & 15) == 0
                     && (h & 31) == 0
                     && h0 >= 16
                     && h1 >= 16
-                    && half_wire_bytes <= rs_tx_half_bytes;
+                    && half_wire_bytes <= rs_tx_half_bytes)
+                    || use_bf16_ov_rs;
                 let use_zc_ag = direct_tx_done && use_2half_rs && {
                     static ZC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     *ZC.get_or_init(|| std::env::var("NAIZI_SP4_ZEROCOPY_AG").map(|v| v != "0").unwrap_or(true))
@@ -320,7 +330,8 @@ impl<'a> ForwardCtx<'a> {
                     && !(has_dspark && (37..=39).contains(&next_lid));
 
                 if use_2half_rs {
-                    let use_banded_w2 = use_zc_ag
+                    let use_banded_w2 = rs_fp8
+                        && use_zc_ag
                         && (h & 511) == 0
                         && m_q >= 1024
                         && {
@@ -416,20 +427,45 @@ impl<'a> ForwardCtx<'a> {
                             } else {
                                 h4_nxt.add(h4_off) as *mut c_void
                             };
+                            if rs_fp8 {
+                                r.rs_mxfp8_mhc_post_slice(
+                                    my_p, sh_p, res_p, pm_p, cm_p,
+                                    out_h4_dst,
+                                    lw_next.hc_attn_fn, lw_next.hc_attn_scale, lw_next.hc_attn_base,
+                                    s.d_attn_pre.add(ro * 4), s.d_post_mix.add(ro * 4), s.d_comb_mix.add(ro * 16),
+                                    s.d_pre_mix.add(ro * 4), lw_next.attn_norm as *const c_void,
+                                    s.d_x_norm.add((my_start + ro) * hu) as *mut c_void,
+                                    if emit_next_fp8 { s.d_sp4_x_fp8 } else { std::ptr::null_mut() },
+                                    if emit_next_fp8 { s.d_sp4_x_fp8_sf } else { std::ptr::null_mut() },
+                                    row_off, skip_next_bf16_x,
+                                    rows, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, slot_xor, stream,
+                                )
+                            } else {
+                                r.rs_bf16_mhc_post_slice(
+                                    my_p, sh_p, res_p, pm_p, cm_p,
+                                    out_h4_dst,
+                                    lw_next.hc_attn_fn, lw_next.hc_attn_scale, lw_next.hc_attn_base,
+                                    s.d_attn_pre.add(ro * 4), s.d_post_mix.add(ro * 4), s.d_comb_mix.add(ro * 16),
+                                    s.d_pre_mix.add(ro * 4), lw_next.attn_norm as *const c_void,
+                                    s.d_x_norm.add((my_start + ro) * hu) as *mut c_void,
+                                    if emit_next_fp8 { s.d_sp4_x_fp8 } else { std::ptr::null_mut() },
+                                    if emit_next_fp8 { s.d_sp4_x_fp8_sf } else { std::ptr::null_mut() },
+                                    row_off, skip_next_bf16_x,
+                                    rows, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, slot_xor, stream,
+                                )
+                            }
+                        } else if rs_fp8 {
                             r.rs_mxfp8_mhc_post_slice(
                                 my_p, sh_p, res_p, pm_p, cm_p,
-                                out_h4_dst,
-                                lw_next.hc_attn_fn, lw_next.hc_attn_scale, lw_next.hc_attn_base,
-                                s.d_attn_pre.add(ro * 4), s.d_post_mix.add(ro * 4), s.d_comb_mix.add(ro * 16),
-                                s.d_pre_mix.add(ro * 4), lw_next.attn_norm as *const c_void,
-                                s.d_x_norm.add((my_start + ro) * hu) as *mut c_void,
-                                if emit_next_fp8 { s.d_sp4_x_fp8 } else { std::ptr::null_mut() },
-                                if emit_next_fp8 { s.d_sp4_x_fp8_sf } else { std::ptr::null_mut() },
-                                row_off, skip_next_bf16_x,
+                                h4_nxt.add(h4_off) as *mut c_void,
+                                std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                                std::ptr::null(), std::ptr::null(), std::ptr::null_mut(),
+                                std::ptr::null_mut(), std::ptr::null_mut(), 0, 0,
                                 rows, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, slot_xor, stream,
                             )
                         } else {
-                            r.rs_mxfp8_mhc_post_slice(
+                            r.rs_bf16_mhc_post_slice(
                                 my_p, sh_p, res_p, pm_p, cm_p,
                                 h4_nxt.add(h4_off) as *mut c_void,
                                 std::ptr::null(), std::ptr::null(), std::ptr::null(),
@@ -440,7 +476,62 @@ impl<'a> ForwardCtx<'a> {
                             )
                         }
                     };
-                    if use_banded_w2 {
+                    if use_bf16_ov_rs {
+                        // Pure BF16 multi-slice ping-pong overlapped SP4 Reduce-Scatter (0-ULP, exact BF16 wire!)
+                        let n_slices = ((m_q + max_slice_rows - 1) / max_slice_rows).max(if m_q >= 2048 { 3 } else { 2 }) as usize;
+                        let mut slices: Vec<(i32, i32)> = Vec::with_capacity(n_slices);
+                        let mut off = 0i32;
+                        for si in 0..n_slices {
+                            let rem = m_q - off;
+                            let left = (n_slices - si) as i32;
+                            let sz = if si + 1 == n_slices {
+                                rem
+                            } else {
+                                (((rem + left - 1) / left + 15) & !15).min(max_slice_rows).min(rem - 16 * (left - 1))
+                            };
+                            slices.push((off, sz));
+                            off += sz;
+                        }
+                        // Slice 0 gather -> BF16 TX slot a -> signal(s0)
+                        cuda_check(
+                            naizi_mxfp4_moe_gather_to_rs_bf16_slice(
+                                s.d_moe_group_scratch as *const c_void, s.d_topk_wts,
+                                my_local_buf, rs_tx_prev, rs_tx_next, rs_tx_opp, rs_ctrl, rs_tx_half_bytes,
+                                w.rank as i32, m_q, slices[0].0, slices[0].1, topk_u as i32, h, stream,
+                            ),
+                            "moe_gather_rs_bf16_s0",
+                        )?;
+                        prof_mark!(prof, stream, p_g0);
+                        r.rs_bf16_signal_only(slices[0].1, h, stream)?;
+                        prof_mark!(prof, stream, p_sig0);
+                        for si in 1..slices.len() {
+                            // Gather slice[si] into alternating TX slot while RDMA(slice[si-1]) flies!
+                            cuda_check(
+                                naizi_mxfp4_moe_gather_to_rs_bf16_slice(
+                                    s.d_moe_group_scratch as *const c_void, s.d_topk_wts,
+                                    my_local_buf, rs_tx_prev, rs_tx_next, rs_tx_opp, rs_ctrl, rs_tx_half_bytes,
+                                    w.rank as i32, m_q, slices[si].0, slices[si].1, topk_u as i32, h, stream,
+                                ),
+                                "moe_gather_rs_bf16_si",
+                            )?;
+                            prof_mark!(prof, stream, p_g1);
+                            if si >= 2 {
+                                // Run mHC post on slice[si-2] (reads RX slot_xor=1) while RDMA(slice[si-1]) is in flight!
+                                run_post_half(slices[si - 2].0, slices[si - 2].1, 1)?;
+                                prof_mark!(prof, stream, p_rdma_ffn);
+                            }
+                            r.rs_mxfp8_wait_only(stream)?;
+                            r.rs_bf16_signal_only(slices[si].1, h, stream)?;
+                            prof_mark!(prof, stream, p_rs_wait);
+                        }
+                        // Overlap mHC post on slice[n-2] (RX slot_xor=1) behind RDMA(slice[n-1])!
+                        let n = slices.len();
+                        run_post_half(slices[n - 2].0, slices[n - 2].1, 1)?;
+                        prof_mark!(prof, stream, p_rdma_ffn);
+                        r.rs_mxfp8_wait_only(stream)?;
+                        prof_mark!(prof, stream, p_rs_wait);
+                        run_post_half(slices[n - 1].0, slices[n - 1].1, 0)?;
+                    } else if use_banded_w2 {
                         r.rs_mxfp8_signal_only(h0, h, stream)?;
                         prof_mark!(prof, stream, p_sig0);
                         r.rs_mxfp8_wait_only(stream)?;

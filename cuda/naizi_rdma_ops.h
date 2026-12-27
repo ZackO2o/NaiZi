@@ -575,12 +575,48 @@ int naizi_ring4_rs_mxfp8_signal_only(
     cudaStream_t stream
 );
 
+int naizi_ring4_rs_bf16_signal_only(
+    naizi_rdma_ctrl_t* ctrl_dev,
+    int rows, int H,
+    cudaStream_t stream
+);
+
 int naizi_ring4_rs_mxfp8_wait_only(
     const naizi_rdma_ctrl_t* ctrl_dev,
     cudaStream_t stream
 );
 
 int naizi_ring4_rs_mxfp8_mhc_post_slice(
+    const void* my_local_bf16,
+    const void* shared_my_bf16,
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    const naizi_rdma_ctrl_t* ctrl_dev,
+    void* out_h4_bf16,
+    const float* next_hc_fn,
+    const float* next_hc_scale,
+    const float* next_hc_base,
+    float* out_pre_next,
+    float* out_post_next,
+    float* out_comb_next,
+    const float* in_pre_cur,
+    const void* next_norm_w_bf16,
+    void* out_x_norm_bf16,
+    uint8_t* out_x_fp8,
+    uint8_t* out_x_fp8_sf,
+    int fp8_row_off,
+    int skip_bf16_x,
+    int rows, int H,
+    float rms_eps, float hc_eps, int iters,
+    int slot_xor,
+    cudaStream_t stream
+);
+
+int naizi_ring4_rs_bf16_mhc_post_slice(
     const void* my_local_bf16,
     const void* shared_my_bf16,
     const void* residual_h4_bf16,

@@ -1032,7 +1032,7 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_decode(int max_m, int max_n, int 
 extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) {
     cudaError_t err = g_ctx.ensure_init();
     if (err != cudaSuccess) return static_cast<int>(err);
-    const int max_m = 8192, max_n = 25600, max_k = 8192;
+    const int max_m = 8192, max_n = 32768, max_k = 8192;
     const int k_blk_pad = ((max_k >> 5) + 3) & ~3;
     const int m_pad = (max_m + 127) & ~127;
     const int n_pad = (max_n + 127) & ~127;
@@ -1042,7 +1042,7 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     void* d_tmp_w = nullptr;
     void* d_tmp_y = nullptr;
     const size_t tmp_w_bytes = static_cast<size_t>(25600) * 6144ull;
-    const size_t tmp_y_bytes = static_cast<size_t>(max_m) * 25600ull * 2ull;
+    const size_t tmp_y_bytes = static_cast<size_t>(max_m) * 32768ull * 2ull;
     err = cudaMalloc(&d_tmp_w, tmp_w_bytes);
     if (err != cudaSuccess) return static_cast<int>(err);
     err = cudaMalloc(&d_tmp_y, tmp_y_bytes);
@@ -1056,11 +1056,13 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sf, sizeof(w_sf));
     cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_sf, sizeof(a_sf));
     const int ms[6] = {8192, 4096, 3840, 2048, 1024, 512};
-    const int shapes[10][3] = {
+    const int shapes[12][3] = {
         {1280,  5120, 1280},
         {512,   5120, 512},
         {8192,  1280, 8192},
+        {32768, 1280, 32768},
         {4096,  1280, 4096},
+        {1024,  4096, 1024},
         {5120,  4096, 5120},
         {5120,  8192, 5120},
         {25600, 6144, 25600},
@@ -1071,7 +1073,7 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     cublasLtMatrixLayout_t layA, layB, layD;
     cublasLtMatmulAlgo_t algo;
     for (int mi = 0; mi < 6; ++mi) {
-        for (int si = 0; si < 10; ++si) {
+        for (int si = 0; si < 12; ++si) {
             bool cached = false;
             bool ok = g_ctx.find_or_tune_plan(
                 ms[mi], shapes[si][0], shapes[si][1], shapes[si][2],

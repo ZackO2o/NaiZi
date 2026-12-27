@@ -148,6 +148,18 @@ int naizi_mxfp4_moe_gather_to_rs_mxfp8_slice(
     cudaStream_t stream
 );
 
+int naizi_mxfp4_moe_gather_to_rs_bf16_slice(
+    const void* moe_group_scratch,
+    const float* topk_weights,
+    void* my_local_bf16,
+    void* rs_tx_prev, void* rs_tx_next, void* rs_tx_opp,
+    const void* ctrl_dev,
+    size_t tx_half_bytes,
+    int rank, int M_q, int row_off, int rows,
+    int topk, int hidden,
+    cudaStream_t stream
+);
+
 // Native MXFP4 (packed I8 e2m1 + F8_E8M0 1x32 scales) EP/TP-sharded Batched MoE Forward
 // Decode (M < 16): hoisted zero-spill hardware cvt.rn.f16x2.e2m1x2 + half-warp W2
 // Mid-Batch (16..255): CUDA-Graph-safe BM=16 BN=64 native .e4m3.e2m1 MMA

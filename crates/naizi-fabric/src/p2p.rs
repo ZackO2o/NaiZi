@@ -1528,6 +1528,15 @@ impl DualRailRdmaAllReduce {
     }
 
     #[inline]
+    pub fn rs_bf16_signal_only(&self, rows: i32, h: i32, stream: CudaStream) -> Result<()> {
+        cuda_check(
+            // SAFETY: Ring4 UMA ctrl block is live for this call.
+            unsafe { naizi_ring4_rs_bf16_signal_only(self.ctrl_dev, rows, h, stream) },
+            "naizi_ring4_rs_bf16_signal_only",
+        )
+    }
+
+    #[inline]
     pub fn rs_mxfp8_wait_only(&self, stream: CudaStream) -> Result<()> {
         cuda_check(
             // SAFETY: Ring4 UMA ctrl block is live for this call.
@@ -1583,6 +1592,56 @@ impl DualRailRdmaAllReduce {
                 )
             },
             "naizi_ring4_rs_mxfp8_mhc_post_slice",
+        )
+    }
+
+    #[inline]
+    pub fn rs_bf16_mhc_post_slice(
+        &self,
+        my_local_bf16: *const c_void,
+        shared_my_bf16: *const c_void,
+        residual_h4: *const c_void,
+        post_mix: *const f32,
+        comb_mix: *const f32,
+        out_h4: *mut c_void,
+        next_hc_fn: *const f32,
+        next_hc_scale: *const f32,
+        next_hc_base: *const f32,
+        out_pre_next: *mut f32,
+        out_post_next: *mut f32,
+        out_comb_next: *mut f32,
+        in_pre_cur: *const f32,
+        next_norm_w: *const c_void,
+        out_x_norm: *mut c_void,
+        out_x_fp8: *mut u8,
+        out_x_fp8_sf: *mut u8,
+        fp8_row_off: i32,
+        skip_bf16_x: i32,
+        rows: i32,
+        h: i32,
+        rms_eps: f32,
+        hc_eps: f32,
+        iters: i32,
+        slot_xor: i32,
+        stream: CudaStream,
+    ) -> Result<()> {
+        cuda_check(
+            // SAFETY: Ring4 UMA slab and device pointers are live for this call.
+            unsafe {
+                naizi_ring4_rs_bf16_mhc_post_slice(
+                    my_local_bf16, shared_my_bf16, residual_h4, post_mix, comb_mix,
+                    self.rx0_dev, self.rx1_dev,
+                    self.rx_next0_dev, self.rx_next1_dev,
+                    self.rx_opp0_dev, self.rx_opp1_dev,
+                    self.ctrl_dev, out_h4,
+                    next_hc_fn, next_hc_scale, next_hc_base,
+                    out_pre_next, out_post_next, out_comb_next,
+                    in_pre_cur, next_norm_w, out_x_norm,
+                    out_x_fp8, out_x_fp8_sf, fp8_row_off, skip_bf16_x,
+                    rows, h, rms_eps, hc_eps, iters, slot_xor, stream,
+                )
+            },
+            "naizi_ring4_rs_bf16_mhc_post_slice",
         )
     }
 

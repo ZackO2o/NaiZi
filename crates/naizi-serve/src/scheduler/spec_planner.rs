@@ -249,14 +249,14 @@ impl SchedulerLoop {
                                 std::env::var("NAIZI_CHAIN2_MIN_EMA")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(2.0f32)
+                                    .unwrap_or(1.65f32)
                             });
                             static CHAIN2_THRESH_T0: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
                             let c2_t0 = *CHAIN2_THRESH_T0.get_or_init(|| {
                                 std::env::var("NAIZI_CHAIN2_THRESH")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(0.36f32)
+                                    .unwrap_or(0.22f32)
                             });
                             let c2_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                 c2_t0
@@ -318,7 +318,7 @@ impl SchedulerLoop {
                                     std::env::var("NAIZI_CHAIN3_THRESH")
                                         .ok()
                                         .and_then(|v| v.parse::<f32>().ok())
-                                        .unwrap_or(0.42f32)
+                                        .unwrap_or(0.28f32)
                                 });
                                 let c3_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                     c3_t0

@@ -3720,6 +3720,17 @@ int naizi_ring4_rs_mxfp8_signal_only(
     return static_cast<int>(cudaGetLastError());
 }
 
+int naizi_ring4_rs_bf16_signal_only(
+    naizi_rdma_ctrl_t* ctrl_dev,
+    int rows, int H,
+    cudaStream_t stream
+) {
+    if (rows <= 0) return 0;
+    const uint32_t ne = static_cast<uint32_t>(rows * H);
+    r4_signal_only_kernel<<<1, 1, 0, stream>>>(ctrl_dev, ne | NAIZI_RING4_OP_RS_2HOP | 0x20000000u);
+    return static_cast<int>(cudaGetLastError());
+}
+
 int naizi_ring4_rs_mxfp8_wait_only(
     const naizi_rdma_ctrl_t* ctrl_dev,
     cudaStream_t stream
@@ -3783,6 +3794,80 @@ int naizi_ring4_rs_mxfp8_mhc_post_slice(
         );
     } else {
         r4_mhc_post_and_next_pre_kernel<false, true, false, false><<<g, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(my_local_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(my_local_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(rx_p0), reinterpret_cast<const __nv_bfloat16*>(rx_p1),
+            reinterpret_cast<const __nv_bfloat16*>(rx_n0), reinterpret_cast<const __nv_bfloat16*>(rx_n1),
+            reinterpret_cast<const __nv_bfloat16*>(rx_o0), reinterpret_cast<const __nv_bfloat16*>(rx_o1),
+            ctrl_dev, post_mix, comb_mix,
+            reinterpret_cast<__nv_bfloat16*>(out_h4_bf16),
+            next_hc_fn, hc_packed, next_hc_scale, next_hc_base,
+            out_pre_next, out_post_next, out_comb_next, in_pre_cur,
+            reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
+            reinterpret_cast<__nv_bfloat16*>(out_x_norm_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(shared_my_bf16),
+            rows, H, rms_eps, hc_eps, iters, slot_xor
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int naizi_ring4_rs_bf16_mhc_post_slice(
+    const void* my_local_bf16,
+    const void* shared_my_bf16,
+    const void* residual_h4_bf16,
+    const float* post_mix,
+    const float* comb_mix,
+    const void* rx_p0, const void* rx_p1,
+    const void* rx_n0, const void* rx_n1,
+    const void* rx_o0, const void* rx_o1,
+    const naizi_rdma_ctrl_t* ctrl_dev,
+    void* out_h4_bf16,
+    const float* next_hc_fn,
+    const float* next_hc_scale,
+    const float* next_hc_base,
+    float* out_pre_next,
+    float* out_post_next,
+    float* out_comb_next,
+    const float* in_pre_cur,
+    const void* next_norm_w_bf16,
+    void* out_x_norm_bf16,
+    uint8_t* out_x_fp8,
+    uint8_t* out_x_fp8_sf,
+    int fp8_row_off,
+    int skip_bf16_x,
+    int rows, int H,
+    float rms_eps, float hc_eps, int iters,
+    int slot_xor,
+    cudaStream_t stream
+) {
+    if (rows <= 0) return 0;
+    const uint2* hc_packed = ((H & 31) == 0 && rows >= 128 && next_hc_fn != nullptr)
+        ? r4_get_packed_hc_fn(next_hc_fn, H, stream) : nullptr;
+    uint32_t g = static_cast<uint32_t>((rows + 15) / 16);
+    if (g > 192u) g = 192u;
+    if (out_x_fp8 != nullptr && out_x_fp8_sf != nullptr) {
+        r4_mhc_post_and_next_pre_kernel<false, false, false, true><<<g, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(my_local_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(my_local_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(rx_p0), reinterpret_cast<const __nv_bfloat16*>(rx_p1),
+            reinterpret_cast<const __nv_bfloat16*>(rx_n0), reinterpret_cast<const __nv_bfloat16*>(rx_n1),
+            reinterpret_cast<const __nv_bfloat16*>(rx_o0), reinterpret_cast<const __nv_bfloat16*>(rx_o1),
+            ctrl_dev, post_mix, comb_mix,
+            reinterpret_cast<__nv_bfloat16*>(out_h4_bf16),
+            next_hc_fn, hc_packed, next_hc_scale, next_hc_base,
+            out_pre_next, out_post_next, out_comb_next, in_pre_cur,
+            reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
+            reinterpret_cast<__nv_bfloat16*>(out_x_norm_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(shared_my_bf16),
+            rows, H, rms_eps, hc_eps, iters, slot_xor,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            out_x_fp8, out_x_fp8_sf, fp8_row_off, skip_bf16_x
+        );
+    } else {
+        r4_mhc_post_and_next_pre_kernel<false, false, false, false><<<g, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
             reinterpret_cast<const __nv_bfloat16*>(my_local_bf16),
             reinterpret_cast<const __nv_bfloat16*>(my_local_bf16),

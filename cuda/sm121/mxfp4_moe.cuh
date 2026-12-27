@@ -3298,8 +3298,9 @@ __device__ __forceinline__ uint4 mx_ld_cs_u4(const void* addr) {
     return val;
 }
 
-// Zero-Stage Persistent Gather from Block-32 MXFP8 w2_sorted -> my_rank BF16 + 3 peer MXFP8 RDMA TX slabs!
+// Zero-Stage Persistent Gather from Block-32 MXFP8 w2_sorted -> my_rank BF16 + 3 peer MXFP8 or Pure-BF16 RDMA TX slabs!
 // Persistent 192-CTA grid (1x sys-acquire/CTA instead of 32,768x!), coalesced 32-bit SF stores, n_act==0/1/6 fast paths!
+template <bool RS_BF16 = false>
 __global__ __launch_bounds__(320, 2)
 void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
     const uint8_t* __restrict__ w2_q8,
@@ -3369,6 +3370,10 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
             for (int d16 = tid; d16 < H16; d16 += blockDim.x) {
                 if (r_id == my_rank) {
                     uint4* dst_bf = reinterpret_cast<uint4*>(my_local_bf16 + static_cast<size_t>(row_off + local_r) * H) + (d16 << 1);
+                    st_cs_u4(dst_bf,     z4);
+                    st_cs_u4(dst_bf + 1, z4);
+                } else if constexpr (RS_BF16) {
+                    uint4* dst_bf = reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(tx_dst) + static_cast<size_t>(local_r) * H) + (d16 << 1);
                     st_cs_u4(dst_bf,     z4);
                     st_cs_u4(dst_bf + 1, z4);
                 } else {
@@ -3478,7 +3483,7 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                     for (int k = 0; k < n_act; ++k) accum_one(s_pos[k], s_wt[k]);
                 }
             }
-            if (r_id == my_rank) {
+            if (r_id == my_rank || RS_BF16) {
                 uint4 o0, o1;
                 __nv_bfloat162* p0 = reinterpret_cast<__nv_bfloat162*>(&o0);
                 __nv_bfloat162* p1 = reinterpret_cast<__nv_bfloat162*>(&o1);
@@ -3487,7 +3492,10 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                     p0[j] = __floats2bfloat162_rn(acc[2 * j + 0], acc[2 * j + 1]);
                     p1[j] = __floats2bfloat162_rn(acc[8 + 2 * j + 0], acc[8 + 2 * j + 1]);
                 }
-                uint4* dst_bf = reinterpret_cast<uint4*>(my_local_bf16 + static_cast<size_t>(row_off + local_r) * H) + (d16 << 1);
+                __nv_bfloat16* row_dst = (r_id == my_rank)
+                    ? (my_local_bf16 + static_cast<size_t>(row_off + local_r) * H)
+                    : (reinterpret_cast<__nv_bfloat16*>(tx_dst) + static_cast<size_t>(local_r) * H);
+                uint4* dst_bf = reinterpret_cast<uint4*>(row_dst) + (d16 << 1);
                 st_cs_u4(dst_bf,     o0);
                 st_cs_u4(dst_bf + 1, o1);
             } else {
