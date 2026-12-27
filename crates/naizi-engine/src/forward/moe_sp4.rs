@@ -49,7 +49,9 @@ impl<'a> ForwardCtx<'a> {
         let prof = &mut self.prof;
         let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required for SP4 FFN"))?;
         let sp4 = lw.sp4_full.as_ref().ok_or_else(|| anyhow!("Missing SP4 shared MLP weights"))?;
-        let r_exp = &lw.routed;
+        let RoutedExpertsWeight::MxFp4(r_exp) = &lw.routed else {
+            return Err(anyhow!("SP4 FFN requires native MXFP4 routed experts"));
+        };
         let attn_pre_done;
                 let hu = tc.hidden_size;
                 let topk_u = tc.num_experts_per_tok;
@@ -628,62 +630,86 @@ impl<'a> ForwardCtx<'a> {
                     attn_pre_done = can_fuse_next;
                     self.sp4_x_fp8_valid = emit_next_fp8;
                 } else {
-                    // 4. Non-2half fallback: Zero-Loss Native MXFP8 (e4m3 x e2m1) -> d_sub_out[0..M] BF16
-                    cuda_check(
-                        naizi_mxfp4_moe_prequant_mxfp8_to_bf16(
-                            s.d_sp4_x_q4, s.d_sp4_x_sf, s.d_topk_ids, s.d_topk_wts,
-                            r_exp.w1_ptrs, r_exp.s1_ptrs,
-                            r_exp.w3_ptrs, r_exp.s3_ptrs,
-                            r_exp.w2_ptrs, r_exp.s2_ptrs,
-                            s.d_sub_out as *mut c_void,
-                            s.d_moe_group_scratch,
-                            m, topk_u as i32, h, r_exp.inter,
-                            r_exp.exp_start, r_exp.exp_count, tc.swiglu_limit, stream,
-                        ),
-                        "moe_sp4_mxfp8",
-                    )?;
-                    prof_mark!(prof, stream, p_moe);
-
-                    // 5. 800GbE Direct-Target 2-Hop Reduce-Scatter + Register-Fused Shared MLP Add + mHC Post + Next Pre!
-                    if can_fuse_next {
-                        let lw_next = &w.layers[local_lid + 1];
-                        let out_h4_dst = if lid == 19 && yoco_keep == 0 {
-                            std::ptr::null_mut()
-                        } else {
-                            h4_nxt as *mut c_void
-                        };
-                        r.reduce_scatter_4rank_mhc_post_and_next_pre(
-                            s.d_sub_out as *const c_void,
-                            s.d_sp4_shared_out as *const c_void,
-                            h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
-                            out_h4_dst,
-                            lw_next.hc_attn_fn, lw_next.hc_attn_scale, lw_next.hc_attn_base,
-                            s.d_attn_pre, s.d_post_mix, s.d_comb_mix,
-                            s.d_pre_mix, lw_next.attn_norm as *const c_void,
-                            s.d_x_norm.add(my_start * hu) as *mut c_void,
-                            m_q, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, stream,
-                        )?;
-                        attn_pre_done = true;
-                    } else {
-                        r.reduce_scatter_4rank_mhc_post_and_next_pre(
-                            s.d_sub_out as *const c_void,
-                            s.d_sp4_shared_out as *const c_void,
-                            h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
-                            h4_nxt as *mut c_void,
-                            std::ptr::null(), std::ptr::null(), std::ptr::null(),
-                            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
-                            std::ptr::null(), std::ptr::null(), std::ptr::null_mut(),
-                            m_q, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, stream,
-                        )?;
-                        attn_pre_done = false;
-                    }
-                    self.sp4_x_fp8_valid = false;
+                    attn_pre_done = self.emit_moe_ffn_sp4_non2half(lw, local_lid, lid, can_fuse_next, h4_cur, h4_nxt)?;
                 }
-        prof_mark!(prof, stream, p_rdma_ffn);
+        prof_mark!(self.prof, stream, p_rdma_ffn);
         std::mem::swap(&mut h4_cur, &mut h4_nxt);
         self.attn_pre_done = attn_pre_done;
         self.h4_cur = h4_cur;
         self.h4_nxt = h4_nxt;
         Ok(())
+    }
+
+    /// Non-2-half SP4 fallback: native MXFP8->BF16 MoE + single-shot 4-rank Reduce-Scatter & mHC post/pre.
+    #[inline]
+    unsafe fn emit_moe_ffn_sp4_non2half(
+        &mut self,
+        lw: &LayerGpuWeights,
+        local_lid: usize,
+        lid: usize,
+        can_fuse_next: bool,
+        h4_cur: *mut u16,
+        h4_nxt: *mut u16,
+    ) -> Result<bool> {
+        let (w, s, rdma, cfg, stream) = (self.w, self.s, self.rdma, self.cfg, self.stream);
+        let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required for SP4 FFN"))?;
+        let RoutedExpertsWeight::MxFp4(r_exp) = &lw.routed else {
+            return Err(anyhow!("SP4 FFN requires native MXFP4 routed experts"));
+        };
+        let tc = &cfg.text_config;
+        let (h, m, m_q, my_start, yoco_keep) = (self.h, self.m, self.m_q, self.my_start, self.yoco_keep);
+        let hu = tc.hidden_size;
+        let topk_u = tc.num_experts_per_tok;
+        let prof = &mut self.prof;
+
+        cuda_check(
+            naizi_mxfp4_moe_prequant_mxfp8_to_bf16(
+                s.d_sp4_x_q4, s.d_sp4_x_sf, s.d_topk_ids, s.d_topk_wts,
+                r_exp.w1_ptrs, r_exp.s1_ptrs,
+                r_exp.w3_ptrs, r_exp.s3_ptrs,
+                r_exp.w2_ptrs, r_exp.s2_ptrs,
+                s.d_sub_out as *mut c_void,
+                s.d_moe_group_scratch,
+                m, topk_u as i32, h, r_exp.inter,
+                r_exp.exp_start, r_exp.exp_count, tc.swiglu_limit, stream,
+            ),
+            "moe_sp4_mxfp8",
+        )?;
+        prof_mark!(prof, stream, p_moe);
+
+        let attn_pre_done = if can_fuse_next {
+            let lw_next = &w.layers[local_lid + 1];
+            let out_h4_dst = if lid == 19 && yoco_keep == 0 {
+                std::ptr::null_mut()
+            } else {
+                h4_nxt as *mut c_void
+            };
+            r.reduce_scatter_4rank_mhc_post_and_next_pre(
+                s.d_sub_out as *const c_void,
+                s.d_sp4_shared_out as *const c_void,
+                h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
+                out_h4_dst,
+                lw_next.hc_attn_fn, lw_next.hc_attn_scale, lw_next.hc_attn_base,
+                s.d_attn_pre, s.d_post_mix, s.d_comb_mix,
+                s.d_pre_mix, lw_next.attn_norm as *const c_void,
+                s.d_x_norm.add(my_start * hu) as *mut c_void,
+                m_q, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, stream,
+            )?;
+            true
+        } else {
+            r.reduce_scatter_4rank_mhc_post_and_next_pre(
+                s.d_sub_out as *const c_void,
+                s.d_sp4_shared_out as *const c_void,
+                h4_cur as *const c_void, s.d_post_mix, s.d_comb_mix,
+                h4_nxt as *mut c_void,
+                std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                std::ptr::null(), std::ptr::null(), std::ptr::null_mut(),
+                m_q, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, stream,
+            )?;
+            false
+        };
+        self.sp4_x_fp8_valid = false;
+        Ok(attn_pre_done)
     }
 }

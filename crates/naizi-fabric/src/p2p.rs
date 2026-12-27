@@ -637,6 +637,14 @@ impl DualRailRdmaAllReduce {
     }
 
     #[inline]
+    fn check_healthy(&self) -> Result<()> {
+        if self.is_faulted() {
+            bail!("RDMA fabric is faulted (rank={} world_size={})", self.rank, self.world_size);
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub fn set_watchdog(&mut self, wd: Arc<FatalWatchdog>) {
         self.watchdog = Some(wd);
     }
@@ -649,6 +657,7 @@ impl DualRailRdmaAllReduce {
         num_elems: u32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         let max_elems = ((self.max_payload_bytes / 2) & !7usize).max(8);
         if self.world_size == 4 {
             return cuda_check(
@@ -708,6 +717,7 @@ impl DualRailRdmaAllReduce {
         chunk_elems: u32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: Ring4 UMA slab and output buffer [4 * chunk_elems] are live.
             unsafe {
@@ -747,6 +757,7 @@ impl DualRailRdmaAllReduce {
         eps: f32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: Ring4 UMA slabs and Q/KV buffers are live for the active CUDA stream.
             unsafe {
@@ -787,6 +798,7 @@ impl DualRailRdmaAllReduce {
         cols: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -819,6 +831,7 @@ impl DualRailRdmaAllReduce {
         raw2_bytes: u32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -852,6 +865,7 @@ impl DualRailRdmaAllReduce {
         raw2_bytes: u32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -890,6 +904,7 @@ impl DualRailRdmaAllReduce {
         rms_eps: f32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         if self.world_size == 4 {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
@@ -964,6 +979,7 @@ impl DualRailRdmaAllReduce {
         h: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         if self.world_size == 4 {
             let max_elems = ((self.max_payload_bytes / 2) & !7usize).max(8) as u32;
             return cuda_check(
@@ -1044,6 +1060,7 @@ impl DualRailRdmaAllReduce {
         iters: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         if self.world_size == 4 {
             let max_elems = ((self.max_payload_bytes / 2) & !7usize).max(8) as u32;
             return cuda_check(
@@ -1134,6 +1151,7 @@ impl DualRailRdmaAllReduce {
         eps: f32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -1165,6 +1183,7 @@ impl DualRailRdmaAllReduce {
         count_i32: u32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -1192,6 +1211,7 @@ impl DualRailRdmaAllReduce {
         num_elems: u32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         let max_elems = ((self.max_payload_bytes / 2) & !7usize).max(8);
         let total = num_elems as usize;
         let mut off = 0usize;
@@ -1232,6 +1252,7 @@ impl DualRailRdmaAllReduce {
         h: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -1281,6 +1302,7 @@ impl DualRailRdmaAllReduce {
         iters: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -1334,6 +1356,7 @@ impl DualRailRdmaAllReduce {
 
     #[inline]
     pub fn kick_zerocopy(&self, tx_off_bytes: u64, num_elems: u32, stream: CudaStream) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe { naizi_rdma_kick_zerocopy(self.ctrl_dev, tx_off_bytes, num_elems, stream) },
@@ -1355,6 +1378,7 @@ impl DualRailRdmaAllReduce {
         h: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -1404,6 +1428,7 @@ impl DualRailRdmaAllReduce {
         iters: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
             unsafe {
@@ -1448,6 +1473,7 @@ impl DualRailRdmaAllReduce {
         in3: *const c_void, b3: u32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: Ring4 UMA slab and 4 input device buffers are live and 16B-aligned.
             unsafe {
@@ -1469,6 +1495,7 @@ impl DualRailRdmaAllReduce {
         in3: *const c_void, b3: u32, out3: *mut c_void,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: Ring4 UMA slab and 4 input/output device buffers are live and 16B-aligned.
             unsafe {
@@ -1493,6 +1520,7 @@ impl DualRailRdmaAllReduce {
         in3: *const c_void, b3: u32, out3: *mut c_void,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: Ring4 UMA slab and 4 input/output device buffers are live and 16B-aligned.
             unsafe {
@@ -1542,6 +1570,7 @@ impl DualRailRdmaAllReduce {
 
     #[inline]
     pub fn rs_mxfp8_signal_only(&self, rows: i32, h: i32, stream: CudaStream) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: Ring4 UMA ctrl block is live for this call.
             unsafe { naizi_ring4_rs_mxfp8_signal_only(self.ctrl_dev, rows, h, stream) },
@@ -1560,6 +1589,7 @@ impl DualRailRdmaAllReduce {
 
     #[inline]
     pub fn rs_mxfp8_wait_only(&self, stream: CudaStream) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: Ring4 UMA ctrl block is live for this call.
             unsafe { naizi_ring4_rs_mxfp8_wait_only(self.ctrl_dev, stream) },
@@ -1597,6 +1627,7 @@ impl DualRailRdmaAllReduce {
         slot_xor: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         cuda_check(
             // SAFETY: Ring4 UMA slab and device pointers are live for this call.
             unsafe {
@@ -1692,6 +1723,7 @@ impl DualRailRdmaAllReduce {
         iters: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         let max_elems = ((self.max_payload_bytes / 2) & !7usize).max(8) as u32;
         cuda_check(
             // SAFETY: Ring4 UMA slab and device pointers are live for this SP4 Reduce-Scatter call.
@@ -1721,6 +1753,7 @@ impl DualRailRdmaAllReduce {
         m: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         if self.world_size == 4 {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
@@ -1783,6 +1816,7 @@ impl DualRailRdmaAllReduce {
         markov_rank: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         if self.world_size == 4 {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
@@ -1867,6 +1901,7 @@ impl DualRailRdmaAllReduce {
         max_steps: i32,
         stream: CudaStream,
     ) -> Result<()> {
+        self.check_healthy()?;
         if self.world_size == 4 {
             return cuda_check(
                 // SAFETY: Ring4 UMA slab and device pointers are live for this call.
@@ -1964,5 +1999,53 @@ impl CollectiveFabric for DualRailRdmaAllReduce {
         stream: CudaStream,
     ) -> Result<()> {
         DualRailRdmaAllReduce::allreduce_bf16(self, local_in_dev, out_dev, num_elems, stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_fabric(faulted: bool) -> DualRailRdmaAllReduce {
+        DualRailRdmaAllReduce {
+            rank: 0,
+            world_size: 2,
+            num_rails: 2,
+            max_payload_bytes: 1024,
+            uma_host: std::ptr::null_mut(),
+            tx0_dev: std::ptr::null_mut(),
+            tx1_dev: std::ptr::null_mut(),
+            rx0_dev: std::ptr::null_mut(),
+            rx1_dev: std::ptr::null_mut(),
+            rx_next0_dev: std::ptr::null_mut(),
+            rx_next1_dev: std::ptr::null_mut(),
+            rx_opp0_dev: std::ptr::null_mut(),
+            rx_opp1_dev: std::ptr::null_mut(),
+            rs_tx_prev_dev: std::ptr::null_mut(),
+            rs_tx_next_dev: std::ptr::null_mut(),
+            rs_tx_opp_dev: std::ptr::null_mut(),
+            rs_tx_half_bytes: 0,
+            zc_sub_out_dev: std::ptr::null_mut(),
+            zc_sub_out_off: 0,
+            zc_sub_out_bytes: 0,
+            ctrl_dev: std::ptr::null_mut(),
+            rdma_ctx: std::ptr::null_mut(),
+            ring4_ctx: std::ptr::null_mut(),
+            stop_flag: Arc::new(AtomicBool::new(true)),
+            faulted: Arc::new(AtomicBool::new(faulted)),
+            watchdog: None,
+            poller: None,
+        }
+    }
+
+    #[test]
+    fn faulted_fabric_fails_fast_before_gpu_launch() {
+        let healthy = dummy_fabric(false);
+        assert!(healthy.check_healthy().is_ok());
+        let broken = dummy_fabric(true);
+        let err = broken
+            .allreduce_bf16(std::ptr::null(), std::ptr::null_mut(), 16, std::ptr::null_mut())
+            .unwrap_err();
+        assert!(err.to_string().contains("RDMA fabric is faulted"));
     }
 }

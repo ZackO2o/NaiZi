@@ -12,7 +12,7 @@ pub use input::{
     validate_max_tokens_bounds, validate_prompt_budget, validate_sampling_bounds,
     ValidatedSampling, MODEL_OFFICIAL_ID, MODEL_UNCENSORED_ID,
 };
-pub use json_grammar::{response_format_json_mode, JsonGrammarState};
+pub use json_grammar::{response_format_json_mode, CompiledSchema, JsonGrammarState};
 pub use schema::{
     validate_response_format_strict, validate_responses_text_format,
     validate_strict_json_schema, validate_tools_array_strict, SchemaValidationError,
@@ -22,6 +22,7 @@ pub use system::{
     should_clamp_min_free_kbytes, uma_guard_min_mib,
 };
 pub use thinking::{
-    has_fuzzy_thinking_spiral, has_repetition_loop, resolve_thinking_budget,
-    should_break_repetition_loop, ThinkingGuard, ThinkingGuardConfig,
+    classify_answer_reserve_profile, has_fuzzy_thinking_spiral, has_repetition_loop,
+    resolve_thinking_budget, resolve_thinking_budget_for_profile, should_break_repetition_loop,
+    AnswerReserveProfile, ThinkingGuard, ThinkingGuardConfig,
 };

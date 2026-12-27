@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Prefill_Peak-17%2C521_Default_%7C_15%2C429_Strict-06b6d4?style=flat-square" alt="17,521 / 15,429 Cold Prefill" />
   <img src="https://img.shields.io/badge/Swarm_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K_Short_TTFT-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT" />
-  <img src="https://img.shields.io/badge/SASS_Audit-491%2F491_0--Spill-f59e0b?style=flat-square" alt="491/491 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/SASS_Audit-0--Spill_Verified-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
   <img src="https://img.shields.io/badge/Zero_Python-Pure_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
 </p>
 
@@ -46,7 +46,7 @@
 | **長文キャッシュ即時再生** | **`30.47M tok/s`** | **`13.1万–65.4万` トークンを `4–120 ms`** で完全一致リプレイ | `128K` ウォーム **`4.3 ms`** (`30.47M tok/s`) · `256K` **`10.8 ms`** (`24.3M tok/s`) · `654K` **`120.4 ms`** |
 | **高負荷時の低遅延プリエンプション** | **`340.7 ms` P50** | 他ユーザが **36 万トークン** を読込中でも短文チャットは **`0.34 秒`** で即答 | `361,879` トークン読込中の並列短文 `16/16` 全完走 · Staggered C4 最大ギャップ **`1.23 s`** (`TTFT 1.16..1.73 s`) |
 | **ネイティブ 32 層 BF16 視覚** | **`95.4 ms` Warm** | 画像の追加質問は **`0.1 秒未満`**（**`4.8×`** 高速化）、画像間混線ゼロ | 初回 `459.4 ms` → 2 ターン目 **`95.4 ms`**（`92.7%` KV ヒット）· 衝突率 `0%` |
-| **無損失精度・24/7 連続稼働品質** | **`491/491` 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | Prompt NLL **`0.86942`** / **`0.87075`** (`--strict`, `0` non-finite) · **`24/24`** 2-hop · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 エラー |
+| **無損失精度・24/7 連続稼働品質** | **全カーネル 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | Prompt NLL **`0.86942`** / **`0.87075`** (`--strict`, `0` non-finite) · **`24/24`** 2-hop · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 エラー |
 
 ---
 
@@ -57,7 +57,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/DeepSeek-V4.1-Flash-1214
 
-# 2. ビルド・163 件の全テスト・0-Spill SASS 監査
+# 2. ビルド・全テスト・0-Spill SASS 監査
 RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo build --release
 bash scripts/audit_sass.sh target/release/naizi
@@ -77,7 +77,7 @@ sudo ./scripts/hw_tune.sh --mtu 9000
   --host 0.0.0.0 --port 8100
 ```
 
-> 詳細なベンチマーク表・アーキテクチャ仕様は [README.md](README.md) および [ARCHITECTURE.md](ARCHITECTURE.md) をご覧ください。
+> 詳細なベンチマーク表、2× GB10 TP2 EXL3 ゼロディスク構成、`naizi bake-lora` およびアーキテクチャ仕様は [README.md](README.md) と [ARCHITECTURE.md](ARCHITECTURE.md) をご覧ください。
 
 ---
 

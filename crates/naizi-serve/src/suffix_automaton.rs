@@ -13,6 +13,113 @@ const MAX_LINK_PROPAGATE: usize = 64;
 const REBUILD_TRIGGER: usize = 65_536;
 const REBUILD_KEEP: usize = 32_768;
 const SMALL_EDGE_CAP: usize = 8;
+const FULL_HIST_CAP: usize = 1_048_576;
+const FULL_HIST_BUCKETS: usize = 1 << 18; // 262,144 buckets (~1 MiB head table)
+const FULL_HIST_MASK: usize = FULL_HIST_BUCKETS - 1;
+const FULL_HIST_MAX_PROBES: usize = 64;
+
+#[inline]
+fn hash_gram5(a: i32, b: i32, c: i32, d: i32, e: i32) -> usize {
+    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ (b as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (c as u64)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h = (h ^ (d as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= e as u64;
+    ((h ^ (h >> 30)) as usize) & FULL_HIST_MASK
+}
+
+/// Bounded 1M-token full-history 5-gram hash-chain index (`NAIZI_FULL_HIST_RING`, default `1`).
+/// Lazily allocated only once a slot exceeds the 64K SAM sliding window, keeping `< 6 MiB` even at
+/// 1M context while allowing O(1) lossless speculative lookup across the entire 1M prompt history!
+#[derive(Clone, Debug)]
+struct NaiziFullHistoryRing {
+    heads: Vec<u32>,
+    next_link: Vec<u32>,
+    indexed_end: usize,
+}
+
+impl NaiziFullHistoryRing {
+    fn new() -> Self {
+        Self {
+            heads: Vec::new(),
+            next_link: Vec::new(),
+            indexed_end: 0,
+        }
+    }
+
+    fn sync_until(&mut self, tokens: &[i32], limit: usize) {
+        let cap = limit.min(tokens.len()).min(FULL_HIST_CAP);
+        if cap < 6 {
+            return;
+        }
+        if self.heads.is_empty() {
+            self.heads = vec![u32::MAX; FULL_HIST_BUCKETS];
+        }
+        if self.next_link.len() < cap {
+            self.next_link.resize(cap, u32::MAX);
+        }
+        let start = self.indexed_end.max(4);
+        for p in start..cap {
+            let b = hash_gram5(tokens[p - 4], tokens[p - 3], tokens[p - 2], tokens[p - 1], tokens[p]);
+            self.next_link[p] = self.heads[b];
+            self.heads[b] = p as u32;
+        }
+        self.indexed_end = cap;
+    }
+
+    fn query(&mut self, tokens: &[i32], max_k: usize, eos: i32, eot: i32) -> (Vec<i32>, usize) {
+        let n = tokens.len();
+        if n < 10 || max_k == 0 {
+            return (Vec::new(), 0);
+        }
+        self.sync_until(tokens, n - 1);
+        if self.heads.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let (t0, t1, t2, t3, t4) = (tokens[n - 5], tokens[n - 4], tokens[n - 3], tokens[n - 2], tokens[n - 1]);
+        let b = hash_gram5(t0, t1, t2, t3, t4);
+        let mut cur = self.heads[b];
+        let mut probes = 0usize;
+        let mut best: Option<(usize, usize)> = None;
+        while cur != u32::MAX && probes < FULL_HIST_MAX_PROBES {
+            probes += 1;
+            let p = cur as usize;
+            cur = self.next_link[p];
+            if p < 4 || p + 1 >= n - 1 {
+                continue;
+            }
+            if tokens[p - 4] == t0
+                && tokens[p - 3] == t1
+                && tokens[p - 2] == t2
+                && tokens[p - 1] == t3
+                && tokens[p] == t4
+            {
+                let mut mlen = 5usize;
+                while mlen < MAX_QUERY_LEN && p >= mlen && n > mlen && tokens[p - mlen] == tokens[n - 1 - mlen] {
+                    mlen += 1;
+                }
+                if best.map(|(_, bl)| mlen > bl).unwrap_or(true) {
+                    best = Some((p, mlen));
+                    if mlen >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((p, mlen)) = best else {
+            return (Vec::new(), 0);
+        };
+        let lim = (p + 1 + max_k).min(n - 1);
+        let mut out = Vec::with_capacity(lim.saturating_sub(p + 1));
+        for &tok in &tokens[p + 1..lim] {
+            if tok == eos || tok == eot {
+                break;
+            }
+            out.push(tok);
+        }
+        (out, mlen)
+    }
+}
 
 /// Compact transition table: linear scan for small out-degree (95%+ of SAM states),
 /// promoting to a `HashMap` only for high-branching hub states.
@@ -79,6 +186,7 @@ pub(crate) struct NaiziSuffixIndex {
     last_state: usize,
     base_offset: usize,
     indexed_end: usize,
+    full_hist: NaiziFullHistoryRing,
 }
 
 impl Default for NaiziSuffixIndex {
@@ -99,6 +207,7 @@ impl NaiziSuffixIndex {
             last_state: 0,
             base_offset: 0,
             indexed_end: 0,
+            full_hist: NaiziFullHistoryRing::new(),
         }
     }
 
@@ -248,6 +357,12 @@ impl NaiziSuffixIndex {
         }
 
         if cur_len < 4 || st <= 0 {
+            if self.base_offset > 0 {
+                static FULL_HIST_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *FULL_HIST_ON.get_or_init(|| std::env::var("NAIZI_FULL_HIST_RING").map(|v| v != "0").unwrap_or(true)) {
+                    return self.full_hist.query(tokens, max_k, eos, eot);
+                }
+            }
             return (Vec::new(), 0);
         }
 
@@ -287,6 +402,14 @@ impl NaiziSuffixIndex {
         }
 
         let Some((p, mlen, _)) = best_pos else {
+            // If the SAM sliding window truncated earlier history (> REBUILD_KEEP), consult the
+            // bounded 1M-token full-history 5-gram ring (0-ULP lossless; target verifies all tokens).
+            if self.base_offset > 0 {
+                static FULL_HIST_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *FULL_HIST_ON.get_or_init(|| std::env::var("NAIZI_FULL_HIST_RING").map(|v| v != "0").unwrap_or(true)) {
+                    return self.full_hist.query(tokens, max_k, eos, eot);
+                }
+            }
             return (Vec::new(), 0);
         };
         let lim = (p + 1 + max_k).min(n - 1);
@@ -383,6 +506,111 @@ impl NaiziSuffixIndex {
         }
         if ext.is_empty() { (Vec::new(), 0) } else { (ext, mlen) }
     }
+
+    /// Query this automaton (built over an external corpus such as OpenAI Predicted Outputs)
+    /// using the trailing suffix of `probe_tokens`, requiring an exact suffix match of length `>= min_match`.
+    pub(crate) fn query_external_corpus(
+        &mut self,
+        corpus: &[i32],
+        probe_tokens: &[i32],
+        min_match: usize,
+        max_k: usize,
+        eos: i32,
+        eot: i32,
+    ) -> (Vec<i32>, usize) {
+        let cn = corpus.len();
+        let pn = probe_tokens.len();
+        if cn < min_match + 1 || pn < min_match || max_k == 0 {
+            return (Vec::new(), 0);
+        }
+        if self.indexed_end != cn {
+            self.sync_until(corpus, cn);
+        }
+        let q_start = pn.saturating_sub(MAX_QUERY_LEN);
+        let mut st: i32 = 0;
+        let mut cur_len: usize = 0;
+        for &tok in &probe_tokens[q_start..pn] {
+            while st != -1 && self.nodes[st as usize].edges.get(tok).is_none() {
+                st = self.nodes[st as usize].link;
+                cur_len = if st >= 0 { self.nodes[st as usize].len as usize } else { 0 };
+            }
+            if st == -1 {
+                st = 0;
+                cur_len = 0;
+            } else if let Some(nxt) = self.nodes[st as usize].edges.get(tok) {
+                st = nxt as i32;
+                cur_len += 1;
+            }
+        }
+        if cur_len < min_match || st <= 0 {
+            return (Vec::new(), 0);
+        }
+        let mut best_pos: Option<(usize, usize, usize)> = None;
+        let mut walk_st = st;
+        let mut walk_len = cur_len;
+        let mut link_steps = 0usize;
+        while walk_st > 0 && walk_len >= min_match && link_steps < 5 {
+            let node = &self.nodes[walk_st as usize];
+            let p = node.last_end as usize;
+            let eff_len = walk_len.min(node.len as usize);
+            if eff_len >= min_match && p + 1 < cn && p + 1 >= eff_len {
+                if corpus[p + 1 - eff_len..=p] == probe_tokens[pn - eff_len..pn] {
+                    let avail = cn.saturating_sub(p + 1).min(max_k);
+                    if avail > 0 {
+                        let better = match best_pos {
+                            None => true,
+                            Some((_, bl, ba)) => (ba < 4 && avail >= 4) || (avail >= 4 && eff_len > bl),
+                        };
+                        if better {
+                            best_pos = Some((p, eff_len, avail));
+                        }
+                        if avail >= max_k.min(8) {
+                            break;
+                        }
+                    }
+                }
+            }
+            walk_st = node.link;
+            if walk_st > 0 {
+                walk_len = self.nodes[walk_st as usize].len as usize;
+            }
+            link_steps += 1;
+        }
+        let Some((p, mlen, _)) = best_pos else {
+            return (Vec::new(), 0);
+        };
+        let lim = (p + 1 + max_k).min(cn);
+        let mut out = Vec::with_capacity(lim.saturating_sub(p + 1));
+        for &tok in &corpus[p + 1..lim] {
+            if tok == eos || tok == eot {
+                break;
+            }
+            out.push(tok);
+        }
+        if out.is_empty() { (Vec::new(), 0) } else { (out, mlen) }
+    }
+}
+
+/// Lossless external Predicted-Outputs continuation oracle backed by `NaiziSuffixIndex`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NaiziPredictionOracle {
+    tokens: Vec<i32>,
+    sam: NaiziSuffixIndex,
+}
+
+impl NaiziPredictionOracle {
+    pub(crate) fn from_tokens(tokens: Vec<i32>) -> Option<Self> {
+        if tokens.len() < 4 {
+            return None;
+        }
+        let mut sam = NaiziSuffixIndex::new();
+        sam.sync_until(&tokens, tokens.len());
+        Some(Self { tokens, sam })
+    }
+
+    pub(crate) fn query(&mut self, probe_tokens: &[i32], max_k: usize, eos: i32, eot: i32) -> (Vec<i32>, usize) {
+        self.sam.query_external_corpus(&self.tokens, probe_tokens, 3, max_k, eos, eot)
+    }
 }
 
 #[cfg(test)]
@@ -472,5 +700,33 @@ mod tests {
         let (ext, mlen) = sam.query_tail_continuation(&history, &drafts, 4, 2, 3);
         assert_eq!(mlen, 4);
         assert_eq!(ext, vec![50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn full_history_ring_recovers_pattern_past_64k_window() {
+        let mut sam = NaiziSuffixIndex::new();
+        let mut toks: Vec<i32> = Vec::with_capacity(72_000);
+        // Place a unique 6-token signature at offset 100 (well before the 32K sliding window!).
+        toks.extend((0..100).map(|i| (i % 97) + 10));
+        toks.extend_from_slice(&[50001, 50002, 50003, 50004, 50005, 50006, 61001, 61002, 61003, 61004]);
+        // Fill 70,000 unrelated tokens so SAM rebuilds and truncates offset 100 from the sliding window.
+        for i in 0..70_000 {
+            toks.push((i % 991) + 1000);
+        }
+        // Re-trigger the early pattern at the end of the 70K+ stream.
+        toks.extend_from_slice(&[50001, 50002, 50003, 50004, 50005, 50006]);
+        let (cont, mlen) = sam.query_continuation(&toks, 4, -1, -2);
+        assert!(mlen >= 5, "expected full-history 5+ gram match, got mlen={}", mlen);
+        assert_eq!(cont, vec![61001, 61002, 61003, 61004]);
+    }
+
+    #[test]
+    fn prediction_oracle_matches_3_token_suffix_and_streams_predicted_continuation() {
+        let pred = vec![10, 20, 30, 40, 50, 60, 70, 80, 90];
+        let mut oracle = NaiziPredictionOracle::from_tokens(pred).unwrap();
+        let probe = vec![1, 2, 3, 20, 30, 40];
+        let (cont, mlen) = oracle.query(&probe, 4, 999, 998);
+        assert_eq!(mlen, 3);
+        assert_eq!(cont, vec![50, 60, 70, 80]);
     }
 }

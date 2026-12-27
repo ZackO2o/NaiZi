@@ -691,6 +691,144 @@ mod http_integration_tests {
         assert_eq!(j["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
     }
 
+    #[test]
+    fn default_thinking_short_cutoff_policy_matrix() {
+        use crate::handlers::resolve_default_thinking_with_cutoff as resolve;
+        // Default ON with cutoff=256:
+        assert!(resolve(None, None, true, 256));
+        assert!(resolve(None, Some(256), true, 256));
+        assert!(resolve(None, Some(400), true, 256));
+        assert!(resolve(None, Some(6144), true, 256));
+        assert!(!resolve(None, Some(60), true, 256));
+        assert!(!resolve(None, Some(255), true, 256));
+        // Explicit intent always overrides cutoff:
+        assert!(resolve(Some(true), Some(30), true, 256));
+        assert!(resolve(Some(true), Some(60), false, 256));
+        assert!(!resolve(Some(false), Some(8192), true, 256));
+        // cutoff=0 disables short-budget auto-skip:
+        assert!(resolve(None, Some(60), true, 0));
+        // Default OFF stays off unless explicitly enabled:
+        assert!(!resolve(None, Some(4096), false, 256));
+    }
+
+    #[tokio::test]
+    async fn http_responses_accepts_reasoning_encrypted_content_and_rejects_unknown_include() {
+        let (addr, mut rx) = spawn_test_server().await;
+        tokio::spawn(async move {
+            if let Some(req) = rx.recv().await {
+                let _ = req.tx.send(TokenEvent::Token {
+                    _token_id: 3,
+                    text_delta: "OK".to_string(),
+                    is_reasoning: false,
+                    logprob: None,
+                });
+                let _ = req.tx.send(TokenEvent::Done {
+                    finish_reason: "stop".to_string(),
+                    prompt_tokens: req.prompt_tokens.len(),
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                });
+            }
+        });
+        let ok_payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "include": ["reasoning.encrypted_content"],
+            "max_output_tokens": 32
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/responses", Some(&ok_payload)).await.0, 200);
+
+        let bad_payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "include": ["unsupported.field"],
+            "max_output_tokens": 32
+        })
+        .to_string();
+        assert_eq!(http_req(&addr, "POST", "/v1/responses", Some(&bad_payload)).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn http_chat_completions_suppresses_dsml_when_tools_omitted_empty_or_streaming() {
+        let (addr, mut rx) = spawn_test_server().await;
+        let addr1 = addr.clone();
+        let h1 = tokio::spawn(async move {
+            let payload = json!({
+                "model": "DeepSeek-V4.1-Flash-1214",
+                "messages": [{"role": "user", "content": "hello"}]
+            })
+            .to_string();
+            http_req(&addr1, "POST", "/v1/chat/completions", Some(&payload)).await
+        });
+        let req1 = rx.recv().await.unwrap();
+        let _ = req1.tx.send(TokenEvent::Token {
+            _token_id: 3,
+            text_delta: "我先检查。\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"pwsh\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>".to_string(),
+            is_reasoning: false,
+            logprob: None,
+        });
+        let _ = req1.tx.send(TokenEvent::Done { finish_reason: "stop".into(), prompt_tokens: 4, completion_tokens: 10, cached_tokens: 0 });
+        let (st1, body1) = h1.await.unwrap();
+        assert_eq!(st1, 200);
+        let j1: Value = serde_json::from_str(&body1).unwrap();
+        assert_eq!(j1["choices"][0]["message"]["content"], "我先检查。");
+        assert!(j1["choices"][0]["message"]["tool_calls"].is_null());
+
+        let addr2 = addr.clone();
+        let h2 = tokio::spawn(async move {
+            let payload = json!({
+                "model": "DeepSeek-V4.1-Flash-1214",
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": []
+            })
+            .to_string();
+            http_req(&addr2, "POST", "/v1/chat/completions", Some(&payload)).await
+        });
+        let req2 = rx.recv().await.unwrap();
+        let _ = req2.tx.send(TokenEvent::Token {
+            _token_id: 3,
+            text_delta: "无法执行。<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"></｜DSML｜ invoke></｜DSML｜ calls>".to_string(),
+            is_reasoning: false,
+            logprob: None,
+        });
+        let _ = req2.tx.send(TokenEvent::Done { finish_reason: "stop".into(), prompt_tokens: 4, completion_tokens: 8, cached_tokens: 0 });
+        let (st2, body2) = h2.await.unwrap();
+        assert_eq!(st2, 200);
+        let j2: Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(j2["choices"][0]["message"]["content"], "无法执行。");
+
+        let addr3 = addr.clone();
+        let h3 = tokio::spawn(async move {
+            let payload = json!({
+                "model": "DeepSeek-V4.1-Flash-1214",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": true
+            })
+            .to_string();
+            http_req(&addr3, "POST", "/v1/chat/completions", Some(&payload)).await
+        });
+        let req3 = rx.recv().await.unwrap();
+        for piece in [
+            "结果：",
+            "<｜DSML｜",
+            " calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">dir</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "完成。",
+        ] {
+            let _ = req3.tx.send(TokenEvent::Token {
+                _token_id: 3,
+                text_delta: piece.to_string(),
+                is_reasoning: false,
+                logprob: None,
+            });
+        }
+        let _ = req3.tx.send(TokenEvent::Done { finish_reason: "stop".into(), prompt_tokens: 4, completion_tokens: 12, cached_tokens: 0 });
+        let (st3, body3) = h3.await.unwrap();
+        assert_eq!(st3, 200);
+        assert!(!body3.contains("DSML"), "DSML leaked in SSE stream: {}", body3);
+        assert!(body3.contains("结果：") && body3.contains("完成。"), "SSE prose lost: {}", body3);
+    }
+
     #[tokio::test]
     async fn http_health_returns_503_on_get_and_head_when_worker_dead() {
         let (addr, _rx) = spawn_test_server_with_workers(3, 2).await;

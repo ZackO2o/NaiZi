@@ -1759,6 +1759,486 @@ impl StreamToolParser {
     }
 }
 
+const DSML_CONTAINER_OPENERS: &[&str] = &[
+    "<｜DSML｜ calls>",
+    "<｜DSML｜calls>",
+    "<｜DSML｜ function_calls>",
+    "<｜DSML｜function_calls>",
+    "<|DSML| calls>",
+    "<|DSML|calls>",
+    "<|DSML| function_calls>",
+    "<|DSML|function_calls>",
+    "< | DSML | calls>",
+    "< | DSML | function_calls>",
+    "< ｜DSML｜ calls>",
+    "< ｜DSML｜ function_calls>",
+    "<dsml:calls>",
+    "<dsml:function_calls>",
+];
+
+const DSML_CONTAINER_CLOSERS: &[&str] = &[
+    "</｜DSML｜ calls>",
+    "</｜DSML｜calls>",
+    "</｜DSML｜ function_calls>",
+    "</｜DSML｜function_calls>",
+    "</|DSML| calls>",
+    "</|DSML|calls>",
+    "</|DSML| function_calls>",
+    "</|DSML|function_calls>",
+    "</ | DSML | calls>",
+    "</ | DSML | function_calls>",
+    "</ ｜DSML｜ calls>",
+    "</ ｜DSML｜ function_calls>",
+    "</dsml:calls>",
+    "</dsml:function_calls>",
+];
+
+const SUPPRESSED_CONTAINERS: &[(&str, &str)] = &[
+    ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
+    ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
+    ("<tool_call>", "</tool_call>"),
+];
+
+const SUPPRESSED_INVOKE_OPENERS: &[&str] = &[
+    "<｜DSML｜ invoke",
+    "<｜DSML｜invoke",
+    "<|DSML| invoke",
+    "<|DSML|invoke",
+    "< | DSML | invoke",
+    "< ｜DSML｜ invoke",
+    "< ｜DSML｜invoke",
+    "<dsml:invoke",
+];
+
+const SUPPRESSED_INVOKE_CLOSERS: &[&str] = &[
+    "</｜DSML｜invoke>",
+    "</｜DSML｜ invoke>",
+    "</|DSML|invoke>",
+    "</|DSML| invoke>",
+    "</ | DSML | invoke>",
+    "</ | DSML |invoke>",
+    "</ ｜DSML｜invoke>",
+    "</ ｜DSML｜ invoke>",
+    "</dsml:invoke>",
+    "</dsml: invoke>",
+];
+
+fn has_any_suppressed_tool_marker(text: &str) -> bool {
+    text.contains("DSML")
+        || text.contains("dsml:")
+        || text.contains("<tool_call")
+        || text.contains("tool▁call")
+        || text.contains("调用")
+        || text.contains("｜invoke｜")
+        || text.contains("|invoke|")
+        || text.contains("｜call｜")
+        || text.contains("|call|")
+        || text.contains("｜tool_call｜")
+        || text.contains("|tool_call|")
+        || text.contains("｜function_call｜")
+        || text.contains("|function_call|")
+}
+
+fn suppressed_markdown_fence_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut in_fence: Option<usize> = None;
+    let mut off = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            match in_fence {
+                None => in_fence = Some(off),
+                Some(start) => {
+                    ranges.push((start, off + line.len()));
+                    in_fence = None;
+                }
+            }
+        }
+        off += line.len();
+    }
+    ranges
+}
+
+fn strip_suppressed_dsml_unquoted(text: &str) -> String {
+    if !has_any_suppressed_tool_marker(text) {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    while let Some((s, open_len)) = find_first_in_list(&out, DSML_CONTAINER_OPENERS) {
+        if let Some((e_rel, clen)) = find_first_in_list(&out[s + open_len..], DSML_CONTAINER_CLOSERS) {
+            out.replace_range(s..s + open_len + e_rel + clen, "");
+        } else {
+            out.truncate(s);
+            break;
+        }
+    }
+    for &(open, close) in SUPPRESSED_CONTAINERS {
+        while let Some(s) = out.find(open) {
+            if let Some(e_rel) = out[s + open.len()..].find(close) {
+                out.replace_range(s..s + open.len() + e_rel + close.len(), "");
+            } else {
+                out.truncate(s);
+                break;
+            }
+        }
+    }
+    for &opener in SUPPRESSED_INVOKE_OPENERS {
+        while let Some(s) = out.find(opener) {
+            if let Some((e_rel, clen)) = find_first_in_list(&out[s + opener.len()..], SUPPRESSED_INVOKE_CLOSERS) {
+                out.replace_range(s..s + opener.len() + e_rel + clen, "");
+            } else {
+                out.truncate(s);
+                break;
+            }
+        }
+    }
+    while let Some((s, open_len)) = find_first_in_list(&out, HYBRID_JSON_OPEN_TAGS) {
+        let after = s + open_len;
+        if let Some((e_rel, clen)) = find_first_in_list(&out[after..], HYBRID_JSON_CLOSE_TAGS) {
+            out.replace_range(s..after + e_rel + clen, "");
+            continue;
+        }
+        let ws = out[after..].len() - out[after..].trim_start().len();
+        if let Some(jend) = balanced_json_end(&out[after + ws..]) {
+            out.replace_range(s..after + ws + jend, "");
+            continue;
+        }
+        out.truncate(s);
+        break;
+    }
+    strip_dsml_wrapper_tags(&out)
+}
+
+/// Strip suppressed DSML, `<tool_call>`, native `<｜tool▁call...｜>`, or localized `<｜调用｜>`
+/// envelopes emitted when no tools are active (`tools` omitted, `tools: []`, or `tool_choice == "none"`),
+/// while preserving quoted DSML examples inside balanced markdown code fences (` ```...``` `).
+pub(crate) fn strip_suppressed_dsml(text: &str) -> String {
+    if !has_any_suppressed_tool_marker(text) {
+        return text.to_string();
+    }
+    let fence_ranges = suppressed_markdown_fence_ranges(text);
+    let cleaned = if fence_ranges.is_empty() {
+        strip_suppressed_dsml_unquoted(text)
+    } else {
+        let mut out = String::with_capacity(text.len());
+        let mut cur = 0usize;
+        for &(s, e) in &fence_ranges {
+            if s > cur {
+                out.push_str(&strip_suppressed_dsml_unquoted(&text[cur..s]));
+            }
+            out.push_str(&text[s..e]);
+            cur = e;
+        }
+        if cur < text.len() {
+            out.push_str(&strip_suppressed_dsml_unquoted(&text[cur..]));
+        }
+        out
+    };
+    if cleaned.len() != text.len() {
+        cleaned.trim().to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn find_line_start_fence(s: &str, at_line_start: bool) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut line_s = if at_line_start { 0usize } else { s.find('\n')? + 1 };
+    while line_s < bytes.len() {
+        let mut p = line_s;
+        while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
+            p += 1;
+        }
+        if p + 3 <= bytes.len() && bytes[p] == b'`' && bytes[p + 1] == b'`' && bytes[p + 2] == b'`' {
+            return Some(p);
+        }
+        match s[line_s..].find('\n') {
+            Some(rel) => line_s += rel + 1,
+            None => break,
+        }
+    }
+    None
+}
+
+fn trailing_fence_prefix_len(s: &str, at_line_start: bool) -> usize {
+    let line_start = match s.rfind('\n') {
+        Some(nl) => nl + 1,
+        None if at_line_start => 0,
+        None => return 0,
+    };
+    let tail = &s[line_start..];
+    if tail.is_empty() {
+        return 0;
+    }
+    let trimmed = tail.trim_start_matches([' ', '\t']);
+    if (trimmed.is_empty() && tail.len() <= 8) || trimmed == "`" || trimmed == "``" {
+        tail.len()
+    } else {
+        0
+    }
+}
+
+/// Stateful, fence-aware streaming DSML / tool-markup suppressor used whenever no tools are active
+/// (`tools` omitted, `tools: []`, or `tool_choice == "none"`).
+pub(crate) struct StreamDsmlSuppressor {
+    pending: String,
+    suppressing: bool,
+    supp_buf: String,
+    in_code_fence: bool,
+    at_line_start: bool,
+}
+
+impl StreamDsmlSuppressor {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: String::new(),
+            suppressing: false,
+            supp_buf: String::new(),
+            in_code_fence: false,
+            at_line_start: true,
+        }
+    }
+
+    fn try_close_suppressed_block(&mut self) -> bool {
+        let buf = &self.supp_buf;
+        if buf.is_empty() {
+            self.suppressing = false;
+            return true;
+        }
+        for &open in DSML_CONTAINER_OPENERS {
+            if buf.starts_with(open) {
+                if let Some((rel, clen)) = find_first_in_list(&buf[open.len()..], DSML_CONTAINER_CLOSERS) {
+                    let end = open.len() + rel + clen;
+                    let rem = buf[end..].to_string();
+                    self.supp_buf.clear();
+                    self.suppressing = false;
+                    self.pending.push_str(&rem);
+                    return true;
+                }
+                return false;
+            }
+        }
+        for &(open, close) in SUPPRESSED_CONTAINERS {
+            if buf.starts_with(open) {
+                if let Some(rel) = buf[open.len()..].find(close) {
+                    let end = open.len() + rel + close.len();
+                    let rem = buf[end..].to_string();
+                    self.supp_buf.clear();
+                    self.suppressing = false;
+                    self.pending.push_str(&rem);
+                    return true;
+                }
+                return false;
+            }
+        }
+        for &opener in SUPPRESSED_INVOKE_OPENERS {
+            if buf.starts_with(opener) {
+                if let Some((rel, clen)) = find_first_in_list(&buf[opener.len()..], SUPPRESSED_INVOKE_CLOSERS) {
+                    let end = opener.len() + rel + clen;
+                    let rem = buf[end..].to_string();
+                    self.supp_buf.clear();
+                    self.suppressing = false;
+                    self.pending.push_str(&rem);
+                    return true;
+                }
+                return false;
+            }
+        }
+        if let Some((0, open_len)) = find_first_in_list(buf, HYBRID_JSON_OPEN_TAGS) {
+            let after = &buf[open_len..];
+            if let Some((rel, clen)) = find_first_in_list(after, HYBRID_JSON_CLOSE_TAGS) {
+                let end = open_len + rel + clen;
+                let rem = buf[end..].to_string();
+                self.supp_buf.clear();
+                self.suppressing = false;
+                self.pending.push_str(&rem);
+                return true;
+            }
+            let ws = after.len() - after.trim_start().len();
+            if let Some(jend) = balanced_json_end(&after[ws..]) {
+                let mut end = open_len + ws + jend;
+                let tail_ws = buf[end..].len() - buf[end..].trim_start().len();
+                if let Some((0, clen)) = find_first_in_list(&buf[end + tail_ws..], HYBRID_JSON_CLOSE_TAGS) {
+                    end += tail_ws + clen;
+                }
+                let rem = buf[end..].to_string();
+                self.supp_buf.clear();
+                self.suppressing = false;
+                self.pending.push_str(&rem);
+                return true;
+            }
+            return false;
+        }
+        let Some(gt_pos) = buf.find('>') else {
+            return false;
+        };
+        let header = &buf[..=gt_pos];
+        let norm_hdr: String = header.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if !norm_hdr.starts_with("</")
+            && (norm_hdr.ends_with("calls>") || norm_hdr.ends_with("function_calls>"))
+        {
+            if let Some((rel, clen)) = find_first_in_list(&buf[gt_pos + 1..], DSML_CONTAINER_CLOSERS) {
+                let end = gt_pos + 1 + rel + clen;
+                let rem = buf[end..].to_string();
+                self.supp_buf.clear();
+                self.suppressing = false;
+                self.pending.push_str(&rem);
+                return true;
+            }
+            return false;
+        }
+        for &(open, close) in SUPPRESSED_CONTAINERS {
+            if header == open {
+                if let Some(rel) = buf[open.len()..].find(close) {
+                    let end = open.len() + rel + close.len();
+                    let rem = buf[end..].to_string();
+                    self.supp_buf.clear();
+                    self.suppressing = false;
+                    self.pending.push_str(&rem);
+                    return true;
+                }
+                return false;
+            }
+        }
+        if !header.starts_with("</") && header.contains("parameter") {
+            let after_tag = &buf[gt_pos + 1..];
+            if let Some(end_rel) = after_tag.find(|c: char| c == '<' || c == '\n') {
+                let rem = buf[gt_pos + 1 + end_rel..].to_string();
+                self.supp_buf.clear();
+                self.suppressing = false;
+                self.pending.push_str(&rem);
+                return true;
+            }
+            return false;
+        }
+        let rem = buf[gt_pos + 1..].to_string();
+        self.supp_buf.clear();
+        self.suppressing = false;
+        self.pending.push_str(&rem);
+        true
+    }
+
+    pub(crate) fn push(&mut self, delta: &str) -> String {
+        if delta.is_empty() {
+            return String::new();
+        }
+        let mut emit = String::new();
+        if self.suppressing {
+            self.supp_buf.push_str(delta);
+        } else {
+            self.pending.push_str(delta);
+        }
+        loop {
+            if self.suppressing {
+                if self.try_close_suppressed_block() {
+                    continue;
+                }
+                const MAX_SUPP_BUF: usize = 256 * 1024;
+                if self.supp_buf.len() > MAX_SUPP_BUF {
+                    let mut keep_head = self.supp_buf.find('>').map(|p| (p + 1).min(64)).unwrap_or(64).min(self.supp_buf.len());
+                    while keep_head > 0 && !self.supp_buf.is_char_boundary(keep_head) {
+                        keep_head -= 1;
+                    }
+                    let mut tail_s = self.supp_buf.len().saturating_sub(128);
+                    while tail_s < self.supp_buf.len() && !self.supp_buf.is_char_boundary(tail_s) {
+                        tail_s += 1;
+                    }
+                    if keep_head < tail_s {
+                        self.supp_buf.replace_range(keep_head..tail_s, "");
+                    }
+                }
+                break;
+            }
+            if self.pending.is_empty() {
+                break;
+            }
+            if self.in_code_fence {
+                if let Some(fpos) = find_line_start_fence(&self.pending, self.at_line_start) {
+                    let end = fpos + 3;
+                    emit.push_str(&self.pending[..end]);
+                    self.pending.drain(..end);
+                    self.in_code_fence = false;
+                    self.at_line_start = false;
+                    continue;
+                }
+                let hold = trailing_fence_prefix_len(&self.pending, self.at_line_start);
+                let flush_len = self.pending.len().saturating_sub(hold);
+                if flush_len > 0 {
+                    let ends_nl = self.pending.as_bytes()[flush_len - 1] == b'\n';
+                    emit.push_str(&self.pending[..flush_len]);
+                    self.at_line_start = ends_nl;
+                    self.pending.drain(..flush_len);
+                }
+                break;
+            }
+            let fence_pos = find_line_start_fence(&self.pending, self.at_line_start);
+            let trig_pos = find_earliest_tool_trigger(&self.pending, false);
+            match (fence_pos, trig_pos) {
+                (Some(fp), Some(tp)) if fp < tp => {
+                    let end = fp + 3;
+                    emit.push_str(&self.pending[..end]);
+                    self.pending.drain(..end);
+                    self.in_code_fence = true;
+                    self.at_line_start = false;
+                    continue;
+                }
+                (Some(fp), None) => {
+                    let end = fp + 3;
+                    emit.push_str(&self.pending[..end]);
+                    self.pending.drain(..end);
+                    self.in_code_fence = true;
+                    self.at_line_start = false;
+                    continue;
+                }
+                (_, Some(tp)) => {
+                    if tp > 0 {
+                        let ends_nl = self.pending.as_bytes()[tp - 1] == b'\n';
+                        emit.push_str(&self.pending[..tp]);
+                        self.at_line_start = ends_nl;
+                    }
+                    self.supp_buf.push_str(&self.pending[tp..]);
+                    self.pending.clear();
+                    self.suppressing = true;
+                    continue;
+                }
+                (None, None) => {
+                    let hold = longest_tool_trigger_suffix(&self.pending, false)
+                        .max(trailing_fence_prefix_len(&self.pending, self.at_line_start));
+                    let flush_len = self.pending.len().saturating_sub(hold);
+                    if flush_len > 0 {
+                        let ends_nl = self.pending.as_bytes()[flush_len - 1] == b'\n';
+                        emit.push_str(&self.pending[..flush_len]);
+                        self.at_line_start = ends_nl;
+                        self.pending.drain(..flush_len);
+                    }
+                    break;
+                }
+            }
+        }
+        emit
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        let mut out = String::new();
+        if self.suppressing {
+            let buf = std::mem::take(&mut self.supp_buf);
+            self.suppressing = false;
+            let cleaned = strip_suppressed_dsml(&buf);
+            if !cleaned.is_empty() {
+                out.push_str(&cleaned);
+            }
+        }
+        if !self.pending.is_empty() {
+            let rem = std::mem::take(&mut self.pending);
+            if self.in_code_fence {
+                out.push_str(&rem);
+            } else {
+                out.push_str(&strip_suppressed_dsml(&rem));
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2058,5 +2538,48 @@ mod tests {
         let (vis2, vc2) = pr.finish();
         assert!(vc.is_empty() && vc2.is_empty());
         assert_eq!(vis + &vis2, "Here is the final answer.");
+    }
+
+    #[test]
+    fn strip_suppressed_dsml_handles_spaced_calls_and_preserves_fenced_examples() {
+        let raw = concat!(
+            "我先查看工作区结构。\n\n",
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"pwsh\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">Get-Location; Get-ChildItem</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>",
+        );
+        assert_eq!(strip_suppressed_dsml(raw), "我先查看工作区结构。");
+
+        let fenced = "示例格式如下：\n```xml\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"demo\"></｜DSML｜ invoke>\n</｜DSML｜ calls>\n```\n以上是文档示例。";
+        let kept = strip_suppressed_dsml(fenced);
+        assert!(kept.contains("<｜DSML｜ calls>"), "fenced example must be preserved: {:?}", kept);
+        assert!(kept.contains("以上是文档示例。"));
+    }
+
+    #[test]
+    fn stream_dsml_suppressor_strips_split_dsml_and_mismatched_closers() {
+        let mut sup = StreamDsmlSuppressor::new();
+        let raw = concat!(
+            "检查结果：x < y 且 <svg width=\"10\"></svg>。\n",
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"pwsh\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">pytest -q</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ function_calls>\n",
+            "示例：\n```xml\n<｜DSML｜ calls><｜DSML｜ invoke name=\"ok\"></｜DSML｜ invoke></｜DSML｜ calls>\n```\n完成。"
+        );
+        let chars: Vec<char> = raw.chars().collect();
+        let mut out = String::new();
+        for ch in chars.chunks(3) {
+            let piece: String = ch.iter().collect();
+            out.push_str(&sup.push(&piece));
+        }
+        out.push_str(&sup.finish());
+        assert!(out.contains("x < y 且 <svg width=\"10\"></svg>"), "normal math/SVG corrupted: {:?}", out);
+        assert!(!out.contains("pytest -q"), "unquoted DSML leaked in stream: {:?}", out);
+        assert!(out.contains("<｜DSML｜ invoke name=\"ok\">"), "fenced DSML example lost: {:?}", out);
+        assert!(out.contains("完成。"), "post-fence text lost: {:?}", out);
     }
 }

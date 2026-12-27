@@ -220,12 +220,15 @@ fn decode_prog_ac_first(
                 break;
             }
         } else {
+            if s > 10 {
+                bail!("Invalid JPEG 8-bit AC magnitude category {}", s);
+            }
             k += r;
             if k > se || k >= 64 {
                 break;
             }
             let val = br.receive_extend(s)?;
-            coef[k] = val << al;
+            coef[k] = val.saturating_mul(1i32 << al);
             k += 1;
         }
     }
@@ -239,9 +242,9 @@ fn refine_nonzero(br: &mut BitReader<'_>, c: &mut i32, al: u8) -> Result<()> {
     if bit != 0 {
         let delta = 1i32 << al;
         if *c > 0 {
-            *c += delta;
+            *c = c.saturating_add(delta);
         } else {
-            *c -= delta;
+            *c = c.saturating_sub(delta);
         }
     }
     Ok(())
@@ -641,6 +644,9 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                 if ss > se || se >= 64 {
                     bail!("Invalid JPEG spectral selection Ss={} Se={}", ss, se);
                 }
+                if al > 13 || ah > 13 {
+                    bail!("Invalid JPEG successive approximation Ah={} Al={}", ah, al);
+                }
                 for c in &mut comps {
                     c.dc_pred = 0;
                 }
@@ -673,7 +679,11 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                                     if rs == 0xF0 { k += 16; continue; }
                                     k += (rs >> 4) as usize;
                                     if k >= 64 { break; }
-                                    coef[k] = br.receive_extend(rs & 0x0F)?;
+                                    let s_cat = rs & 0x0F;
+                                    if s_cat > 10 {
+                                        bail!("Invalid JPEG 8-bit AC magnitude category {}", s_cat);
+                                    }
+                                    coef[k] = br.receive_extend(s_cat)?;
                                     k += 1;
                                 }
                                 mcu_idx += 1;
@@ -705,7 +715,11 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                                                 if rs == 0xF0 { k += 16; continue; }
                                                 k += (rs >> 4) as usize;
                                                 if k >= 64 { break; }
-                                                coef[k] = br.receive_extend(rs & 0x0F)?;
+                                                let s_cat = rs & 0x0F;
+                                                if s_cat > 10 {
+                                                    bail!("Invalid JPEG 8-bit AC magnitude category {}", s_cat);
+                                                }
+                                                coef[k] = br.receive_extend(s_cat)?;
                                                 k += 1;
                                             }
                                         }
@@ -908,5 +922,35 @@ mod tests {
         let (w, h, rgb) = decode_jpeg_rgb8(&out).unwrap();
         assert_eq!((w, h), (8, 8));
         assert!(rgb.iter().all(|&v| v == 128));
+    }
+
+    #[test]
+    fn jpeg_rejects_invalid_ac_category_and_excessive_al_without_overflow() {
+        // Craft Baseline JPEG with AC Huffman symbol 0x0B (category s=11 > ITU-T T.81 8-bit max 10)
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x00]);
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x10]);
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0B]);
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
+        out.extend_from_slice(&[0x00, 0x00, 0x00]);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(decode_jpeg_rgb8(&out).is_err());
+
+        // Craft Progressive SOS with Al=15 (> 13) -> must bail cleanly
+        let mut bad_al = Vec::new();
+        bad_al.extend_from_slice(&[0xFF, 0xD8]);
+        bad_al.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+        bad_al.extend_from_slice(&[1u8; 64]);
+        bad_al.extend_from_slice(&[0xFF, 0xC2, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        bad_al.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x00]);
+        bad_al.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+        bad_al.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 0, 0x0F]);
+        bad_al.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+        assert!(decode_jpeg_rgb8(&bad_al).is_err());
     }
 }

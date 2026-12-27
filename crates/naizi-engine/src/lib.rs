@@ -17,6 +17,7 @@ pub mod dspark;
 pub mod engram_worker;
 pub mod forward;
 pub mod loader;
+pub mod loader_exl3;
 pub mod loader_native;
 pub mod lora;
 pub mod orchestrator;

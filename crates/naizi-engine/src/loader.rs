@@ -93,6 +93,56 @@ impl RawMmap {
             libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
         }
     }
+
+    pub fn advise_random(&self) {
+        // SAFETY: Valid mmap region of length `len`.
+        unsafe {
+            libc::madvise(self.ptr as *mut c_void, self.len, libc::MADV_RANDOM);
+        }
+    }
+}
+
+/// Host BF16 token embedding table (`embed.weight`, ~1.26 GiB).
+/// Uses a zero-copy read-only file-backed `mmap` on Linux/Unix when `NAIZI_EMBED_MMAP != 0`
+/// (reclaiming ~1.26 GiB of un-reclaimable anonymous Host UMA on GB10!), falling back cleanly
+/// to an owned `Vec<u16>` on non-Unix or non-BF16/unaligned checkpoints.
+pub enum NaiziEmbedHost {
+    Owned(Vec<u16>),
+    #[cfg(unix)]
+    MmapFile {
+        mmap: RawMmap,
+        byte_off: usize,
+        len_u16: usize,
+    },
+}
+
+impl std::ops::Deref for NaiziEmbedHost {
+    type Target = [u16];
+
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            #[cfg(unix)]
+            Self::MmapFile { mmap, byte_off, len_u16 } => {
+                // SAFETY: `byte_off` was verified 2-byte aligned and `byte_off + len_u16 * 2 <= mmap.len`.
+                unsafe {
+                    let ptr = mmap.as_slice().as_ptr().add(*byte_off) as *const u16;
+                    std::slice::from_raw_parts(ptr, *len_u16)
+                }
+            }
+        }
+    }
+}
+
+impl NaiziEmbedHost {
+    pub fn is_mmap(&self) -> bool {
+        match self {
+            Self::Owned(_) => false,
+            #[cfg(unix)]
+            Self::MmapFile { .. } => true,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -208,6 +258,53 @@ impl SafetensorsIndex {
 
     pub fn has(&self, name: &str) -> bool {
         self.weight_map.contains_key(name)
+    }
+
+    /// Open a native BF16 tensor directly via a dedicated read-only file-backed `RawMmap`
+    /// (`NAIZI_EMBED_MMAP`, default enabled on Unix) so the OS kernel can reclaim cold pages
+    /// without pinning anonymous UMA memory.
+    #[cfg(unix)]
+    pub fn open_tensor_mmap_bf16(&self, name: &str) -> Result<Option<NaiziEmbedHost>> {
+        let enabled = std::env::var("NAIZI_EMBED_MMAP").map(|v| v != "0").unwrap_or(true);
+        if !enabled {
+            return Ok(None);
+        }
+        let Some(sname) = self.weight_map.get(name) else {
+            return Ok(None);
+        };
+        let view = ShardView::open(&self.dir.join(sname))?;
+        let Some(meta) = view.metas.get(name) else {
+            return Ok(None);
+        };
+        if meta.dtype != "BF16" {
+            return Ok(None);
+        }
+        let start = view
+            .data_base
+            .checked_add(meta.data_offsets[0])
+            .ok_or_else(|| anyhow::anyhow!("mmap start overflow for {}", name))?;
+        let end = view
+            .data_base
+            .checked_add(meta.data_offsets[1])
+            .ok_or_else(|| anyhow::anyhow!("mmap end overflow for {}", name))?;
+        if end > view.mmap.as_slice().len() || end < start || (end - start) % 2 != 0 {
+            return Ok(None);
+        }
+        let base_addr = view.mmap.as_slice().as_ptr() as usize + start;
+        if base_addr % std::mem::align_of::<u16>() != 0 {
+            return Ok(None);
+        }
+        view.mmap.advise_random();
+        Ok(Some(NaiziEmbedHost::MmapFile {
+            mmap: view.mmap,
+            byte_off: start,
+            len_u16: (end - start) / 2,
+        }))
+    }
+
+    #[cfg(not(unix))]
+    pub fn open_tensor_mmap_bf16(&self, _name: &str) -> Result<Option<NaiziEmbedHost>> {
+        Ok(None)
     }
 
     pub fn get_bytes(&mut self, name: &str) -> Result<(&[u8], TensorMeta)> {
@@ -359,6 +456,21 @@ impl ArenaBuilder {
     pub(crate) fn finalize(self) -> Result<GpuArena> {
         GpuArena::from_host_slice(&self.host_buf)
     }
+
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        self.host_buf
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Exl3Weight {
+    pub trellis: *mut u16,
+    pub suh: *mut c_void,
+    pub svh: *mut c_void,
+    pub k: i32,
+    pub n: i32,
+    pub rate_x2: i32,
+    pub codebook: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -370,10 +482,38 @@ pub struct Fp8Weight {
 }
 
 #[derive(Clone, Copy)]
-pub struct HeadWeight {
-    pub w: *mut u16,
-    pub n: i32,
-    pub k: i32,
+pub enum LinearWeight {
+    Exl3(Exl3Weight),
+    MxFp8(Fp8Weight),
+}
+
+impl LinearWeight {
+    #[inline]
+    pub fn n(&self) -> i32 {
+        match *self {
+            Self::Exl3(w) => w.n,
+            Self::MxFp8(w) => w.n,
+        }
+    }
+    #[inline]
+    pub fn k(&self) -> i32 {
+        match *self {
+            Self::Exl3(w) => w.k,
+            Self::MxFp8(w) => w.k,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum HeadWeight {
+    Exl3(Exl3Weight),
+    Bf16 { w: *mut u16, n: i32, k: i32 },
+}
+
+#[derive(Clone, Copy)]
+pub enum WoBWeight {
+    Exl3(Exl3Weight),
+    NativeFp8(Fp8Weight),
 }
 
 #[derive(Clone, Copy)]
@@ -385,17 +525,39 @@ pub struct CompressorGpuWeights {
 
 #[derive(Clone, Copy)]
 pub struct IndexerGpuWeights {
-    pub wq_b: Fp8Weight,        // Native Block-32x32 MXFP8 [1280 -> 4096]
+    pub wq_b: LinearWeight,     // EXL3 or Native Block-32x32 MXFP8 [1280 -> 4096]
     pub weights_proj: *mut u16, // BF16 [32, 5120]
     pub wk: *mut u16,           // BF16 [128, 512] (null if not kv_src)
     pub k_norm: *mut u16,       // BF16 [128] (null if not kv_src)
 }
 
 #[derive(Clone, Copy)]
+pub enum EngramWkvWeight {
+    Bf16(*mut u16),
+    Fp8 { w: *mut u8, s: *mut u8 },
+}
+
+#[derive(Clone, Copy)]
 pub struct EngramGpuWeights {
-    pub wkv: Fp8Weight,       // Native Block-32x32 MXFP8 [25600, 6144]
+    pub wkv: EngramWkvWeight,
     pub q_weight: *mut u16,   // BF16 [4, 5120]
     pub k_weight: *mut u16,   // BF16 [4, 5120]
+}
+
+pub struct Ep2Exl3Experts {
+    pub exp_start: i32,
+    pub exp_count: i32,
+    pub rate_x2: i32,
+    pub codebook: i32,
+    pub w1_trellis_ptrs: *mut *const u16,
+    pub w1_suh_ptrs: *mut *const c_void,
+    pub w1_svh_ptrs: *mut *const c_void,
+    pub w3_trellis_ptrs: *mut *const u16,
+    pub w3_suh_ptrs: *mut *const c_void,
+    pub w3_svh_ptrs: *mut *const c_void,
+    pub w2_trellis_ptrs: *mut *const u16,
+    pub w2_suh_ptrs: *mut *const c_void,
+    pub w2_svh_ptrs: *mut *const c_void,
 }
 
 pub struct EpMxFp4Experts {
@@ -409,6 +571,25 @@ pub struct EpMxFp4Experts {
     pub w2_ptrs: *mut *const u8,
     pub s2_ptrs: *mut *const u8,
 }
+
+pub enum RoutedExpertsWeight {
+    Exl3(Ep2Exl3Experts),
+    MxFp4(EpMxFp4Experts),
+}
+
+pub struct Sp2PeerAttnGpu {
+    pub wq_b: Exl3Weight,
+    pub attn_sink: *mut f32,
+    pub wo_a_slices: Vec<Exl3Weight>,
+    pub wo_a_trellis_ptrs: *const *const u16,
+    pub wo_a_suh_ptrs: *const *const c_void,
+    pub wo_a_svh_ptrs: *const *const c_void,
+    pub wo_b: WoBWeight,
+}
+
+// SAFETY: Handle owns exclusive CUDA/RDMA/UMA resources moved between threads under engine synchronization.
+unsafe impl Send for Sp2PeerAttnGpu {}
+unsafe impl Sync for Sp2PeerAttnGpu {}
 
 /// Full-head Attention + Full-width Shared MLP MXFP8 weights for 4-node Sequence-Parallel (SP4) Prefill.
 /// Zero-copy shared with the TP4 row-sharded views (`wq_b`, `attn_sink`, `wo_a`, `shared_w1`, `shared_w3`).
@@ -438,14 +619,19 @@ pub struct LayerGpuWeights {
     pub hc_ffn_scale: *mut f32,
     pub hc_ffn_base: *mut f32,
 
-    pub wq_a: Fp8Weight,
+    pub wq_a: LinearWeight,
     pub q_norm: *mut u16,
-    pub wq_b: Fp8Weight,
-    pub wkv: Fp8Weight,
+    pub wq_b: LinearWeight,
+    pub wkv: LinearWeight,
     pub kv_norm: *mut u16,
     pub attn_sink: *mut f32,
-    pub wo_a: Fp8Weight,
-    pub wo_b: Fp8Weight,
+    pub wo_a_slices: Vec<Exl3Weight>,
+    pub wo_a_trellis_ptrs: *const *const u16,
+    pub wo_a_suh_ptrs: *const *const c_void,
+    pub wo_a_svh_ptrs: *const *const c_void,
+    pub wo_a_mxfp8: Option<Fp8Weight>,
+    pub wo_b: WoBWeight,
+    pub sp2_peer: Option<Sp2PeerAttnGpu>,
     pub sp4_full: Option<Sp4FullAttnGpu>,
 
     pub compressor: Option<CompressorGpuWeights>,
@@ -455,10 +641,10 @@ pub struct LayerGpuWeights {
     pub gate_w_bf16: *mut u16,
     pub gate_bias_f32: *mut f32,
     pub gate_bias_vl_f32: *mut f32,
-    pub shared_w1: Fp8Weight,
-    pub shared_w3: Fp8Weight,
-    pub shared_w2: Fp8Weight,
-    pub routed: EpMxFp4Experts,
+    pub shared_w1: LinearWeight,
+    pub shared_w3: LinearWeight,
+    pub shared_w2: LinearWeight,
+    pub routed: RoutedExpertsWeight,
     pub total_gpu_bytes: usize,
 }
 
@@ -468,7 +654,7 @@ unsafe impl Sync for LayerGpuWeights {}
 
 pub struct DsparkGpuWeights {
     pub _arena: GpuArena,
-    pub main_proj: Fp8Weight,
+    pub main_proj: LinearWeight,
     pub main_norm: *mut u16,
     pub layers: Vec<LayerGpuWeights>,
     pub final_norm: *mut u16,
@@ -502,12 +688,19 @@ pub struct FullModelGpuWeights {
     pub total_gpu_bytes: usize,
 }
 
+impl FullModelGpuWeights {
+    #[inline]
+    pub fn is_native_mxfp(&self) -> bool {
+        self.layers.first().map_or(false, |l| matches!(l.wq_a, LinearWeight::MxFp8(_)))
+    }
+}
+
 // SAFETY: Handle owns exclusive CUDA/RDMA/UMA resources moved between threads under engine synchronization.
 unsafe impl Send for FullModelGpuWeights {}
 unsafe impl Sync for FullModelGpuWeights {}
 
 #[inline]
-fn f16_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) & 1) as u32;
     let exp = ((h >> 10) & 0x1f) as i32;
     let mant = (h & 0x3ff) as u32;
@@ -522,7 +715,7 @@ fn f16_to_f32(h: u16) -> f32 {
 }
 
 /// Auto-converts F16 tensors to BF16 during arena staging; passes BF16 straight through.
-fn stage_as_bf16(store: &mut SafetensorsIndex, name: &str, arena: &mut ArenaBuilder) -> Result<(usize, TensorMeta)> {
+pub(crate) fn stage_as_bf16(store: &mut SafetensorsIndex, name: &str, arena: &mut ArenaBuilder) -> Result<(usize, TensorMeta)> {
     let (raw, meta) = store.get_bytes(name)?;
     if meta.dtype == "F16" {
         let bf16s: Vec<u16> = raw

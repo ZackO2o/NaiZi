@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Prefill_Peak-17%2C521_Default_%7C_15%2C429_Strict-06b6d4?style=flat-square" alt="17,521 Default | 15,429 Strict Cold Prefill" />
   <img src="https://img.shields.io/badge/Swarm_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K_Short_TTFT-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT During 362K Prefill" />
-  <img src="https://img.shields.io/badge/SASS_Audit-491%2F491_0--Spill-f59e0b?style=flat-square" alt="491/491 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/SASS_Audit-0--Spill_Verified-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
   <img src="https://img.shields.io/badge/Zero_Python-Pure_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576_Tokens-a855f7?style=flat-square" alt="1M Context" />
 </p>
@@ -47,7 +47,7 @@
 | **Instant Context Memory Replay** | **`30.47M tok/s`** | Re-reads **`131K–654K` tokens in `4–120 ms`** with exact zero-loss cache hit | `128K` warm replay **`4.3 ms`** (`30.47M tok/s`) · `256K` **`10.8 ms`** (`24.3M tok/s`) · `654K` **`120.4 ms`** |
 | **Zero-Lag Under Heavy Load** | **`340.7 ms` P50** | Short chats still reply in **`0.34 s`** even while another user loads a `362K`-token repo | `16/16` short requests preempt `361,879`-tok cold prefill cleanly · Staggered C4 longest gap **`1.23 s`** (`TTFTs 1.16..1.73 s`) |
 | **Native 32L BF16 Vision** | **`95.4 ms` Warm** | Follow-up image Q&A responds in **under `0.1 s`** (`4.8×` faster) with zero bleed | Cold `459.4 ms` → Turn-2 warm **`95.4 ms`** (`92.7%` KV hit) · `0%` cross-image cache collision |
-| **Exact Fidelity & 24/7 Stability** | **`491/491` `0-Spill`** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | Prompt NLL **`0.86942`** / **`0.87075`** (`--strict`, `0` non-finite) · **`24/24`** 2-hop needles · `MAX_REG = 148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 err |
+| **Exact Fidelity & 24/7 Stability** | **`0-Spill` SASS Verified** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | Prompt NLL **`0.86942`** / **`0.87075`** (`--strict`, `0` non-finite) · **`24/24`** 2-hop needles · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 err |
 
 ---
 
@@ -62,9 +62,9 @@ NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** 
 - **100% Native Zero-Loss Numerical Contract**:
   - Native Block-32 **MXFP8** Attention & Shared MLP, Block-32 **MXFP4** 384-expert MoE (3-stage `cp.async` XOR-swizzled prefill + 128B-coalesced decode), exact **BF16** LM Head (`M <= 192` 2-stage certified Top-64 rescore), FP64 range-reduced RoPE (`< 1e-7 rad` to `1M`), branchless OCP UE8M0 `0x00` exact scaling, `189 GiB` lossless FP8 Conditional Engram, and `32L` native BF16 Vision.
   - **Dual-Model Serving with Runtime BF16 LoRA (`r <= 8`, Tiled32 Prefill)**: Serves official unmodified weights (`DeepSeek-V4.1-Flash-1214-0104`) and runtime-isolated LoRA (`DeepSeek-V4.1-Flash-1214-DGX0104-Uncensored`) concurrently on one cluster at **`1.00×` base prefill parity** with strict KV cache-salt isolation and drain-safe hot-swapping.
-- **Blackwell `sm_121a` Zero-Spill Kernel Suite (`491/491`, `0` Spills, `MAX_REG = 148`)**:
+- **Blackwell `sm_121a` Zero-Spill Kernel Suite (Native TP4 + Compact TP2 EXL3, `0` Spills)**:
   - **Pure-BF16 64-Head SP4 FlashAttention (`--strict`)**: 100% `mma_m16n8k16_f32_bf16` for both `Q*K^T` and `P*V` with bank-conflict-free `ldmatrix.x4` / `ldmatrix.x4.trans`, FP32 online softmax, exact BF16-rounded output epilogue into checkpoint-native MXFP8 `wo_a`, and pure-BF16 multi-slice ping-pong overlapped Ring-4 Reduce-Scatter (`15,429 tok/s` cold prefill @ `2200 MHz`).
-  - **Ring-4 800GbE SP4 Pipeline**: Single-pass 0-ULP SMEM Tier-1 HFMA2 MoE across `M <= 23`, Hybrid MoE Tensor Core (`M >= 24, hot >= 3`), 3-slice overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, lossless 2×-compressed MXFP8 Ring-4 AllReduce at `M >= 16` (exact BF16 for `M <= 15`), zero-stall SP4 `cuBLASLt` prewarm (`{5120, 8192, 5120}` + nearest-bucket algo reuse), slot-invariant `ctx_b=0..3` CUDA Graph prewarm (`2.87 s` boot), and 0-ULP Cauchy-Schwarz ball-bound CSA2 page pruning + sparse KV L2 prefetch.
+  - **Ring-4 800GbE SP4 + Compact TP2 EXL3 Pipeline**: Single-pass 0-ULP SMEM Tier-1 HFMA2 MoE across `M <= 23`, Hybrid MoE Tensor Core (`M >= 24, hot >= 3`), 3-slice overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, lossless 2×-compressed MXFP8 Ring-4 AllReduce at `M >= 16` (exact BF16 for `M <= 15`), zero-stall SP4 `cuBLASLt` prewarm (`{5120, 8192, 5120}` + nearest-bucket algo reuse), slot-invariant `ctx_b=0..3` CUDA Graph prewarm (`2.87 s` boot), TP2 SP2 encoder attention + EXL3 Blackwell prefill/decode kernels, and 0-ULP Cauchy-Schwarz ball-bound CSA2 page pruning + sparse KV L2 prefetch.
   - **Batched `B = 1..32` Lossless Speculative Engine (`KL = 0`)**: Exact Maximal Coupling (EMC) for `T > 0`, 4-Branch Wide-Root Tree-DSpark (`K <= 8` + Chain-2) with draft-only MXFP4 dense projections, Pure-Rust `O(1)` incremental Blumer Suffix Automaton (`NaiziSuffixIndex`), 2-tier `SpecMem`, closed-form draft-width guard (`NaiziDraftWidthGuard`), and marginal-gain waterfill scheduler.
 - **Zero-Page-Cache `O_DIRECT` + `io_uring` Conditional Engram**:
   - Streams `189 GiB` native Block-32 FP8 Engram tables directly from NVMe with **`0 B` Swap** and **`0 MiB` OS page-cache bloat**, paired with 100% bit-exact 3-bit in-RAM scales (`2.14 GiB` for all `768M` rows), scan-resistant 3-queue `NaiziS3FifoCache`, dynamic idle-UMA hot-cache promotion (`48 GiB` cluster-wide), and `7 ms` NVMe APST keepalive.
@@ -131,7 +131,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 | **4-Turn Agentic Tool-Calling Loop** | `3.7K → 4.5K` multi-turn KV prefix reuse (`95.4%–97.3%` cached), TTFT `783 ms → 222 ms`, valid JSON args, `0` DSML leak | **PASS** |
 | **362K Cold Prefill + Concurrent Short-Req Preemption** | `16/16` short requests completed during live `361,879`-tok cold prefill: **TTFT P50 = `340.7 ms`**, **ITL P95 = `310.8 ms`**, `362K` Needle `exact = True` | **PASS** |
 | **Multimodal 32L BF16 Vision Isolation** | Turn 1 cold `459.4 ms` → Turn 2 warm **`95.4 ms` (`4.8×`, `92.7%` cached)** → Distinct Image B `0` cache hit, `0` cross-image bleed | **PASS** |
-| **0-ULP Numerical & `sm_121a` SASS Audit** | Exact prompt NLL **`0.86942`** (`0` non-finite) · **`487/487` `0-Spill` SASS** (`MAX_REG = 148`, `0` `LDL/STL`, `0` odd `desc[URn]`, `L2::evict_first = 117`) | **PASS** |
+| **0-ULP Numerical & `sm_121a` SASS Audit** | Exact prompt NLL **`0.86942`** (`0` non-finite) · `0-Spill` SASS across all Native + EXL3 kernels (`MAX_REG <= 149`, `0` `LDL/STL`, `0` odd `desc[URn]`) | **PASS** |
 | **4-Node Hardware, `O_DIRECT` & CX-7 RoCEv2** | **`0 kB` Swap** · `buff/cache` delta `0–1 MiB` across `1.59M` tokens · **`16/16` CX-7 ports `packet_seq_err = 0`** · **`0` new Xids** · `active = 0, waiting = 0` | **PASS** |
 
 ---
@@ -139,26 +139,28 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ## 5. Modular Workspace Architecture
 
 ```text
-NaiZi/                              # 76,800+ LOC Pure Rust + CUDA (0 .py files, -D warnings)
-├── Cargo.toml                      # 10-crate Pure Rust workspace (v1.3.0, MITNC-1.0)
+NaiZi/                              # 98,000+ LOC Pure Rust + CUDA (0 .py files, -D warnings)
+├── Cargo.toml                      # 10-crate Pure Rust workspace (v1.4.0, MITNC-1.0)
 ├── ARCHITECTURE.md                 # Deep dive into sm_121a kernels, Ring-4 RDMA, Engram & KV pool
 ├── assets/
 │   ├── naizi_logo.png              # Official NaiZi emblem
 │   └── naizi_v1_0_benchmarks.jpg   # v1.0.0 Real-Silicon Certification Dashboard
 ├── crates/
 │   ├── naizi-core/                 # Model config, BF16 math, TP1..TP8 topology, 12-path FatalWatchdog
-│   ├── naizi-guard/                # RFC 8259 JSON FSM, thinking/loop guards, GB10 UMA/thermal guards
+│   ├── naizi-guard/                # RFC 8259 + UTF-8 JSON Schema FSM, thinking/loop guards, GB10 UMA/thermal guards
 │   ├── naizi-vision/               # Pure-Rust SOF0/1/2 JPEG/PNG/WebP/GIF/BMP + SSRF + Arc<[u16]> LRU cache
 │   ├── naizi-ffi/                  # Checked CUDA/RDMA FFI bindings + GPU-less CI stub mode
 │   ├── naizi-fabric/               # Dual-Rail 400GbE & Ring-4 800GbE CX-7 RoCEv2, Auto-GID, thermal backoff
 │   ├── naizi-engram/               # O_DIRECT + io_uring 189 GiB FP8 Engram streamer + S3-FIFO + 3-bit scales
 │   ├── naizi-kv/                   # 3-Tier hash-sharded KV store (L0 GPU FP4 / L2 RDMA / L3 NVMe)
-│   ├── naizi-engine/               # Orchestrator, Runner, RAII GpuScratch, modular forward/{mod,attn,moe_sp4,moe_std}
+│   ├── naizi-engine/               # Orchestrator, Runner, Native + EXL3 loaders, modular forward/{mod,attn,moe_sp4,moe_std}
 │   ├── naizi-serve/                # Axum HTTP/SSE server, modular scheduler/{mod,admission,prefill,spec_planner,decode}
-│   └── naizi-cli/                  # Unified CLI: probe | serve | worker | rank1 | bench
+│   └── naizi-cli/                  # Unified CLI: probe | serve | worker | rank1 | bench | bake-lora
 ├── cuda/
 │   ├── sm121/                      # Modular Blackwell kernels: primitives, mxfp8_linear, e4m3_pack, mxfp4_moe, lm_head, c_api
 │   ├── csa2/                       # Modular CSA2 attention: kv_commit, indexer (ball-cert), flash_attn, c_api
+│   ├── naizi_exl3_sm121.{h,cu}     # Blackwell sm_121a EXL3 decode/MoE/CERT-head kernels (2× GB10 TP2)
+│   ├── naizi_exl3_blackwell_prefill.cu # Blackwell sm_121a EXL3 grouped/MoE MXFP8 prefill kernels
 │   ├── naizi_rdma_ring4.cu         # 4-node 800GbE Ring-4 RoCEv2 collectives & fused mHC + Markov-256
 │   ├── naizi_mxfp8_cublaslt.cu     # Blackwell cuBLASLt Block-32 MXFP8 + fused Wq_b/RoPE & Wo_a/Wo_b
 │   ├── naizi_norm_mhc_rope.cu      # FP64 range-reduced RoPE, Sinkhorn-20 mHC, Engram gate-add, Top-6 router
@@ -226,7 +228,40 @@ sudo ./scripts/hw_tune.sh --mtu 9000
   --host 0.0.0.0 --port 8100
 ```
 
-> Add `--strict` on all ranks (`worker` & `serve`) for pure BF16 reference-matching FlashAttention (`Q×K^T` & `P×V`), BF16 Ring-4 collectives, and full-vocabulary BF16 LM-head (`Unchanged` mode). Add `--lora-dir /path/to/lora-adapter` on Rank 0 to simultaneously serve the runtime-isolated Uncensored LoRA model alongside official base weights on the same cluster.
+> Add `--strict` on all ranks (`worker` & `serve`) for pure BF16 reference-matching FlashAttention (`Q×K^T` & `P×V`), BF16 Ring-4 collectives, and full-vocabulary BF16 LM-head (`Unchanged` mode). Add `--lora-dir /path/to/lora-adapter` on Rank 0 to simultaneously serve the runtime-isolated Uncensored LoRA model alongside official base weights on the same cluster (Rank 0 broadcasts adapter bytes inline to all worker ranks — zero local LoRA files needed on workers).
+
+### Launch Cluster — Compact 2-Node TP2 (`2× GB10`, Zero-Disk Rank 1 EXL3 Support)
+
+For compact `2× NVIDIA DGX Spark (GB10)` (`256 GiB` aggregate UMA) deployments using EXL3 safetensors checkpoints (auto-detected alongside native MXFP8+MXFP4+BF16 checkpoints):
+
+```bash
+# On Worker Node (Rank 1 — zero local model disk required for EXL3):
+./target/release/naizi rank1 \
+  --master <RANK0_RDMA_IP> \
+  --max-slots 16 --max-chunk 16384 --max-comp-len 1048576
+
+# On Master Node (Rank 0 — streams Rank 1 shard over 200GbE & serves OpenAI/Anthropic API on :8100):
+./target/release/naizi serve \
+  --parallel tp2 --bind-ip <RANK0_RDMA_IP> \
+  --model-dir /path/to/dsv41-1214-exl3 \
+  --engram-dir /path/to/dsv41-1214-engram \
+  --lora-dir /path/to/lora-adapter \
+  --max-slots 16 --max-chunk 16384 --max-comp-len 1048576 \
+  --host 0.0.0.0 --port 8100
+```
+
+### Pure-Rust Epistemic-Orthogonal LoRA Baker (`bake-lora`)
+
+Bake standard Hugging Face PEFT (`adapter_config.json` + `adapter_model.safetensors`) uncensored adapters with zero Python and exact Gram-Schmidt epistemic-abstention orthogonality (`wo_b` + `shared_experts.w2`):
+
+```bash
+./target/release/naizi bake-lora \
+  --parallel tp2 --bind-ip <RANK0_RDMA_IP> \
+  --model-dir /path/to/checkpoint \
+  --engram-dir /path/to/engram \
+  --output-base ./naizi-orthogonal-uncensored \
+  --layer-start 12 --layer-end 34
+```
 
 ### Health & Telemetry Endpoints
 

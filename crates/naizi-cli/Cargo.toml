@@ -16,4 +16,5 @@ naizi-engine = { path = "../naizi-engine" }
 naizi-fabric = { path = "../naizi-fabric" }
 naizi-guard = { path = "../naizi-guard" }
 naizi-serve = { path = "../naizi-serve" }
+serde_json.workspace = true
 tokio.workspace = true

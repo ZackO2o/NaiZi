@@ -177,7 +177,7 @@ __device__ __forceinline__ uint32_t csa_f32_to_ue8m0(float x) {
 }
 
 __device__ __forceinline__ uint32_t float_to_sortable_u32(float f) {
-    if (!(f == f)) f = -1e30f; //guard NaN
+    if ((__float_as_uint(f) & 0x7FFFFFFFu) > 0x7F800000u) f = -1e30f; //bitwise NaN guard (immune to --use_fast_math)
     uint32_t u = __float_as_uint(f);
     uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return u ^ mask;

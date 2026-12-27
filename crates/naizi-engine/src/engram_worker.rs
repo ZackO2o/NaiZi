@@ -28,7 +28,7 @@ pub(crate) struct AsyncEngramWorker {
     req_tx: std::sync::mpsc::Sender<EngramWorkerReq>,
     resp_rx: std::sync::mpsc::Receiver<([Vec<u16>; 2], f64)>,
     split_rx: std::sync::mpsc::Receiver<Vec<u16>>,
-    recycle_tx: std::sync::mpsc::Sender<[Vec<u16>; 2]>,
+    recycle_tx: std::sync::mpsc::SyncSender<[Vec<u16>; 2]>,
     io_error: Arc<AtomicBool>,
     in_flight: Option<Vec<[i32; 4]>>,
     in_flight_split: Option<Vec<[i32; 4]>>,
@@ -39,7 +39,7 @@ impl AsyncEngramWorker {
         let (req_tx, req_rx) = std::sync::mpsc::channel::<EngramWorkerReq>();
         let (resp_tx, resp_rx) = std::sync::mpsc::channel::<([Vec<u16>; 2], f64)>();
         let (split_tx, split_rx) = std::sync::mpsc::channel::<Vec<u16>>();
-        let (recycle_tx, recycle_rx) = std::sync::mpsc::channel::<[Vec<u16>; 2]>();
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<[Vec<u16>; 2]>(2);
         let io_error = Arc::new(AtomicBool::new(false));
         let io_err_bg = Arc::clone(&io_error);
         std::thread::Builder::new()
@@ -192,7 +192,7 @@ impl AsyncEngramWorker {
 
     pub(crate) fn recycle(&self, bufs: [Vec<u16>; 2]) {
         if bufs[0].capacity() >= 6144 * 4 {
-            let _ = self.recycle_tx.send(bufs);
+            let _ = self.recycle_tx.try_send(bufs);
         }
     }
 

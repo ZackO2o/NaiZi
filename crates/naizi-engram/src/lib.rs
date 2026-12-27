@@ -76,7 +76,19 @@ struct ParallelUringJob {
 struct ParallelUringPool {
     req_txs: Vec<std::sync::mpsc::Sender<ParallelUringJob>>,
     resp_rxs: Vec<std::sync::mpsc::Receiver<Result<Vec<(usize, [u16; 256])>>>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
     poisoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for ParallelUringPool {
+    fn drop(&mut self) {
+        // Close all request channels first so every worker exits its recv loop and calls naizi_uring_close
+        // before DirectEngramTable / PackedScaleTable frees the backing fd and raw scale buffers.
+        self.req_txs.clear();
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
 }
 
 impl ParallelUringPool {
@@ -144,6 +156,7 @@ impl ParallelUringPool {
     fn new(fp8_lut: [f32; 256], ue8m0_lut: [f32; 256]) -> Result<Self> {
         let mut req_txs = Vec::with_capacity(PARALLEL_ENGRAM_WORKERS);
         let mut resp_rxs = Vec::with_capacity(PARALLEL_ENGRAM_WORKERS);
+        let mut workers = Vec::with_capacity(PARALLEL_ENGRAM_WORKERS);
         let poisoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for wi in 0..PARALLEL_ENGRAM_WORKERS {
             let (req_tx, req_rx) = std::sync::mpsc::channel::<ParallelUringJob>();
@@ -156,7 +169,7 @@ impl ParallelUringPool {
             let uring_addr = uring as usize;
             let pool = AlignedDirectPool::new(1024, 8192)?;
             let poisoned_bg = std::sync::Arc::clone(&poisoned);
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name(format!("naizi-eng-w{}", wi))
                 .spawn(move || {
                     let guard_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -325,8 +338,9 @@ impl ParallelUringPool {
                 .map_err(|e| anyhow::anyhow!("Failed spawning parallel engram io_uring worker: {}", e))?;
             req_txs.push(req_tx);
             resp_rxs.push(resp_rx);
+            workers.push(handle);
         }
-        Ok(Self { req_txs, resp_rxs, poisoned })
+        Ok(Self { req_txs, resp_rxs, workers, poisoned })
     }
 }
 

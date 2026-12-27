@@ -157,6 +157,16 @@ fn validate_schema_node(
                 _ => return Err("JSON schema 'type' must be a valid type string or non-empty string array".to_string()),
             },
             "properties" => {
+                if let Some(ty) = obj.get("type") {
+                    let allows_obj = match ty {
+                        Value::String(s) => s == "object",
+                        Value::Array(arr) => arr.iter().any(|x| x.as_str() == Some("object")),
+                        _ => false,
+                    };
+                    if !allows_obj {
+                        return Err("'properties' requires schema type to include 'object'".to_string());
+                    }
+                }
                 let props = v
                     .as_object()
                     .ok_or_else(|| "'properties' must be a JSON object".to_string())?;
@@ -470,5 +480,14 @@ mod tests {
         assert!(validate_tools_array_strict(Some(&json!([{"type": "function", "function": {"name": "ls"}}])), false).is_ok());
         assert!(validate_tools_array_strict(Some(&json!([{"type": "function", "function": {"name": ""}}])), false).is_err());
         assert!(validate_tools_array_strict(Some(&json!("not_array")), false).is_err());
+
+        // Non-object type paired with properties must fail closed
+        let bad_type_props = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "schema": { "type": "string", "properties": { "a": { "type": "string" } } }
+            }
+        });
+        assert_eq!(validate_response_format_strict(Some(&bad_type_props)).unwrap_err().code, "invalid_json_schema");
     }
 }
