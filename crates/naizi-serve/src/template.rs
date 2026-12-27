@@ -536,22 +536,18 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             "assistant" => {
                 ids.push(TOK_ASSISTANT);
                 ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
-                let txt = extract_content_text_and_images(&m.content, None);
-                if !txt.is_empty() {
-                    push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
-                }
+                let mut txt = extract_content_text_and_images(&m.content, None);
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
                         if !arr.is_empty() {
                             // Literal-safe contiguous DSML re-encoding:
                             // Neutralize injected control tokens inside every parameter value BEFORE
-                            // assembling the native DSML block so BPE merges across `>` / `</｜DSML｜`
-                            // stay 100% identical to DeepSeek-V4.1 training boundaries.
-                            let mut block = String::new();
+                            // appending onto `txt` so cross-boundary BPE merges (e.g. `.\n`) stay 100%
+                            // identical to DeepSeek-V4.1 training boundaries.
                             if !txt.is_empty() {
-                                block.push('\n');
+                                txt.push('\n');
                             }
-                            block.push_str("<｜DSML｜function_calls>\n");
+                            txt.push_str("<｜DSML｜function_calls>\n");
                             for item in arr {
                                 let fn_obj = item.get("function").unwrap_or(item);
                                 let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -560,16 +556,17 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                                     Some(other) => other.clone(),
                                     None => json!({}),
                                 };
-                                block.push_str(&format_dsml_invoke(name, &args_val));
-                                block.push('\n');
+                                txt.push_str(&format_dsml_invoke(name, &args_val));
+                                txt.push('\n');
                             }
-                            block.push_str("</｜DSML｜function_calls>");
-                            encode_text_chunked_fast(tokenizer, &block, &mut ids)?;
+                            txt.push_str("</｜DSML｜function_calls>");
                         }
                     } else if !tc.is_null() {
-                        let fallback = format!("\n<tool_call>{}</tool_call>", tc);
-                        encode_text_chunked_fast(tokenizer, &fallback, &mut ids)?;
+                        txt.push_str(&format!("\n<tool_call>{}</tool_call>", tc));
                     }
+                }
+                if !txt.is_empty() {
+                    push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
                 }
                 ids.push(eos_id);
                 mi += 1;
