@@ -2,7 +2,7 @@
 //! Binary-Root Tree-DSpark, 3-Tier KV Store, and 12-Path Fatal Watchdog integration.
 
 use crate::engram_worker::{AsyncEngramWorker, DsparkStats};
-use crate::loader::{load_vision_weights, SafetensorsIndex, VisionGpuWeights};
+use crate::loader::{load_vision_weights, NaiziEmbedHost, SafetensorsIndex, VisionGpuWeights};
 use crate::loader_exl3::{load_full_model_pp2_rank0_and_stream, load_full_model_rank0_and_stream};
 use crate::loader_native::{is_native_mxfp_model_dir, load_native_mxfp_local, load_native_mxfp_range};
 use crate::rpc::*;
@@ -33,7 +33,7 @@ use tokenizers::Tokenizer;
 pub struct NaiZiEngine {
     pub cfg: ModelConfig,
     pub tokenizer: Tokenizer,
-    embed_host: Vec<u16>,
+    embed_host: NaiziEmbedHost,
     engram: Option<AsyncEngramWorker>,
     vision: Option<VisionGpuWeights>,
     vision_cache: naizi_vision::VisionEmbedCache,
@@ -1667,7 +1667,7 @@ impl NaiZiEngine {
             let use_split_l0 = !rdma_prefetched_hit
                 && rs_half_staged
                 && use_engram
-                && m_chunk >= 4096
+                && m_chunk >= 2048
                 && self.runner.weights.layer_start == 0
                 && self.runner.weights.layers.len() > 14
                 && self.engram.as_ref().map(|e| !e.is_prefetched(ctx4_batch)).unwrap_or(false);

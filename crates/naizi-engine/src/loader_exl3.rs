@@ -8,8 +8,8 @@
 use crate::loader::{
     f16_to_f32, stage_as_bf16, ArenaBuilder, CompressorGpuWeights, DsparkGpuWeights,
     EngramGpuWeights, EngramWkvWeight, Ep2Exl3Experts, Exl3Weight, Fp8Weight, FullModelGpuWeights,
-    GpuArena, HeadWeight, IndexerGpuWeights, LayerGpuWeights, LinearWeight, RoutedExpertsWeight,
-    SafetensorsIndex, Sp2PeerAttnGpu, TensorMeta, WoBWeight,
+    GpuArena, HeadWeight, IndexerGpuWeights, LayerGpuWeights, LinearWeight, NaiziEmbedHost,
+    RoutedExpertsWeight, SafetensorsIndex, Sp2PeerAttnGpu, TensorMeta, WoBWeight,
 };
 use anyhow::{bail, Context, Result};
 use libc::c_void;
@@ -411,13 +411,20 @@ fn stage_layer_blob(
     let wo_b_off = stage_wob_for_rank(store, dwm_overlay.as_deref_mut(), prefix, &mut arena, tp_rank, tp_size)?;
 
     let layer_id: usize = prefix.rsplit('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let sp2_min_layer: usize = std::env::var("NAIZI_SP2_MIN_LAYER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let sp2_max_layer: usize = std::env::var("NAIZI_SP2_MAX_LAYER")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(21);
+        .unwrap_or(20);
     let sp2_enabled = tp_size == 2
+        && !has_compressor
+        && !has_indexer
+        && layer_id >= sp2_min_layer
         && layer_id < sp2_max_layer
-        && std::env::var("NAIZI_SP2_ATTN").map(|v| v == "1").unwrap_or(false);
+        && std::env::var("NAIZI_SP2_ATTN").map(|v| v != "0").unwrap_or(true);
     let sp2_peer_off = if sp2_enabled {
         let peer_rank = 1 - tp_rank;
         let p_wq_b = stage_exl3_col_shard(store, &format!("{}.attn.wq_b", prefix), &mut arena, peer_rank, tp_size)?;
@@ -810,21 +817,25 @@ fn stage_dspark_meta_blob(
     ))
 }
 
-fn load_embed_host_bf16(store: &mut SafetensorsIndex) -> Result<Vec<u16>> {
+fn load_embed_host_bf16(store: &mut SafetensorsIndex) -> Result<NaiziEmbedHost> {
+    if let Some(mapped) = store.open_tensor_mmap_bf16("embed.weight")? {
+        return Ok(mapped);
+    }
     let (raw, meta) = store.get_bytes("embed.weight")?;
     if raw.len() % 2 != 0 {
         bail!("Invalid odd byte length {} for embed.weight", raw.len());
     }
     if meta.dtype == "F16" {
-        Ok(raw
-            .chunks_exact(2)
-            .map(|c| f32_to_bf16_bits(f16_to_f32(u16::from_le_bytes([c[0], c[1]]))))
-            .collect())
+        Ok(NaiziEmbedHost::Owned(
+            raw.chunks_exact(2)
+                .map(|c| f32_to_bf16_bits(f16_to_f32(u16::from_le_bytes([c[0], c[1]]))))
+                .collect(),
+        ))
     } else {
         let mut out = vec![0u16; raw.len() / 2];
         // SAFETY: `raw.len() == out.len() * 2`, non-overlapping buffers.
         unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr() as *mut u8, raw.len()); }
-        Ok(out)
+        Ok(NaiziEmbedHost::Owned(out))
     }
 }
 
@@ -838,7 +849,7 @@ pub fn load_full_model_rank0_and_stream(
     world_size: usize,
     load_dspark: bool,
     mut rank1_stream: Option<&mut TcpStream>,
-) -> Result<(FullModelGpuWeights, Vec<u16>)> {
+) -> Result<(FullModelGpuWeights, NaiziEmbedHost)> {
     let t0 = Instant::now();
     let tc = &cfg.text_config;
     let mut store = SafetensorsIndex::open_lazy(model_dir)?;
@@ -849,8 +860,9 @@ pub fn load_full_model_rank0_and_stream(
 
     let embed_host = load_embed_host_bf16(&mut store)?;
     eprintln!(
-        "[NaiZi Rank 0] Loaded embed.weight ({:.2} GiB) into Host UMA in {:.2}s",
+        "[NaiZi Rank 0] Loaded embed.weight ({:.2} GiB, mode={}) in {:.2}s",
         (embed_host.len() * 2) as f64 / (1024.0 * 1024.0 * 1024.0),
+        if embed_host.is_mmap() { "reclaimable file-mmap" } else { "owned Host UMA" },
         t0.elapsed().as_secs_f64()
     );
 
@@ -1036,7 +1048,7 @@ pub fn load_full_model_pp2_rank0_and_stream(
     split_layer: usize,
     load_dspark: bool,
     rank1_stream: &mut TcpStream,
-) -> Result<(FullModelGpuWeights, Vec<u16>, bool)> {
+) -> Result<(FullModelGpuWeights, NaiziEmbedHost, bool)> {
     let t0 = Instant::now();
     let tc = &cfg.text_config;
     let mut store = SafetensorsIndex::open_lazy(model_dir)?;

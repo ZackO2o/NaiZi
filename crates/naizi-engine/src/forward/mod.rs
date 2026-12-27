@@ -305,16 +305,44 @@ impl<'a> ForwardCtx<'a> {
                             }
                         }
                         EngramWkvWeight::Bf16(w_bf16) => {
-                            cuda_check(
-                                naizi_bf16_linear(
-                                    cublas,
-                                    eng_in_ptr,
-                                    w_bf16 as *const c_void,
-                                    s.d_engram_kv as *mut c_void,
-                                    eng_m, 25600, eng_k_full, 0, stream,
-                                ),
-                                "engram wkv bf16",
-                            )?;
+                            if !rs_active && eng_m <= 128 && w.world_size == 2 && rdma.is_some() {
+                                // TP2 Half-N Split Decode BF16 Engram WKV (315 MiB -> 157.5 MiB/node read, bit-exact)
+                                let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
+                                let n_half = 12800usize;
+                                let k_u = eng_k_full as usize;
+                                let w_sub = w_bf16.add(w.rank * n_half * k_u);
+                                let chunk_elems = (eng_m as usize) * n_half;
+                                let my_out = s.d_engram_kv.add(w.rank * chunk_elems);
+                                let peer_out = s.d_engram_kv.add((1 - w.rank) * chunk_elems);
+                                cuda_check(
+                                    naizi_bf16_linear(
+                                        cublas,
+                                        eng_in_ptr,
+                                        w_sub as *const c_void,
+                                        my_out as *mut c_void,
+                                        eng_m, n_half as i32, eng_k_full, 0, stream,
+                                    ),
+                                    "engram wkv bf16 tp2 split",
+                                )?;
+                                r.allgather_bf16(
+                                    my_out as *const c_void,
+                                    peer_out as *mut c_void,
+                                    chunk_elems as u32,
+                                    stream,
+                                )?;
+                                eng_split_tp2 = true;
+                            } else {
+                                cuda_check(
+                                    naizi_bf16_linear(
+                                        cublas,
+                                        eng_in_ptr,
+                                        w_bf16 as *const c_void,
+                                        s.d_engram_kv as *mut c_void,
+                                        eng_m, 25600, eng_k_full, 0, stream,
+                                    ),
+                                    "engram wkv bf16",
+                                )?;
+                            }
                         }
                     }
                     if eng_split_tp4 {

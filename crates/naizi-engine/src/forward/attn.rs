@@ -3,6 +3,31 @@
 use super::*;
 
 impl<'a> ForwardCtx<'a> {
+    /// True when this TP2 EXL3 SWA-only encoder layer can execute Row-Owned 64-Head Sequence-Parallel
+    /// Attention (`NAIZI_SP2_ATTN`, 100% bit-exact): replaces ~68 MiB of QKV AllGather + Attention
+    /// ReduceScatter per layer with a single 128 KB SWA-128 tail exchange!
+    #[inline]
+    fn is_sp2_attn_layer(&self, lw: &LayerGpuWeights, lid: usize) -> bool {
+        self.rs_active
+            && self.single_slot
+            && !self.strict_det
+            && self.w.world_size == 2
+            && self.rdma.is_some()
+            && !self.s.d_sp4_swa_tails.is_null()
+            && lw.sp2_peer.is_some()
+            && self.cfg.text_config.compress_ratios.get(lid).copied().unwrap_or(1) == 0
+            && self.h_local == 32
+            && self.g_local == 4
+            && self.head_dim == 512
+            && self.rope_dim == 64
+            && self.m_half >= 128
+            && (self.m_half & 127) == 0
+            && !self.s.active_lora.load(std::sync::atomic::Ordering::Relaxed)
+            && lw.wo_a_mxfp8.is_none()
+            && lw.wo_a_slices.len() == 4
+            && matches!(lw.wo_b, WoBWeight::Exl3(_))
+            && matches!(lw.wq_b, LinearWeight::Exl3(_))
+    }
 
     /// QKV projections, Q-Norm, KV-Norm + RoPE + SWA boundary sync.
     ///
@@ -21,6 +46,7 @@ impl<'a> ForwardCtx<'a> {
             self.h_local, self.head_dim, self.rope_dim, self.m, self.m_half, self.m_q,
             self.my_start, self.peer_start, self.rs_active, self.sp4_active,
         );
+        let sp2_attn = self.is_sp2_attn_layer(lw, lid);
         let prof = &mut self.prof;
         let fuse_q_rope_attn = (h_local == 16 || h_local == 32) && head_dim == 512 && rope_dim == 64;
         if let (LinearWeight::Exl3(wqa), LinearWeight::Exl3(wkv_e), LinearWeight::Exl3(wqb)) =
@@ -54,6 +80,19 @@ impl<'a> ForwardCtx<'a> {
                     "kv_norm_rope_exl3_rs",
                 )?;
                 prof_mark!(prof, stream, p_qkv_gemm);
+                if sp2_attn {
+                    // TP2 Encoder Sequence Parallelism: exchange ONLY the 128-row SWA boundary (128 KB)
+                    // instead of full-chunk qr+kv AllGather (28 MiB)! wq_b runs per-panel in attn stage.
+                    let swa_w = tc.sliding_window;
+                    r.allgather_bf16(
+                        kv_my.add((m_half as usize - swa_w) * tc.head_dim) as *const c_void,
+                        s.d_sp4_swa_tails.add((1 - w.rank) * swa_w * tc.head_dim) as *mut c_void,
+                        (swa_w * tc.head_dim) as u32,
+                        stream,
+                    )?;
+                    prof_mark!(prof, stream, p_qkv_ag);
+                    return Ok(());
+                }
                 r.allgather_bf16(
                     qr_my as *const c_void,
                     s.d_qr.add(peer_start * tc.q_lora_rank) as *mut c_void,
@@ -880,6 +919,7 @@ impl<'a> ForwardCtx<'a> {
         let mut aux_pending = self.aux_pending;
         let mut h4_cur = self.h4_cur;
         let mut h4_nxt = self.h4_nxt;
+        let sp2_attn = self.is_sp2_attn_layer(lw, lid);
         let prof = &mut self.prof;
             let swa_min_layer = if lid >= tc.candidate_source_layer_id { yoco_swa_min_pos } else { 0 };
             let mut ffn_pre_done = false;
@@ -1100,6 +1140,165 @@ impl<'a> ForwardCtx<'a> {
                         m_q, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, stream,
                     ),
                     "local_mhc_post_attn_sp4",
+                )?;
+                ffn_pre_done = true;
+            } else if sp2_attn {
+                // TP2 EXL3 Row-Owned 64-Head Encoder Sequence Parallelism (0-ULP bit-exact, ZERO Attn RDMA!):
+                // Each rank runs Panel 0 (local 32 heads) + Panel 1 (replicated peer 32 heads) over its own
+                // `m_half` rows, sums both partials locally (`naizi_add_bf16_inplace`), and executes local
+                // mHC Post-Combine + Next FFN Pre-RMSNorm directly on `m_half` rows!
+                let sp2 = lw.sp2_peer.as_ref().ok_or_else(|| anyhow!("Missing SP2 peer attention weights"))?;
+                let (LinearWeight::Exl3(wqb_my), WoBWeight::Exl3(wob_my), WoBWeight::Exl3(wob_peer)) =
+                    (lw.wq_b, lw.wo_b, sp2.wo_b)
+                else {
+                    return Err(anyhow!("SP2 peer requires EXL3 wq_b and wo_b"));
+                };
+                let sl0_my = &lw.wo_a_slices[0];
+                let sl0_peer = &sp2.wo_a_slices[0];
+                let hu = tc.hidden_size;
+                let swa_w = tc.sliding_window;
+                let qr_my = s.d_qr.add(my_start * tc.q_lora_rank);
+                let kv_my = s.d_kv_win.add(my_start * tc.head_dim);
+                let sids_my = s.d_slot_ids.add(my_start);
+                let pos_my = s.d_positions.add(my_start);
+
+                // Pre-commit Rank 0's SWA-128 tail into Rank 1's win_ring for exact causal window continuity.
+                if self.w.rank == 1 {
+                    cuda_check(
+                        naizi_kv_win_commit_bf16(
+                            s.d_sp4_swa_tails as *const c_void,
+                            s.d_slot_ids.add(my_start - swa_w),
+                            s.d_positions.add(my_start - swa_w),
+                            s.win_ring as *mut c_void,
+                            swa_w as i32, local_lid as i32, local_num_layers as i32, stream,
+                        ),
+                        "kv_win_commit_sp2_pre",
+                    )?;
+                }
+
+                // Panel 0: local 32 heads -> d_attn_partial[0..m_half)
+                cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        qr_my as *const c_void, wqb_my.trellis, wqb_my.suh, wqb_my.svh,
+                        s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
+                        m_half, wqb_my.n, wqb_my.k, wqb_my.rate_x2, wqb_my.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "sp2_p0_wqb",
+                )?;
+                cuda_check(
+                    naizi_csa2_flash_attn_tp2_exl3_woa_mxfp8(
+                        s.d_q as *const c_void, kv_my as *const c_void, s.win_ring as *const c_void,
+                        std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                        lw.attn_sink, sids_my, pos_my, freqs,
+                        lw.wo_a_suh_ptrs, s.d_attn_out as *mut c_void,
+                        m_half, local_lid as i32, local_num_layers as i32,
+                        kv_src_idx, s.max_comp_len as i32, s.max_pages as i32, 0, tc.index_topk as i32,
+                        tc.sliding_window as i32, swa_min_layer, 3, stream,
+                    ),
+                    "sp2_p0_flash_attn",
+                )?;
+                cuda_check(
+                    naizi_exl3_blackwell_grouped_wo_a_prequant_mxfp8(
+                        s.d_attn_out as *const c_void, lw.wo_a_trellis_ptrs, lw.wo_a_svh_ptrs,
+                        s.d_wo_mid as *mut c_void, m_half, g_local, sl0_my.k, sl0_my.n, sl0_my.rate_x2, sl0_my.codebook, stream,
+                    ),
+                    "sp2_p0_woa",
+                )?;
+                cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        s.d_wo_mid as *const c_void, wob_my.trellis, wob_my.suh, wob_my.svh,
+                        s.d_attn_partial as *mut c_void, s.d_a_had, s.d_splitk,
+                        m_half, wob_my.n, wob_my.k, wob_my.rate_x2, wob_my.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "sp2_p0_wob",
+                )?;
+
+                // Panel 1: peer 32 heads -> d_sub_out[0..m_half), then sum into d_attn_partial
+                cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        qr_my as *const c_void, sp2.wq_b.trellis, sp2.wq_b.suh, sp2.wq_b.svh,
+                        s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
+                        m_half, sp2.wq_b.n, sp2.wq_b.k, sp2.wq_b.rate_x2, sp2.wq_b.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "sp2_p1_wqb",
+                )?;
+                cuda_check(
+                    naizi_csa2_flash_attn_tp2_exl3_woa_mxfp8(
+                        s.d_q as *const c_void, kv_my as *const c_void, s.win_ring as *const c_void,
+                        std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                        sp2.attn_sink, sids_my, pos_my, freqs,
+                        sp2.wo_a_suh_ptrs, s.d_attn_out as *mut c_void,
+                        m_half, local_lid as i32, local_num_layers as i32,
+                        kv_src_idx, s.max_comp_len as i32, s.max_pages as i32, 0, tc.index_topk as i32,
+                        tc.sliding_window as i32, swa_min_layer, 3, stream,
+                    ),
+                    "sp2_p1_flash_attn",
+                )?;
+                cuda_check(
+                    naizi_exl3_blackwell_grouped_wo_a_prequant_mxfp8(
+                        s.d_attn_out as *const c_void, sp2.wo_a_trellis_ptrs, sp2.wo_a_svh_ptrs,
+                        s.d_wo_mid as *mut c_void, m_half, g_local, sl0_peer.k, sl0_peer.n, sl0_peer.rate_x2, sl0_peer.codebook, stream,
+                    ),
+                    "sp2_p1_woa",
+                )?;
+                cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        s.d_wo_mid as *const c_void, wob_peer.trellis, wob_peer.suh, wob_peer.svh,
+                        s.d_sub_out as *mut c_void, s.d_a_had, s.d_splitk,
+                        m_half, wob_peer.n, wob_peer.k, wob_peer.rate_x2, wob_peer.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "sp2_p1_wob",
+                )?;
+                cuda_check(
+                    naizi_add_bf16_inplace(
+                        s.d_attn_partial as *mut c_void,
+                        s.d_sub_out as *const c_void,
+                        m_half * h,
+                        stream,
+                    ),
+                    "sp2_sum_panels",
+                )?;
+
+                // Post-commit Rank 1's final SWA-128 tail into win_ring on BOTH ranks (bit-identical state!)
+                let post_tail_src = if self.w.rank == 0 {
+                    s.d_sp4_swa_tails.add(swa_w * tc.head_dim) as *const c_void
+                } else {
+                    kv_my.add((m_half as usize - swa_w) * tc.head_dim) as *const c_void
+                };
+                cuda_check(
+                    naizi_kv_win_commit_bf16(
+                        post_tail_src,
+                        s.d_slot_ids.add(m as usize - swa_w),
+                        s.d_positions.add(m as usize - swa_w),
+                        s.win_ring as *mut c_void,
+                        swa_w as i32, local_lid as i32, local_num_layers as i32, stream,
+                    ),
+                    "kv_win_commit_sp2_post",
+                )?;
+                prof_mark!(prof, stream, p_wo_ab);
+
+                // ZERO-RDMA Local mHC Post-Combine + Next FFN Pre-RMSNorm on `m_half` rows!
+                cuda_check(
+                    naizi_mhc_post_combine_bf16(
+                        h4_cur as *const c_void,
+                        s.d_attn_partial as *const c_void,
+                        s.d_post_mix, s.d_comb_mix,
+                        h4_nxt as *mut c_void,
+                        m_half, h, stream,
+                    ),
+                    "sp2_local_mhc_post",
+                )?;
+                cuda_check(
+                    naizi_mhc_sinkhorn20_pre_rmsnorm_bf16(
+                        cublas,
+                        h4_nxt as *const c_void,
+                        lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                        s.d_mhc_mix_25, s.d_pre_mix, s.d_post_mix, s.d_comb_mix,
+                        s.d_attn_pre, lw.ffn_norm as *const c_void,
+                        s.d_x_norm.add(my_start * hu) as *mut c_void,
+                        m_half, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, stream,
+                    ),
+                    "sp2_local_mhc_ffn_pre",
                 )?;
                 ffn_pre_done = true;
             } else {

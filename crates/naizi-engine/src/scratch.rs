@@ -484,7 +484,11 @@ impl GpuScratch {
             d_sp4_x_fp8: if sp4_enabled { owned.alloc_typed::<u8>(m_shard * h)? } else { std::ptr::null_mut() },
             d_sp4_x_fp8_sf: if sp4_enabled { owned.alloc_typed::<u8>(((m_shard + 127) & !127) * (((h >> 5) + 3) & !3))? } else { std::ptr::null_mut() },
             d_sp4_shared_out: if sp4_enabled { owned.alloc_typed::<u16>(m_shard * h)? } else { std::ptr::null_mut() },
-            d_sp4_swa_tails: if sp4_enabled { owned.alloc_typed::<u16>(4 * tc.sliding_window * tc.head_dim)? } else { std::ptr::null_mut() },
+            d_sp4_swa_tails: if sp4_enabled || world_size == 2 {
+                owned.alloc_typed::<u16>(4 * tc.sliding_window * tc.head_dim)?
+            } else {
+                std::ptr::null_mut()
+            },
 
             d_logits_local: owned.alloc_typed::<f32>(MAX_HEAD_ROWS * vocab_local)?,
             d_argmax_part: owned.alloc_typed::<ValIdPair>((MAX_HEAD_ROWS * 64).max(32 * 64 * 8))?,

@@ -249,7 +249,7 @@ fn load_worker_weights(
     load_dspark: bool,
     is_pp2_stage1: bool,
     rpc: &mut TcpStream,
-) -> Result<(ModelConfig, FullModelGpuWeights, Option<Vec<u16>>, Option<AsyncEngramWorker>)> {
+) -> Result<(ModelConfig, FullModelGpuWeights, Option<crate::loader::NaiziEmbedHost>, Option<AsyncEngramWorker>)> {
     if let Some(mdir) = model_dir {
         if !mdir.exists() {
             bail!("Worker rank {} --model-dir does not exist: {}", rank, mdir.display());

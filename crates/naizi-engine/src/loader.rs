@@ -93,6 +93,56 @@ impl RawMmap {
             libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
         }
     }
+
+    pub fn advise_random(&self) {
+        // SAFETY: Valid mmap region of length `len`.
+        unsafe {
+            libc::madvise(self.ptr as *mut c_void, self.len, libc::MADV_RANDOM);
+        }
+    }
+}
+
+/// Host BF16 token embedding table (`embed.weight`, ~1.26 GiB).
+/// Uses a zero-copy read-only file-backed `mmap` on Linux/Unix when `NAIZI_EMBED_MMAP != 0`
+/// (reclaiming ~1.26 GiB of un-reclaimable anonymous Host UMA on GB10!), falling back cleanly
+/// to an owned `Vec<u16>` on non-Unix or non-BF16/unaligned checkpoints.
+pub enum NaiziEmbedHost {
+    Owned(Vec<u16>),
+    #[cfg(unix)]
+    MmapFile {
+        mmap: RawMmap,
+        byte_off: usize,
+        len_u16: usize,
+    },
+}
+
+impl std::ops::Deref for NaiziEmbedHost {
+    type Target = [u16];
+
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            #[cfg(unix)]
+            Self::MmapFile { mmap, byte_off, len_u16 } => {
+                // SAFETY: `byte_off` was verified 2-byte aligned and `byte_off + len_u16 * 2 <= mmap.len`.
+                unsafe {
+                    let ptr = mmap.as_slice().as_ptr().add(*byte_off) as *const u16;
+                    std::slice::from_raw_parts(ptr, *len_u16)
+                }
+            }
+        }
+    }
+}
+
+impl NaiziEmbedHost {
+    pub fn is_mmap(&self) -> bool {
+        match self {
+            Self::Owned(_) => false,
+            #[cfg(unix)]
+            Self::MmapFile { .. } => true,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -208,6 +258,53 @@ impl SafetensorsIndex {
 
     pub fn has(&self, name: &str) -> bool {
         self.weight_map.contains_key(name)
+    }
+
+    /// Open a native BF16 tensor directly via a dedicated read-only file-backed `RawMmap`
+    /// (`NAIZI_EMBED_MMAP`, default enabled on Unix) so the OS kernel can reclaim cold pages
+    /// without pinning anonymous UMA memory.
+    #[cfg(unix)]
+    pub fn open_tensor_mmap_bf16(&self, name: &str) -> Result<Option<NaiziEmbedHost>> {
+        let enabled = std::env::var("NAIZI_EMBED_MMAP").map(|v| v != "0").unwrap_or(true);
+        if !enabled {
+            return Ok(None);
+        }
+        let Some(sname) = self.weight_map.get(name) else {
+            return Ok(None);
+        };
+        let view = ShardView::open(&self.dir.join(sname))?;
+        let Some(meta) = view.metas.get(name) else {
+            return Ok(None);
+        };
+        if meta.dtype != "BF16" {
+            return Ok(None);
+        }
+        let start = view
+            .data_base
+            .checked_add(meta.data_offsets[0])
+            .ok_or_else(|| anyhow::anyhow!("mmap start overflow for {}", name))?;
+        let end = view
+            .data_base
+            .checked_add(meta.data_offsets[1])
+            .ok_or_else(|| anyhow::anyhow!("mmap end overflow for {}", name))?;
+        if end > view.mmap.as_slice().len() || end < start || (end - start) % 2 != 0 {
+            return Ok(None);
+        }
+        let base_addr = view.mmap.as_slice().as_ptr() as usize + start;
+        if base_addr % std::mem::align_of::<u16>() != 0 {
+            return Ok(None);
+        }
+        view.mmap.advise_random();
+        Ok(Some(NaiziEmbedHost::MmapFile {
+            mmap: view.mmap,
+            byte_off: start,
+            len_u16: (end - start) / 2,
+        }))
+    }
+
+    #[cfg(not(unix))]
+    pub fn open_tensor_mmap_bf16(&self, _name: &str) -> Result<Option<NaiziEmbedHost>> {
+        Ok(None)
     }
 
     pub fn get_bytes(&mut self, name: &str) -> Result<(&[u8], TensorMeta)> {

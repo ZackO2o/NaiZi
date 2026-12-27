@@ -96,6 +96,12 @@ int naizi_combine_f32_bf16_to_bf16(
     int num_elems,
     cudaStream_t stream
 );
+int naizi_add_bf16_inplace(
+    void* dst_bf16,
+    const void* src_bf16,
+    int num_elems,
+    cudaStream_t stream
+);
 int naizi_set_l2_persist_window(
     cudaStream_t stream,
     void* base_ptr,

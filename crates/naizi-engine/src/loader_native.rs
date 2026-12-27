@@ -651,7 +651,7 @@ pub fn load_native_mxfp_local(
     rank: usize,
     world_size: usize,
     load_dspark: bool,
-) -> Result<(FullModelGpuWeights, Vec<u16>)> {
+) -> Result<(FullModelGpuWeights, crate::loader::NaiziEmbedHost)> {
     load_native_mxfp_range(
         model_dir,
         cfg,
@@ -674,7 +674,7 @@ pub fn load_native_mxfp_range(
     layer_end: usize,
     has_head: bool,
     load_dspark: bool,
-) -> Result<(FullModelGpuWeights, Vec<u16>)> {
+) -> Result<(FullModelGpuWeights, crate::loader::NaiziEmbedHost)> {
     let t0 = Instant::now();
     let tc = &cfg.text_config;
     if tc.vocab_size % world_size != 0 {
@@ -685,8 +685,10 @@ pub fn load_native_mxfp_range(
 
     let mut store = SafetensorsIndex::open_lazy(model_dir)?;
 
-    // 1. Load host BF16 embeddings [129280, 5120] (~1.26 GiB)
-    let embed_host = {
+    // 1. Load host BF16 embeddings [129280, 5120] (~1.26 GiB), preferring reclaimable file-mmap on Linux
+    let embed_host = if let Some(mapped) = store.open_tensor_mmap_bf16("embed.weight")? {
+        mapped
+    } else {
         let (raw, meta) = store.get_bytes("embed.weight")?;
         if meta.dtype != "BF16" {
             bail!("Expected BF16 embed.weight, got {}", meta.dtype);
@@ -700,7 +702,7 @@ pub fn load_native_mxfp_range(
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr() as *mut u8, n_u16 * 2);
         }
-        v
+        crate::loader::NaiziEmbedHost::Owned(v)
     };
 
     // 2. Load head + final_norm + RoPE inv_freqs into _head_arena

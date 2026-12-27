@@ -8586,23 +8586,29 @@ int naizi_exl3_head_int3_linear(
     int M, int N, int K, int rate_x2, int codebook, cudaStream_t stream
 ) {
     const auto& c = naizi_exl3::g_head_int3;
-    if (c.key_trellis != trellis || c.N != N || c.K != K || M <= 0 || M > 16) {
+    if (c.key_trellis != trellis || c.N != N || c.K != K || M <= 0 || M > 64) {
         return naizi_exl3_linear_bf16_ex(
             x_bf16, trellis, suh_f16, svh_f16, logits_f32_out, a_had_scratch_f16, nullptr,
             M, N, K, rate_x2, codebook, 1, 0, 1.0f, stream
         );
     }
-    int rc = naizi_exl3_pre_hadamard_bf16_to_f16(x_bf16, suh_f16, a_had_scratch_f16, M, K, stream);
-    if (rc != 0) return rc;
+    const auto* x_base = reinterpret_cast<const uint16_t*>(x_bf16);
     const __half* a_had = reinterpret_cast<const __half*>(a_had_scratch_f16);
-    if (M == 1) {
-        naizi_exl3::head_int3_gemv_kernel<1, 0><<<192, 256, 0, stream>>>(a_had, c.d_q3, c.d_sc, c.d_rv, c.d_xnorm, logits_f32_out, c.d_lb, c.d_part_lb, M, N, K);
-    } else if (M <= 5) {
-        naizi_exl3::head_int3_gemv_kernel<5, 0><<<192, 256, 0, stream>>>(a_had, c.d_q3, c.d_sc, c.d_rv, c.d_xnorm, logits_f32_out, c.d_lb, c.d_part_lb, M, N, K);
-    } else if (M <= 8) {
-        naizi_exl3::head_int3_gemv_kernel<8, 0><<<192, 256, 0, stream>>>(a_had, c.d_q3, c.d_sc, c.d_rv, c.d_xnorm, logits_f32_out, c.d_lb, c.d_part_lb, M, N, K);
-    } else {
-        naizi_exl3::head_int3_gemv_kernel<16, 0><<<192, 256, 0, stream>>>(a_had, c.d_q3, c.d_sc, c.d_rv, c.d_xnorm, logits_f32_out, c.d_lb, c.d_part_lb, M, N, K);
+    for (int m0 = 0; m0 < M; m0 += 16) {
+        const int mb = (M - m0 < 16) ? (M - m0) : 16;
+        const void* x_tile = x_base + static_cast<size_t>(m0) * K;
+        float* y_tile = logits_f32_out + static_cast<size_t>(m0) * N;
+        int rc = naizi_exl3_pre_hadamard_bf16_to_f16(x_tile, suh_f16, a_had_scratch_f16, mb, K, stream);
+        if (rc != 0) return rc;
+        if (mb == 1) {
+            naizi_exl3::head_int3_gemv_kernel<1, 0><<<192, 256, 0, stream>>>(a_had, c.d_q3, c.d_sc, c.d_rv, c.d_xnorm, y_tile, c.d_lb, c.d_part_lb, mb, N, K);
+        } else if (mb <= 5) {
+            naizi_exl3::head_int3_gemv_kernel<5, 0><<<192, 256, 0, stream>>>(a_had, c.d_q3, c.d_sc, c.d_rv, c.d_xnorm, y_tile, c.d_lb, c.d_part_lb, mb, N, K);
+        } else if (mb <= 8) {
+            naizi_exl3::head_int3_gemv_kernel<8, 0><<<192, 256, 0, stream>>>(a_had, c.d_q3, c.d_sc, c.d_rv, c.d_xnorm, y_tile, c.d_lb, c.d_part_lb, mb, N, K);
+        } else {
+            naizi_exl3::head_int3_gemv_kernel<16, 0><<<192, 256, 0, stream>>>(a_had, c.d_q3, c.d_sc, c.d_rv, c.d_xnorm, y_tile, c.d_lb, c.d_part_lb, mb, N, K);
+        }
     }
     return static_cast<int>(cudaGetLastError());
 }

@@ -157,6 +157,144 @@ pub(crate) fn collect_message_images(messages: &[ChatMessage]) -> Vec<naizi_visi
 /// preserving bit-for-bit DeepSeek BPE token identity by cutting only after complete
 /// `\r`/`\n` newline runs (an isolated split boundary in DeepSeek's regex pre-tokenizer).
 const TOKENIZE_CHUNK_BYTES: usize = 32 * 1024;
+const TOKEN_MEMO_MIN_BYTES: usize = 256;
+
+#[inline]
+fn hash_text_128(bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((bytes.len() as u64).rotate_left(29));
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h1 = (h1 ^ w).wrapping_mul(0x1000_0000_01b3);
+        h2 = (h2.rotate_left(13) ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    for &b in rem {
+        h1 = (h1 ^ (b as u64)).wrapping_mul(0x1000_0000_01b3);
+        h2 = (h2.rotate_left(7) ^ (b as u64)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    h1 ^= h1 >> 33;
+    h2 ^= h2 >> 31;
+    (h1, h2)
+}
+
+struct ChunkTokenMemoEntry {
+    key: (u64, u64, usize),
+    text: Box<str>,
+    ids: Vec<i32>,
+    bytes_used: usize,
+    tick: u64,
+}
+
+/// Bounded exact-match chunk tokenization memo (`NAIZI_TOKEN_MEMO_MB`, default `24` MiB).
+/// Eliminates ~700-1000 ms BPE re-tokenization on warm 128K-1M prefix replays and multi-turn
+/// follow-ups while verifying exact byte equality (`entry.text == s`) for 0% collision risk.
+struct NaiziChunkTokenMemo {
+    max_bytes: usize,
+    cur_bytes: usize,
+    tick: u64,
+    by_key: std::collections::HashMap<(u64, u64, usize), usize>,
+    entries: Vec<Option<ChunkTokenMemoEntry>>,
+    free_indices: Vec<usize>,
+}
+
+impl NaiziChunkTokenMemo {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            cur_bytes: 0,
+            tick: 0,
+            by_key: std::collections::HashMap::new(),
+            entries: Vec::new(),
+            free_indices: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, s: &str) -> Option<Vec<i32>> {
+        if self.max_bytes == 0 || s.len() < TOKEN_MEMO_MIN_BYTES || s.len() > TOKENIZE_CHUNK_BYTES * 2 {
+            return None;
+        }
+        let (h1, h2) = hash_text_128(s.as_bytes());
+        let key = (h1, h2, s.len());
+        let &idx = self.by_key.get(&key)?;
+        let e = self.entries.get_mut(idx)?.as_mut()?;
+        if e.text.as_ref() != s {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        e.tick = self.tick;
+        Some(e.ids.clone())
+    }
+
+    fn insert(&mut self, s: &str, ids: &[i32]) {
+        if self.max_bytes == 0 || s.len() < TOKEN_MEMO_MIN_BYTES || s.len() > TOKENIZE_CHUNK_BYTES * 2 {
+            return;
+        }
+        let need = s.len() + ids.len() * std::mem::size_of::<i32>() + 64;
+        if need > self.max_bytes / 2 {
+            return;
+        }
+        let (h1, h2) = hash_text_128(s.as_bytes());
+        let key = (h1, h2, s.len());
+        if let Some(&idx) = self.by_key.get(&key) {
+            if let Some(Some(e)) = self.entries.get_mut(idx) {
+                if e.text.as_ref() == s {
+                    self.tick = self.tick.wrapping_add(1);
+                    e.tick = self.tick;
+                    return;
+                }
+            }
+        }
+        while self.cur_bytes + need > self.max_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| o.as_ref().map(|e| (i, e.tick)))
+                .min_by_key(|&(_, t)| t)
+                .map(|(i, _)| i);
+            let Some(vi) = victim else { break; };
+            if let Some(old) = self.entries[vi].take() {
+                self.cur_bytes = self.cur_bytes.saturating_sub(old.bytes_used);
+                if self.by_key.get(&old.key) == Some(&vi) {
+                    self.by_key.remove(&old.key);
+                }
+                self.free_indices.push(vi);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let entry = ChunkTokenMemoEntry {
+            key,
+            text: s.to_string().into_boxed_str(),
+            ids: ids.to_vec(),
+            bytes_used: need,
+            tick: self.tick,
+        };
+        let slot_idx = if let Some(fi) = self.free_indices.pop() {
+            self.entries[fi] = Some(entry);
+            fi
+        } else {
+            let idx = self.entries.len();
+            self.entries.push(Some(entry));
+            idx
+        };
+        self.cur_bytes += need;
+        self.by_key.insert(key, slot_idx);
+    }
+}
+
+fn global_chunk_token_memo() -> &'static std::sync::Mutex<NaiziChunkTokenMemo> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<NaiziChunkTokenMemo>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| {
+        let mb = std::env::var("NAIZI_TOKEN_MEMO_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(24)
+            .min(128);
+        std::sync::Mutex::new(NaiziChunkTokenMemo::new(mb * 1024 * 1024))
+    })
+}
 
 pub(crate) fn encode_text_chunked_fast(
     tokenizer: &tokenizers::Tokenizer,
@@ -167,8 +305,22 @@ pub(crate) fn encode_text_chunked_fast(
         return Ok(());
     }
     if txt.len() <= TOKENIZE_CHUNK_BYTES {
+        if txt.len() >= TOKEN_MEMO_MIN_BYTES {
+            if let Ok(mut guard) = global_chunk_token_memo().lock() {
+                if let Some(cached) = guard.get(txt) {
+                    ids.extend_from_slice(&cached);
+                    return Ok(());
+                }
+            }
+        }
         let enc = tokenizer.encode_fast(txt, false).map_err(|e| anyhow::anyhow!("{}", e))?;
-        ids.extend(enc.get_ids().iter().map(|&x| x as i32));
+        let out: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+        if txt.len() >= TOKEN_MEMO_MIN_BYTES {
+            if let Ok(mut guard) = global_chunk_token_memo().lock() {
+                guard.insert(txt, &out);
+            }
+        }
+        ids.extend_from_slice(&out);
         return Ok(());
     }
     let bytes = txt.as_bytes();
@@ -231,34 +383,72 @@ pub(crate) fn encode_text_chunked_fast(
         slices.push(&txt[start..end]);
         start = end;
     }
-    if slices.len() <= 2 {
-        for s in slices {
-            let enc = tokenizer.encode_fast(s, false).map_err(|e| anyhow::anyhow!("{}", e))?;
-            ids.extend(enc.get_ids().iter().map(|&x| x as i32));
+    let mut resolved: Vec<Option<Vec<i32>>> = vec![None; slices.len()];
+    let mut miss_indices: Vec<usize> = Vec::new();
+    if let Ok(mut guard) = global_chunk_token_memo().lock() {
+        for (i, &s) in slices.iter().enumerate() {
+            if let Some(hit) = guard.get(s) {
+                resolved[i] = Some(hit);
+            } else {
+                miss_indices.push(i);
+            }
         }
-        return Ok(());
+    } else {
+        miss_indices.extend(0..slices.len());
     }
-    // Parallel multi-thread BPE tokenization across up to 8 cores (bit-exact chunk order!)
-    let n_workers = slices.len().min(8);
-    let per = (slices.len() + n_workers - 1) / n_workers;
-    let mut results: Vec<Result<Vec<i32>>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_workers);
-        for chunk in slices.chunks(per) {
-            handles.push(scope.spawn(move || -> Result<Vec<i32>> {
-                let mut local = Vec::with_capacity(chunk.len() * (TOKENIZE_CHUNK_BYTES / 3));
-                for &s in chunk {
-                    let enc = tokenizer.encode_fast(s, false).map_err(|e| anyhow::anyhow!("{}", e))?;
-                    local.extend(enc.get_ids().iter().map(|&x| x as i32));
+
+    if !miss_indices.is_empty() {
+        let computed: Vec<(usize, Vec<i32>)> = if miss_indices.len() <= 2 {
+            let mut out = Vec::with_capacity(miss_indices.len());
+            for &mi in &miss_indices {
+                let enc = tokenizer.encode_fast(slices[mi], false).map_err(|e| anyhow::anyhow!("{}", e))?;
+                out.push((mi, enc.get_ids().iter().map(|&x| x as i32).collect()));
+            }
+            out
+        } else {
+            // Parallel multi-thread BPE tokenization across up to 12 Grace ARM cores (bit-exact chunk order!)
+            let n_workers = miss_indices.len().min(12);
+            let per = (miss_indices.len() + n_workers - 1) / n_workers;
+            let slices_ref: &[&str] = &slices;
+            let worker_res: Vec<Result<Vec<(usize, Vec<i32>)>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(n_workers);
+                for chunk in miss_indices.chunks(per) {
+                    handles.push(scope.spawn(move || -> Result<Vec<(usize, Vec<i32>)>> {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &mi in chunk {
+                            let enc = tokenizer.encode_fast(slices_ref[mi], false).map_err(|e| anyhow::anyhow!("{}", e))?;
+                            local.push((mi, enc.get_ids().iter().map(|&x| x as i32).collect()));
+                        }
+                        Ok(local)
+                    }));
                 }
-                Ok(local)
-            }));
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer worker panicked"))))
+                    .collect()
+            });
+            let mut flat = Vec::with_capacity(miss_indices.len());
+            for r in worker_res {
+                flat.extend(r?);
+            }
+            flat
+        };
+        if let Ok(mut guard) = global_chunk_token_memo().lock() {
+            for (mi, toks) in &computed {
+                guard.insert(slices[*mi], toks);
+            }
         }
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer worker panicked")))).collect()
-    });
-    let total_new: usize = results.iter().filter_map(|r| r.as_ref().ok()).map(|v| v.len()).sum();
+        for (mi, toks) in computed {
+            resolved[mi] = Some(toks);
+        }
+    }
+
+    let total_new: usize = resolved.iter().filter_map(|v| v.as_ref()).map(|v| v.len()).sum();
     ids.reserve(total_new);
-    for r in results.drain(..) {
-        ids.extend_from_slice(&r?);
+    for r in resolved {
+        if let Some(v) = r {
+            ids.extend_from_slice(&v);
+        }
     }
     Ok(())
 }

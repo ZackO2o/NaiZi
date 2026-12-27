@@ -642,7 +642,7 @@ unsafe fn emit_dspark_lm_head_and_markov(
             let use_int3 = *EXL3_INT3.get_or_init(|| {
                 std::env::var("NAIZI_EXL3_HEAD_INT3").map(|v| v != "0").unwrap_or(true)
             });
-            if use_int3 && m_head <= 32 {
+            if use_int3 && m_head <= 64 {
                 cuda_check(
                     naizi_exl3_head_int3_linear(
                         head_in_ptr, hw.trellis, hw.suh, hw.svh,

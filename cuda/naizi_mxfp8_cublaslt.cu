@@ -1525,6 +1525,40 @@ extern "C" int naizi_combine_f32_bf16_to_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+__global__ void naizi_add_bf16_inplace_kernel(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ src,
+    int n
+) {
+    int i2 = blockIdx.x * blockDim.x + threadIdx.x;
+    int idx = i2 * 2;
+    if (idx + 1 < n) {
+        __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(dst + idx);
+        __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(src + idx);
+        float2 fa = __bfloat1622float2(a);
+        float2 fb = __bfloat1622float2(b);
+        *reinterpret_cast<__nv_bfloat162*>(dst + idx) = __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y);
+    } else if (idx < n) {
+        dst[idx] = __float2bfloat16(__bfloat162float(dst[idx]) + __bfloat162float(src[idx]));
+    }
+}
+
+extern "C" int naizi_add_bf16_inplace(
+    void* dst_bf16,
+    const void* src_bf16,
+    int num_elems,
+    cudaStream_t stream
+) {
+    if (num_elems <= 0) return 0;
+    int pairs = (num_elems + 1) / 2;
+    naizi_add_bf16_inplace_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(dst_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(src_bf16),
+        num_elems
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
 extern "C" int naizi_set_l2_persist_window(
     cudaStream_t stream,
     void* base_ptr,

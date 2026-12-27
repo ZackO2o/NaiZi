@@ -213,7 +213,19 @@ impl SchedulerLoop {
                                     self.slice_ctrl.select_interleave_chunk(max_cap, avg_acc, n_prefilling, true)
                                 }
                             } else {
-                                self.engine.max_m.min(2048)
+                                static TP2_INTERLEAVE_CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                                let explicit_tp2 = *TP2_INTERLEAVE_CHUNK.get_or_init(|| {
+                                    std::env::var("NAIZI_TP2_INTERLEAVE_CHUNK")
+                                        .ok()
+                                        .and_then(|v| v.parse::<usize>().ok())
+                                        .map(|c| (c.clamp(512, 8192)) & !127)
+                                });
+                                let max_cap = self.engine.max_m.min(explicit_tp2.unwrap_or(4096));
+                                if explicit_tp2.is_some() {
+                                    max_cap
+                                } else {
+                                    self.slice_ctrl.select_interleave_chunk(max_cap, avg_acc, n_prefilling, false)
+                                }
                             }
                         } else if s.has_images {
                             self.engine.max_m.min(8192)
@@ -641,7 +653,14 @@ impl SchedulerLoop {
             .map(|(idx, _)| idx);
         if let Some(p_idx) = prefill_pick {
             let rem_tokens = self.active[p_idx].prompt_len.saturating_sub(self.active[p_idx].prefill_pos);
-            let run_prefill_now = if !has_decoders || rem_tokens <= 512 {
+            // Only genuinely short prompts (total uncached <= 512) preempt active decoders without
+            // waiting for an interleaved decode step; a long prompt's <512 final tail must yield one
+            // decode step after its penultimate chunk to prevent back-to-back >1s ITL freezes!
+            let is_genuinely_short = self.active[p_idx]
+                .prompt_len
+                .saturating_sub(self.active[p_idx].cached_tokens)
+                <= 512;
+            let run_prefill_now = if !has_decoders || is_genuinely_short {
                 true
             } else if self.interleave_decode_budget > 0 {
                 self.interleave_decode_budget -= 1;

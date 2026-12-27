@@ -712,6 +712,12 @@ extern "C" {
         num_elems: c_int,
         stream: CudaStream,
     ) -> c_int;
+    pub fn naizi_add_bf16_inplace(
+        dst_bf16: *mut c_void,
+        src_bf16: *const c_void,
+        num_elems: c_int,
+        stream: CudaStream,
+    ) -> c_int;
     pub fn naizi_init_luts_on_current_device() -> c_int;
     pub fn naizi_fp8_linear_bf16(
         cublas: CublasHandle,
@@ -2042,6 +2048,7 @@ pub unsafe fn naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(_stream: CudaStream) -
     pub unsafe fn naizi_fp8_block32_mxfp8_grouped_wo_a_to_wo_b_bf16(_a_mxfp8_packed: *const c_void, _woa_fp8: *const u8, _woa_scale_blk32: *const u8, _wob_fp8: *const u8, _wob_scale_blk32: *const u8, _y_bf16: *mut c_void, _m: c_int, _g: c_int, _k_g: c_int, _n_g: c_int, _n_b: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_fp8_block32_mxfp8_grouped_wo_a_prequant_bf16(_a_mxfp8_packed: *const c_void, _w_fp8: *const u8, _w_scale_blk32: *const u8, _y_bf16: *mut c_void, _m: c_int, _g: c_int, _k_g: c_int, _n_g: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_combine_f32_bf16_to_bf16(_routed_f32: *const c_float, _shared_bf16: *const c_void, _out_bf16: *mut c_void, _num_elems: c_int, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn naizi_add_bf16_inplace(_dst_bf16: *mut c_void, _src_bf16: *const c_void, _num_elems: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_init_luts_on_current_device() -> c_int { -99 }
     pub unsafe fn naizi_fp8_linear_bf16(_cublas: CublasHandle, _x_bf16: *const c_void, _w_fp8: *const u8, _w_scale: *const u8, _y_bf16: *mut c_void, _scratch_bf16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _out_f32: c_int, _accum_f32: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_rmsnorm_bf16(_x_bf16: *const c_void, _w_bf16: *const c_void, _y_bf16: *mut c_void, _m: c_int, _d: c_int, _eps: c_float, _stream: CudaStream) -> c_int { -99 }

@@ -59,9 +59,17 @@ impl<'a> ForwardCtx<'a> {
             && m <= 64
             && !s.active_lora.load(std::sync::atomic::Ordering::Relaxed);
         let overlap_shared_native = overlap_shared_base && is_native_ffn;
+        static OVERLAP_SHARED_EXL3_MAX_M: OnceLock<i32> = OnceLock::new();
+        let overlap_exl3_max_m = *OVERLAP_SHARED_EXL3_MAX_M.get_or_init(|| {
+            std::env::var("NAIZI_OVERLAP_SHARED_EXL3_MAX_M")
+                .ok()
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(16)
+                .clamp(0, 64)
+        });
         let overlap_shared_exl3 = overlap_shared_base
             && !is_native_ffn
-            && m <= 8
+            && m <= overlap_exl3_max_m
             && matches!(lw.routed, RoutedExpertsWeight::Exl3(_))
             && tc.num_experts_per_tok <= 6
             && h <= 5120;
@@ -99,10 +107,8 @@ impl<'a> ForwardCtx<'a> {
             if let (LinearWeight::Exl3(sw1), LinearWeight::Exl3(sw3), LinearWeight::Exl3(sw2)) =
                 (lw.shared_w1, lw.shared_w3, lw.shared_w2)
             {
-                if !aux_pending {
-                    cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start sh_exl3")?;
-                    cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start sh_exl3")?;
-                }
+                cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start sh_exl3")?;
+                cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start sh_exl3")?;
                 cuda_check(
                     naizi_exl3_shared_mlp_to_f32_ex(
                         s.d_x_norm as *const c_void,
