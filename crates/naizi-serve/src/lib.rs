@@ -53,6 +53,12 @@ pub(crate) struct AppState {
     pub(crate) waiting_count: Arc<AtomicU64>,
     pub(crate) thinking_forced_closes: Arc<AtomicU64>,
     pub(crate) loop_breaks: Arc<AtomicU64>,
+    pub(crate) loop_breaks_thinking: Arc<AtomicU64>,
+    pub(crate) loop_breaks_answer: Arc<AtomicU64>,
+    pub(crate) loop_breaks_spiral: Arc<AtomicU64>,
+    pub(crate) tool_parse_errors: Arc<AtomicU64>,
+    pub(crate) workers_expected: usize,
+    pub(crate) workers_alive: Arc<AtomicUsize>,
     pub(crate) prefix_cache_hits: Arc<AtomicU64>,
     pub(crate) prefix_tokens_saved: Arc<AtomicU64>,
     pub(crate) cow_fork_hits: Arc<AtomicU64>,
@@ -104,6 +110,12 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
     let tokenizing_inflight = Arc::new(AtomicUsize::new(0));
     let thinking_forced_closes = Arc::new(AtomicU64::new(0));
     let loop_breaks = Arc::new(AtomicU64::new(0));
+    let loop_breaks_thinking = Arc::new(AtomicU64::new(0));
+    let loop_breaks_answer = Arc::new(AtomicU64::new(0));
+    let loop_breaks_spiral = Arc::new(AtomicU64::new(0));
+    let tool_parse_errors = Arc::new(AtomicU64::new(0));
+    let workers_expected = engine.workers_expected();
+    let workers_alive = Arc::new(AtomicUsize::new(workers_expected));
     let prefix_cache_hits = Arc::new(AtomicU64::new(0));
     let prefix_tokens_saved = Arc::new(AtomicU64::new(0));
     let cow_fork_hits = Arc::new(AtomicU64::new(0));
@@ -115,6 +127,11 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
     let (req_tx, req_rx) = mpsc::unbounded_channel();
     let (lora_cmd_tx, lora_cmd_rx) = mpsc::unbounded_channel();
     let lora_epoch = Arc::new(AtomicU64::new(if engine.active_lora_info().is_some() { 1 } else { 0 }));
+    let loop_break_counters = sampling::LoopBreakCounters {
+        total: Arc::clone(&loop_breaks),
+        thinking: Arc::clone(&loop_breaks_thinking),
+        answer: Arc::clone(&loop_breaks_answer),
+    };
     scheduler::spawn_scheduler_thread(
         engine,
         req_rx,
@@ -124,7 +141,8 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
         Arc::clone(&active_count),
         Arc::clone(&waiting_count),
         Arc::clone(&thinking_forced_closes),
-        Arc::clone(&loop_breaks),
+        loop_break_counters,
+        Arc::clone(&workers_alive),
         Arc::clone(&prefix_cache_hits),
         Arc::clone(&prefix_tokens_saved),
         Arc::clone(&cow_fork_hits),
@@ -134,7 +152,7 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
         Arc::clone(&tokenizing_inflight),
         max_ctx,
         cfg.enable_dspark,
-    );
+    )?;
 
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
@@ -161,6 +179,12 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
         waiting_count,
         thinking_forced_closes,
         loop_breaks,
+        loop_breaks_thinking,
+        loop_breaks_answer,
+        loop_breaks_spiral,
+        tool_parse_errors,
+        workers_expected,
+        workers_alive,
         prefix_cache_hits,
         prefix_tokens_saved,
         cow_fork_hits,
@@ -226,7 +250,10 @@ mod http_integration_tests {
         tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap()
     }
 
-    async fn spawn_test_server() -> (String, mpsc::UnboundedReceiver<PendingRequest>) {
+    async fn spawn_test_server_with_workers(
+        workers_expected: usize,
+        workers_alive: usize,
+    ) -> (String, mpsc::UnboundedReceiver<PendingRequest>) {
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let state = Arc::new(AppState {
             cfg: ServerConfig {
@@ -258,6 +285,12 @@ mod http_integration_tests {
             waiting_count: Arc::new(AtomicU64::new(0)),
             thinking_forced_closes: Arc::new(AtomicU64::new(0)),
             loop_breaks: Arc::new(AtomicU64::new(0)),
+            loop_breaks_thinking: Arc::new(AtomicU64::new(0)),
+            loop_breaks_answer: Arc::new(AtomicU64::new(0)),
+            loop_breaks_spiral: Arc::new(AtomicU64::new(0)),
+            tool_parse_errors: Arc::new(AtomicU64::new(0)),
+            workers_expected,
+            workers_alive: Arc::new(AtomicUsize::new(workers_alive)),
             prefix_cache_hits: Arc::new(AtomicU64::new(0)),
             prefix_tokens_saved: Arc::new(AtomicU64::new(0)),
             cow_fork_hits: Arc::new(AtomicU64::new(0)),
@@ -275,6 +308,10 @@ mod http_integration_tests {
             let _ = axum::serve(listener, app).await;
         });
         (addr, req_rx)
+    }
+
+    async fn spawn_test_server() -> (String, mpsc::UnboundedReceiver<PendingRequest>) {
+        spawn_test_server_with_workers(1, 1).await
     }
 
     async fn http_req(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
@@ -651,5 +688,68 @@ mod http_integration_tests {
         let j: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(j["usage"]["prompt_tokens"], 3);
         assert_eq!(j["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+    }
+
+    #[tokio::test]
+    async fn http_health_returns_503_on_get_and_head_when_worker_dead() {
+        let (addr, _rx) = spawn_test_server_with_workers(3, 2).await;
+        let (st_get, body) = http_req(&addr, "GET", "/health", None).await;
+        assert_eq!(st_get, 503);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["status"], "degraded");
+        assert_eq!(j["workers_alive"], 2);
+        assert_eq!(j["workers_expected"], 3);
+        let (st_head, _) = http_req(&addr, "HEAD", "/health", None).await;
+        assert_eq!(st_head, 503);
+    }
+
+    #[tokio::test]
+    async fn http_chat_completions_rejects_malformed_json_schema_fail_closed() {
+        let (addr, _rx) = spawn_test_server().await;
+        let payload = json!({
+            "model": naizi_guard::MODEL_OFFICIAL_ID,
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "missing_schema"}
+            }
+        })
+        .to_string();
+        let (st, body) = http_req(&addr, "POST", "/v1/chat/completions", Some(&payload)).await;
+        assert_eq!(st, 400);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["error"]["code"], "invalid_json_schema");
+    }
+
+    #[tokio::test]
+    async fn http_chat_completions_preserves_length_finish_reason_over_tool_calls() {
+        let (addr, mut rx) = spawn_test_server().await;
+        tokio::spawn(async move {
+            if let Some(req) = rx.recv().await {
+                let dsml = r#"<｜DSML｜function_calls><｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="city" string="true">Tokyo</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"#;
+                let _ = req.tx.send(TokenEvent::Token {
+                    _token_id: 3,
+                    text_delta: dsml.to_string(),
+                    is_reasoning: false,
+                    logprob: None,
+                });
+                let _ = req.tx.send(TokenEvent::Done {
+                    finish_reason: "length".to_string(),
+                    prompt_tokens: req.prompt_tokens.len(),
+                    completion_tokens: 12,
+                    cached_tokens: 0,
+                });
+            }
+        });
+        let payload = json!({
+            "model": naizi_guard::MODEL_OFFICIAL_ID,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+        })
+        .to_string();
+        let (st, body) = http_req(&addr, "POST", "/v1/chat/completions", Some(&payload)).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["choices"][0]["finish_reason"], "length");
     }
 }

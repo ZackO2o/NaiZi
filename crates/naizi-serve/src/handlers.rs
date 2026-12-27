@@ -6,7 +6,7 @@ use crate::template::{
     map_reasoning_effort_budget,
 };
 use crate::tool_parser::{
-    extract_tool_schema_hints, parse_tool_calls_from_text_with_hints,
+    extract_tool_schema_hints, parse_tool_calls_checked, strip_reasoning_tool_markup,
     ParsedToolCall, StreamToolParser,
 };
 use crate::types::{
@@ -18,7 +18,7 @@ use crate::{AppState, MAX_WAITING_QUEUE};
 use anyhow::Result;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -28,8 +28,9 @@ use axum::{
 use futures_util::stream::StreamExt as _;
 use naizi_core::ParallelMode;
 use naizi_guard::{
-    read_thermal_zone_c, read_uma_mem_available_mib, resolve_valid_model, resolve_thinking_budget,
-    uma_guard_min_mib,
+    read_thermal_zone_c, read_uma_mem_available_mib, resolve_thinking_budget, resolve_valid_model,
+    uma_guard_min_mib, validate_response_format_strict, validate_responses_text_format,
+    validate_tools_array_strict, SchemaValidationError,
 };
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -91,13 +92,18 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
         json!({"enabled": false})
     };
     let tripped = st.watchdog.is_tripped();
-    let status_code = if tripped { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    let workers_alive = st.workers_alive.load(Ordering::Relaxed);
+    let workers_expected = st.workers_expected;
+    let degraded = tripped || workers_alive < workers_expected;
+    let status_code = if degraded { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
     (status_code, Json(json!({
-        "status": if tripped { "degraded" } else { "ok" },
+        "status": if degraded { "degraded" } else { "ok" },
         "engine": concat!("NaiZi v", env!("CARGO_PKG_VERSION"), " (Pure Rust + CUDA sm_121a)"),
         "model": st.cfg.model_name,
         "nodes": st.world_size,
         "gpus": st.world_size,
+        "workers_alive": workers_alive,
+        "workers_expected": workers_expected,
         "watchdog_tripped": tripped,
         "watchdog_total_trips": st.watchdog.total_trips(),
         "watchdog_first_fault_code": st.watchdog.first_fault_code(),
@@ -120,6 +126,10 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
         "total_requests": st.req_counter.load(Ordering::Relaxed).saturating_sub(1),
         "thinking_forced_closes": st.thinking_forced_closes.load(Ordering::Relaxed),
         "loop_breaks": st.loop_breaks.load(Ordering::Relaxed),
+        "loop_breaks_thinking": st.loop_breaks_thinking.load(Ordering::Relaxed),
+        "loop_breaks_answer": st.loop_breaks_answer.load(Ordering::Relaxed),
+        "loop_breaks_spiral": st.loop_breaks_spiral.load(Ordering::Relaxed),
+        "tool_parse_errors": st.tool_parse_errors.load(Ordering::Relaxed),
         "prefix_cache_hits": st.prefix_cache_hits.load(Ordering::Relaxed),
         "prefix_tokens_saved": st.prefix_tokens_saved.load(Ordering::Relaxed),
         "cow_fork_hits": st.cow_fork_hits.load(Ordering::Relaxed),
@@ -247,6 +257,68 @@ fn api_err(status: StatusCode, err_type: &str, msg: impl Into<String>, anthropic
     }
 }
 
+fn schema_err_resp(err: SchemaValidationError, anthropic: bool) -> Response {
+    if anthropic {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": err.code,
+                    "param": err.param,
+                    "message": err.message
+                }
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": err.message,
+                    "type": "invalid_request_error",
+                    "param": err.param,
+                    "code": err.code
+                }
+            })),
+        )
+            .into_response()
+    }
+}
+
+fn tool_parse_err_resp(msg: String, anthropic: bool) -> Response {
+    let mut resp = if anthropic {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "code": "tool_parse_error",
+                    "message": msg
+                }
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "message": msg,
+                    "type": "server_error",
+                    "code": "tool_parse_error"
+                }
+            })),
+        )
+            .into_response()
+    };
+    resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
+    resp
+}
+
 /// Shared admission check (queue cap + UMA OOM floor + model validation) across all inference endpoints.
 fn admit_and_resolve_model(
     st: &Arc<AppState>,
@@ -325,6 +397,13 @@ pub(crate) async fn chat_completions_handler(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let validated_json_mode = match validate_response_format_strict(req.response_format.as_ref()) {
+        Ok(m) => m,
+        Err(e) => return schema_err_resp(e, false),
+    };
+    if let Err(e) = validate_tools_array_strict(req.tools.as_ref(), false) {
+        return schema_err_resp(e, false);
+    }
 
     let thinking_obj_flag = req.thinking.as_ref().and_then(|v| match v {
         Value::Bool(b) => Some(*b),
@@ -449,7 +528,7 @@ pub(crate) async fn chat_completions_handler(
         seed: req.seed.unwrap_or(0),
         explicit_seed: req.seed.is_some(),
         start_in_thinking: enable_thinking,
-        json_mode: naizi_guard::response_format_json_mode(req.response_format.as_ref()),
+        json_mode: validated_json_mode,
         logprobs: req.logprobs.unwrap_or(false),
         top_logprobs: req.top_logprobs.unwrap_or(0).min(20),
         ignore_eos: false,
@@ -528,50 +607,50 @@ pub(crate) async fn chat_completions_handler(
                         if is_reasoning {
                             r_toks += 1;
                         }
-                        if !allow_stream_tools {
-                            let d = if is_reasoning {
-                                json!({"reasoning_content": text_delta})
-                            } else {
-                                json!({"content": text_delta})
-                            };
-                            if !text_delta.is_empty() && sse_tx.send(Ok(make_chunk(d, Value::Null, None, lp_json))).is_err() {
-                                return;
-                            }
-                        } else if is_reasoning {
+                        if is_reasoning {
                             last_was_reasoning = true;
-                            let (emit_r, emit_calls) = parser.push_reasoning(&text_delta);
+                            let emit_r = parser.push_reasoning(&text_delta);
                             if !emit_r.is_empty()
                                 && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": emit_r}), Value::Null, None, lp_json))).is_err()
                             {
                                 return;
                             }
-                            for tc in emit_calls {
-                                total_tool_calls += 1;
-                                let delta = json!({
-                                    "tool_calls": [{
-                                        "index": tc.index,
-                                        "id": tc.id,
-                                        "type": "function",
-                                        "function": {
-                                            "name": tc.name,
-                                            "arguments": tc.arguments
-                                        }
-                                    }]
-                                });
-                                if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                    return;
-                                }
-                            }
                         } else {
                             if last_was_reasoning {
                                 last_was_reasoning = false;
-                                let (r_tail, r_calls) = parser.flush_reasoning_boundary();
+                                let r_tail = parser.flush_reasoning_boundary();
                                 if !r_tail.is_empty()
                                     && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": r_tail}), Value::Null, None, None))).is_err()
                                 {
                                     return;
                                 }
-                                for tc in r_calls {
+                            }
+                            if !allow_stream_tools {
+                                if !text_delta.is_empty()
+                                    && sse_tx.send(Ok(make_chunk(json!({"content": text_delta}), Value::Null, None, lp_json))).is_err()
+                                {
+                                    return;
+                                }
+                            } else {
+                                let (emit_text, emit_calls) = parser.push_text(&text_delta);
+                                if let Some(err_msg) = parser.take_parse_error() {
+                                    st_lp.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                    let err_ev = json!({
+                                        "error": {
+                                            "message": err_msg,
+                                            "type": "server_error",
+                                            "code": "tool_parse_error"
+                                        }
+                                    });
+                                    let _ = sse_tx.send(Ok(Event::default().data(err_ev.to_string())));
+                                    return;
+                                }
+                                if !emit_text.is_empty()
+                                    && sse_tx.send(Ok(make_chunk(json!({"content": emit_text}), Value::Null, None, lp_json))).is_err()
+                                {
+                                    return;
+                                }
+                                for tc in emit_calls {
                                     total_tool_calls += 1;
                                     let delta = json!({
                                         "tool_calls": [{
@@ -589,13 +668,38 @@ pub(crate) async fn chat_completions_handler(
                                     }
                                 }
                             }
-                            let (emit_text, emit_calls) = parser.push_text(&text_delta);
-                            if !emit_text.is_empty()
-                                && sse_tx.send(Ok(make_chunk(json!({"content": emit_text}), Value::Null, None, lp_json))).is_err()
-                            {
+                        }
+                    }
+                    TokenEvent::PromptLogprobs { .. } => {}
+                    TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
+                        let hit_length = finish_reason == "length";
+                        let (tail_text, tail_calls, tail_err) = parser.finish_with_mode(hit_length);
+                        if allow_stream_tools {
+                            if let Some(err_msg) = tail_err {
+                                st_lp.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                let err_ev = json!({
+                                    "error": {
+                                        "message": err_msg,
+                                        "type": "server_error",
+                                        "code": "tool_parse_error"
+                                    }
+                                });
+                                let _ = sse_tx.send(Ok(Event::default().data(err_ev.to_string())));
                                 return;
                             }
-                            for tc in emit_calls {
+                        }
+                        if !tail_text.is_empty() {
+                            let d = if last_was_reasoning {
+                                json!({"reasoning_content": tail_text})
+                            } else {
+                                json!({"content": tail_text})
+                            };
+                            if sse_tx.send(Ok(make_chunk(d, Value::Null, None, None))).is_err() {
+                                return;
+                            }
+                        }
+                        if allow_stream_tools {
+                            for tc in tail_calls {
                                 total_tool_calls += 1;
                                 let delta = json!({
                                     "tool_calls": [{
@@ -613,38 +717,9 @@ pub(crate) async fn chat_completions_handler(
                                 }
                             }
                         }
-                    }
-                    TokenEvent::PromptLogprobs { .. } => {}
-                    TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
-                        let (tail_text, tail_calls) = parser.finish();
-                        if !tail_text.is_empty() {
-                            let d = if last_was_reasoning {
-                                json!({"reasoning_content": tail_text})
-                            } else {
-                                json!({"content": tail_text})
-                            };
-                            if sse_tx.send(Ok(make_chunk(d, Value::Null, None, None))).is_err() {
-                                return;
-                            }
-                        }
-                        for tc in tail_calls {
-                            total_tool_calls += 1;
-                            let delta = json!({
-                                "tool_calls": [{
-                                    "index": tc.index,
-                                    "id": tc.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc.name,
-                                        "arguments": tc.arguments
-                                    }
-                                }]
-                            });
-                            if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                return;
-                            }
-                        }
-                        let final_fr = if total_tool_calls > 0 {
+                        let final_fr = if hit_length {
+                            "length".to_string()
+                        } else if total_tool_calls > 0 {
                             "tool_calls".to_string()
                         } else {
                             finish_reason
@@ -714,21 +789,22 @@ pub(crate) async fn chat_completions_handler(
         }
     }
 
-    let (mut clean_content, mut tool_calls) = if tools_disabled || !has_tools {
+    if !reasoning.is_empty() {
+        reasoning = strip_reasoning_tool_markup(&reasoning);
+    }
+    let hit_length = finish_reason == "length";
+    let (clean_content, tool_calls) = if tools_disabled || !has_tools {
         (content.clone(), None)
     } else {
-        parse_tool_calls_from_text_with_hints(&content, &tool_hints)
-    };
-    // Thinking-mode DSML/tool-call fallback: DeepSeek-V4.1 may emit tool calls before `</think>`.
-    if !tools_disabled && has_tools && tool_calls.is_none() && !reasoning.is_empty() {
-        let (clean_r, r_calls) = parse_tool_calls_from_text_with_hints(&reasoning, &tool_hints);
-        if r_calls.is_some() {
-            reasoning = clean_r;
-            tool_calls = r_calls;
-            clean_content = clean_content.trim().to_string();
+        match parse_tool_calls_checked(&content, &tool_hints, hit_length) {
+            Ok(v) => v,
+            Err(err_msg) => {
+                st.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                return tool_parse_err_resp(err_msg, false);
+            }
         }
-    }
-    if tool_calls.is_some() {
+    };
+    if tool_calls.is_some() && !hit_length {
         finish_reason = "tool_calls".to_string();
     }
     let mut msg = json!({
@@ -998,6 +1074,9 @@ pub(crate) async fn anthropic_messages_handler(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if let Err(e) = validate_tools_array_strict(req.tools.as_ref(), true) {
+        return schema_err_resp(e, true);
+    }
     let mut all_msgs = Vec::with_capacity(req.messages.len() + 1);
     if let Some(sys) = req.system {
         all_msgs.push(ChatMessage {
@@ -1104,6 +1183,7 @@ pub(crate) async fn anthropic_messages_handler(
     let tool_hints = if allow_tools { extract_tool_schema_hints(req.tools.as_ref()) } else { Vec::new() };
 
     if req.stream.unwrap_or(false) {
+        let st_stream = Arc::clone(&st);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
             let mut parser = StreamToolParser::with_hints(allow_tools, tool_hints);
@@ -1206,57 +1286,75 @@ pub(crate) async fn anthropic_messages_handler(
                 };
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, .. } => {
-                        if !allow_tools {
-                            let kind = if is_reasoning { "thinking" } else { "text" };
-                            if !emit_text_or_thinking(kind, &text_delta, &mut open_block, &mut next_block_idx) {
-                                return;
-                            }
-                        } else if is_reasoning {
+                        if is_reasoning {
                             last_was_reasoning = true;
-                            let (emit_r, emit_calls) = parser.push_reasoning(&text_delta);
+                            let emit_r = parser.push_reasoning(&text_delta);
                             if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
                                 return;
-                            }
-                            for tc in emit_calls {
-                                total_tool_calls += 1;
-                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
-                                    return;
-                                }
                             }
                         } else {
                             if last_was_reasoning {
                                 last_was_reasoning = false;
-                                let (r_tail, r_calls) = parser.flush_reasoning_boundary();
+                                let r_tail = parser.flush_reasoning_boundary();
                                 if !emit_text_or_thinking("thinking", &r_tail, &mut open_block, &mut next_block_idx) {
                                     return;
                                 }
-                                for tc in r_calls {
+                            }
+                            if !allow_tools {
+                                if !emit_text_or_thinking("text", &text_delta, &mut open_block, &mut next_block_idx) {
+                                    return;
+                                }
+                            } else {
+                                let (emit_text, emit_calls) = parser.push_text(&text_delta);
+                                if let Some(err_msg) = parser.take_parse_error() {
+                                    st_stream.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                    let _ = close_open(&mut open_block);
+                                    let _ = send_ev("error", json!({
+                                        "type": "error",
+                                        "error": {
+                                            "type": "api_error",
+                                            "code": "tool_parse_error",
+                                            "message": err_msg
+                                        }
+                                    }));
+                                    return;
+                                }
+                                if !emit_text_or_thinking("text", &emit_text, &mut open_block, &mut next_block_idx) {
+                                    return;
+                                }
+                                for tc in emit_calls {
                                     total_tool_calls += 1;
                                     if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
                                         return;
                                     }
                                 }
                             }
-                            let (emit_text, emit_calls) = parser.push_text(&text_delta);
-                            if !emit_text_or_thinking("text", &emit_text, &mut open_block, &mut next_block_idx) {
-                                return;
-                            }
-                            for tc in emit_calls {
-                                total_tool_calls += 1;
-                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
-                                    return;
-                                }
-                            }
                         }
                     }
                     TokenEvent::PromptLogprobs { .. } => {}
                     TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, .. } => {
+                        let hit_length = finish_reason == "length";
+                        let (tail_text, tail_calls, tail_err) = parser.finish_with_mode(hit_length);
                         if allow_tools {
-                            let (tail_text, tail_calls) = parser.finish();
-                            let tail_kind = if last_was_reasoning { "thinking" } else { "text" };
-                            if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
+                            if let Some(err_msg) = tail_err {
+                                st_stream.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                let _ = close_open(&mut open_block);
+                                let _ = send_ev("error", json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "api_error",
+                                        "code": "tool_parse_error",
+                                        "message": err_msg
+                                    }
+                                }));
                                 return;
                             }
+                        }
+                        let tail_kind = if last_was_reasoning { "thinking" } else { "text" };
+                        if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
+                            return;
+                        }
+                        if allow_tools {
                             for tc in tail_calls {
                                 total_tool_calls += 1;
                                 if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
@@ -1267,10 +1365,10 @@ pub(crate) async fn anthropic_messages_handler(
                         if !close_open(&mut open_block) {
                             return;
                         }
-                        let sr = if total_tool_calls > 0 {
-                            "tool_use"
-                        } else if finish_reason == "length" {
+                        let sr = if hit_length {
                             "max_tokens"
+                        } else if total_tool_calls > 0 {
+                            "tool_use"
                         } else {
                             "end_turn"
                         };
@@ -1314,19 +1412,21 @@ pub(crate) async fn anthropic_messages_handler(
         }
     }
 
-    let (mut clean_text, mut parsed_tcs) = if allow_tools {
-        parse_tool_calls_from_text_with_hints(&text, &tool_hints)
+    if !thinking.is_empty() {
+        thinking = strip_reasoning_tool_markup(&thinking);
+    }
+    let hit_length = stop_reason == "max_tokens";
+    let (clean_text, parsed_tcs) = if allow_tools {
+        match parse_tool_calls_checked(&text, &tool_hints, hit_length) {
+            Ok(v) => v,
+            Err(err_msg) => {
+                st.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                return tool_parse_err_resp(err_msg, true);
+            }
+        }
     } else {
         (text.clone(), None)
     };
-    if allow_tools && parsed_tcs.is_none() && !thinking.is_empty() {
-        let (clean_th, r_calls) = parse_tool_calls_from_text_with_hints(&thinking, &tool_hints);
-        if r_calls.is_some() {
-            thinking = clean_th;
-            parsed_tcs = r_calls;
-            clean_text = clean_text.trim().to_string();
-        }
-    }
     let mut content_blocks = Vec::new();
     if !thinking.is_empty() {
         content_blocks.push(json!({"type": "thinking", "thinking": thinking}));
@@ -1336,7 +1436,9 @@ pub(crate) async fn anthropic_messages_handler(
     }
     if let Some(Value::Array(arr)) = parsed_tcs {
         if !arr.is_empty() {
-            stop_reason = "tool_use".to_string();
+            if !hit_length {
+                stop_reason = "tool_use".to_string();
+            }
             for item in arr {
                 let id = item
                     .get("id")
@@ -1386,6 +1488,10 @@ pub(crate) async fn responses_handler(
     let (_tok_guard, model) = match admit_and_resolve_model(&st, req.model.as_deref(), false) {
         Ok(v) => v,
         Err(resp) => return resp,
+    };
+    let validated_json_mode = match validate_responses_text_format(req.text.as_ref()) {
+        Ok(m) => m,
+        Err(e) => return schema_err_resp(e, false),
     };
     let samp = match naizi_guard::validate_sampling_bounds(req.temperature, req.top_p, None, None) {
         Ok(s) => s,
@@ -1475,7 +1581,7 @@ pub(crate) async fn responses_handler(
         seed: 0,
         explicit_seed: false,
         start_in_thinking: enable_thinking,
-        json_mode: None,
+        json_mode: validated_json_mode,
         logprobs: false,
         top_logprobs: 0,
         ignore_eos: false,
@@ -1510,6 +1616,9 @@ pub(crate) async fn responses_handler(
                 break;
             }
         }
+    }
+    if !reasoning.is_empty() {
+        reasoning = strip_reasoning_tool_markup(&reasoning);
     }
     let resp_status = if finish_reason == "length" { "incomplete" } else { "completed" };
     let mut out_items = Vec::new();

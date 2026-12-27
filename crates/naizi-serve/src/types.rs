@@ -279,6 +279,8 @@ pub(crate) struct ResponsesReq {
     #[serde(default)]
     pub(crate) reasoning: Option<Value>,
     #[serde(default)]
+    pub(crate) text: Option<Value>,
+    #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
 }
 

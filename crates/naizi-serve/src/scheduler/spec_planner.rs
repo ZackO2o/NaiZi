@@ -1277,7 +1277,7 @@ impl SchedulerLoop {
         let trace_dec = self.trace_dec;
         let adaptive_on = self.adaptive_on;
         let tokenizer = Arc::clone(&self.tokenizer);
-        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let loop_breaks = self.loop_breaks.clone();
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
         let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
         let use_emc = !all_greedy && DsparkSampleParams::emc_enabled_for(b);
@@ -1631,6 +1631,11 @@ impl SchedulerLoop {
                         if !done {
                             //KV-Cache-Exact Thinking Budget Enforcer: bonus_tok is NOT in KV yet!
                             if s.should_force_close_thinking() && bonus_tok != TOK_THINK_END {
+                                let reason = if s.force_close_think { "loop_guard" } else { "thinking_budget" };
+                                eprintln!(
+                                    "[NaiZi Guard] thinking_forced_close path=spec slot={} think_toks={} cap={} reason={}",
+                                    s.slot_id, s.thinking_tokens, s.params.max_thinking_tokens, reason
+                                );
                                 bonus_tok = TOK_THINK_END;
                                 thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
                             }

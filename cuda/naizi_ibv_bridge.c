@@ -9,13 +9,51 @@
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <unistd.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
+#ifndef IORING_ASYNC_CANCEL_ALL
+#define IORING_ASYNC_CANCEL_ALL (1U << 0)
+#endif
+#ifndef IORING_ASYNC_CANCEL_ANY
+#define IORING_ASYNC_CANCEL_ANY (1U << 2)
+#endif
+_Static_assert(IORING_ASYNC_CANCEL_ALL == (1U << 0), "IORING_ASYNC_CANCEL_ALL uapi bit mismatch");
+_Static_assert(IORING_ASYNC_CANCEL_ANY == (1U << 2), "IORING_ASYNC_CANCEL_ANY uapi bit mismatch");
+
 #define NAIZI_RDMA_TIMEOUT_NS (15ULL * 1000000000ULL) // 15s watchdog timeout (checked every 4096 polls -> 0ns hot overhead)
+#define NAIZI_URING_TIMEOUT_SEC 15
+
+static void naizi_log_wc_fault(
+    const char* fn, int dir, int rail_id,
+    struct ibv_qp* qp, const struct ibv_wc* wc, int poll_rc
+) {
+    int qp_state = -1;
+    if (qp) {
+        struct ibv_qp_attr attr;
+        struct ibv_qp_init_attr iattr;
+        memset(&attr, 0, sizeof(attr));
+        memset(&iattr, 0, sizeof(iattr));
+        if (ibv_query_qp(qp, &attr, IBV_QP_STATE, &iattr) == 0) {
+            qp_state = (int)attr.qp_state;
+        }
+    }
+    if (wc && poll_rc > 0) {
+        fprintf(stderr,
+                "[NaiZi RDMA] FAULT %s dir=%d rail=%d status=%d(%s) opcode=%u vendor_err=0x%x wr_id=0x%llx bytes=%u qp_state=%d errno=%d\n",
+                fn, dir, rail_id, wc->status, ibv_wc_status_str(wc->status),
+                (unsigned)wc->opcode, (unsigned)wc->vendor_err,
+                (unsigned long long)wc->wr_id, (unsigned)wc->byte_len, qp_state, errno);
+    } else {
+        fprintf(stderr,
+                "[NaiZi RDMA] FAULT %s dir=%d rail=%d poll_rc=%d qp_state=%d errno=%d(%s)\n",
+                fn, dir, rail_id, poll_rc, qp_state, errno, strerror(errno));
+    }
+}
 
 static inline uint64_t naizi_monotonic_ns(void) {
     struct timespec ts;
@@ -89,13 +127,13 @@ static int drain_tx_cq_one(naizi_rail_t* rail, int rail_id) {
         int n = ibv_poll_cq(rail->cq_tx, 1, &wc);
         if (n > 0) {
             if (wc.status != IBV_WC_SUCCESS) {
-                fprintf(stderr, "[NaiZi RDMA] TX WC error status=%d (%s) on rail %d\n",
-                        wc.status, ibv_wc_status_str(wc.status), rail_id);
+                naizi_log_wc_fault("drain_tx_cq_one", 0, rail_id, rail->qp, &wc, n);
                 return -4;
             }
             if (rail->tx_signaled_inflight > 0) rail->tx_signaled_inflight--;
             return 0;
         } else if (n < 0) {
+            naizi_log_wc_fault("drain_tx_cq_one", 0, rail_id, rail->qp, NULL, n);
             return -5;
         }
         if ((++polls & 4095u) == 0u) {
@@ -1026,6 +1064,39 @@ naizi_uring_ctx_t* naizi_uring_open(uint32_t queue_depth) {
     return c;
 }
 
+static void naizi_uring_cancel_inflight(naizi_uring_ctx_t* ctx, uint32_t inflight) {
+    struct io_uring_sqe* sqe = io_uring_get_sqe(&ctx->ring);
+    if (sqe) {
+        io_uring_prep_cancel(sqe, NULL, IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY);
+        io_uring_sqe_set_data64(sqe, UINT64_MAX);
+        (void)io_uring_submit(&ctx->ring);
+    }
+    struct __kernel_timespec drain_ts = { .tv_sec = 2, .tv_nsec = 0 };
+    uint32_t budget = inflight + 2u;
+    while (budget > 0) {
+        struct io_uring_cqe* cqe = NULL;
+        int rc = io_uring_wait_cqe_timeout(&ctx->ring, &cqe, &drain_ts);
+        if (rc < 0 || !cqe) break;
+        io_uring_cqe_seen(&ctx->ring, cqe);
+        budget--;
+    }
+}
+
+static int naizi_uring_wait_one_bounded(naizi_uring_ctx_t* ctx, struct io_uring_cqe** cqe_out, uint32_t inflight) {
+    struct __kernel_timespec ts = { .tv_sec = NAIZI_URING_TIMEOUT_SEC, .tv_nsec = 0 };
+    for (;;) {
+        int ret = io_uring_wait_cqe_timeout(&ctx->ring, cqe_out, &ts);
+        if (ret == -EINTR) continue;
+        if (ret == -ETIME) {
+            fprintf(stderr, "[NaiZi uring] FATAL: io_uring wait timed out (>%ds, inflight=%u); cancelling pending SQEs\n",
+                    NAIZI_URING_TIMEOUT_SEC, inflight);
+            naizi_uring_cancel_inflight(ctx, inflight);
+            return -7;
+        }
+        return ret;
+    }
+}
+
 //Continuous Sliding-Window io_uring Pipeline (keeps NVMe QD saturated without draining to 0!)
 int naizi_uring_pread_batch(
     naizi_uring_ctx_t* ctx,
@@ -1051,9 +1122,10 @@ int naizi_uring_pread_batch(
             inflight++;
             newly_queued++;
         }
-        uint32_t min_wait = (inflight > 32 && next_sub < count) ? 16 : ((next_sub == count) ? inflight : 1);
-        int ret = io_uring_submit_and_wait(&ctx->ring, min_wait);
-        if (ret < 0) return ret;
+        if (newly_queued > 0) {
+            int ret = io_uring_submit(&ctx->ring);
+            if (ret < 0) return ret;
+        }
 
         struct io_uring_cqe* cqe = NULL;
         uint32_t reaped = 0;
@@ -1067,7 +1139,7 @@ int naizi_uring_pread_batch(
             reaped++;
         }
         if (reaped == 0 && inflight > 0) {
-            ret = io_uring_wait_cqe(&ctx->ring, &cqe);
+            int ret = naizi_uring_wait_one_bounded(ctx, &cqe, inflight);
             if (ret < 0) return ret;
             int res = cqe->res;
             io_uring_cqe_seen(&ctx->ring, cqe);
@@ -1077,13 +1149,12 @@ int naizi_uring_pread_batch(
         }
         if (first_err < 0) {
             while (inflight > 0) {
-                if (io_uring_wait_cqe(&ctx->ring, &cqe) < 0) break;
+                if (naizi_uring_wait_one_bounded(ctx, &cqe, inflight) < 0) break;
                 io_uring_cqe_seen(&ctx->ring, cqe);
                 inflight--;
             }
             return first_err;
         }
-        (void)newly_queued;
     }
     return 0;
 }
@@ -1102,6 +1173,7 @@ int naizi_uring_pread_batch_multifd(
     const uint32_t max_inflight = ctx->depth;
 
     while (completed < count) {
+        uint32_t newly_queued = 0;
         while (next_sub < count && inflight < max_inflight) {
             struct io_uring_sqe* sqe = io_uring_get_sqe(&ctx->ring);
             if (!sqe) break;
@@ -1109,10 +1181,12 @@ int naizi_uring_pread_batch_multifd(
             io_uring_sqe_set_data64(sqe, (uint64_t)next_sub);
             next_sub++;
             inflight++;
+            newly_queued++;
         }
-        uint32_t min_wait = (inflight > 32 && next_sub < count) ? 16 : ((next_sub == count) ? inflight : 1);
-        int ret = io_uring_submit_and_wait(&ctx->ring, min_wait);
-        if (ret < 0) return ret;
+        if (newly_queued > 0) {
+            int ret = io_uring_submit(&ctx->ring);
+            if (ret < 0) return ret;
+        }
 
         struct io_uring_cqe* cqe = NULL;
         uint32_t reaped = 0;
@@ -1126,7 +1200,7 @@ int naizi_uring_pread_batch_multifd(
             reaped++;
         }
         if (reaped == 0 && inflight > 0) {
-            ret = io_uring_wait_cqe(&ctx->ring, &cqe);
+            int ret = naizi_uring_wait_one_bounded(ctx, &cqe, inflight);
             if (ret < 0) return ret;
             int res = cqe->res;
             io_uring_cqe_seen(&ctx->ring, cqe);
@@ -1136,7 +1210,7 @@ int naizi_uring_pread_batch_multifd(
         }
         if (first_err < 0) {
             while (inflight > 0) {
-                if (io_uring_wait_cqe(&ctx->ring, &cqe) < 0) break;
+                if (naizi_uring_wait_one_bounded(ctx, &cqe, inflight) < 0) break;
                 io_uring_cqe_seen(&ctx->ring, cqe);
                 inflight--;
             }
@@ -1189,13 +1263,16 @@ struct naizi_ring4_ctx {
     uint32_t early_imm[2][2][16];
     int early_cnt[2][2];
 
-    // Lock-free persistent Grace X925 NEON worker pool (zero futex overhead during prefill!)
+    // Lock-free persistent Grace X925 NEON worker pool (disjoint CPU cores + condvar idle park!)
     pthread_t workers[RING4_NUM_WORKERS];
     int num_workers_spawned;
     int pool_active;
     atomic_uint job_epoch;
     atomic_int stop_pool;
     atomic_int workers_done;
+    atomic_int parked_workers;
+    pthread_mutex_t wake_mu;
+    pthread_cond_t wake_cv;
     ring4_job_t job;
 };
 
@@ -1257,12 +1334,43 @@ typedef struct {
     int tid;
 } ring4_worker_arg_t;
 
+static void ring4_pin_neon_worker_core(int tid) {
+    // Disjoint default core layout on 20-core Grace GB10:
+    // Core 0=IRQ, Core 5=RDMA poller, Cores 6..9 & 15..19=Engram -> NEON reduce uses {1, 2, 3, 4, 10}.
+    static const int kDefaultCores[RING4_NUM_WORKERS] = { 1, 2, 3, 4, 10 };
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu <= 1) return;
+    int target = kDefaultCores[(tid - 1) % RING4_NUM_WORKERS];
+    const char* env = getenv("NAIZI_RING4_NEON_CORES");
+    if (env && env[0] != '\0') {
+        int idx = 0;
+        const char* p = env;
+        while (*p) {
+            char* end = NULL;
+            long v = strtol(p, &end, 10);
+            if (end == p) break;
+            if (idx == (tid - 1)) {
+                target = (int)v;
+                break;
+            }
+            idx++;
+            p = (*end == ',') ? (end + 1) : end;
+        }
+    }
+    if (target < 0 || target >= (int)ncpu) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(target, &set);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
 static void* ring4_neon_worker_fn(void* arg) {
     ring4_worker_arg_t wa = *(ring4_worker_arg_t*)arg;
     free(arg);
     naizi_ring4_ctx_t* c = wa.ctx;
     const int tid = wa.tid;
     const int nthreads = RING4_NUM_WORKERS + 1;
+    ring4_pin_neon_worker_core(tid);
     unsigned int seen = 0;
     uint32_t idle_spins = 0;
     while (!atomic_load_explicit(&c->stop_pool, memory_order_relaxed)) {
@@ -1278,7 +1386,15 @@ static void* ring4_neon_worker_fn(void* arg) {
             __asm__ volatile("yield");
 #endif
         } else {
-            usleep(100);
+            pthread_mutex_lock(&c->wake_mu);
+            atomic_fetch_add_explicit(&c->parked_workers, 1, memory_order_acq_rel);
+            while (!atomic_load_explicit(&c->stop_pool, memory_order_acquire)
+                   && atomic_load_explicit(&c->job_epoch, memory_order_acquire) == seen) {
+                pthread_cond_wait(&c->wake_cv, &c->wake_mu);
+            }
+            atomic_fetch_sub_explicit(&c->parked_workers, 1, memory_order_release);
+            pthread_mutex_unlock(&c->wake_mu);
+            idle_spins = 0;
         }
     }
     return NULL;
@@ -1299,6 +1415,11 @@ static void ring4_parallel_pair_op(
     c->job.dst_b = dst_b; c->job.src_b = src_b; c->job.n_b = n_b;
     atomic_store_explicit(&c->workers_done, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&c->job_epoch, 1u, memory_order_release);
+    if (atomic_load_explicit(&c->parked_workers, memory_order_acquire) > 0) {
+        pthread_mutex_lock(&c->wake_mu);
+        pthread_cond_broadcast(&c->wake_cv);
+        pthread_mutex_unlock(&c->wake_mu);
+    }
     ring4_exec_slice(&c->job, 0, RING4_NUM_WORKERS + 1);
     while (atomic_load_explicit(&c->workers_done, memory_order_acquire) < RING4_NUM_WORKERS) {
 #if defined(__aarch64__)
@@ -1422,17 +1543,21 @@ static inline int ring4_poll_rx_link(
         int n = ibv_poll_cq(rail->cq_rx, 1, &wc);
         if (n > 0) {
             if (wc.status != IBV_WC_SUCCESS) {
-                fprintf(stderr, "[NaiZi Ring4] RX WC error status=%d (%s)\n", wc.status, ibv_wc_status_str(wc.status));
+                naizi_log_wc_fault("ring4_poll_rx_link", dir, rid, rail->qp, &wc, n);
                 return -6;
             }
             rail->rx_wr_ids[rail->rx_consumed++] = wc.wr_id;
             if (rail->rx_consumed >= NAIZI_RX_REPLENISH) {
-                if (flush_recv_replenish(rail) != 0) return -8;
+                if (flush_recv_replenish(rail) != 0) {
+                    naizi_log_wc_fault("ring4_poll_rx_link(replenish)", dir, rid, rail->qp, NULL, -8);
+                    return -8;
+                }
             }
             if (wc.imm_data == expect_imm1) done1[k] = 1;
             else if (expect_imm2 != 0u && wc.imm_data == expect_imm2) done2[k] = 1;
             else ring4_stash_early(ctx, dir, rid, wc.imm_data);
         } else if (n < 0) {
+            naizi_log_wc_fault("ring4_poll_rx_link", dir, rid, rail->qp, NULL, n);
             return -5;
         }
     }
@@ -1504,6 +1629,9 @@ naizi_ring4_ctx_t* naizi_ring4_open(
     atomic_init(&c->job_epoch, 0u);
     atomic_init(&c->stop_pool, 0);
     atomic_init(&c->workers_done, 0);
+    atomic_init(&c->parked_workers, 0);
+    pthread_mutex_init(&c->wake_mu, NULL);
+    pthread_cond_init(&c->wake_cv, NULL);
     c->pool_active = 1;
     c->num_workers_spawned = 0;
     for (int i = 0; i < RING4_NUM_WORKERS; ++i) {
@@ -1521,7 +1649,10 @@ naizi_ring4_ctx_t* naizi_ring4_open(
     if (c->num_workers_spawned < RING4_NUM_WORKERS) {
         c->pool_active = 0;
         if (c->num_workers_spawned > 0) {
+            pthread_mutex_lock(&c->wake_mu);
             atomic_store_explicit(&c->stop_pool, 1, memory_order_release);
+            pthread_cond_broadcast(&c->wake_cv);
+            pthread_mutex_unlock(&c->wake_mu);
             for (int i = 0; i < c->num_workers_spawned; ++i) {
                 pthread_join(c->workers[i], NULL);
             }
@@ -1827,31 +1958,49 @@ int naizi_ring4_reduce_scatter_2hop(
             naizi_rail_t* rp = &ctx->prev->rails[k];
             int n = ibv_poll_cq(rp->cq_rx, 1, &wc);
             if (n > 0) {
-                if (wc.status != IBV_WC_SUCCESS) return -6;
+                if (wc.status != IBV_WC_SUCCESS) {
+                    naizi_log_wc_fault("naizi_ring4_reduce_scatter_2hop", 0, k, rp->qp, &wc, n);
+                    return -6;
+                }
                 rp->rx_wr_ids[rp->rx_consumed++] = wc.wr_id;
-                if (rp->rx_consumed >= NAIZI_RX_REPLENISH && flush_recv_replenish(rp) != 0) return -8;
+                if (rp->rx_consumed >= NAIZI_RX_REPLENISH && flush_recv_replenish(rp) != 0) {
+                    naizi_log_wc_fault("naizi_ring4_reduce_scatter_2hop(replenish)", 0, k, rp->qp, NULL, -8);
+                    return -8;
+                }
                 int slot_d = (act_d_next == 1 && k == ridx_d[0]) ? 0 : k;
                 int slot_o = (act_o_cw == 1 && k == ridx_o[0]) ? 0 : k;
                 if (wc.imm_data == imm_dir)       p_dir[slot_d] = 1;
                 else if (wc.imm_data == imm_opp1) p_o1[slot_o]  = 1;
                 else if (wc.imm_data == imm_opp2) p_o2[slot_o]  = 1;
                 else                              ring4_stash_early(ctx, 0, k, wc.imm_data);
-            } else if (n < 0) return -5;
+            } else if (n < 0) {
+                naizi_log_wc_fault("naizi_ring4_reduce_scatter_2hop", 0, k, rp->qp, NULL, n);
+                return -5;
+            }
 
             // Poll ctx->next RX (receives from next's prev link: imm_dir, imm_opp1, imm_opp2)
             naizi_rail_t* rn = &ctx->next->rails[k];
             n = ibv_poll_cq(rn->cq_rx, 1, &wc);
             if (n > 0) {
-                if (wc.status != IBV_WC_SUCCESS) return -6;
+                if (wc.status != IBV_WC_SUCCESS) {
+                    naizi_log_wc_fault("naizi_ring4_reduce_scatter_2hop", 1, k, rn->qp, &wc, n);
+                    return -6;
+                }
                 rn->rx_wr_ids[rn->rx_consumed++] = wc.wr_id;
-                if (rn->rx_consumed >= NAIZI_RX_REPLENISH && flush_recv_replenish(rn) != 0) return -8;
+                if (rn->rx_consumed >= NAIZI_RX_REPLENISH && flush_recv_replenish(rn) != 0) {
+                    naizi_log_wc_fault("naizi_ring4_reduce_scatter_2hop(replenish)", 1, k, rn->qp, NULL, -8);
+                    return -8;
+                }
                 int slot_d = (act_d_prev == 1 && k == ridx_d[0]) ? 0 : k;
                 int slot_o = (act_o_ccw == 1 && k == ridx_o[0]) ? 0 : k;
                 if (wc.imm_data == imm_dir)       n_dir[slot_d] = 1;
                 else if (wc.imm_data == imm_opp1) n_o1[slot_o]  = 1;
                 else if (wc.imm_data == imm_opp2) n_o2[slot_o]  = 1;
                 else                              ring4_stash_early(ctx, 1, k, wc.imm_data);
-            } else if (n < 0) return -5;
+            } else if (n < 0) {
+                naizi_log_wc_fault("naizi_ring4_reduce_scatter_2hop", 1, k, rn->qp, NULL, n);
+                return -5;
+            }
         }
 
         if (!fwd_cw && p_o1[0] && p_o1[1]) {
@@ -1887,13 +2036,18 @@ int naizi_ring4_reduce_scatter_2hop(
 void naizi_ring4_close(naizi_ring4_ctx_t* ctx) {
     if (!ctx) return;
     if (ctx->num_workers_spawned > 0) {
+        pthread_mutex_lock(&ctx->wake_mu);
         atomic_store_explicit(&ctx->stop_pool, 1, memory_order_release);
+        pthread_cond_broadcast(&ctx->wake_cv);
+        pthread_mutex_unlock(&ctx->wake_mu);
         for (int i = 0; i < ctx->num_workers_spawned; ++i) {
             pthread_join(ctx->workers[i], NULL);
         }
         ctx->num_workers_spawned = 0;
         ctx->pool_active = 0;
     }
+    pthread_cond_destroy(&ctx->wake_cv);
+    pthread_mutex_destroy(&ctx->wake_mu);
     naizi_rdma_close(ctx->prev);
     naizi_rdma_close(ctx->next);
     free(ctx);

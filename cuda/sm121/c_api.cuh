@@ -2102,7 +2102,9 @@ void cert_head_verify_bounds_kernel(
     const float xn = x_norms[row];
     const float en = __ldg(err_norm + v);
     const float sc = __ldg(approx_logits + static_cast<size_t>(row) * V_local + v);
-    const float ub = fmaf(xn, en, sc);
+    const float er = xn * en;
+    const float tol = 1e-5f * (fabsf(sc) + er);
+    const float ub = sc + er + tol;
     if (!isfinite(ub) || !isfinite(best_v) || ub >= best_v) {
         const uint32_t pos = atomicAdd(&ovf_cnt[row], 1u);
         if (pos < 128u) {

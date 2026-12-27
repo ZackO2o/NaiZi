@@ -2,7 +2,16 @@
 
 use crate::types::{GenParams, TokenEvent, TokenLogprob, TOK_EOT, TOK_THINK_END, TOK_THINK_START};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Split loop-breaker telemetry counters (total + per-phase breakdown).
+#[derive(Clone)]
+pub(crate) struct LoopBreakCounters {
+    pub(crate) total: Arc<AtomicU64>,
+    pub(crate) thinking: Arc<AtomicU64>,
+    pub(crate) answer: Arc<AtomicU64>,
+}
 
 /// Live closed-form throughput-optimal speculative draft-width controller (`NAIZI_DRAFT_WIDTH_GUARD`).
 ///
@@ -239,7 +248,20 @@ impl ActiveSlot {
         let t2 = self.all_tokens[n - 2];
         let t3 = self.all_tokens[n - 1];
 
-        let mut hit_pos: Option<(usize, bool, usize)> = None;
+        let extract_cont = |p: usize, cap: usize| -> Vec<i32> {
+            let mut out = Vec::with_capacity(cap);
+            let lim = (p + 1 + cap).min(n - 1);
+            for j in (p + 1)..lim {
+                let tok = self.all_tokens[j];
+                if tok == eos || tok == TOK_EOT {
+                    break;
+                }
+                out.push(tok);
+            }
+            out
+        };
+
+        let mut hit4: Option<(usize, usize, Vec<i32>)> = None;
         let k4 = Self::hash_ngram4(t0, t1, t2, t3);
         if let Some(&p) = self.ngram4.get(&k4) {
             if p >= 3 && p + 1 < n - 1
@@ -253,35 +275,40 @@ impl ActiveSlot {
                 while mlen < 16 && p >= mlen && n >= mlen + 1 && self.all_tokens[p - mlen] == self.all_tokens[n - 1 - mlen] {
                     mlen += 1;
                 }
-                hit_pos = Some((p, true, mlen));
+                let out4 = extract_cont(p, max_len);
+                if !out4.is_empty() {
+                    hit4 = Some((p, mlen, out4));
+                }
             }
         }
-        if hit_pos.is_none() {
+        // Non-shadowing fallback: if 4-gram missed OR yielded a short (<4 tok) continuation near tail/EOS,
+        // also check 3-gram and pick it when it provides a strictly longer continuation.
+        let need_3gram = match &hit4 {
+            None => true,
+            Some((_, _, out4)) => out4.len() < 4 && max_len >= 4,
+        };
+        if need_3gram {
             let k3 = Self::hash_ngram3(t1, t2, t3);
-            if let Some(&p) = self.ngram3.get(&k3) {
-                if p >= 2 && p + 1 < n - 1
-                    && self.all_tokens[p - 2] == t1
-                    && self.all_tokens[p - 1] == t2
-                    && self.all_tokens[p] == t3
+            if let Some(&p3) = self.ngram3.get(&k3) {
+                if p3 >= 2 && p3 + 1 < n - 1
+                    && self.all_tokens[p3 - 2] == t1
+                    && self.all_tokens[p3 - 1] == t2
+                    && self.all_tokens[p3] == t3
                 {
-                    hit_pos = Some((p, false, 3));
+                    let out3 = extract_cont(p3, max_len.min(6));
+                    let beats_4 = match &hit4 {
+                        None => !out3.is_empty(),
+                        Some((_, _, out4)) => out3.len() > out4.len(),
+                    };
+                    if beats_4 {
+                        let high_conf = p3 >= self.prompt_len && out3.len() >= 5;
+                        return (out3, high_conf, 3);
+                    }
                 }
             }
         }
-        if let Some((p, is_4gram, mlen)) = hit_pos {
-            let cap = if is_4gram { max_len } else { max_len.min(6) };
-            let mut out = Vec::with_capacity(cap);
-            let lim = (p + 1 + cap).min(n - 1);
-            for j in (p + 1)..lim {
-                let tok = self.all_tokens[j];
-                if tok == eos || tok == TOK_EOT {
-                    break;
-                }
-                out.push(tok);
-            }
-            // High-confidence PLD: any 4-gram hit (>=3 toks) OR self-generated 3-gram structural repeat (>=5 toks)
-            let high_conf = is_4gram || (p >= self.prompt_len && out.len() >= 5);
-            return (out, high_conf, mlen);
+        if let Some((_p, mlen, out4)) = hit4 {
+            return (out4, true, mlen);
         }
         (Vec::new(), false, 0)
     }
@@ -862,7 +889,7 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
         eos: i32,
         max_ctx: usize,
         tokenizer: &tokenizers::Tokenizer,
-        loop_breaks: &AtomicU64,
+        loop_breaks: &LoopBreakCounters,
     ) -> bool {
         self.emit_token_with_logprob(tok, eos, max_ctx, tokenizer, loop_breaks, None)
     }
@@ -873,7 +900,7 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
         eos: i32,
         max_ctx: usize,
         tokenizer: &tokenizers::Tokenizer,
-        loop_breaks: &AtomicU64,
+        loop_breaks: &LoopBreakCounters,
         mut logprob: Option<TokenLogprob>,
     ) -> bool {
         if self.tx.is_closed() {
@@ -1081,8 +1108,10 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             });
         }
 
-        // Anti-infinite-repetition & anti-fuzzy-thinking-spiral guard (scoped to current phase so
-        // thinking-phase spiral history never falsely kills the first visible token right after `</think>`!).
+        // Anti-infinite-repetition guard (scoped to current phase so thinking-phase history
+        // never falsely kills visible tokens after `</think>`; fuzzy spiral forced-close inside
+        // `<think>` is intentionally disabled so deep multi-step reasoning / SVG / redaction
+        // code is never prematurely truncated!).
         if !(self.in_thinking && self.force_close_think) {
             let phase_start = self.phase_tok_start.min(self.generated_ids.len());
             let phase_ids = &self.generated_ids[phase_start..];
@@ -1091,11 +1120,24 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
                 self.in_thinking,
                 self.params.max_tokens,
             ) {
-                loop_breaks.fetch_add(1, Ordering::Relaxed);
+                loop_breaks.total.fetch_add(1, Ordering::Relaxed);
                 if self.in_thinking {
-                    //Force-exit thinking on next token so model recovers cleanly with a final answer!
+                    loop_breaks.thinking.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "[NaiZi Guard] loop_break phase=thinking slot={} think_toks={} total_gen={} action=force_close_think",
+                        self.slot_id,
+                        self.thinking_tokens,
+                        self.generated_ids.len()
+                    );
+                    // Force-exit thinking on next token so model recovers cleanly with a final answer!
                     self.force_close_think = true;
                 } else {
+                    loop_breaks.answer.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "[NaiZi Guard] loop_break phase=answer slot={} total_gen={} action=stop",
+                        self.slot_id,
+                        self.generated_ids.len()
+                    );
                     let flush_start = prefix_bytes + self.decoded_len;
                     if !fully_flushed && tail_text.len() > flush_start && tail_text.is_char_boundary(flush_start) {
                         let tail = tail_text[flush_start..].replace('\u{fffd}', "");
@@ -1118,9 +1160,6 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
                     });
                     return true;
                 }
-            } else if self.in_thinking && (self.thinking_tokens >= 256 && naizi_guard::has_fuzzy_thinking_spiral(phase_ids, 256, 48)) {
-                loop_breaks.fetch_add(1, Ordering::Relaxed);
-                self.force_close_think = true;
             }
         }
 

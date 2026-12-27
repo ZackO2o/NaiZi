@@ -787,6 +787,9 @@ pub fn run_worker_with_options(
                     &mut ctx4_flat_rx, &mut embed_bf16, &engram_bf16,
                 )?;
             }
+            RPC_TAG_HEARTBEAT => {
+                rpc.write_all(&[0xAC])?;
+            }
             RPC_TAG_SHUTDOWN => {
                 eprintln!("[NaiZi Rank {}] Clean shutdown.", rank);
                 break;

@@ -19,29 +19,25 @@ pub(crate) fn parse_image_url_str(url: &str) -> Option<naizi_vision::ImageSource
     }
 }
 
-fn format_dsml_invoke(name: &str, args_val: &Value) -> String {
-    let mut out = format!("<｜DSML｜invoke name=\"{}\">\n", name);
-    if let Some(obj) = args_val.as_object() {
+fn format_dsml_invoke(name: &str, args: &Value) -> String {
+    let mut s = format!("<｜DSML｜invoke name=\"{}\">\n", name);
+    if let Some(obj) = args.as_object() {
         for (k, v) in obj {
-            match v {
-                Value::String(s) => {
-                    out.push_str(&format!(
-                        "<｜DSML｜parameter name=\"{}\" string=\"true\">{}</｜DSML｜parameter>\n",
-                        k, s
-                    ));
-                }
-                other => {
-                    let raw = serde_json::to_string(other).unwrap_or_default();
-                    out.push_str(&format!(
-                        "<｜DSML｜parameter name=\"{}\" string=\"false\">{}</｜DSML｜parameter>\n",
-                        k, raw
-                    ));
-                }
-            }
+            let (is_str, raw_val) = match v {
+                Value::String(sv) => (true, sv.clone()),
+                other => (false, serde_json::to_string(other).unwrap_or_default()),
+            };
+            let safe_val = naizi_guard::neutralize_injected_control_tokens(&raw_val);
+            s.push_str(&format!(
+                "<｜DSML｜parameter name=\"{}\" string=\"{}\">{}</｜DSML｜parameter>\n",
+                k,
+                if is_str { "true" } else { "false" },
+                safe_val
+            ));
         }
     }
-    out.push_str("</｜DSML｜invoke>");
-    out
+    s.push_str("</｜DSML｜invoke>");
+    s
 }
 
 pub(crate) fn extract_content_text_and_images(
@@ -235,22 +231,80 @@ pub(crate) fn encode_text_chunked_fast(
         }
         return Ok(());
     }
-    // Parallel multi-thread BPE tokenization across up to 8 cores (bit-exact chunk order!)
-    let n_workers = slices.len().min(8);
+    // Global RAII worker-slot semaphore (PR #46.5): caps process-wide extra tokenizer OS threads at 16
+    // and executes chunk 0 on the calling thread, gracefully falling back serially under high concurrency!
+    const MAX_GLOBAL_TOK_WORKERS: usize = 16;
+    static GLOBAL_TOK_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct TokPermit(usize);
+    impl Drop for TokPermit {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                GLOBAL_TOK_WORKERS.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+    }
+    let want_extra = slices.len().min(8).saturating_sub(1);
+    let mut granted = 0usize;
+    if want_extra > 0 {
+        let mut cur = GLOBAL_TOK_WORKERS.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let avail = MAX_GLOBAL_TOK_WORKERS.saturating_sub(cur);
+            let take = want_extra.min(avail);
+            if take == 0 {
+                break;
+            }
+            match GLOBAL_TOK_WORKERS.compare_exchange_weak(
+                cur,
+                cur + take,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    granted = take;
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    let _permit = TokPermit(granted);
+    if granted == 0 {
+        for s in slices {
+            let enc = tokenizer.encode_fast(s, false).map_err(|e| anyhow::anyhow!("{}", e))?;
+            ids.extend(enc.get_ids().iter().map(|&x| x as i32));
+        }
+        return Ok(());
+    }
+    let n_workers = granted + 1;
     let per = (slices.len() + n_workers - 1) / n_workers;
+    let chunks: Vec<&[&str]> = slices.chunks(per).collect();
     let mut results: Vec<Result<Vec<i32>>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_workers);
-        for chunk in slices.chunks(per) {
+        let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
+        for chunk in chunks.iter().skip(1) {
             handles.push(scope.spawn(move || -> Result<Vec<i32>> {
                 let mut local = Vec::with_capacity(chunk.len() * (TOKENIZE_CHUNK_BYTES / 3));
-                for &s in chunk {
+                for &s in *chunk {
                     let enc = tokenizer.encode_fast(s, false).map_err(|e| anyhow::anyhow!("{}", e))?;
                     local.extend(enc.get_ids().iter().map(|&x| x as i32));
                 }
                 Ok(local)
             }));
         }
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer worker panicked")))).collect()
+        // Run chunk 0 on the calling thread (saves 1 OS thread per request)
+        let first_res: Result<Vec<i32>> = (|| {
+            let mut local = Vec::with_capacity(chunks[0].len() * (TOKENIZE_CHUNK_BYTES / 3));
+            for &s in chunks[0] {
+                let enc = tokenizer.encode_fast(s, false).map_err(|e| anyhow::anyhow!("{}", e))?;
+                local.extend(enc.get_ids().iter().map(|&x| x as i32));
+            }
+            Ok(local)
+        })();
+        let mut out = Vec::with_capacity(chunks.len());
+        out.push(first_res);
+        for h in handles {
+            out.push(h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer worker panicked"))));
+        }
+        out
     });
     let total_new: usize = results.iter().filter_map(|r| r.as_ref().ok()).map(|v| v.len()).sum();
     ids.reserve(total_new);
@@ -482,14 +536,18 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             "assistant" => {
                 ids.push(TOK_ASSISTANT);
                 ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
-                let mut txt = extract_content_text_and_images(&m.content, None);
+                let txt = extract_content_text_and_images(&m.content, None);
+                if !txt.is_empty() {
+                    push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                }
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
                         if !arr.is_empty() {
-                            if !txt.is_empty() {
-                                txt.push('\n');
-                            }
-                            txt.push_str("<｜DSML｜function_calls>\n");
+                            // Literal-safe structural DSML re-encoding (PR #39):
+                            // Encode structural DSML wrapper tags separately from parameter values and neutralize
+                            // injected control/DSML look-alike tokens inside argument payloads!
+                            let prefix = if txt.is_empty() { "<｜DSML｜function_calls>\n" } else { "\n<｜DSML｜function_calls>\n" };
+                            encode_text_chunked_fast(tokenizer, prefix, &mut ids)?;
                             for item in arr {
                                 let fn_obj = item.get("function").unwrap_or(item);
                                 let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -498,16 +556,33 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                                     Some(other) => other.clone(),
                                     None => json!({}),
                                 };
-                                txt.push_str(&format_dsml_invoke(name, &args_val));
-                                txt.push('\n');
+                                encode_text_chunked_fast(tokenizer, &format!("<｜DSML｜invoke name=\"{}\">\n", name), &mut ids)?;
+                                if let Some(obj) = args_val.as_object() {
+                                    for (k, v) in obj {
+                                        let (is_str, raw_val) = match v {
+                                            Value::String(s) => (true, s.clone()),
+                                            other => (false, serde_json::to_string(other).unwrap_or_default()),
+                                        };
+                                        let open_p = format!(
+                                            "<｜DSML｜parameter name=\"{}\" string=\"{}\">",
+                                            k,
+                                            if is_str { "true" } else { "false" }
+                                        );
+                                        encode_text_chunked_fast(tokenizer, &open_p, &mut ids)?;
+                                        let safe_val = naizi_guard::neutralize_injected_control_tokens(&raw_val);
+                                        encode_text_chunked_fast(tokenizer, &safe_val, &mut ids)?;
+                                        encode_text_chunked_fast(tokenizer, "</｜DSML｜parameter>\n", &mut ids)?;
+                                    }
+                                }
+                                encode_text_chunked_fast(tokenizer, "</｜DSML｜invoke>\n", &mut ids)?;
                             }
-                            txt.push_str("</｜DSML｜function_calls>");
+                            encode_text_chunked_fast(tokenizer, "</｜DSML｜function_calls>", &mut ids)?;
                         }
                     } else if !tc.is_null() {
-                        txt.push_str(&format!("\n<tool_call>{}</tool_call>", tc));
+                        let fallback = format!("\n<tool_call>{}</tool_call>", tc);
+                        encode_text_chunked_fast(tokenizer, &fallback, &mut ids)?;
                     }
                 }
-                push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
                 ids.push(eos_id);
                 mi += 1;
             }

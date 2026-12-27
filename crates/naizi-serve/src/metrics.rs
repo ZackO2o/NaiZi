@@ -81,6 +81,26 @@ pub(crate) fn render_prometheus_metrics(st: &AppState) -> String {
     let _ = writeln!(out, "# TYPE naizi_loop_breaks_total counter");
     let _ = writeln!(out, "naizi_loop_breaks_total {}", st.loop_breaks.load(Ordering::Relaxed));
 
+    let _ = writeln!(out, "# HELP naizi_loop_breaks_thinking_total Exact repetition loop breaks in thinking phase.");
+    let _ = writeln!(out, "# TYPE naizi_loop_breaks_thinking_total counter");
+    let _ = writeln!(out, "naizi_loop_breaks_thinking_total {}", st.loop_breaks_thinking.load(Ordering::Relaxed));
+
+    let _ = writeln!(out, "# HELP naizi_loop_breaks_answer_total Repetition loop breaks in answer phase.");
+    let _ = writeln!(out, "# TYPE naizi_loop_breaks_answer_total counter");
+    let _ = writeln!(out, "naizi_loop_breaks_answer_total {}", st.loop_breaks_answer.load(Ordering::Relaxed));
+
+    let _ = writeln!(out, "# HELP naizi_loop_breaks_spiral_total Fuzzy spiral breaks triggered.");
+    let _ = writeln!(out, "# TYPE naizi_loop_breaks_spiral_total counter");
+    let _ = writeln!(out, "naizi_loop_breaks_spiral_total {}", st.loop_breaks_spiral.load(Ordering::Relaxed));
+
+    let _ = writeln!(out, "# HELP naizi_tool_parse_errors_total Explicit DSML/tool-call parse failures returned.");
+    let _ = writeln!(out, "# TYPE naizi_tool_parse_errors_total counter");
+    let _ = writeln!(out, "naizi_tool_parse_errors_total {}", st.tool_parse_errors.load(Ordering::Relaxed));
+
+    let _ = writeln!(out, "# HELP naizi_workers_alive Number of live remote worker ranks.");
+    let _ = writeln!(out, "# TYPE naizi_workers_alive gauge");
+    let _ = writeln!(out, "naizi_workers_alive {}", st.workers_alive.load(Ordering::Relaxed));
+
     if let Some(uma) = read_uma_mem_available_mib() {
         let _ = writeln!(out, "# HELP naizi_uma_available_mib Available unified memory headroom in MiB.");
         let _ = writeln!(out, "# TYPE naizi_uma_available_mib gauge");
@@ -186,6 +206,12 @@ mod tests {
             waiting_count: Arc::new(AtomicU64::new(1)),
             thinking_forced_closes: Arc::new(AtomicU64::new(2)),
             loop_breaks: Arc::new(AtomicU64::new(1)),
+            loop_breaks_thinking: Arc::new(AtomicU64::new(1)),
+            loop_breaks_answer: Arc::new(AtomicU64::new(0)),
+            loop_breaks_spiral: Arc::new(AtomicU64::new(0)),
+            tool_parse_errors: Arc::new(AtomicU64::new(0)),
+            workers_expected: 1,
+            workers_alive: Arc::new(AtomicUsize::new(1)),
             prefix_cache_hits: Arc::new(AtomicU64::new(17)),
             prefix_tokens_saved: Arc::new(AtomicU64::new(65536)),
             cow_fork_hits: Arc::new(AtomicU64::new(5)),

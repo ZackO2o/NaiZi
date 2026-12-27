@@ -2,6 +2,7 @@
 
 pub mod input;
 pub mod json_grammar;
+pub mod schema;
 pub mod system;
 pub mod thinking;
 
@@ -12,6 +13,10 @@ pub use input::{
     ValidatedSampling, MODEL_OFFICIAL_ID, MODEL_UNCENSORED_ID,
 };
 pub use json_grammar::{response_format_json_mode, JsonGrammarState};
+pub use schema::{
+    validate_response_format_strict, validate_responses_text_format,
+    validate_strict_json_schema, validate_tools_array_strict, SchemaValidationError,
+};
 pub use system::{
     clamp_gb10_min_free_kbytes, read_thermal_zone_c, read_uma_mem_available_mib,
     should_clamp_min_free_kbytes, uma_guard_min_mib,

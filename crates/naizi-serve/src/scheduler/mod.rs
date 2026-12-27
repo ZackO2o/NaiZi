@@ -10,7 +10,7 @@
 //! 6. `verify_and_commit_speculative` — 40L CUDA Graph verify + exact stochastic rejection
 //! 7. `run_standard_decode_step` — batched standard decode fallback
 
-use crate::sampling::{common_prefix_len, est_kv_pages_for_tokens, ActiveSlot};
+use crate::sampling::{common_prefix_len, est_kv_pages_for_tokens, ActiveSlot, LoopBreakCounters};
 use crate::spec_mem::SpecMem;
 use crate::types::{GenParams, LoraCmd, PendingRequest, TokenEvent, TOK_EOT, TOK_THINK_END};
 use serde_json::json;
@@ -586,7 +586,10 @@ struct SchedulerLoop {
     active_count: Arc<AtomicU64>,
     waiting_count: Arc<AtomicU64>,
     thinking_forced_closes: Arc<AtomicU64>,
-    loop_breaks: Arc<AtomicU64>,
+    loop_breaks: LoopBreakCounters,
+    workers_alive: Arc<AtomicUsize>,
+    last_worker_probe: std::time::Instant,
+    last_worker_hb: std::time::Instant,
     prefix_cache_hits: Arc<AtomicU64>,
     prefix_tokens_saved: Arc<AtomicU64>,
     cow_fork_hits: Arc<AtomicU64>,
@@ -821,9 +824,38 @@ impl SchedulerLoop {
         }
     }
 
+    fn check_worker_liveness(&mut self, idle: bool) {
+        let expected = self.engine.workers_expected();
+        if expected == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now.duration_since(self.last_worker_probe) >= std::time::Duration::from_secs(2) {
+            self.last_worker_probe = now;
+            let alive = self.engine.probe_workers_alive();
+            self.workers_alive.store(alive, Ordering::Relaxed);
+            if alive < expected {
+                self.watchdog.trip(
+                    naizi_core::FatalFaultKind::WorkerRpcDisconnect,
+                    format!("Worker RPC liveness probe detected {}/{} live peers", alive, expected),
+                );
+            }
+        }
+        if idle && self.active.is_empty() && now.duration_since(self.last_worker_hb) >= std::time::Duration::from_secs(15) {
+            self.last_worker_hb = now;
+            if self.engine.heartbeat_workers().is_ok() {
+                self.workers_alive.store(expected, Ordering::Relaxed);
+            } else {
+                let alive = self.engine.probe_workers_alive();
+                self.workers_alive.store(alive, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn sweep_and_drain(&mut self) -> bool {
         self.drain_lora_cmds();
         self.engram_warm_flag.store(self.engine.is_engram_warm(), Ordering::Relaxed);
+        self.check_worker_liveness(false);
 
         //0. Sweep any disconnected clients immediately (0-ms KV slot reclaim, even mid-prefill!)
         let mut i = self.active.len();
@@ -860,6 +892,7 @@ impl SchedulerLoop {
                             self.execute_lora_cmd(cmd);
                             continue;
                         }
+                        self.check_worker_liveness(true);
                         backoff.sleep_once();
                     }
                 }
@@ -1065,7 +1098,8 @@ pub(crate) fn spawn_scheduler_thread(
     active_count: Arc<AtomicU64>,
     waiting_count: Arc<AtomicU64>,
     thinking_forced_closes: Arc<AtomicU64>,
-    loop_breaks: Arc<AtomicU64>,
+    loop_breaks: LoopBreakCounters,
+    workers_alive: Arc<AtomicUsize>,
     prefix_cache_hits: Arc<AtomicU64>,
     prefix_tokens_saved: Arc<AtomicU64>,
     cow_fork_hits: Arc<AtomicU64>,
@@ -1075,7 +1109,7 @@ pub(crate) fn spawn_scheduler_thread(
     tokenizing_inflight: Arc<AtomicUsize>,
     max_ctx: usize,
     enable_dspark: bool,
-) {
+) -> anyhow::Result<()> {
     let max_slots = engine.max_slots;
     let pad = engine.cfg.pad_token_id;
     let eos = engine.cfg.eos_token_id;
@@ -1083,8 +1117,10 @@ pub(crate) fn spawn_scheduler_thread(
     let swa = engine.cfg.text_config.sliding_window;
     let k_spec = engine.cfg.text_config.dspark_block_size;
     let watchdog = Arc::clone(&engine.watchdog);
+    let panic_watchdog = Arc::clone(&watchdog);
     let use_dspark = enable_dspark && engine.has_dspark;
     let tokenizer = Arc::new(engine.tokenizer.clone());
+    let now_inst = std::time::Instant::now();
     let sched = SchedulerLoop {
         engine,
         req_rx,
@@ -1096,6 +1132,9 @@ pub(crate) fn spawn_scheduler_thread(
         waiting_count,
         thinking_forced_closes,
         loop_breaks,
+        workers_alive,
+        last_worker_probe: now_inst,
+        last_worker_hb: now_inst,
         prefix_cache_hits,
         prefix_tokens_saved,
         cow_fork_hits,
@@ -1195,12 +1234,29 @@ pub(crate) fn spawn_scheduler_thread(
         interleave_decode_budget: 0,
         slice_ctrl: crate::pacer::NaiziSliceController::from_env(),
     };
-    if let Err(e) = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("naizi-scheduler".to_string())
-        .spawn(move || sched.run_forever())
-    {
-        eprintln!("[NaiZi Scheduler] FATAL: failed spawning scheduler thread: {}", e);
-    }
+        .spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                sched.run_forever();
+            }));
+            if let Err(payload) = res {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".to_string()
+                };
+                eprintln!("[NaiZi Scheduler] FATAL panic caught: {}", msg);
+                panic_watchdog.trip(
+                    naizi_core::FatalFaultKind::SchedulerInvariantViolation,
+                    format!("naizi-scheduler thread panicked: {}", msg),
+                );
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed spawning naizi-scheduler thread: {}", e))?;
+    Ok(())
 }
 
 /// Dual-pool Big-Slot Admission Guard (`NAIZI_BIG_SLOTS`, `NAIZI_BIG_CTX_TOKENS`).

@@ -75,7 +75,7 @@ impl ThinkingGuard {
                 Some("minimal") | Some("low") => self.cfg.low_budget,
                 Some("medium") => self.cfg.medium_budget,
                 Some("high") | Some("xhigh") => self.cfg.high_budget,
-                Some("max") => self.cfg.high_budget.saturating_mul(2),
+                Some("max") => usize::MAX,
                 _ => self.cfg.default_budget,
             }
         };
@@ -152,10 +152,10 @@ pub fn has_repetition_loop(ids: &[i32], in_thinking: bool) -> bool {
         let min_reps = if period <= 2 {
             if in_thinking { 16 } else { 20 }
         } else if period <= 8 {
-            if in_thinking { 5 } else { 10 }
-        } else if in_thinking {
-            3
+            if in_thinking { 8 } else { 10 }
         } else {
+            // Require 6 consecutive exact repeats in both thinking and answer phases so valid
+            // structured SVG/CSS/code planning inside `<think>` is never falsely severed at 3 repeats.
             6
         };
         let check_len = period * min_reps;
@@ -258,17 +258,18 @@ mod tests {
         assert!(!has_repetition_loop(&normal, true));
         assert!(!has_repetition_loop(&normal, false));
 
-        // 16-token cycle repeated 3x in thinking mode -> caught
+        // 16-token cycle repeated 3x is allowed in both thinking & answer modes (prevents SVG/CSS false cuts)
         let mut cyc16 = Vec::new();
         for _ in 0..3 {
             cyc16.extend(100..116);
         }
-        assert!(has_repetition_loop(&cyc16, true));
-        // Only 3 reps in answer mode is allowed (needs 6)
+        assert!(!has_repetition_loop(&cyc16, true));
         assert!(!has_repetition_loop(&cyc16, false));
+        // 6x exact repeats -> caught in both thinking and answer modes
         for _ in 0..3 {
             cyc16.extend(100..116);
         }
+        assert!(has_repetition_loop(&cyc16, true));
         assert!(has_repetition_loop(&cyc16, false));
     }
 
