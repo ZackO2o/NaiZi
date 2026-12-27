@@ -816,7 +816,7 @@ int naizi_dspark_bidir_flash_attn_bf16(
         use_tc_bidir = (env && env[0] == '0') ? 0 : 1;
     }
     if (use_tc_bidir && H_local_eff == 16 && ensure_dspark_tc_scratch(M_d, stream)) {
-        constexpr int kSplits = 8;
+        constexpr int kSplits = 4;
         dim3 g_sk(M_d, kSplits);
         dspark_bidir_mqa16_tc_splitk_kernel<kSplits><<<g_sk, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q_local_bf16),

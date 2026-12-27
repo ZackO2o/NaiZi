@@ -2330,7 +2330,7 @@ int naizi_moe_router_sqrtsoftplus_topk6_vl(
     static int pack12_on = -1;
     if (pack12_on < 0) {
         const char* env = getenv("NAIZI_ROUTER_PACK12");
-        pack12_on = (env && env[0] == '1') ? 1 : 0;
+        pack12_on = (env && env[0] == '0') ? 0 : 1;
     }
     RouterPack12Entry p12_ent{};
     if (pack12_on && M <= 16 && (num_experts & 7) == 0 && (H & 255) == 0) {

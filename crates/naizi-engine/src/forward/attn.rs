@@ -217,14 +217,13 @@ impl<'a> ForwardCtx<'a> {
                 m, wqa.n, tc.rms_norm_eps, stream,
             )?;
             prof_mark!(prof, stream, p_qkv_ag);
-            // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b (1.70 ms) for non-KV-source indexer layers!
-            // Zero shared scratch: idx.wq_b + weights_proj finish on stream first, then csa2_indexer_topk_bf16
-            // runs concurrently on aux_stream while wq_b executes on stream (-1.2 to -1.5 ms/step on C4 16K!).
+            // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b for non-KV-source indexer layers!
+            // Zero shared scratch with lagged_mhc (which writes d_mhc_mix_25/d_attn_pre/d_post_mix/d_comb_mix
+            // earlier on the same FIFO aux_stream); waiting aux_done_ev before CSA2 attention drains BOTH!
             let overlap_idx_wqb = {
                 static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *ON.get_or_init(|| std::env::var("NAIZI_OVERLAP_IDX_WQB").map(|v| v == "1").unwrap_or(false))
-            } && !self.aux_pending
-                && !self.aux_stream.is_null()
+                *ON.get_or_init(|| std::env::var("NAIZI_OVERLAP_IDX_WQB").map(|v| v != "0").unwrap_or(true))
+            } && !self.aux_stream.is_null()
                 && !self.aux_start_ev.is_null()
                 && !self.aux_done_ev.is_null()
                 && !prof.on
@@ -254,6 +253,8 @@ impl<'a> ForwardCtx<'a> {
                         1024usize.min(s.max_comp_len)
                     } else if self.max_batch_pos == -6 {
                         (8_192usize / (ratio.max(1) as usize)).min(s.max_comp_len)
+                    } else if self.max_batch_pos == -7 {
+                        (24_576usize / (ratio.max(1) as usize)).min(s.max_comp_len)
                     } else if self.max_batch_pos == -2 {
                         65_536usize.min(s.max_comp_len)
                     } else if self.max_batch_pos == -3 {
@@ -347,14 +348,13 @@ impl<'a> ForwardCtx<'a> {
                 "q_norm_mxfp8",
             )?;
             prof_mark!(prof, stream, p_qkv_ag);
-            // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b (1.70 ms) for non-KV-source indexer layers!
-            // Zero shared scratch: idx.wq_b + weights_proj finish on stream first, then csa2_indexer_topk_bf16
-            // runs concurrently on aux_stream while wq_b executes on stream (-1.2 to -1.5 ms/step on C4 16K!).
+            // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b for non-KV-source indexer layers!
+            // Zero shared scratch with lagged_mhc (which writes d_mhc_mix_25/d_attn_pre/d_post_mix/d_comb_mix
+            // earlier on the same FIFO aux_stream); waiting aux_done_ev before CSA2 attention drains BOTH!
             let overlap_idx_wqb = {
                 static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *ON.get_or_init(|| std::env::var("NAIZI_OVERLAP_IDX_WQB").map(|v| v == "1").unwrap_or(false))
-            } && !self.aux_pending
-                && !self.aux_stream.is_null()
+                *ON.get_or_init(|| std::env::var("NAIZI_OVERLAP_IDX_WQB").map(|v| v != "0").unwrap_or(true))
+            } && !self.aux_stream.is_null()
                 && !self.aux_start_ev.is_null()
                 && !self.aux_done_ev.is_null()
                 && !prof.on
@@ -384,6 +384,8 @@ impl<'a> ForwardCtx<'a> {
                         1024usize.min(s.max_comp_len)
                     } else if self.max_batch_pos == -6 {
                         (8_192usize / (ratio.max(1) as usize)).min(s.max_comp_len)
+                    } else if self.max_batch_pos == -7 {
+                        (24_576usize / (ratio.max(1) as usize)).min(s.max_comp_len)
                     } else if self.max_batch_pos == -2 {
                         65_536usize.min(s.max_comp_len)
                     } else if self.max_batch_pos == -3 {
@@ -657,6 +659,8 @@ impl<'a> ForwardCtx<'a> {
                         1024usize.min(s.max_comp_len)
                     } else if max_batch_pos == -6 {
                         (8_192usize / (ratio.max(1) as usize)).min(s.max_comp_len)
+                    } else if max_batch_pos == -7 {
+                        (24_576usize / (ratio.max(1) as usize)).min(s.max_comp_len)
                     } else if max_batch_pos == -2 {
                         65_536usize.min(s.max_comp_len)
                     } else if max_batch_pos == -3 {
@@ -836,6 +840,7 @@ impl<'a> ForwardCtx<'a> {
                 if self.idx_overlapped_pending {
                     cuda_check(cudaStreamWaitEvent(stream, self.aux_done_ev, 0), "wait aux_done idx")?;
                     self.idx_overlapped_pending = false;
+                    self.aux_pending = false;
                 }
                 if is_kv_src && !yoco_l20_kv_done {
                     cuda_check(

@@ -19,6 +19,7 @@ pub struct DsparkStats {
 enum EngramWorkerReq {
     Both(Vec<[i32; 4]>),
     SplitL1L14(Vec<[i32; 4]>),
+    WarmL1(Vec<[i32; 4]>),
 }
 
 pub(crate) struct AsyncEngramWorker {
@@ -97,6 +98,13 @@ impl AsyncEngramWorker {
                                 break;
                             }
                         }
+                        EngramWorkerReq::WarmL1(ctx4_batch) => {
+                            if let Err(err) = engram.warm_l1_cache(&ctx4_batch) {
+                                eprintln!("[NaiZi Engram] FATAL warm_l1_cache error: {}", err);
+                                io_err_bg.store(true, Ordering::Release);
+                            }
+                            engram.set_active_decode(false);
+                        }
                     }
                 }
             })
@@ -133,6 +141,12 @@ impl AsyncEngramWorker {
             if self.req_tx.send(EngramWorkerReq::SplitL1L14(ctx4.clone())).is_ok() {
                 self.in_flight_split = Some(ctx4);
             }
+        }
+    }
+
+    pub(crate) fn warm_l1_async(&self, ctx4: Vec<[i32; 4]>) {
+        if !ctx4.is_empty() && self.in_flight.is_none() && self.in_flight_split.is_none() {
+            let _ = self.req_tx.send(EngramWorkerReq::WarmL1(ctx4));
         }
     }
 

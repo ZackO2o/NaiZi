@@ -1215,7 +1215,9 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
         const char* env_hi = getenv("NAIZI_MOE_DEC16_HI");
         dec16_hi_cfg = (env_hi && env_hi[0]) ? atoi(env_hi) : 11;
         const char* env_hm = getenv("NAIZI_MOE_HYBRID_MIN_M");
-        hybrid_min_m_cfg = (env_hm && env_hm[0]) ? atoi(env_hm) : 12;
+        // Verified on 4x GB10 @ 2200 MHz (384 experts/rank TP4): pure 1-pass Tier-1 HFMA2 for M<=23
+        // beats 2-pass Hybrid on both B=1 Code (+3.0 tok/s) and staggered B=4 C4 (-0.72 s)!
+        hybrid_min_m_cfg = (env_hm && env_hm[0]) ? atoi(env_hm) : 24;
         const char* env_hh = getenv("NAIZI_MOE_HYBRID_HOT_MIN");
         hybrid_hot_min_cfg = (env_hh && env_hh[0]) ? atoi(env_hh) : 3;
         if (hybrid_hot_min_cfg < 2) hybrid_hot_min_cfg = 2;

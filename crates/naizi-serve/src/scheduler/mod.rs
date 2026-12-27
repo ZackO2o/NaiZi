@@ -108,6 +108,8 @@ struct SpeculativeBatch {
     k_d_use: usize,
     tree_mask_16: [u32; 16],
     tree_bidx_16: [i32; 16],
+    snap_items: Vec<(i32, i32, i32)>,
+    tree_spec: Option<(i32, i32, i32, i32)>,
 }
 
 fn extract_q_slice(top32: &[ValIdPair], slot_idx: usize) -> Vec<(i32, f32)> {
@@ -360,11 +362,11 @@ pub(crate) fn naizi_dual_conf_prefix_limit(confs: &[f32], lim: usize, c_th: f32,
 /// maximizing expected verified tokens per millisecond `E[emit] / T_eff(ka, kb, kc, kd)`.
 fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_cost_ms: F) -> (usize, usize, usize, usize, f32) {
     let (dual_on, c_th, p_th, fork_ratio) = c1_dual_cutoff_cfg();
-    let raw_lim = inp.lim_a.min(14);
+    let raw_lim = inp.lim_a.min(19);
     let cpow = dspark_conf_pow();
     // Calibrate pre-target draft confidences BEFORE dual-confidence prefix cutoff so high-acceptance
     // code/JSON chains are never prematurely pruned by uncalibrated raw head probabilities.
-    let mut cal_confs = [0.0f32; 14];
+    let mut cal_confs = [0.0f32; 19];
     for j in 0..raw_lim {
         let base = inp.slot_confs[j];
         cal_confs[j] = if base.is_finite() && base >= 0.0 {
@@ -378,7 +380,7 @@ fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_
     } else {
         raw_lim
     };
-    let mut gain_a = [0.0f32; 15];
+    let mut gain_a = [0.0f32; 20];
     let mut surv_a = 1.0f32;
     for j in 0..lim_a {
         surv_a *= cal_confs[j].clamp(0.0, 0.995f32);
@@ -1125,15 +1127,17 @@ pub(crate) fn spawn_scheduler_thread(
             if q <= 1 {
                 18.5f32
             } else if q <= 8 {
-                18.5f32 + 1.90f32 * ((q - 1) as f32)
+                18.5f32 + 2.15f32 * ((q - 1) as f32)
             } else if q <= 16 {
-                31.8f32 + 1.45f32 * ((q - 8) as f32)
+                33.55f32 + 1.80f32 * ((q - 8) as f32)
+            } else if q <= 24 {
+                47.95f32 + 1.55f32 * ((q - 16) as f32)
             } else if q <= 48 {
-                43.4f32 + 0.58f32 * ((q - 16) as f32)
+                60.35f32 + 0.65f32 * ((q - 24) as f32)
             } else if q <= 192 {
-                61.96f32 + 0.45f32 * ((q - 48) as f32)
+                75.95f32 + 0.45f32 * ((q - 48) as f32)
             } else {
-                188.49f32 + 0.55f32 * ((q - 192) as f32)
+                140.75f32 + 0.55f32 * ((q - 192) as f32)
             }
         }),
         ver_ms_ema_greedy: std::array::from_fn(|q| {
@@ -1150,19 +1154,15 @@ pub(crate) fn spawn_scheduler_thread(
             }
         }),
         ver_ms_ema_b1: std::array::from_fn(|q| {
-            // Calibrated to 4x DGX Spark GB10 (2,200 MHz) v1.1.0 Hybrid-TC (M>=12, hot_min=3) timings
-            if q <= 1 {
-                18.8f32
-            } else if q == 2 {
-                21.0f32
-            } else if q <= 5 {
-                23.2f32 + 2.15f32 * ((q - 3) as f32)
-            } else if q <= 12 {
-                29.0f32 + 1.55f32 * ((q - 6) as f32)
-            } else if q <= 16 {
-                38.3f32 + 1.20f32 * ((q - 12) as f32)
+            // Calibrated to exact measured 4x DGX Spark GB10 (2,200 MHz) Wave 8B/8D Hybrid-TC (M>=12, hot_min=3) timings
+            const PRIOR: [f32; 17] = [
+                19.8, 19.8, 22.0, 24.8, 27.6, 30.2, 33.2, 35.8,
+                38.4, 40.8, 42.4, 42.8, 43.2, 44.3, 45.4, 46.5, 47.6,
+            ];
+            if q < PRIOR.len() {
+                PRIOR[q]
             } else {
-                43.1f32 + 1.05f32 * ((q - 16) as f32)
+                PRIOR[16] + 1.15f32 * ((q - 16) as f32)
             }
         }),
         nospec_ms_ema: std::array::from_fn(|b| {

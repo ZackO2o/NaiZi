@@ -56,14 +56,14 @@ impl SchedulerLoop {
                         for bi in 0..b {
                             let (ref lk, is4, is_same_sm, mlen) = lk_drafts[bi];
                             let mut lk_cap = if b == 1 {
-                                if is_same_sm || mlen >= 12 {
+                                if is_same_sm || mlen >= 16 {
                                     lk.len().min(wide_k)
-                                } else if mlen >= 8 {
+                                } else if mlen >= 10 {
                                     lk.len().min(15usize.min(wide_k))
-                                } else if mlen >= 5 {
-                                    lk.len().min(11usize.min(wide_k))
+                                } else if mlen >= 6 {
+                                    lk.len().min(9usize.min(wide_k))
                                 } else if is4 {
-                                    lk.len().min(9)
+                                    lk.len().min(6)
                                 } else {
                                     lk.len().min(4)
                                 }
@@ -165,6 +165,11 @@ impl SchedulerLoop {
                                 s0.params.top_k,
                             )
                         };
+                        // Overlap root token L1 Engram NVMe fetch behind 2.65 ms D-Spark Tree GPU draft!
+                        {
+                            let c0 = Self::slot_root_ctx4(&self.active[idx0], pad, img_tok);
+                            self.engine.warm_engram_l1(&[c0]);
+                        }
                         let (td, tc, td_top32, d_ms_raw) = try_step!(self, None, self.engine.draft_dspark_tree(
                             self.active[idx0].slot_id,
                             self.active[idx0].root_tok,
@@ -186,9 +191,9 @@ impl SchedulerLoop {
                             } else if mlen >= 10 {
                                 13usize.min(wide_k)
                             } else if mlen >= 6 {
-                                11usize.min(wide_k)
+                                9usize.min(wide_k)
                             } else {
-                                9
+                                6
                             });
                             if cap > 15 {
                                 let aligned_m = ((cap + 1) & !3).max(16);
@@ -244,14 +249,21 @@ impl SchedulerLoop {
                                 std::env::var("NAIZI_CHAIN2_MIN_EMA")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(2.5f32)
+                                    .unwrap_or(2.0f32)
+                            });
+                            static CHAIN2_THRESH_T0: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                            let c2_t0 = *CHAIN2_THRESH_T0.get_or_init(|| {
+                                std::env::var("NAIZI_CHAIN2_THRESH")
+                                    .ok()
+                                    .and_then(|v| v.parse::<f32>().ok())
+                                    .unwrap_or(0.36f32)
                             });
                             let c2_thresh = if self.active[idx0].params.temperature <= 0.01 {
-                                0.42f32
+                                c2_t0
                             } else if self.active[idx0].params.temperature <= 0.35 {
-                                0.54f32
+                                (c2_t0 + 0.14f32).min(0.60f32)
                             } else {
-                                0.65f32
+                                (c2_t0 + 0.26f32).min(0.72f32)
                             };
                             if chain2_on
                                 && k_tree == 5
@@ -261,6 +273,9 @@ impl SchedulerLoop {
                                 && last_tok != TOK_EOT
                                 && surv >= c2_thresh
                             {
+                                // Overlap Round-1 a0..a4 L1 Engram NVMe fetch behind 2.9 ms Chain-2 GPU draft!
+                                let warm_r1 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 0, 5, pad, img_tok);
+                                self.engine.warm_engram_l1(&warm_r1);
                                 let slot_id0 = self.active[idx0].slot_id;
                                 let orig_apos0 = self.active[idx0].apos;
                                 let c2_items = [(slot_id0, last_tok, orig_apos0, orig_apos0 + 5)];
@@ -275,19 +290,128 @@ impl SchedulerLoop {
                                         s0.params.top_k,
                                     )
                                 };
-                                let (r2_drafts, r2_confs, r2_top32, _) = try_step!(
+                                let (r2_drafts, r2_confs, r2_top32, c2_ms) = try_step!(
                                     self, None,
                                     self.engine.draft_dspark_batch_chain2(&c2_items, &[sp2]),
                                     "dspark_tree_chain2"
                                 );
-                                t_draft_est_ms += 2.65f32;
+                                t_draft_est_ms += (c2_ms as f32).clamp(1.2f32, 4.5f32);
                                 slot_drafts[0].extend_from_slice(&r2_drafts[0..5]);
+                                let mut surv_c2 = 1.0f32;
                                 for &cf in &r2_confs[0..5] {
-                                    slot_confs[0].push((cf * 0.96f32).clamp(0.0, 1.0));
+                                    let adj = (cf * 0.98f32).clamp(0.0, 1.0);
+                                    slot_confs[0].push(adj);
+                                    surv_c2 *= map_c(adj);
                                 }
                                 if !r2_top32.is_empty() {
                                     for j in 0..5 {
                                         slot_draft_q[0].push(extract_q_slice(&r2_top32, j));
+                                    }
+                                }
+                                // Adaptive Chain-3 (K=15 -> M=16 Hybrid TC!) & Chain-4 (K=19 -> M=20) on high-survival Code/Structured!
+                                static CHAIN3_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                let chain3_on = *CHAIN3_ON.get_or_init(|| {
+                                    std::env::var("NAIZI_CHAIN3").map(|v| v != "0").unwrap_or(true)
+                                });
+                                static CHAIN3_THRESH_T0: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                                let c3_t0 = *CHAIN3_THRESH_T0.get_or_init(|| {
+                                    std::env::var("NAIZI_CHAIN3_THRESH")
+                                        .ok()
+                                        .and_then(|v| v.parse::<f32>().ok())
+                                        .unwrap_or(0.42f32)
+                                });
+                                let c3_thresh = if self.active[idx0].params.temperature <= 0.01 {
+                                    c3_t0
+                                } else {
+                                    (c3_t0 + 0.16f32).min(0.68f32)
+                                };
+                                let last_tok2 = *slot_drafts[0].last().unwrap_or(&-1);
+                                let rem_for_c3 = self.active[idx0]
+                                    .params
+                                    .max_tokens
+                                    .saturating_sub(self.active[idx0].generated_ids.len() + 1);
+                                if chain3_on
+                                    && rem_for_c3 >= 12
+                                    && last_tok2 != eos
+                                    && last_tok2 != TOK_EOT
+                                    && surv_c2 >= c3_thresh
+                                {
+                                    // Overlap Round-2 a5..a9 L1 Engram NVMe fetch behind ~2.8 ms Chain-3 GPU draft!
+                                    let warm_r2 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 5, 10, pad, img_tok);
+                                    self.engine.warm_engram_l1(&warm_r2);
+                                    let c3_items = [(slot_id0, last_tok2, orig_apos0, orig_apos0 + 10)];
+                                    let sp3 = {
+                                        let s0 = &self.active[idx0];
+                                        DsparkSampleParams::coupled_for(
+                                            b,
+                                            s0.params.seed,
+                                            s0.apos + 12,
+                                            s0.params.temperature,
+                                            s0.params.top_p,
+                                            s0.params.top_k,
+                                        )
+                                    };
+                                    let (r3_drafts, r3_confs, r3_top32, c3_ms) = try_step!(
+                                        self, None,
+                                        self.engine.draft_dspark_batch_chain_round(&c3_items, &[sp3], 3),
+                                        "dspark_tree_chain3"
+                                    );
+                                    t_draft_est_ms += (c3_ms as f32).clamp(1.2f32, 4.5f32);
+                                    slot_drafts[0].extend_from_slice(&r3_drafts[0..5]);
+                                    let mut surv_c3 = 1.0f32;
+                                    for &cf in &r3_confs[0..5] {
+                                        let adj = (cf * 0.96f32).clamp(0.0, 1.0);
+                                        slot_confs[0].push(adj);
+                                        surv_c3 *= map_c(adj);
+                                    }
+                                    if !r3_top32.is_empty() {
+                                        for j in 0..5 {
+                                            slot_draft_q[0].push(extract_q_slice(&r3_top32, j));
+                                        }
+                                    }
+                                    // Chain-4 (K=19 -> M=20) on ultra-high-survival Structured JSON / boilerplate Code!
+                                    static CHAIN4_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                    let chain4_on = *CHAIN4_ON.get_or_init(|| {
+                                        std::env::var("NAIZI_CHAIN4").map(|v| v != "0").unwrap_or(true)
+                                    });
+                                    let last_tok3 = *slot_drafts[0].last().unwrap_or(&-1);
+                                    if chain4_on
+                                        && self.active[idx0].params.temperature <= 0.01
+                                        && rem_for_c3 >= 18
+                                        && last_tok3 != eos
+                                        && last_tok3 != TOK_EOT
+                                        && surv_c3 >= 0.48f32
+                                    {
+                                        // Overlap Round-3 a10..a14 L1 Engram NVMe fetch behind ~2.8 ms Chain-4 GPU draft!
+                                        let warm_r3 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 10, 15, pad, img_tok);
+                                        self.engine.warm_engram_l1(&warm_r3);
+                                        let c4_items = [(slot_id0, last_tok3, orig_apos0, orig_apos0 + 15)];
+                                        let sp4 = {
+                                            let s0 = &self.active[idx0];
+                                            DsparkSampleParams::coupled_for(
+                                                b,
+                                                s0.params.seed,
+                                                s0.apos + 17,
+                                                s0.params.temperature,
+                                                s0.params.top_p,
+                                                s0.params.top_k,
+                                            )
+                                        };
+                                        let (r4_drafts, r4_confs, r4_top32, c4_ms) = try_step!(
+                                            self, None,
+                                            self.engine.draft_dspark_batch_chain_round(&c4_items, &[sp4], 4),
+                                            "dspark_tree_chain4"
+                                        );
+                                        t_draft_est_ms += (c4_ms as f32).clamp(1.2f32, 4.5f32);
+                                        slot_drafts[0].extend_from_slice(&r4_drafts[0..4]);
+                                        for &cf in &r4_confs[0..4] {
+                                            slot_confs[0].push((cf * 0.94f32).clamp(0.0, 1.0));
+                                        }
+                                        if !r4_top32.is_empty() {
+                                            for j in 0..4 {
+                                                slot_draft_q[0].push(extract_q_slice(&r4_top32, j));
+                                            }
+                                        }
                                     }
                                 }
                             } else {
@@ -458,6 +582,14 @@ impl SchedulerLoop {
                                 )
                             })
                             .collect();
+                        // Overlap all B root-token L1 Engram NVMe fetches behind batched D-Spark GPU draft!
+                        {
+                            let root_ctx4: Vec<[i32; 4]> = dec_indices
+                                .iter()
+                                .map(|&idx| Self::slot_root_ctx4(&self.active[idx], pad, img_tok))
+                                .collect();
+                            self.engine.warm_engram_l1(&root_ctx4);
+                        }
                         let (r1_drafts, r1_confs, r1_top32, d_ms_raw) = try_step!(self, None, self.engine.draft_dspark_batch_k_sampled(&draft_items, k_draft, &sp_vec), "dspark_batch_k");
                         let b_slot = b.min(32);
                         let d_ms = d_ms_raw as f32;
@@ -479,9 +611,9 @@ impl SchedulerLoop {
                                     } else if mlen >= 10 {
                                         13usize.min(wide_k)
                                     } else if mlen >= 6 {
-                                        11usize.min(wide_k)
+                                        9usize.min(wide_k)
                                     } else {
-                                        9
+                                        6
                                     })
                                 } else {
                                     lk.len()
@@ -578,10 +710,13 @@ impl SchedulerLoop {
 
                     // 4a2. Online Confidence Calibration + Marginal-Gain Waterfill AdaptiveDraftHorizon (+ 2-Level Tree A/B/C/D for B==1!)
                     let max_b_pos_cap = dec_indices.iter().map(|&idx| self.active[idx].apos).max().unwrap_or(0);
+                    static C4_LONG_CTX_CAP_WF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     let long_c4_m16 = b >= 3
                         && b <= 4
                         && max_b_pos_cap >= 4096
-                        && std::env::var("NAIZI_C4_LONG_CTX_CAP").map(|v| v != "0").unwrap_or(true);
+                        && *C4_LONG_CTX_CAP_WF.get_or_init(|| {
+                            std::env::var("NAIZI_C4_LONG_CTX_CAP").map(|v| v != "0").unwrap_or(true)
+                        });
                     let c4_max_k_cap: usize = {
                         static C4K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                         *C4K.get_or_init(|| {
@@ -599,7 +734,7 @@ impl SchedulerLoop {
                             let base_cap = if b == 1 {
                                 if is_lookup_slot[0] { wide_k } else { 19usize }
                             } else if is_lookup_slot[bi] {
-                                if long_c4_m16 { c4_max_k_cap.max(4) } else if b <= 4 { 12usize.min(wide_k) } else if b <= 8 { 10usize.min(wide_k) } else { 6usize }
+                                if long_c4_m16 { 8usize.min(wide_k) } else if b <= 4 { 12usize.min(wide_k) } else if b <= 8 { 10usize.min(wide_k) } else { 6usize }
                             } else if long_c4_m16 {
                                 c4_max_k_cap
                             } else if b <= 4 {
@@ -635,7 +770,7 @@ impl SchedulerLoop {
                             } else {
                                 self.ver_ms_ema[192] + 0.45f32 * ((q - 192) as f32)
                             };
-                            let fixed_post_ms = if b == 1 { 1.15f32 } else { 0.85f32 };
+                            let fixed_post_ms = if b == 1 { 0.55f32 } else { 0.65f32 };
                             t_draft_est_ms + fixed_post_ms + t_ver
                         };
                         if (tree_has_b || tree_has_c || tree_has_d) && b == 1 && !is_lookup_slot[0] && max_k_per_slot[0] > 0 {
@@ -678,8 +813,8 @@ impl SchedulerLoop {
                         }
                     }
 
-                    //4b & 4c. Snapshot main-model SWA-128 ring + build variable-length verify batch (100% CUDA Graph!)
-                    let (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16) =
+                    //4b & 4c. Build variable-length verify inputs + fused snapshot/tree metadata (1-RPC verify!)
+                    let (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16, snap_items, tree_spec) =
                         self.build_spec_verify_inputs(
                             dec_indices,
                             &k_use_vec,
@@ -722,7 +857,54 @@ impl SchedulerLoop {
             k_d_use,
             tree_mask_16,
             tree_bidx_16,
+            snap_items,
+            tree_spec,
         })
+    }
+
+    #[inline]
+    fn slot_root_ctx4(s: &ActiveSlot, pad: i32, img_tok: i32) -> [i32; 4] {
+        let base_len = s.all_tokens.len().saturating_sub(1);
+        let get_h = |back: usize| -> i32 {
+            if back == 0 {
+                s.root_tok
+            } else if base_len >= back {
+                let t = s.all_tokens[base_len - back];
+                if s.has_images && t == img_tok { pad } else { t }
+            } else {
+                pad
+            }
+        };
+        [get_h(0), get_h(1), get_h(2), get_h(3)]
+    }
+
+    fn slot_draft_span_ctx4(s: &ActiveSlot, drafts: &[i32], from: usize, to: usize, pad: i32, img_tok: i32) -> Vec<[i32; 4]> {
+        let end = to.min(drafts.len());
+        if from >= end {
+            return Vec::new();
+        }
+        let base_len = s.all_tokens.len().saturating_sub(1);
+        let get_tok = |rel_j: isize| -> i32 {
+            if rel_j < 0 {
+                let abs_i = (base_len as isize) + rel_j;
+                if abs_i < 0 {
+                    pad
+                } else {
+                    let t = s.all_tokens[abs_i as usize];
+                    if s.has_images && t == img_tok { pad } else { t }
+                }
+            } else if rel_j == 0 {
+                s.root_tok
+            } else {
+                drafts[(rel_j as usize) - 1]
+            }
+        };
+        let mut out = Vec::with_capacity(end - from);
+        for d_idx in from..end {
+            let j = (d_idx + 1) as isize;
+            out.push([get_tok(j), get_tok(j - 1), get_tok(j - 2), get_tok(j - 3)]);
+        }
+        out
     }
 
     fn apply_hybrid_speculation_adjustments(
@@ -807,7 +989,7 @@ impl SchedulerLoop {
             std::env::var("NAIZI_PLD_BYPASS_MIN_MATCH")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(5)
+                .unwrap_or(10)
         });
         let b = dec_indices.len();
         let mut lk_drafts: Vec<(Vec<i32>, bool, bool, usize)> = Vec::with_capacity(b);
@@ -880,7 +1062,7 @@ impl SchedulerLoop {
         k_d_use: usize,
         pad: i32,
         img_tok: i32,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<i32>, Vec<[i32; 4]>, Vec<u8>, Vec<usize>, [u32; 16], [i32; 16]) {
+    ) -> (usize, Vec<i32>, Vec<i32>, Vec<i32>, Vec<[i32; 4]>, Vec<u8>, Vec<usize>, [u32; 16], [i32; 16], Vec<(i32, i32, i32)>, Option<(i32, i32, i32, i32)>) {
         let b = dec_indices.len();
         let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
         let snap_items: Vec<(i32, i32, i32)> = dec_indices
@@ -907,6 +1089,7 @@ impl SchedulerLoop {
         let mut v_offs = Vec::with_capacity(b);
         let mut tree_mask_16 = [0xFFFFFFFFu32; 16];
         let mut tree_bidx_16 = [-1i32; 16];
+        let mut tree_spec: Option<(i32, i32, i32, i32)> = None;
 
         for (bi, &idx) in dec_indices.iter().enumerate() {
             v_offs.push(v_slots.len());
@@ -942,7 +1125,7 @@ impl SchedulerLoop {
                 }
             }
             if bi == 0 && tree_active {
-                self.append_tree_spec_branches(
+                let ts = self.append_tree_spec_branches(
                     idx,
                     base_len,
                     base_pos,
@@ -964,6 +1147,7 @@ impl SchedulerLoop {
                     &mut tree_mask_16,
                     &mut tree_bidx_16,
                 );
+                tree_spec = Some(ts);
             }
             let lq = self.active[idx].params.lora_scale_q8;
             let target_rows = v_slots.len();
@@ -971,8 +1155,7 @@ impl SchedulerLoop {
                 v_lora_rows.push(lq);
             }
         }
-        self.engine.snapshot_kv_batch(snap_items);
-        (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16)
+        (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16, snap_items, tree_spec)
     }
 
     fn append_tree_spec_branches(
@@ -997,7 +1180,7 @@ impl SchedulerLoop {
         v_ctx4: &mut Vec<[i32; 4]>,
         tree_mask_16: &mut [u32; 16],
         tree_bidx_16: &mut [i32; 16],
-    ) {
+    ) -> (i32, i32, i32, i32) {
         let slot_id = {
             let s = &self.active[idx];
             let get_hist = |off_back: usize| -> i32 {
@@ -1052,15 +1235,7 @@ impl SchedulerLoop {
             }
             s.slot_id
         };
-        self.engine.set_tree_spec(
-            true,
-            slot_id,
-            base_pos + 1,
-            k_a_use,
-            (k_b_use + k_c_use + k_d_use) as i32,
-            tree_mask_16,
-            tree_bidx_16,
-        );
+        (slot_id, base_pos + 1, k_a_use, (k_b_use + k_c_use + k_d_use) as i32)
     }
 
     pub(super) fn verify_and_commit_speculative(&mut self, dec_indices: &[usize], batch: SpeculativeBatch) {
@@ -1093,6 +1268,8 @@ impl SchedulerLoop {
             k_d_use,
             tree_mask_16,
             tree_bidx_16,
+            snap_items,
+            tree_spec,
         } = batch;
         let b = dec_indices.len();
         let eos = self.eos;
@@ -1104,12 +1281,15 @@ impl SchedulerLoop {
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
         let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
         let use_emc = !all_greedy && DsparkSampleParams::emc_enabled_for(b);
+        let ts_arg = tree_spec.map(|(sl, bp, ka, kb)| (sl, bp, ka, kb, &tree_mask_16, &tree_bidx_16));
 
-                    //4d. ONE 40-layer Main Model Verify CUDA Graph (Greedy Argmax or Exact Top-64 for EMC / Gumbel-Max!)
+                    //4d. ONE fused 1-RPC 40-layer Main Model Verify CUDA Graph (tree_set + snapshot_kv + early L1 Engram + Verify!)
                     let t_ver_start = if trace_dec { Some(std::time::Instant::now()) } else { None };
                     try_step!(self, (), self.engine.set_lora_rows(&v_lora_rows), "spec_verify_lora");
                     let (target_toks, all_top64_opt, eng_ms, ver_ms): (Vec<i32>, Option<Vec<Vec<(i32, f32)>>>, f64, f64) = if all_greedy {
-                        let (toks, ems, vms) = try_step!(self, (), self.engine.forward_all_rows_argmax(
+                        let (toks, ems, vms) = try_step!(self, (), self.engine.verify_spec_step_argmax(
+                            ts_arg,
+                            &snap_items,
                             &v_slots,
                             &v_toks,
                             &v_pos,
@@ -1117,7 +1297,9 @@ impl SchedulerLoop {
                         ), "dspark_verify_argmax");
                         (toks, None, ems, vms)
                     } else if use_emc {
-                        let (all_top64, ems, vms) = try_step!(self, (), self.engine.forward_all_rows_top64(
+                        let (all_top64, ems, vms) = try_step!(self, (), self.engine.verify_spec_step_top64(
+                            ts_arg,
+                            &snap_items,
                             &v_slots,
                             &v_toks,
                             &v_pos,
@@ -1125,7 +1307,9 @@ impl SchedulerLoop {
                         ), "dspark_verify_top64");
                         (Vec::new(), Some(all_top64), ems, vms)
                     } else {
-                        let (all_top64, ems, vms) = try_step!(self, (), self.engine.forward_all_rows_top64(
+                        let (all_top64, ems, vms) = try_step!(self, (), self.engine.verify_spec_step_top64(
+                            ts_arg,
+                            &snap_items,
                             &v_slots,
                             &v_toks,
                             &v_pos,

@@ -98,9 +98,10 @@ impl NaiziSliceController {
         snapped.min(max_cap).max(1024.min(max_cap))
     }
 
-    /// Number of decode steps to execute between interleaved prefill slices to keep client reserves healthy.
+    /// Extra decode steps to budget after the 1 decode step that already executes when `run_prefill_phase` returns false.
+    /// Setting `0` on TP4 executes exactly 1 interleaved decode step per prefill slice (eliminating double-decode drift on C4!).
     pub fn decode_steps_per_slice(&self, _avg_accept_tokens: f32, _n_prefilling: usize, is_tp4: bool) -> usize {
-        if is_tp4 { 1 } else { 3 }
+        if is_tp4 { 0 } else { 2 }
     }
 }
 
@@ -125,9 +126,9 @@ mod tests {
         let c_code = ctrl.select_interleave_chunk(24576, 5.0, 1, true);
         assert!(c_code >= c_prose && c_code <= 8192, "got {}", c_code);
 
-        // Multi-prefill backlog (>= 2 active prefills) uses 16384-tok SP4 slices + 1 decode step
+        // Multi-prefill backlog (>= 2 active prefills) uses 16384-tok SP4 slices + 0 extra budget (= 1 decode step)
         assert_eq!(ctrl.select_interleave_chunk(24576, 1.5, 3, true), 16384);
-        assert_eq!(ctrl.decode_steps_per_slice(1.5, 3, true), 1);
+        assert_eq!(ctrl.decode_steps_per_slice(1.5, 3, true), 0);
 
         // Slow prefill observation shrinks single-intruder slice to protect decode ITL
         ctrl.observe_prefill(4096, 800.0);

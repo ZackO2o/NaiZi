@@ -18,9 +18,12 @@ pub struct ThinkingGuardConfig {
 impl Default for ThinkingGuardConfig {
     fn default() -> Self {
         Self {
-            default_budget: 8192,
-            low_budget: 3500,
-            medium_budget: 10240,
+            // DeepSeek-V4.1-Flash natively obeys in-template `reasoning_effort` (50/75/100);
+            // keep all default safety ceilings aligned at 12288 (bounded by max_tokens - reserve)
+            // so long multi-step reasoning chains are never severed mid-sentence at 3500 tokens.
+            default_budget: 12288,
+            low_budget: 12288,
+            medium_budget: 12288,
             high_budget: 12288,
             answer_reserve_ratio_num: 1,
             answer_reserve_ratio_den: 4,
@@ -230,9 +233,9 @@ mod tests {
         assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 640);
         // Explicit thinking budget still honors 25% answer reserve.
         assert_eq!(resolve_thinking_budget(true, 4096, Some(3072), Some("high")), 3072);
-        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("low")), 3500);
+        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("low")), 4096);
         assert_eq!(resolve_thinking_budget(true, 8192, None, Some("high")), 4096);
-        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("low")), 3500);
+        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("low")), 12288);
         assert_eq!(resolve_thinking_budget(true, 16384, None, Some("high")), 12288);
         assert_eq!(resolve_thinking_budget(true, 64, None, None), 32);
         assert_eq!(resolve_thinking_budget(true, 12, None, None), 12);
@@ -318,8 +321,8 @@ mod tests {
         assert_eq!(resolve_thinking_budget(true, 0, Some(512), None), 0);
         assert_eq!(resolve_thinking_budget(true, 2048, Some(0), None), 16);
         assert!(
-            resolve_thinking_budget(true, 8192, None, Some("high"))
-                > resolve_thinking_budget(true, 8192, None, Some("low"))
+            resolve_thinking_budget(true, 32768, None, Some("max"))
+                > resolve_thinking_budget(true, 32768, None, Some("low"))
         );
     }
 }

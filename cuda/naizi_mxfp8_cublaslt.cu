@@ -261,11 +261,18 @@ struct MxFp8LtCtx {
         }
 
         int best_idx = 0;
+        static int force_retune = -1;
+        if (force_retune < 0) {
+            const char* e = getenv("NAIZI_LT_RETUNE");
+            force_retune = (e && e[0] == '1') ? 1 : 0;
+        }
         bool is_tune_m = (M >= 512) && (((M & (M - 1)) == 0) || ((M & 511) == 0));
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap_st);
         bool reused_algo = false;
-        if (!is_tune_m && M >= 512) {
+        // Reuse any compatible prewarmed/cached M>=512 algo for the same (N, K, ldD) to eliminate
+        // 150-540 ms live cuBLASLt autotune stalls on arbitrary prompt lengths (e.g. M=3856 / 4608).
+        if (!force_retune && M >= 512) {
             int best_ci = -1;
             int best_diff = 1 << 30;
             for (int i = 0; i < cache_len; ++i) {
@@ -1049,12 +1056,13 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sf, sizeof(w_sf));
     cublasLtMatmulDescSetAttribute(g_ctx.desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_sf, sizeof(a_sf));
     const int ms[6] = {8192, 4096, 3840, 2048, 1024, 512};
-    const int shapes[9][3] = {
+    const int shapes[10][3] = {
         {1280,  5120, 1280},
         {512,   5120, 512},
         {8192,  1280, 8192},
         {4096,  1280, 4096},
         {5120,  4096, 5120},
+        {5120,  8192, 5120},
         {25600, 6144, 25600},
         {10240, 1280, 10240},
         {2304,  5120, 2304},
@@ -1063,7 +1071,7 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(cudaStream_t stream) 
     cublasLtMatrixLayout_t layA, layB, layD;
     cublasLtMatmulAlgo_t algo;
     for (int mi = 0; mi < 6; ++mi) {
-        for (int si = 0; si < 9; ++si) {
+        for (int si = 0; si < 10; ++si) {
             bool cached = false;
             bool ok = g_ctx.find_or_tune_plan(
                 ms[mi], shapes[si][0], shapes[si][1], shapes[si][2],

@@ -203,6 +203,8 @@ pub(crate) const RPC_TAG_DRAFT_DSPARK_LOCAL: u8 = 24;
 pub(crate) const RPC_TAG_STEP_TOKENS_COMPACT: u8 = 25;
 pub(crate) const RPC_TAG_SET_LORA_MASK: u8 = 26;
 pub(crate) const RPC_TAG_SWAP_LORA: u8 = 27;
+pub(crate) const RPC_TAG_WARM_ENGRAM_L1: u8 = 28;
+pub(crate) const RPC_TAG_VERIFY_SPEC_STEP: u8 = 29;
 
 #[inline]
 pub(crate) fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -423,6 +425,67 @@ pub(crate) fn encode_rpc_step_tokens_split(
         use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos,
         None, false, split_l0_engram,
     );
+}
+
+pub(crate) fn encode_rpc_warm_engram_l1(tx: &mut Vec<u8>, ctx4_batch: &[[i32; 4]]) {
+    tx.clear();
+    tx.push(RPC_TAG_WARM_ENGRAM_L1);
+    push_u32(tx, ctx4_batch.len() as u32);
+    if !ctx4_batch.is_empty() {
+        // SAFETY: `[i32; 4]` is contiguous POD with alignment 4 and size 16 bytes.
+        let flat = unsafe { std::slice::from_raw_parts(ctx4_batch.as_ptr() as *const i32, ctx4_batch.len() * 4) };
+        push_i32_slice(tx, flat);
+    }
+}
+
+pub(crate) fn encode_rpc_verify_spec_step(
+    tx: &mut Vec<u8>,
+    tree_spec: Option<(i32, i32, i32, i32, &[u32; 16], &[i32; 16])>,
+    snap_items: &[(i32, i32, i32)],
+    slot_ids: &[i32],
+    positions: &[i32],
+    token_ids: &[i32],
+    ctx4_batch: &[[i32; 4]],
+    use_engram: bool,
+    use_cuda_graph: bool,
+    head_mode: HeadMode,
+    split_l0_engram: bool,
+) {
+    let m = slot_ids.len() as u32;
+    let has_tree = tree_spec.is_some();
+    let flags: u8 = (use_engram as u8)
+        | ((use_cuda_graph as u8) << 1)
+        | ((head_mode as u8) << 2)
+        | ((has_tree as u8) << 5)
+        | (((use_engram && split_l0_engram) as u8) << 7);
+    tx.clear();
+    tx.push(RPC_TAG_VERIFY_SPEC_STEP);
+    push_u32(tx, m);
+    tx.push(flags);
+    push_u32(tx, snap_items.len() as u32);
+    for &(sl, bp, cnt) in snap_items {
+        push_i32(tx, sl);
+        push_i32(tx, bp);
+        push_i32(tx, cnt);
+    }
+    if let Some((t_sl, t_bp, t_ka, t_kb, mask_16, b_idx_16)) = tree_spec {
+        push_i32(tx, t_sl);
+        push_i32(tx, t_bp);
+        push_i32(tx, t_ka);
+        push_i32(tx, t_kb);
+        for &mv in mask_16 {
+            push_u32(tx, mv);
+        }
+        push_i32_slice(tx, b_idx_16);
+    }
+    push_i32_slice(tx, slot_ids);
+    push_i32_slice(tx, positions);
+    push_i32_slice(tx, token_ids);
+    if use_engram {
+        // SAFETY: `[i32; 4]` is contiguous POD with alignment 4 and size 16 bytes.
+        let flat = unsafe { std::slice::from_raw_parts(ctx4_batch.as_ptr() as *const i32, ctx4_batch.len() * 4) };
+        push_i32_slice(tx, flat);
+    }
 }
 
 pub(crate) fn encode_rpc_step_tokens(

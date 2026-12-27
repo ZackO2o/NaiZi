@@ -1113,8 +1113,16 @@ impl UringEngramReader {
 
         let mut decoded_unique: Vec<[u16; 256]> = vec![[0u16; 256]; unique_misses.len()];
         let has_packed = table.packed_scales.is_some();
-        // Parallel Cortex-X925 io_uring dispatch for single-layer decode misses (>= 24 rows, e.g. M=3..16 cold L1!)
-        if order.len() >= 24 {
+        static PAR_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let par_min = *PAR_MIN.get_or_init(|| {
+            std::env::var("NAIZI_ENGRAM_PAR_MIN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(24)
+                .clamp(16, 1024)
+        });
+        // Parallel Cortex-X925 io_uring dispatch for decode misses >= par_min (small batches run 0-wakeup single-ring!)
+        if order.len() >= par_min {
             let n_w = PARALLEL_ENGRAM_WORKERS.min((order.len() + 15) / 16).max(2);
             let per_w = (order.len() + n_w - 1) / n_w;
             let ps0 = table.packed_scales.as_ref().map(|p| p.raw_parts());
@@ -1818,6 +1826,22 @@ impl UringEngramEngine {
         } else {
             self.reader.gather_rows_bf16(&self.tables[engram_idx], engram_idx as u64, &row_ids, out_bf16)
         }
+    }
+
+    /// Pre-warm L1 Engram `hot_cache` for upcoming speculative verify tokens while GPU runs D-Spark / Chain-2/3/4.
+    /// Zero output allocation when all rows already hit RAM; misses populate `hot_cache` before Layer 1.
+    pub fn warm_l1_cache(&mut self, ctx4_batch: &[[i32; 4]]) -> Result<()> {
+        let m = ctx4_batch.len();
+        if m == 0 {
+            return Ok(());
+        }
+        let mut row_ids = Vec::with_capacity(m * 24);
+        for &c4 in ctx4_batch {
+            let r24 = self.hash_4gram(0, c4);
+            row_ids.extend_from_slice(&r24);
+        }
+        let mut scratch = vec![0u16; row_ids.len() * 256];
+        self.reader.gather_rows_bf16(&self.tables[0], 0u64, &row_ids, &mut scratch)
     }
 
     /// Start the background 7 ms NVMe APST keepalive on the Engram shard fd (idempotent).

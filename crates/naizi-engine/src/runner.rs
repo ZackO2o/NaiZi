@@ -774,27 +774,30 @@ impl LocalGpuRunner {
                 std::env::var("NAIZI_PROFILE_DEC").map(|v| v == "1").unwrap_or(false)
             });
             if use_cuda_graph && !prof_bypass_graph && m <= 192 && head_mode != HeadMode::LastLogits && head_mode != HeadMode::PrefillOnly && yoco_keep < 0 && yoco_swa_min_pos == 0 {
-                //6-tier context-bucketed CUDA Graph key:
+                //7-tier context-bucketed CUDA Graph key:
                 //  b0 (<512):   skip all 24 Indexers (iota, -62MB DRAM & -120 launches/step!)
                 //  b1 (<1024):  skip 18 ratio=2 Indexers (-46MB DRAM & -90 launches/step!)
                 //  b2 (<8192):  score_stride=4096/8192 (tight 1K..8K code/prose decode bucket!)
-                //  b3 (<64K):   score_stride=64K (idx_sub_m=256, 1 MXFP4 launch!)
-                //  b4 (<256K):  score_stride=256K (idx_sub_m=64)
-                //  b5 (1M):     score_stride=max_comp_len (1M, idx_sub_m=16)
+                //  b3 (<24K):   score_stride=12288/24576 (tight L2-hot 8K..24K C4 16K bucket, 5.3x smaller!)
+                //  b4 (<64K):   score_stride=64K (idx_sub_m=256, 1 MXFP4 launch!)
+                //  b5 (<256K):  score_stride=256K (idx_sub_m=64)
+                //  b6 (1M):     score_stride=max_comp_len (1M, idx_sub_m=16)
                 let ctx_bucket: u8 = if max_batch_pos < 512 {
                     0
                 } else if max_batch_pos < 1024 {
                     1
                 } else if max_batch_pos < 8_192 {
                     2
-                } else if max_batch_pos < 65_536 {
+                } else if max_batch_pos < 24_576 {
                     3
-                } else if max_batch_pos < 262_144 {
+                } else if max_batch_pos < 65_536 {
                     4
-                } else {
+                } else if max_batch_pos < 262_144 {
                     5
+                } else {
+                    6
                 };
-                let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -6, 3 => -2, 4 => -3, _ => -1 };
+                let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -6, 3 => -7, 4 => -2, 5 => -3, _ => -1 };
                 let lora_active = self.scratch.active_lora.load(std::sync::atomic::Ordering::Relaxed) && self.weights.lora.is_some();
                 // `single_slot` is only read on SP4 prefill (`m >= 1024`); decode graphs (`m <= 192`) are slot-count invariant.
                 let key = (m, use_engram, head_mode, ctx_bucket, false, lora_active);
@@ -937,14 +940,16 @@ impl LocalGpuRunner {
             1
         } else if max_batch_pos < 8_192 {
             2
-        } else if max_batch_pos < 65_536 {
+        } else if max_batch_pos < 24_576 {
             3
-        } else if max_batch_pos < 262_144 {
+        } else if max_batch_pos < 65_536 {
             4
-        } else {
+        } else if max_batch_pos < 262_144 {
             5
+        } else {
+            6
         };
-        let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -6, 3 => -2, 4 => -3, _ => -1 };
+        let graph_pos_sentinel: i32 = match ctx_bucket { 0 => -4, 1 => -5, 2 => -6, 3 => -7, 4 => -2, 5 => -3, _ => -1 };
         let lora_active = self.scratch.active_lora.load(std::sync::atomic::Ordering::Relaxed) && self.weights.lora.is_some();
         // `single_slot` is only read on SP4 prefill (`m >= 1024`); decode graphs (`m <= 192`) are slot-count invariant.
         let key = (m, head_mode, ctx_bucket, false, lora_active);
