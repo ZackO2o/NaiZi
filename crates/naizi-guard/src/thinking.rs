@@ -78,12 +78,14 @@ pub struct ThinkingGuardConfig {
 impl Default for ThinkingGuardConfig {
     fn default() -> Self {
         Self {
-            // DeepSeek-V4.1-Flash natively obeys in-template `reasoning_effort` (50/75/100);
-            // keep all default safety ceilings aligned at 12288 (bounded by max_tokens - reserve)
-            // so long multi-step reasoning chains are never severed mid-sentence at 3500 tokens.
+            // Effort-tiered thinking safety ceilings (always bounded by `max_tokens - answer_reserve`):
+            // - minimal/low: 4096 (prevents low-effort agent turns from spiraling into 12K dumps)
+            // - medium:      8192
+            // - high/default: 12288
+            // - max:         usize::MAX (bounded only by answer reserve)
             default_budget: 12288,
-            low_budget: 12288,
-            medium_budget: 12288,
+            low_budget: 4096,
+            medium_budget: 8192,
             high_budget: 12288,
             answer_reserve_ratio_num: 1,
             answer_reserve_ratio_den: 4,
@@ -334,9 +336,11 @@ mod tests {
         assert_eq!(resolve_thinking_budget(true, 512, None, Some("high")), 384);
         assert_eq!(resolve_thinking_budget(true, 4096, None, Some("low")), 3072);
         assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 3072);
-        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("low")), 6144);
+        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("low")), 4096);
+        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("medium")), 6144);
         assert_eq!(resolve_thinking_budget(true, 8192, None, Some("high")), 6144);
-        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("low")), 12288);
+        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("low")), 4096);
+        assert_eq!(resolve_thinking_budget(true, 16384, None, Some("medium")), 8192);
         assert_eq!(resolve_thinking_budget(true, 16384, None, Some("high")), 12288);
         assert_eq!(resolve_thinking_budget(true, 64, None, None), 32);
         assert_eq!(resolve_thinking_budget(true, 12, None, None), 12);
