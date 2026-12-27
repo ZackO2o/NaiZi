@@ -11,6 +11,7 @@ pub(crate) struct LoopBreakCounters {
     pub(crate) total: Arc<AtomicU64>,
     pub(crate) thinking: Arc<AtomicU64>,
     pub(crate) answer: Arc<AtomicU64>,
+    pub(crate) spiral: Arc<AtomicU64>,
 }
 
 /// Live closed-form throughput-optimal speculative draft-width controller (`NAIZI_DRAFT_WIDTH_GUARD`).
@@ -1160,6 +1161,19 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
                     });
                     return true;
                 }
+            } else if self.in_thinking
+                && self.thinking_tokens >= 1024
+                && naizi_guard::has_fuzzy_thinking_spiral(phase_ids, 512, 64)
+            {
+                loop_breaks.total.fetch_add(1, Ordering::Relaxed);
+                loop_breaks.spiral.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "[NaiZi Guard] loop_break phase=thinking_spiral slot={} think_toks={} total_gen={} action=force_close_think",
+                    self.slot_id,
+                    self.thinking_tokens,
+                    self.generated_ids.len()
+                );
+                self.force_close_think = true;
             }
         }
 

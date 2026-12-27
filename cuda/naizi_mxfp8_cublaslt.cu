@@ -927,10 +927,22 @@ void mxfp8_wo_a_to_mxfp8_swz_3stage_kernel(
     }
 }
 
-struct SwzWsfCacheEntry {
+struct SwzWsfCacheKey {
+    const uint8_t* ptr;
     int N;
     int K;
-    uint8_t* swz_dev;
+    bool operator==(const SwzWsfCacheKey& o) const {
+        return ptr == o.ptr && N == o.N && K == o.K;
+    }
+};
+
+struct SwzWsfCacheKeyHash {
+    size_t operator()(const SwzWsfCacheKey& k) const {
+        size_t h = std::hash<const void*>{}(k.ptr);
+        h ^= static_cast<size_t>(k.N) * 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.K) * 0xBF58476D1CE4E5B9ULL + (h << 6) + (h >> 2);
+        return h;
+    }
 };
 
 static const void* get_or_expand_w_sf(
@@ -940,14 +952,15 @@ static const void* get_or_expand_w_sf(
     const int k_blk_pad = (k_blk + 3) & ~3;
     const int n_pad = (N + 127) & ~127;
     const size_t w_sf_bytes = static_cast<size_t>(n_pad) * k_blk_pad;
+    const SwzWsfCacheKey key{w_scale_blk32, N, K};
 
     static std::mutex g_wsf_mu;
-    static std::unordered_map<const uint8_t*, SwzWsfCacheEntry> g_wsf_cache;
+    static std::unordered_map<SwzWsfCacheKey, uint8_t*, SwzWsfCacheKeyHash> g_wsf_cache;
     {
         std::lock_guard<std::mutex> lk(g_wsf_mu);
-        auto it = g_wsf_cache.find(w_scale_blk32);
-        if (it != g_wsf_cache.end() && it->second.N == N && it->second.K == K) {
-            return it->second.swz_dev;
+        auto it = g_wsf_cache.find(key);
+        if (it != g_wsf_cache.end()) {
+            return it->second;
         }
     }
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
@@ -961,15 +974,12 @@ static const void* get_or_expand_w_sf(
                 w_scale_blk32, dev_buf, N, k_blk, k_blk_pad
             );
             std::lock_guard<std::mutex> lk(g_wsf_mu);
-            auto ins = g_wsf_cache.emplace(w_scale_blk32, SwzWsfCacheEntry{N, K, dev_buf});
+            auto ins = g_wsf_cache.emplace(key, dev_buf);
             if (!ins.second) {
                 cudaFree(dev_buf);
-                if (ins.first->second.N == N && ins.first->second.K == K) {
-                    return ins.first->second.swz_dev;
-                }
-            } else {
-                return dev_buf;
+                return ins.first->second;
             }
+            return dev_buf;
         }
     }
     if (capturing && (w_sf_bytes > g_ctx.w_sf_cap || g_ctx.d_w_sf == nullptr)) return nullptr;

@@ -131,6 +131,7 @@ pub async fn run_http_server(engine: NaiZiEngine, cfg: ServerConfig) -> Result<(
         total: Arc::clone(&loop_breaks),
         thinking: Arc::clone(&loop_breaks_thinking),
         answer: Arc::clone(&loop_breaks_answer),
+        spiral: Arc::clone(&loop_breaks_spiral),
     };
     scheduler::spawn_scheduler_thread(
         engine,

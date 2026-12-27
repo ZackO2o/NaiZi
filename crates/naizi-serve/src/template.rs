@@ -543,11 +543,15 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
                         if !arr.is_empty() {
-                            // Literal-safe structural DSML re-encoding (PR #39):
-                            // Encode structural DSML wrapper tags separately from parameter values and neutralize
-                            // injected control/DSML look-alike tokens inside argument payloads!
-                            let prefix = if txt.is_empty() { "<｜DSML｜function_calls>\n" } else { "\n<｜DSML｜function_calls>\n" };
-                            encode_text_chunked_fast(tokenizer, prefix, &mut ids)?;
+                            // Literal-safe contiguous DSML re-encoding:
+                            // Neutralize injected control tokens inside every parameter value BEFORE
+                            // assembling the native DSML block so BPE merges across `>` / `</｜DSML｜`
+                            // stay 100% identical to DeepSeek-V4.1 training boundaries.
+                            let mut block = String::new();
+                            if !txt.is_empty() {
+                                block.push('\n');
+                            }
+                            block.push_str("<｜DSML｜function_calls>\n");
                             for item in arr {
                                 let fn_obj = item.get("function").unwrap_or(item);
                                 let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -556,27 +560,11 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                                     Some(other) => other.clone(),
                                     None => json!({}),
                                 };
-                                encode_text_chunked_fast(tokenizer, &format!("<｜DSML｜invoke name=\"{}\">\n", name), &mut ids)?;
-                                if let Some(obj) = args_val.as_object() {
-                                    for (k, v) in obj {
-                                        let (is_str, raw_val) = match v {
-                                            Value::String(s) => (true, s.clone()),
-                                            other => (false, serde_json::to_string(other).unwrap_or_default()),
-                                        };
-                                        let open_p = format!(
-                                            "<｜DSML｜parameter name=\"{}\" string=\"{}\">",
-                                            k,
-                                            if is_str { "true" } else { "false" }
-                                        );
-                                        encode_text_chunked_fast(tokenizer, &open_p, &mut ids)?;
-                                        let safe_val = naizi_guard::neutralize_injected_control_tokens(&raw_val);
-                                        encode_text_chunked_fast(tokenizer, &safe_val, &mut ids)?;
-                                        encode_text_chunked_fast(tokenizer, "</｜DSML｜parameter>\n", &mut ids)?;
-                                    }
-                                }
-                                encode_text_chunked_fast(tokenizer, "</｜DSML｜invoke>\n", &mut ids)?;
+                                block.push_str(&format_dsml_invoke(name, &args_val));
+                                block.push('\n');
                             }
-                            encode_text_chunked_fast(tokenizer, "</｜DSML｜function_calls>", &mut ids)?;
+                            block.push_str("</｜DSML｜function_calls>");
+                            encode_text_chunked_fast(tokenizer, &block, &mut ids)?;
                         }
                     } else if !tc.is_null() {
                         let fallback = format!("\n<tool_call>{}</tool_call>", tc);
