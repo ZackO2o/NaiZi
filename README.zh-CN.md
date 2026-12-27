@@ -15,8 +15,8 @@
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
   <img src="https://img.shields.io/badge/正式版-v1.2.0-22d3ee?style=flat-square" alt="Release v1.2.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_2.3-91.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 91.8" />
-  <img src="https://img.shields.io/badge/Quality-24.7_(12%2F12)-10b981?style=flat-square" alt="Quality 24.7 (12/12)" />
+  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8" />
+  <img src="https://img.shields.io/badge/Quality-23.7_(12%2F12)-10b981?style=flat-square" alt="Quality 23.7 (12/12)" />
   <img src="https://img.shields.io/badge/开源协议-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/精度契约-100%25_原生无损-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_锁频-2200_MHz-06b6d4?style=flat-square" alt="2200 MHz Locked" />
@@ -40,7 +40,7 @@
 
 | 核心能力 | 真机实测成绩 | 通俗换算（普通人一眼秒懂） | 专业测试口径与实证 |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`91.8` (`+2.5`)** | **质量 `24.7` (`12/12`) 并列第一 · 保真 `0.86942` 最低 NLL · 并发 `7.3` 全榜第一** | 单会话纯默认参数（`5cbd3dc`）· `24/24` 针测 · `6/6` 能力探针全通 |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8`** (`90.76`) | **质量 `12/12` 全通 (`16.0/16.0`) · 保真 `0.86942` 最低 NLL · 原生并发 `7.3` 第一** | 单会话纯默认参数（`5cbd3dc`）· `24/24` 针测 · `6/6` 能力探针全通 |
 | **冷启动长文阅读 (`cached=0`)** | **`17,512 tok/s`** | 从零读完一本 **2.5 万字中篇小说仅需 `1.95 秒`**（零缓存） | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
 | **多人高并发集群 (`C2 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`44+ tok/s`** | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`**（`7.3` 第一）· `C=16` 峰值 **`660.0`** · `C=24+RST` **`271.8`** |
 | **单人实时打字速度 (`C=1`)** | **`133–142 tok/s`** | 比人眼阅读速度快 **`3–4 倍`**，JSON、代码与长思考丝滑直出 | Protocol 5 `varied-v1`（原版）：代码 **`102.2`** · 散文 **`72.8`** · 结构化 **`133.1`**（`5/5` 全通）· 交错 C4 **`14.98 s`**（R3 **`14.42 s`**） |
@@ -58,7 +58,7 @@
 引擎直接读取磁盘上的 **Hugging Face 官方原版无损 `safetensors` 权重**（`deepseek-ai/DeepSeek-V4.1-Flash-1214`）——**无需第三方转换格式**、**不做激活 FP4 有损近似**、**100% 完整 Top-6 MoE 路由**。
 
 - **100% 原生无损数值契约 & 双模型零损共存**：原生 Block-32 MXFP8 Attention/Shared MLP、MXFP4 384 专家 MoE、精确 BF16 LM Head、FP64 精度归约 RoPE（直达 `100 万` 上下文）、`189 GiB` 原生 FP8 Engram 与 `32L` BF16 视觉编码器；单集群可同时挂载官方原版权重与运行时隔离 BF16 LoRA，预填吞吐 **`1.00×` 持平**。
-- **Blackwell `sm_121a` 零溢出算子库（`487/487`, `MAX_REG=148`）**：单遍 `cnt=5..8` MXFP4 MoE Decode、Hybrid TC (`M>=12, hot>=3`)、Ring-4 800GbE SP4 3-Slice 流水线重叠、精确 BF16 单流 AllReduce、槽位无关 `ctx_b=0..3` CUDA Graph 预热、0-ULP 球界剪枝 CSA2 索引器、无偏 `KL=0` 批量推测解码（EMC + 4 分支 Tree-DSpark + 纯 Rust Blumer 后缀自动机）。
+- **Blackwell `sm_121a` 零溢出算子库（`487/487`, `MAX_REG=148`）**：单遍 `M<=23` 0-ULP SMEM Tier-1 HFMA2 MoE、Hybrid TC (`M>=24, hot>=3`)、Ring-4 800GbE SP4 3-Slice 流水线重叠、无损 MXFP8 Ring-4 AllReduce (`M>=16`)、SP4 `cuBLASLt` 零停顿预热、槽位无关 `ctx_b=0..3` CUDA Graph 预热、0-ULP 球界剪枝 CSA2 索引器、无偏 `KL=0` 批量推测解码（EMC + 4 分支 Tree-DSpark + 纯 Rust Blumer 后缀自动机）。
 - **零页缓存 `O_DIRECT + io_uring` Engram 与三级分片 KV 池**：`189 GiB` FP8 Engram 直读 NVMe 零污染 OS 页缓存（`0 B` Swap），搭配 3-bit 内存无损缩放表（`2.14 GiB`）、抗扫描 `S3-FIFO` 缓存、L0 GPU FP4 / L2 CX-7 RDMA / L3 NVMe 三级 CoW KV 池，以及分块边界短请求抢占调度。
 - **完整生产级 API 与 12 路故障看门狗**：原生兼容 OpenAI（`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`），内置 Prometheus `/metrics`、RFC 8259 增量 JSON 语法机、DSML 工具调用解析器与 12 路 First-Fault CAS `FatalWatchdog`。
 
@@ -78,7 +78,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ## 4. 快速部署（`4× GB10 · 2200 MHz 锁频 · 零环境变量`）
 
 ```bash
-# 1. 编译、运行全部 163 项单测与 0-Spill SASS 门禁审计
+# 1. 编译、运行全部 162 项单测与 0-Spill SASS 门禁审计
 RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo build --release
 bash scripts/audit_sass.sh target/release/naizi
