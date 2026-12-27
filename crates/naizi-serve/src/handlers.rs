@@ -110,7 +110,8 @@ fn normalize_anthropic_tool_choice(tc: Option<&Value>) -> Option<Value> {
 use futures_util::stream::StreamExt as _;
 use naizi_core::ParallelMode;
 use naizi_guard::{
-    read_thermal_zone_c, read_uma_mem_available_mib, resolve_valid_model, resolve_thinking_budget,
+    classify_answer_reserve_profile, read_thermal_zone_c, read_uma_mem_available_mib,
+    resolve_thinking_budget_for_profile, resolve_valid_model, AnswerReserveProfile,
     uma_guard_min_mib,
 };
 use serde_json::{json, Value};
@@ -406,6 +407,31 @@ fn resolve_default_thinking(
     )
 }
 
+fn infer_reserve_profile(messages: &[ChatMessage]) -> AnswerReserveProfile {
+    let Some(msg) = messages.iter().rev().find(|m| m.role == "user") else {
+        return AnswerReserveProfile::Standard;
+    };
+    match &msg.content {
+        Value::String(s) => classify_answer_reserve_profile(s),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(t);
+                    if text.len() > 4096 {
+                        return AnswerReserveProfile::Standard;
+                    }
+                }
+            }
+            classify_answer_reserve_profile(&text)
+        }
+        _ => AnswerReserveProfile::Standard,
+    }
+}
+
 /// Shared admission check (queue cap + UMA OOM floor + model validation) across all inference endpoints.
 fn admit_and_resolve_model(
     st: &Arc<AppState>,
@@ -601,11 +627,13 @@ pub(crate) async fn chat_completions_handler(
             }))).into_response();
         }
     };
-    let max_thinking_tokens = resolve_thinking_budget(
+    let reserve_profile = infer_reserve_profile(&req.messages);
+    let max_thinking_tokens = resolve_thinking_budget_for_profile(
         enable_thinking,
         max_tokens,
         req.max_thinking_tokens.or(req.thinking_budget).or(thinking_obj_budget),
         effort_str_owned.as_deref(),
+        reserve_profile,
     );
     let samp = match naizi_guard::validate_sampling_bounds(req.temperature, req.top_p, req.top_k, req.repetition_penalty) {
         Ok(s) => s,
@@ -1297,7 +1325,14 @@ pub(crate) async fn anthropic_messages_handler(
         Ok(s) => s,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), true),
     };
-    let max_thinking_tokens = resolve_thinking_budget(enable_thinking, max_tokens, explicit_budget, None);
+    let reserve_profile = infer_reserve_profile(&all_msgs);
+    let max_thinking_tokens = resolve_thinking_budget_for_profile(
+        enable_thinking,
+        max_tokens,
+        explicit_budget,
+        None,
+        reserve_profile,
+    );
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
     let user_salt = req.cache_salt.or(req.prompt_cache_key);
     let eff_cache_salt = merge_lora_cache_salt(user_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);
@@ -1754,7 +1789,14 @@ pub(crate) async fn responses_handler(
             }))).into_response();
         }
     };
-    let max_thinking_tokens = resolve_thinking_budget(enable_thinking, max_tokens, None, effort);
+    let reserve_profile = infer_reserve_profile(&msgs);
+    let max_thinking_tokens = resolve_thinking_budget_for_profile(
+        enable_thinking,
+        max_tokens,
+        None,
+        effort,
+        reserve_profile,
+    );
     let lora_scale_q8 = resolve_lora_scale_q8(&model, req.lora_scale);
     let user_salt = req.cache_salt.or(req.prompt_cache_key);
     let eff_cache_salt = merge_lora_cache_salt(user_salt, st.lora_epoch.load(Ordering::Relaxed), lora_scale_q8);

@@ -806,6 +806,32 @@ impl ActiveSlot {
         (false, p[0].0)
     }
 
+    #[inline]
+    pub(crate) fn effective_thinking_cap(&self) -> usize {
+        if self.params.max_thinking_tokens > 0 {
+            self.params.max_thinking_tokens
+        } else {
+            // Spontaneous `<think>` when enable_thinking=false: enforce strict cap and preserve final answer budget.
+            let reserve = (self.params.max_tokens / 4)
+                .max(48)
+                .min(self.params.max_tokens.saturating_sub(1));
+            self.params.max_tokens.saturating_sub(reserve).min(256).max(16)
+        }
+    }
+
+    /// Remaining thinking tokens before `TOK_THINK_END` must be injected (`None` if not in `<think>`).
+    /// Used by speculative planning so multi-token verify never overshoots `max_thinking_tokens`.
+    #[inline]
+    pub(crate) fn remaining_thinking_budget(&self) -> Option<usize> {
+        if !self.in_thinking {
+            return None;
+        }
+        if self.force_close_think {
+            return Some(0);
+        }
+        Some(self.effective_thinking_cap().saturating_sub(self.thinking_tokens))
+    }
+
     /// Returns true if the slot should force-inject `TOK_THINK_END` on the next uncommitted token
     /// (covers budgeted reasoning caps, spontaneous `<think>` overflow, and fuzzy repetition spirals).
     #[inline]
@@ -816,14 +842,7 @@ impl ActiveSlot {
         if self.force_close_think {
             return true;
         }
-        let cap = if self.params.max_thinking_tokens > 0 {
-            self.params.max_thinking_tokens
-        } else {
-            //Spontaneous `<think>` when enable_thinking=false: enforce strict cap and preserve final answer budget!
-            let reserve = (self.params.max_tokens / 4).max(48).min(self.params.max_tokens.saturating_sub(1));
-            self.params.max_tokens.saturating_sub(reserve).min(256).max(16)
-        };
-        self.thinking_tokens >= cap
+        self.thinking_tokens >= self.effective_thinking_cap()
     }
 
     ///O(1) incremental BPE tail decode using a 1-token prefix anchor (eliminates O(N^2) full-sequence re-decode!).
@@ -1551,5 +1570,28 @@ mod tests {
             g.observe_dspark(k, k, 5, &ver_ms);
         }
         assert_eq!(g.current_k(5), 5);
+    }
+
+    #[test]
+    fn remaining_thinking_budget_clamps_speculation_without_overshoot() {
+        let mut s = make_test_slot(0.0, 1.0);
+        s.params.max_tokens = 4096;
+        s.params.max_thinking_tokens = 640;
+        s.in_thinking = false;
+        assert_eq!(s.remaining_thinking_budget(), None);
+
+        s.in_thinking = true;
+        s.thinking_tokens = 637;
+        assert_eq!(s.remaining_thinking_budget(), Some(3));
+        assert!(!s.should_force_close_thinking());
+
+        s.thinking_tokens = 640;
+        assert_eq!(s.remaining_thinking_budget(), Some(0));
+        assert!(s.should_force_close_thinking());
+
+        s.thinking_tokens = 100;
+        s.force_close_think = true;
+        assert_eq!(s.remaining_thinking_budget(), Some(0));
+        assert!(s.should_force_close_thinking());
     }
 }

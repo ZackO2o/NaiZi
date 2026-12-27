@@ -1,6 +1,66 @@
 //! Thinking budget resolution, exact N-gram repetition loop breaker, and fuzzy 3-gram spiral detector.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
+
+/// Output-length profile controlling how implicit thinking budget balances `<think>` vs visible answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerReserveProfile {
+    /// General reasoning, math, QA, concise code, and tool calls:
+    /// reserves 25% of `max_tokens` (min 32) so thinking can use up to 75% (e.g., 3072 at 4096).
+    Standard,
+    /// Long standalone structured-artifact generation (SVG, standalone HTML/Canvas/WebGL):
+    /// reserves enough answer space (e.g., 3456 at 4096, 4096 at 8192) so complete markup closes cleanly.
+    LongMarkup,
+}
+
+fn contains_ascii_word(haystack_lower: &str, needle: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let nlen = needle.len();
+    let mut off = 0usize;
+    while let Some(rel) = haystack_lower[off..].find(needle) {
+        let start = off + rel;
+        let end = start + nlen;
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        off = start + 1;
+    }
+    false
+}
+
+/// Classify whether the latest user prompt requests a long standalone markup/vector artifact
+/// that requires a larger visible-answer reserve when `max_tokens` is moderate (e.g., 4096..8192).
+pub fn classify_answer_reserve_profile(last_user_prompt: &str) -> AnswerReserveProfile {
+    let trimmed = last_user_prompt.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return AnswerReserveProfile::Standard;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if contains_ascii_word(&lower, "svg")
+        || lower.contains("single-file html")
+        || lower.contains("standalone html")
+        || lower.contains("complete html")
+        || lower.contains("html page")
+        || lower.contains("html5 canvas")
+        || contains_ascii_word(&lower, "webgl")
+    {
+        return AnswerReserveProfile::LongMarkup;
+    }
+    AnswerReserveProfile::Standard
+}
+
+fn env_thinking_max_pct() -> Option<usize> {
+    static PCT: OnceLock<Option<usize>> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("NAIZI_THINKING_MAX_PCT")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| (1..=95).contains(&v))
+    })
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThinkingGuardConfig {
@@ -38,11 +98,29 @@ pub fn resolve_thinking_budget(
     explicit: Option<usize>,
     reasoning_effort: Option<&str>,
 ) -> usize {
-    ThinkingGuard::new(ThinkingGuardConfig::default()).resolve_budget(
+    resolve_thinking_budget_for_profile(
         enable_thinking,
         max_tokens,
         explicit,
         reasoning_effort,
+        AnswerReserveProfile::Standard,
+    )
+}
+
+/// Resolve safe thinking token budget tailored to the prompt's `AnswerReserveProfile`.
+pub fn resolve_thinking_budget_for_profile(
+    enable_thinking: bool,
+    max_tokens: usize,
+    explicit: Option<usize>,
+    reasoning_effort: Option<&str>,
+    profile: AnswerReserveProfile,
+) -> usize {
+    ThinkingGuard::new(ThinkingGuardConfig::default()).resolve_budget_for_profile(
+        enable_thinking,
+        max_tokens,
+        explicit,
+        reasoning_effort,
+        profile,
     )
 }
 
@@ -62,6 +140,23 @@ impl ThinkingGuard {
         explicit: Option<usize>,
         reasoning_effort: Option<&str>,
     ) -> usize {
+        self.resolve_budget_for_profile(
+            enable_thinking,
+            max_tokens,
+            explicit,
+            reasoning_effort,
+            AnswerReserveProfile::Standard,
+        )
+    }
+
+    pub fn resolve_budget_for_profile(
+        &self,
+        enable_thinking: bool,
+        max_tokens: usize,
+        explicit: Option<usize>,
+        reasoning_effort: Option<&str>,
+        profile: AnswerReserveProfile,
+    ) -> usize {
         if !enable_thinking || max_tokens == 0 {
             return 0;
         }
@@ -76,24 +171,32 @@ impl ThinkingGuard {
                 _ => self.cfg.default_budget,
             }
         };
-        // Monotonically non-decreasing answer reserve & thinking cap across all max_tokens when no
-        // explicit thinking budget was requested:
-        //   - M <= 1280      : 50% answer reserve (cap grows 0 -> 640, reserve grows 0 -> 640)
-        //   - 1280 < M <= 4736: cap stays 640 while reserve grows 640 -> 4096 (at 4096: 640 think / 3456 answer)
-        //   - 4736 < M <= 16384: reserve stays 4096 while cap grows 640 -> 12288 (at 8192: 4096 think / 4096 answer)
-        //   - M > 16384      : default 25% answer reserve (reserve >= 4096, cap >= 12288)
         let base_reserve = (max_tokens * self.cfg.answer_reserve_ratio_num)
             / self.cfg.answer_reserve_ratio_den.max(1);
         let target_reserve = if explicit.is_some() || max_tokens < 256 {
             base_reserve
-        } else if max_tokens <= 1280 {
-            base_reserve.max(max_tokens / 2)
-        } else if max_tokens <= 4736 {
-            base_reserve.max(max_tokens.saturating_sub(640))
-        } else if max_tokens <= 16384 {
-            base_reserve.max(4096)
+        } else if let Some(pct) = env_thinking_max_pct() {
+            let max_think = (max_tokens.saturating_mul(pct)) / 100;
+            base_reserve.max(max_tokens.saturating_sub(max_think))
         } else {
-            base_reserve
+            match profile {
+                // Standard reasoning/math/code: preserve 25% answer reserve so thinking gets up to 75%
+                // (e.g., 384/128 at 512, 3072/1024 at 4096, 6144/2048 at 8192).
+                AnswerReserveProfile::Standard => base_reserve,
+                // Long standalone markup (SVG/HTML/WebGL): monotonically non-decreasing curve that keeps
+                // >=3712 answer tokens at 4096 (384 think) and >=4096 at 6144..16384 so rich markup closes cleanly.
+                AnswerReserveProfile::LongMarkup => {
+                    if max_tokens <= 768 {
+                        base_reserve.max(max_tokens / 2)
+                    } else if max_tokens <= 4480 {
+                        base_reserve.max(max_tokens.saturating_sub(384))
+                    } else if max_tokens <= 16384 {
+                        base_reserve.max(4096)
+                    } else {
+                        base_reserve
+                    }
+                }
+            }
         };
         let reserve = target_reserve
             .max(self.cfg.min_answer_reserve)
@@ -224,29 +327,74 @@ mod tests {
     #[test]
     fn thinking_budget_respects_efforts_and_reserves_answer_space() {
         assert_eq!(resolve_thinking_budget(false, 1024, None, Some("high")), 0);
-        // For max_tokens = 4096 (no explicit budget), reserve 3456 answer tokens (640 think)
-        // so both Base & LoRA models cleanly close long standalone XML/SVG/code in high effort mode.
-        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("low")), 640);
-        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 640);
-        // Explicit thinking budget still honors 25% answer reserve.
-        assert_eq!(resolve_thinking_budget(true, 4096, Some(3072), Some("high")), 3072);
+        // Standard profile: 75% thinking / 25% answer reserve so math/reasoning/code gets full CoT room.
+        assert_eq!(resolve_thinking_budget(true, 512, None, Some("high")), 384);
+        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("low")), 3072);
+        assert_eq!(resolve_thinking_budget(true, 4096, None, Some("high")), 3072);
         assert_eq!(resolve_thinking_budget(true, 8192, None, Some("low")), 3500);
-        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("high")), 4096);
+        assert_eq!(resolve_thinking_budget(true, 8192, None, Some("high")), 6144);
         assert_eq!(resolve_thinking_budget(true, 16384, None, Some("low")), 3500);
         assert_eq!(resolve_thinking_budget(true, 16384, None, Some("high")), 12288);
         assert_eq!(resolve_thinking_budget(true, 64, None, None), 32);
         assert_eq!(resolve_thinking_budget(true, 12, None, None), 12);
-        // Verify strict monotonicity of both thinking budget and reserved answer space across 256..=32768
-        let mut prev_t = 0usize;
-        let mut prev_a = 0usize;
-        for m in [256usize, 400, 512, 1024, 1280, 2048, 4096, 4736, 6144, 8192, 12288, 16384, 32768] {
-            let t = resolve_thinking_budget(true, m, None, Some("high"));
-            let a = m.saturating_sub(t);
-            assert!(t >= prev_t, "thinking budget dropped at m={m}: {t} < {prev_t}");
-            assert!(a >= prev_a, "answer reserve dropped at m={m}: {a} < {prev_a}");
-            prev_t = t;
-            prev_a = a;
+        // LongMarkup profile: reserve 3712 answer tokens at 4096 (384 think) and 4096 at 8192
+        // so both Base & LoRA models cleanly close standalone SVG/HTML in high effort mode.
+        assert_eq!(
+            resolve_thinking_budget_for_profile(true, 4096, None, Some("low"), AnswerReserveProfile::LongMarkup),
+            384
+        );
+        assert_eq!(
+            resolve_thinking_budget_for_profile(true, 4096, None, Some("high"), AnswerReserveProfile::LongMarkup),
+            384
+        );
+        assert_eq!(
+            resolve_thinking_budget_for_profile(true, 4096, Some(3072), Some("high"), AnswerReserveProfile::LongMarkup),
+            3072
+        );
+        assert_eq!(
+            resolve_thinking_budget_for_profile(true, 8192, None, Some("high"), AnswerReserveProfile::LongMarkup),
+            4096
+        );
+        assert_eq!(
+            resolve_thinking_budget_for_profile(true, 16384, None, Some("high"), AnswerReserveProfile::LongMarkup),
+            12288
+        );
+        // Verify strict monotonicity of both thinking budget and reserved answer space for both profiles.
+        for profile in [AnswerReserveProfile::Standard, AnswerReserveProfile::LongMarkup] {
+            let mut prev_t = 0usize;
+            let mut prev_a = 0usize;
+            for m in [256usize, 400, 512, 1024, 1280, 2048, 4096, 4736, 6144, 8192, 12288, 16384, 32768] {
+                let t = resolve_thinking_budget_for_profile(true, m, None, Some("high"), profile);
+                let a = m.saturating_sub(t);
+                assert!(t >= prev_t, "thinking budget dropped ({profile:?}) at m={m}: {t} < {prev_t}");
+                assert!(a >= prev_a, "answer reserve dropped ({profile:?}) at m={m}: {a} < {prev_a}");
+                prev_t = t;
+                prev_a = a;
+            }
         }
+    }
+
+    #[test]
+    fn classify_answer_reserve_profile_distinguishes_markup_from_reasoning() {
+        assert_eq!(
+            classify_answer_reserve_profile("Generate an SVG of a pelican riding a bicycle."),
+            AnswerReserveProfile::LongMarkup
+        );
+        assert_eq!(
+            classify_answer_reserve_profile("Create a standalone HTML page with an interactive clock."),
+            AnswerReserveProfile::LongMarkup
+        );
+        assert_eq!(
+            classify_answer_reserve_profile("How many integers from 1 to 1000 reach 16 in their Collatz sequence?"),
+            AnswerReserveProfile::Standard
+        );
+        assert_eq!(
+            classify_answer_reserve_profile("Write a Python one-liner that prints the 10th Fibonacci number."),
+            AnswerReserveProfile::Standard
+        );
+        // Long documents mentioning "svg" stay Standard to avoid throttling long-context QA.
+        let long_doc = format!("{} svg {}", "x ".repeat(2500), "end");
+        assert_eq!(classify_answer_reserve_profile(&long_doc), AnswerReserveProfile::Standard);
     }
 
     #[test]

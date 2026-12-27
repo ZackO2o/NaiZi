@@ -72,12 +72,14 @@ impl SchedulerLoop {
                             } else {
                                 lk.len().min(4)
                             };
-                            // Never speculate past max_tokens (prevents wasted verify rows and preserves warm L1 KV cache!)
-                            let rem_tok_budget = self.active[dec_indices[bi]]
+                            // Never speculate past max_tokens or thinking budget (prevents wasted verify rows and thinking overshoot!)
+                            let s_lk = &self.active[dec_indices[bi]];
+                            let rem_tok_budget = s_lk
                                 .params
                                 .max_tokens
-                                .saturating_sub(self.active[dec_indices[bi]].generated_ids.len() + 1);
-                            lk_cap = lk_cap.min(rem_tok_budget);
+                                .saturating_sub(s_lk.generated_ids.len() + 1);
+                            let rem_think_budget = s_lk.remaining_thinking_budget().unwrap_or(usize::MAX);
+                            lk_cap = lk_cap.min(rem_tok_budget).min(rem_think_budget);
                             // Bucket wide B=1 jumps (>15) onto 4-row CUDA Graph boundaries (M=20/24/28/32 -> K=19/23/27/31)
                             if b == 1 && lk_cap > 15 {
                                 let m_tot = lk_cap + 1;
@@ -511,6 +513,7 @@ impl SchedulerLoop {
                         .map(|bi| {
                             let s = &self.active[dec_indices[bi]];
                             let rem_budget = s.params.max_tokens.saturating_sub(s.generated_ids.len() + 1);
+                            let rem_think = s.remaining_thinking_budget().unwrap_or(usize::MAX);
                             let base_cap = if b == 1 {
                                 if is_lookup_slot[0] { wide_k } else { 10usize }
                             } else if is_lookup_slot[bi] {
@@ -522,7 +525,7 @@ impl SchedulerLoop {
                             } else {
                                 5usize
                             };
-                            base_cap.min(rem_budget)
+                            base_cap.min(rem_budget).min(rem_think)
                         })
                         .collect();
                     let mut k_use_vec: Vec<usize> = slot_drafts
@@ -559,7 +562,7 @@ impl SchedulerLoop {
                                 lim_a: slot_drafts[0].len().min(max_k_per_slot[0]),
                                 calib: self.active[idx0].conf_calib,
                                 is_greedy: is_greedy0,
-                                tree_has_b: tree_has_b && max_k_per_slot[0] >= 2,
+                                tree_has_b: tree_has_b && max_k_per_slot[0] >= 3,
                                 tree_b_toks,
                                 tree_b_confs,
                                 tree_has_c: tree_has_c && max_k_per_slot[0] >= 3,
@@ -569,10 +572,11 @@ impl SchedulerLoop {
                                 eos,
                             };
                             let (best_ka, best_kb, best_kc, best_kd, best_gain) = select_b1_tree_horizon(&inp, step_cost_ms);
-                            k_use_vec[0] = best_ka;
-                            k_b_use = best_kb;
-                            k_c_use = best_kc;
-                            k_d_use = best_kd;
+                            let cap0 = max_k_per_slot[0];
+                            k_use_vec[0] = best_ka.min(cap0);
+                            k_b_use = best_kb.min(cap0);
+                            k_c_use = best_kc.min(cap0.saturating_sub(1));
+                            k_d_use = best_kd.min(cap0);
                             pred_gain_vec[0] = best_gain;
                         } else {
                             let calibs: Vec<f32> = dec_indices.iter().map(|&idx| self.active[idx].conf_calib).collect();

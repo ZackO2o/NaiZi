@@ -17,6 +17,7 @@ pub use system::{
     should_clamp_min_free_kbytes, uma_guard_min_mib,
 };
 pub use thinking::{
-    has_fuzzy_thinking_spiral, has_repetition_loop, resolve_thinking_budget,
-    should_break_repetition_loop, ThinkingGuard, ThinkingGuardConfig,
+    classify_answer_reserve_profile, has_fuzzy_thinking_spiral, has_repetition_loop,
+    resolve_thinking_budget, resolve_thinking_budget_for_profile, should_break_repetition_loop,
+    AnswerReserveProfile, ThinkingGuard, ThinkingGuardConfig,
 };
