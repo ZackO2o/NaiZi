@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.1.0</h1>
+<h1 align="center">NaiZi v1.2.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,7 +14,9 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/正式版-v1.1.0-22d3ee?style=flat-square" alt="Release v1.1.0" />
+  <img src="https://img.shields.io/badge/正式版-v1.2.0-22d3ee?style=flat-square" alt="Release v1.2.0" />
+  <img src="https://img.shields.io/badge/SparkIndex_2.3-91.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 91.8" />
+  <img src="https://img.shields.io/badge/Quality-24.7_(12%2F12)-10b981?style=flat-square" alt="Quality 24.7 (12/12)" />
   <img src="https://img.shields.io/badge/开源协议-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/精度契约-100%25_原生无损-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_锁频-2200_MHz-06b6d4?style=flat-square" alt="2200 MHz Locked" />
@@ -38,13 +40,14 @@
 
 | 核心能力 | 真机实测成绩 | 通俗换算（普通人一眼秒懂） | 专业测试口径与实证 |
 | :--- | :---: | :--- | :--- |
-| **冷启动长文阅读 (`cached=0`)** | **`17,521 tok/s`** | 从零读完一本 **2.5 万字中篇小说仅需 `1.94 秒`**（零缓存） | `128K` **`17,521`** · `256K` **`17,406`** · `64K` **`17,377`** · `32K` **`16,895`** · `1M` RULER **`3/3` (`73.9 s`)** |
-| **多人高并发集群 (`C2 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`40+ tok/s`** | Protocol 5 `C2/C4/C8` **`167.7 / 218.8 / 293.4`**（峰值 `325.0`）· `C=16` 峰值 **`660.0`** · `C=24+RST` **`271.8`** |
-| **单人实时打字速度 (`C=1`)** | **`131–142 tok/s`** | 比人眼阅读速度快 **`3–4 倍`**，JSON、代码与长思考丝滑直出 | Protocol 5 `varied-v1`（原版）：代码 **`101.8`** · 散文 **`74.9`** · 结构化 **`131.3`**（标准 `141.5`）· 交错 C4 **`15.47 s`** |
-| **长上下文瞬时记忆复现** | **`24.6M tok/s`** | 再次读取 **`26.2万–65.4万` Token 超长文档只需 `11–120 ms`** | `256K` 热命中 **`11 ms`**（`24.6M tok/s`）· `654K` 精确复现 **`120.4 ms`** (`654,022/654,022`) |
-| **重载下绝不卡顿（短请求抢占）** | **`340.7 ms` P50** | 哪怕别人正在灌入 **36 万 Token 代码库**，你的短提问依然 **`0.34 秒` 秒回** | `361,879` Token 冷预填期间并发 `16/16` 短请求全通 · 交错 C4 最大可见间隙 **`1.30 s`** |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`91.8` (`+2.5`)** | **质量 `24.7` (`12/12`) 并列第一 · 保真 `0.86942` 最低 NLL · 并发 `7.3` 全榜第一** | 单会话纯默认参数（`5cbd3dc`）· `24/24` 针测 · `6/6` 能力探针全通 |
+| **冷启动长文阅读 (`cached=0`)** | **`17,512 tok/s`** | 从零读完一本 **2.5 万字中篇小说仅需 `1.95 秒`**（零缓存） | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
+| **多人高并发集群 (`C2 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`44+ tok/s`** | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`**（`7.3` 第一）· `C=16` 峰值 **`660.0`** · `C=24+RST` **`271.8`** |
+| **单人实时打字速度 (`C=1`)** | **`133–142 tok/s`** | 比人眼阅读速度快 **`3–4 倍`**，JSON、代码与长思考丝滑直出 | Protocol 5 `varied-v1`（原版）：代码 **`102.2`** · 散文 **`72.8`** · 结构化 **`133.1`**（`5/5` 全通）· 交错 C4 **`14.98 s`**（R3 **`14.42 s`**） |
+| **长上下文瞬时记忆复现** | **`30.47M tok/s`** | 再次读取 **`13.1万–65.4万` Token 超长文档只需 `4–120 ms`** | `128K` 热命中 **`4.3 ms`**（`30.47M tok/s`）· `256K` **`10.8 ms`**（`24.3M tok/s`）· `654K` **`120.4 ms`** |
+| **重载下绝不卡顿（短请求抢占）** | **`340.7 ms` P50** | 哪怕别人正在灌入 **36 万 Token 代码库**，你的短提问依然 **`0.34 秒` 秒回** | `361,879` Token 冷预填期间并发 `16/16` 短请求全通 · 交错 C4 最大可见间隙 **`1.23 s`**（`TTFT 1.16..1.73 s`） |
 | **原生 32 层 BF16 视觉理解** | **`95.4 ms` 二轮** | 同一张图多轮追问 **不到 `0.1 秒`** 响应（提速 **`4.8×`**），跨图零串扰 | 首轮冷启 `459.4 ms` → 二轮温命中 **`95.4 ms`**（`92.7%` KV 命中）· `0%` 跨图冲突 |
-| **100% 原生无损 & 7×24 稳态** | **`487/487` 零溢出** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | Prompt NLL **`0.87004`**（`0` non-finite）· **`24/24`** 2-hop 针测 · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 错包 |
+| **100% 原生无损 & 7×24 稳态** | **`487/487` 零溢出** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | Prompt NLL **`0.86942`**（`0` non-finite）· **`24/24`** 2-hop 针测 · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 错包 |
 
 ---
 

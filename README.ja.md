@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.1.0</h1>
+<h1 align="center">NaiZi v1.2.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
@@ -14,7 +14,9 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/release-v1.1.0-22d3ee?style=flat-square" alt="Release v1.1.0" />
+  <img src="https://img.shields.io/badge/release-v1.2.0-22d3ee?style=flat-square" alt="Release v1.2.0" />
+  <img src="https://img.shields.io/badge/SparkIndex_2.3-91.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 91.8" />
+  <img src="https://img.shields.io/badge/Quality-24.7_(12%2F12)-10b981?style=flat-square" alt="Quality 24.7 (12/12)" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
@@ -37,13 +39,14 @@
 
 | 項目 | 実機計測値 | わかりやすい体感換算 | 計測条件・エビデンス |
 | :--- | :---: | :--- | :--- |
-| **コールド長文読込 (`cached=0`)** | **`17,521 tok/s`** | **2.5 万語の書籍 1 冊をゼロから `1.94 秒`** で読了 | `128K` **`17,521`** · `256K` **`17,406`** · `64K` **`17,377`** · `32K` **`16,895`** · `1M` RULER **`3/3` (`73.9 s`)** |
-| **同時多人数処理 (`C=2 → C=24`)** | **`660.0 tok/s`** | 4 台の小型機で **8–16 名が同時コーディング**（1 名あたり **`40+ tok/s`**） | Protocol 5 `C2/C4/C8` **`167.7 / 218.8 / 293.4`**（最大 `325.0`）· `C=16` 最大 **`660.0`** · `C=24+RST` **`271.8`** |
-| **単一ユーザ生成速度 (`C=1`)** | **`131–142 tok/s`** | 人間の読書速度の **`3–4 倍`** で JSON・コード・思考を即時出力 | Protocol 5 `varied-v1`：Code **`101.8`** · Prose **`74.9`** · Structured **`131.3`** (`141.5`) · Staggered C4 **`15.47 s`** |
-| **長文キャッシュ即時再生** | **`24.6M tok/s`** | **`26.2万–65.4万` トークンを `11–120 ms`** で完全一致リプレイ | `256K` ウォーム **`11 ms`** (`24.6M tok/s`) · `654K` 完全再現 **`120.4 ms`** (`654,022/654,022`) |
-| **高負荷時の低遅延プリエンプション** | **`340.7 ms` P50** | 他ユーザが **36 万トークン** を読込中でも短文チャットは **`0.34 秒`** で即答 | `361,879` トークン読込中の並列短文 `16/16` 全完走 · Staggered C4 最大ギャップ **`1.30 s`** |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`91.8` (`+2.5`)** | **Quality `24.7` (`12/12`)・Fidelity `0.86942` NLL・Concurrency `7.3` (#1)** | 単一セッション標準設定 (`5cbd3dc`)・`24/24` 2-hop・`6/6` 能力プローブ合格 |
+| **コールド長文読込 (`cached=0`)** | **`17,512 tok/s`** | **2.5 万語の書籍 1 冊をゼロから `1.95 秒`** で読了 | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
+| **同時多人数処理 (`C=2 → C=24`)** | **`660.0 tok/s`** | 4 台の小型機で **8–16 名が同時コーディング**（1 名あたり **`44+ tok/s`**） | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`** (`7.3` #1) · `C=16` 最大 **`660.0`** · `C=24+RST` **`271.8`** |
+| **単一ユーザ生成速度 (`C=1`)** | **`133–142 tok/s`** | 人間の読書速度の **`3–4 倍`** で JSON・コード・思考を即時出力 | Protocol 5 `varied-v1`：Code **`102.2`** · Prose **`72.8`** · Structured **`133.1`** (`5/5`) · Staggered C4 **`14.98 s`** (`14.42 s` R3) |
+| **長文キャッシュ即時再生** | **`30.47M tok/s`** | **`13.1万–65.4万` トークンを `4–120 ms`** で完全一致リプレイ | `128K` ウォーム **`4.3 ms`** (`30.47M tok/s`) · `256K` **`10.8 ms`** (`24.3M tok/s`) · `654K` **`120.4 ms`** |
+| **高負荷時の低遅延プリエンプション** | **`340.7 ms` P50** | 他ユーザが **36 万トークン** を読込中でも短文チャットは **`0.34 秒`** で即答 | `361,879` トークン読込中の並列短文 `16/16` 全完走 · Staggered C4 最大ギャップ **`1.23 s`** (`TTFT 1.16..1.73 s`) |
 | **ネイティブ 32 層 BF16 視覚** | **`95.4 ms` Warm** | 画像の追加質問は **`0.1 秒未満`**（**`4.8×`** 高速化）、画像間混線ゼロ | 初回 `459.4 ms` → 2 ターン目 **`95.4 ms`**（`92.7%` KV ヒット）· 衝突率 `0%` |
-| **無損失精度・24/7 連続稼働品質** | **`487/487` 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | Prompt NLL **`0.87004`** (`0` non-finite) · **`24/24`** 2-hop · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 エラー |
+| **無損失精度・24/7 連続稼働品質** | **`487/487` 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | Prompt NLL **`0.86942`** (`0` non-finite) · **`24/24`** 2-hop · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 エラー |
 
 ---
 

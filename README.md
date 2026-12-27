@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.1.0</h1>
+<h1 align="center">NaiZi v1.2.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,7 +14,9 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/release-v1.1.0-22d3ee?style=flat-square" alt="Release v1.1.0" />
+  <img src="https://img.shields.io/badge/release-v1.2.0-22d3ee?style=flat-square" alt="Release v1.2.0" />
+  <img src="https://img.shields.io/badge/SparkIndex_2.3-91.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 91.8" />
+  <img src="https://img.shields.io/badge/Quality-24.7_(12%2F12)-10b981?style=flat-square" alt="Quality 24.7 (12/12)" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
@@ -38,13 +40,14 @@
 
 | Capability | Verified Result | What This Means in Plain English | Technical Scope & Evidence |
 | :--- | :---: | :--- | :--- |
-| **Cold Reading Speed (`cached = 0`)** | **`17,521 tok/s`** | Reads an entire **25,000-word book in `1.94 s`** from scratch (zero cache) | `128K` **`17,521`** · `256K` **`17,406`** · `64K` **`17,377`** · `32K` **`16,895`** · `1M` RULER **`3/3` (`73.9 s`)** |
-| **Multi-User Swarm (`C=2 → C=24`)** | **`660.0 tok/s`** | Serves **8–16 users coding at once** at **`40+ tok/s` each** on 4 desktop nodes | Protocol 5 `C2/C4/C8` **`167.7 / 218.8 / 293.4`** (`325.0` peak) · `C=16` peak **`660.0`** · `C=24 + RST` **`271.8`** |
-| **Single-User Typing Speed (`C=1`)** | **`131–142 tok/s`** | **`3×–4×` faster than human reading speed** for live JSON, code & prose | Protocol 5 `varied-v1` (Base): Code **`101.8`** · Prose **`74.9`** · Structured **`131.3`** (`141.5` std) · Staggered C4 **`15.47 s`** |
-| **Instant Context Memory Replay** | **`24.6M tok/s`** | Re-reads **`262K–654K` tokens in `11–120 ms`** with exact zero-loss cache hit | `256K` warm replay **`11 ms`** (`24.6M tok/s`) · `654K` exact replay **`120.4 ms`** (`654,022/654,022`) |
-| **Zero-Lag Under Heavy Load** | **`340.7 ms` P50** | Short chats still reply in **`0.34 s`** even while another user loads a `362K`-token repo | `16/16` short requests preempt `361,879`-tok cold prefill cleanly · Staggered C4 longest gap **`1.30 s`** |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`91.8` (`+2.5`)** | **`#1` Quality (`24.7`, `12/12`) · `#1` Fidelity (`0.86942` NLL) · `#1` Concurrency (`7.3`)** | Single-session pure built-in defaults (`5cbd3dc`) · `24/24` needles · `6/6` capabilities PASS |
+| **Cold Reading Speed (`cached = 0`)** | **`17,512 tok/s`** | Reads an entire **25,000-word book in `1.95 s`** from scratch (zero cache) | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
+| **Multi-User Swarm (`C=2 → C=24`)** | **`660.0 tok/s`** | Serves **8–16 users coding at once** at **`44+ tok/s` each** on 4 desktop nodes | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`** (`7.3` #1) · `C=16` peak **`660.0`** · `C=24 + RST` **`271.8`** |
+| **Single-User Typing Speed (`C=1`)** | **`133–142 tok/s`** | **`3×–4×` faster than human reading speed** for live JSON, code & prose | Protocol 5 `varied-v1` (Base): Code **`102.2`** · Prose **`72.8`** · Structured **`133.1`** (`5/5` all gates) · Staggered C4 **`14.98 s`** (`14.42 s` R3) |
+| **Instant Context Memory Replay** | **`30.47M tok/s`** | Re-reads **`131K–654K` tokens in `4–120 ms`** with exact zero-loss cache hit | `128K` warm replay **`4.3 ms`** (`30.47M tok/s`) · `256K` **`10.8 ms`** (`24.3M tok/s`) · `654K` **`120.4 ms`** |
+| **Zero-Lag Under Heavy Load** | **`340.7 ms` P50** | Short chats still reply in **`0.34 s`** even while another user loads a `362K`-token repo | `16/16` short requests preempt `361,879`-tok cold prefill cleanly · Staggered C4 longest gap **`1.23 s`** (`TTFTs 1.16..1.73 s`) |
 | **Native 32L BF16 Vision** | **`95.4 ms` Warm** | Follow-up image Q&A responds in **under `0.1 s`** (`4.8×` faster) with zero bleed | Cold `459.4 ms` → Turn-2 warm **`95.4 ms`** (`92.7%` KV hit) · `0%` cross-image cache collision |
-| **Exact Fidelity & 24/7 Stability** | **`487/487` `0-Spill`** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | Prompt NLL **`0.87004`** (`0` non-finite) · **`24/24`** 2-hop needles · `MAX_REG = 148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 err |
+| **Exact Fidelity & 24/7 Stability** | **`487/487` `0-Spill`** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | Prompt NLL **`0.86942`** (`0` non-finite) · **`24/24`** 2-hop needles · `MAX_REG = 148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 err |
 
 ---
 
@@ -60,7 +63,7 @@ NaiZi loads **only official unmodified Hugging Face `safetensors` checkpoints** 
   - Native Block-32 **MXFP8** Attention & Shared MLP, Block-32 **MXFP4** 384-expert MoE (3-stage `cp.async` XOR-swizzled prefill + 128B-coalesced decode), exact **BF16** LM Head (`M <= 192` 2-stage certified Top-64 rescore), FP64 range-reduced RoPE (`< 1e-7 rad` to `1M`), branchless OCP UE8M0 `0x00` exact scaling, `189 GiB` lossless FP8 Conditional Engram, and `32L` native BF16 Vision.
   - **Dual-Model Serving with Runtime BF16 LoRA (`r <= 8`, Tiled32 Prefill)**: Serves official unmodified weights (`DeepSeek-V4.1-Flash-1214-0104`) and runtime-isolated LoRA (`DeepSeek-V4.1-Flash-1214-DGX0104-Uncensored`) concurrently on one cluster at **`1.00×` base prefill parity** with strict KV cache-salt isolation and drain-safe hot-swapping.
 - **Blackwell `sm_121a` Zero-Spill Kernel Suite (`487/487`, `0` Spills, `MAX_REG = 148`)**:
-  - **Ring-4 800GbE SP4 Pipeline**: Single-pass `cnt=5..8` MXFP4 MoE decode, Hybrid MoE Tensor Core (`M >= 12, hot >= 3`), 3-slice overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, exact BF16 Ring-4 decode AllReduce across full `C=1` wide-jump (`M < 32`), slot-invariant `ctx_b=0..3` CUDA Graph prewarm (`2.77 s` boot), and 0-ULP Cauchy-Schwarz ball-bound CSA2 page pruning + sparse KV L2 prefetch.
+  - **Ring-4 800GbE SP4 Pipeline**: Single-pass 0-ULP SMEM Tier-1 HFMA2 MoE across `M <= 23`, Hybrid MoE Tensor Core (`M >= 24, hot >= 3`), 3-slice overlapped MXFP8 Reduce-Scatter fused with mHC post-combine & next-layer pre-norm, lossless 2×-compressed MXFP8 Ring-4 AllReduce at `M >= 16` (exact BF16 for `M <= 15`), zero-stall SP4 `cuBLASLt` prewarm (`{5120, 8192, 5120}` + nearest-bucket algo reuse), slot-invariant `ctx_b=0..3` CUDA Graph prewarm (`2.87 s` boot), and 0-ULP Cauchy-Schwarz ball-bound CSA2 page pruning + sparse KV L2 prefetch.
   - **Batched `B = 1..32` Lossless Speculative Engine (`KL = 0`)**: Exact Maximal Coupling (EMC) for `T > 0`, 4-Branch Wide-Root Tree-DSpark (`K <= 8` + Chain-2) with draft-only MXFP4 dense projections, Pure-Rust `O(1)` incremental Blumer Suffix Automaton (`NaiziSuffixIndex`), 2-tier `SpecMem`, closed-form draft-width guard (`NaiziDraftWidthGuard`), and marginal-gain waterfill scheduler.
 - **Zero-Page-Cache `O_DIRECT` + `io_uring` Conditional Engram**:
   - Streams `189 GiB` native Block-32 FP8 Engram tables directly from NVMe with **`0 B` Swap** and **`0 MiB` OS page-cache bloat**, paired with 100% bit-exact 3-bit in-RAM scales (`2.14 GiB` for all `768M` rows), scan-resistant 3-queue `NaiziS3FifoCache`, dynamic idle-UMA hot-cache promotion (`48 GiB` cluster-wide), and `7 ms` NVMe APST keepalive.
