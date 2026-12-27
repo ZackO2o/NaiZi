@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.3.0</h1>
+<h1 align="center">NaiZi v1.4.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,16 +14,16 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/正式版-v1.3.0-22d3ee?style=flat-square" alt="Release v1.3.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_默认_%7C_87.4_严格BF16-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8 / 87.4" />
-  <img src="https://img.shields.io/badge/Quality-23.8_Strict_(12%2F12)-10b981?style=flat-square" alt="Quality 23.8 (12/12)" />
+  <img src="https://img.shields.io/badge/正式版-v1.4.0-22d3ee?style=flat-square" alt="Release v1.4.0" />
+  <img src="https://img.shields.io/badge/SparkIndex_P5-85.3_默认_%7C_83.5_严格BF16-10b981?style=flat-square" alt="SparkIndex P5: 85.3 / 83.5" />
+  <img src="https://img.shields.io/badge/Quality-12%2F12_(16.0%2F16.0)-10b981?style=flat-square" alt="Quality 12/12 (16.0/16.0)" />
   <img src="https://img.shields.io/badge/开源协议-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/精度契约-100%25_原生无损-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_锁频-2200_MHz-06b6d4?style=flat-square" alt="2200 MHz Locked" />
-  <img src="https://img.shields.io/badge/冷预填峰值-17%2C521_tok%2Fs-06b6d4?style=flat-square" alt="17,521 tok/s Cold Prefill" />
+  <img src="https://img.shields.io/badge/冷预填峰值-17%2C521_默认_%7C_15%2C429_严格BF16-06b6d4?style=flat-square" alt="17,521 / 15,429 Cold Prefill" />
   <img src="https://img.shields.io/badge/16并发吞吐-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K下短请求-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT" />
-  <img src="https://img.shields.io/badge/SASS_零溢出-487%2F487-f59e0b?style=flat-square" alt="487/487 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/SASS_零溢出-491%2F491-f59e0b?style=flat-square" alt="491/491 0-Spill SASS" />
   <img src="https://img.shields.io/badge/零_Python-纯_Rust_%2B_CUDA-06b6d4?style=flat-square" alt="Pure Rust + CUDA" />
   <img src="https://img.shields.io/badge/原生上下文-100万_Token-a855f7?style=flat-square" alt="1M Context" />
 </p>
@@ -40,14 +40,14 @@
 
 | 核心能力 | 真机实测成绩 | 通俗换算（普通人一眼秒懂） | 专业测试口径与实证 |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8` / `87.4` (`--strict`)** | **质量 `12/12` 全通 · 最低 NLL `0.86942` · `--strict` 原生纯 BF16 获 `Unchanged` 资格** | 默认模式 `v1.2.0`（`90.8`，并发 `7.3`）；`--strict` 严格纯 BF16 `v1.3.0`（`87.4`，`6/6` 能力探针 + `8/8` 推理模式全通） |
-| **冷启动长文阅读 (`cached=0`)** | **`17,512 tok/s`** | 从零读完一本 **2.5 万字中篇小说仅需 `1.95 秒`**（零缓存） | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`85.3` / `83.5` (`--strict`)** | **质量 `12/12` 全通 · 严格 BF16 NLL `0.87075` · `Unchanged` + `Full Features`** | 默认模式 `v1.2.0`（`85.3`）；`--strict` 严格纯 BF16 **`v1.4.0`**（`2c05735`，**`83.5`**，**128K 冷预填 `15,429 tok/s` 暴涨 +30.5%**，`6/6` + `8/8` 推理模式全通） |
+| **冷启动长文阅读 (`cached=0`)** | **`17,512` / `15,429` (`--strict`)** | 从零读完一本 **2.5 万字中篇小说仅需 `1.95–2.20 秒`**（零缓存） | 默认 `128K` **`17,512`** · 严格 BF16 `v1.4.0`：`8K` **`11,809`** · `32K` **`14,878`** · `64K` **`15,301`** · `128K` **`15,429`** · `256K` **`15,330 tok/s`** |
 | **多人高并发集群 (`C2 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`44+ tok/s`** | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`**（`7.3` 第一）· `C=16` 峰值 **`660.0`** · `C=24+RST` **`271.8`** |
 | **单人实时打字速度 (`C=1`)** | **`133–142 tok/s`** | 比人眼阅读速度快 **`3–4 倍`**，JSON、代码与长思考丝滑直出 | Protocol 5 `varied-v1`（原版）：代码 **`102.2`** · 散文 **`72.8`** · 结构化 **`133.1`**（`5/5` 全通）· 交错 C4 **`14.98 s`**（R3 **`14.42 s`**） |
 | **长上下文瞬时记忆复现** | **`30.47M tok/s`** | 再次读取 **`13.1万–65.4万` Token 超长文档只需 `4–120 ms`** | `128K` 热命中 **`4.3 ms`**（`30.47M tok/s`）· `256K` **`10.8 ms`**（`24.3M tok/s`）· `654K` **`120.4 ms`** |
 | **重载下绝不卡顿（短请求抢占）** | **`340.7 ms` P50** | 哪怕别人正在灌入 **36 万 Token 代码库**，你的短提问依然 **`0.34 秒` 秒回** | `361,879` Token 冷预填期间并发 `16/16` 短请求全通 · 交错 C4 最大可见间隙 **`1.23 s`**（`TTFT 1.16..1.73 s`） |
 | **原生 32 层 BF16 视觉理解** | **`95.4 ms` 二轮** | 同一张图多轮追问 **不到 `0.1 秒`** 响应（提速 **`4.8×`**），跨图零串扰 | 首轮冷启 `459.4 ms` → 二轮温命中 **`95.4 ms`**（`92.7%` KV 命中）· `0%` 跨图冲突 |
-| **100% 原生无损 & 7×24 稳态** | **`487/487` 零溢出** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | Prompt NLL **`0.86942`**（`0` non-finite）· **`24/24`** 2-hop 针测 · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 错包 |
+| **100% 原生无损 & 7×24 稳态** | **`491/491` 零溢出** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | Prompt NLL **`0.86942`** / **`0.87075`**（`--strict`，`0` non-finite）· **`24/24`** 2-hop 针测 · `MAX_REG=148` · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 错包 |
 
 ---
 
@@ -58,7 +58,7 @@
 引擎直接读取磁盘上的 **Hugging Face 官方原版无损 `safetensors` 权重**（`deepseek-ai/DeepSeek-V4.1-Flash-1214`）——**无需第三方转换格式**、**不做激活 FP4 有损近似**、**100% 完整 Top-6 MoE 路由**。
 
 - **100% 原生无损数值契约 & 双模型零损共存**：原生 Block-32 MXFP8 Attention/Shared MLP、MXFP4 384 专家 MoE、精确 BF16 LM Head、FP64 精度归约 RoPE（直达 `100 万` 上下文）、`189 GiB` 原生 FP8 Engram 与 `32L` BF16 视觉编码器；单集群可同时挂载官方原版权重与运行时隔离 BF16 LoRA，预填吞吐 **`1.00×` 持平**。
-- **Blackwell `sm_121a` 零溢出算子库（`487/487`, `MAX_REG=148`）**：单遍 `M<=23` 0-ULP SMEM Tier-1 HFMA2 MoE、Hybrid TC (`M>=24, hot>=3`)、Ring-4 800GbE SP4 3-Slice 流水线重叠、无损 MXFP8 Ring-4 AllReduce (`M>=16`)、SP4 `cuBLASLt` 零停顿预热、槽位无关 `ctx_b=0..3` CUDA Graph 预热、0-ULP 球界剪枝 CSA2 索引器、无偏 `KL=0` 批量推测解码（EMC + 4 分支 Tree-DSpark + 纯 Rust Blumer 后缀自动机）。
+- **Blackwell `sm_121a` 零溢出算子库（`491/491`, `MAX_REG=148`）**：64-Head 纯 BF16 `ldmatrix.x4` SP4 FlashAttention（`--strict` 预填提速 **+30.5%** 至 `15,429 tok/s`）、单遍 `M<=23` 0-ULP SMEM Tier-1 HFMA2 MoE、Hybrid TC (`M>=24, hot>=3`)、Ring-4 800GbE SP4 多片乒乓流水线重叠、无损 MXFP8 Ring-4 AllReduce (`M>=16`)、SP4 `cuBLASLt` 零停顿预热、槽位无关 `ctx_b=0..3` CUDA Graph 预热、0-ULP 球界剪枝 CSA2 索引器、无偏 `KL=0` 批量推测解码（EMC + 4 分支 Tree-DSpark + 纯 Rust Blumer 后缀自动机）。
 - **零页缓存 `O_DIRECT + io_uring` Engram 与三级分片 KV 池**：`189 GiB` FP8 Engram 直读 NVMe 零污染 OS 页缓存（`0 B` Swap），搭配 3-bit 内存无损缩放表（`2.14 GiB`）、抗扫描 `S3-FIFO` 缓存、L0 GPU FP4 / L2 CX-7 RDMA / L3 NVMe 三级 CoW KV 池，以及分块边界短请求抢占调度。
 - **完整生产级 API 与 12 路故障看门狗**：原生兼容 OpenAI（`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`），内置 Prometheus `/metrics`、RFC 8259 增量 JSON 语法机、DSML 工具调用解析器与 12 路 First-Fault CAS `FatalWatchdog`。
 
