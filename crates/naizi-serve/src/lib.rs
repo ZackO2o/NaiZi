@@ -710,4 +710,87 @@ mod http_integration_tests {
         .to_string();
         assert_eq!(http_req(&addr, "POST", "/v1/responses", Some(&bad_payload)).await.0, 400);
     }
+
+    #[tokio::test]
+    async fn http_chat_completions_suppresses_dsml_when_tools_omitted_empty_or_streaming() {
+        let (addr, mut rx) = spawn_test_server().await;
+        // 1. Non-streaming `tools` omitted: raw `<｜DSML｜ calls>` must be stripped completely
+        let addr1 = addr.clone();
+        let h1 = tokio::spawn(async move {
+            let payload = json!({
+                "model": "DeepSeek-V4.1-Flash-1214",
+                "messages": [{"role": "user", "content": "hello"}]
+            })
+            .to_string();
+            http_req(&addr1, "POST", "/v1/chat/completions", Some(&payload)).await
+        });
+        let req1 = rx.recv().await.unwrap();
+        let _ = req1.tx.send(TokenEvent::Token {
+            _token_id: 3,
+            text_delta: "我先检查。\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"pwsh\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>".to_string(),
+            is_reasoning: false,
+            logprob: None,
+        });
+        let _ = req1.tx.send(TokenEvent::Done { finish_reason: "stop".into(), prompt_tokens: 4, completion_tokens: 10, cached_tokens: 0 });
+        let (st1, body1) = h1.await.unwrap();
+        assert_eq!(st1, 200);
+        let j1: Value = serde_json::from_str(&body1).unwrap();
+        assert_eq!(j1["choices"][0]["message"]["content"], "我先检查。");
+        assert!(j1["choices"][0]["message"]["tool_calls"].is_null());
+
+        // 2. Non-streaming `tools: []`: raw `<｜DSML｜ calls>` must be stripped completely
+        let addr2 = addr.clone();
+        let h2 = tokio::spawn(async move {
+            let payload = json!({
+                "model": "DeepSeek-V4.1-Flash-1214",
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": []
+            })
+            .to_string();
+            http_req(&addr2, "POST", "/v1/chat/completions", Some(&payload)).await
+        });
+        let req2 = rx.recv().await.unwrap();
+        let _ = req2.tx.send(TokenEvent::Token {
+            _token_id: 3,
+            text_delta: "无法执行。<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"></｜DSML｜ invoke></｜DSML｜ calls>".to_string(),
+            is_reasoning: false,
+            logprob: None,
+        });
+        let _ = req2.tx.send(TokenEvent::Done { finish_reason: "stop".into(), prompt_tokens: 4, completion_tokens: 8, cached_tokens: 0 });
+        let (st2, body2) = h2.await.unwrap();
+        assert_eq!(st2, 200);
+        let j2: Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(j2["choices"][0]["message"]["content"], "无法执行。");
+
+        // 3. Streaming `tools` omitted: split `<｜DSML｜ calls>` across SSE chunks must never leak
+        let addr3 = addr.clone();
+        let h3 = tokio::spawn(async move {
+            let payload = json!({
+                "model": "DeepSeek-V4.1-Flash-1214",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": true
+            })
+            .to_string();
+            http_req(&addr3, "POST", "/v1/chat/completions", Some(&payload)).await
+        });
+        let req3 = rx.recv().await.unwrap();
+        for piece in [
+            "结果：",
+            "<｜DSML｜",
+            " calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">dir</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "完成。",
+        ] {
+            let _ = req3.tx.send(TokenEvent::Token {
+                _token_id: 3,
+                text_delta: piece.to_string(),
+                is_reasoning: false,
+                logprob: None,
+            });
+        }
+        let _ = req3.tx.send(TokenEvent::Done { finish_reason: "stop".into(), prompt_tokens: 4, completion_tokens: 12, cached_tokens: 0 });
+        let (st3, body3) = h3.await.unwrap();
+        assert_eq!(st3, 200);
+        assert!(!body3.contains("DSML"), "DSML leaked in SSE stream: {}", body3);
+        assert!(body3.contains("结果：") && body3.contains("完成。"), "SSE prose lost: {}", body3);
+    }
 }

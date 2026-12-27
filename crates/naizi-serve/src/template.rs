@@ -528,6 +528,69 @@ pub(crate) fn format_deepseek_chat_tokens(
     )
 }
 
+const NO_TOOLS_RUNTIME_NOTE: &str = "[Runtime Environment: No tools are provided for this API request. Do NOT call any tools or output any DSML (`<｜DSML｜ calls>`, `<｜DSML｜ invoke>`) or `<tool_call>` markup; answer the user directly in plain text or markdown.]";
+
+fn no_tools_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAIZI_NO_TOOLS_GUARD")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Detect whether a request with omitted `tools` carries tool/execution-agent directives in its
+/// system/developer prompt or prior tool-call history. Ordinary chat/QA/benchmark prompts without
+/// tool cues return `false` so their prompt tokens and prefix caches remain 100% untouched.
+pub(crate) fn prompt_implies_tool_execution(messages: &[ChatMessage]) -> bool {
+    const ASCII_CUES: &[&str] = &[
+        "dsml",
+        "<tool_call",
+        "function_calls",
+        "tool_use",
+        "tool_call",
+        "pwsh",
+        "powershell",
+        "bash",
+        "shell",
+        "terminal",
+        "workspace",
+        "workdir",
+        "command",
+        "execute",
+        "glob",
+        "grep",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "coding agent",
+        "agent",
+        "tools",
+        "tool ",
+        "tool.",
+        "tool,",
+        "tool:",
+    ];
+    const CJK_CUES: &[&str] = &["工具", "终端", "工作区", "命令", "执行", "调用"];
+    for m in messages {
+        if m.role == "tool" || m.tool_calls.as_ref().map_or(false, |v| !v.is_null()) {
+            return true;
+        }
+        if m.role == "system" || m.role == "developer" {
+            let t = extract_content_text_and_images(&m.content, None);
+            if t.is_empty() {
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            if ASCII_CUES.iter().any(|k| lower.contains(k)) || CJK_CUES.iter().any(|k| t.contains(k)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn format_deepseek_chat_tokens_with_effort(
     tokenizer: &tokenizers::Tokenizer,
     bos_id: i32,
@@ -558,52 +621,53 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             }
         }
     }
-    if let Some(ts) = tools {
-        let tc_is_none = tool_choice
-            .map(|v| {
-                v.as_str().map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
-                    || v.get("type").and_then(|t| t.as_str()).map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+    let tc_is_none = tool_choice
+        .map(|v| {
+            v.as_str().map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+                || v.get("type").and_then(|t| t.as_str()).map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let non_empty_tools = tools.and_then(|ts| ts.as_array().filter(|a| !a.is_empty()).map(|_| ts));
+    if tc_is_none {
+        sys_parts.push("Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer the user directly in plain text.".to_string());
+    } else if let Some(ts) = non_empty_tools {
+        let mut tc_note = String::new();
+        let last_is_tool = messages
+            .last()
+            .map(|m| {
+                m.role == "tool"
+                    || m.content
+                        .as_array()
+                        .map(|blocks| blocks.iter().any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result")))
+                        .unwrap_or(false)
             })
             .unwrap_or(false);
-        if tc_is_none {
-            sys_parts.push("Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer the user directly in plain text.".to_string());
-        } else if let Some(arr) = ts.as_array() {
-            if !arr.is_empty() {
-                let mut tc_note = String::new();
-                let last_is_tool = messages
-                    .last()
-                    .map(|m| {
-                        m.role == "tool"
-                            || m.content
-                                .as_array()
-                                .map(|blocks| blocks.iter().any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result")))
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if let Some(tc) = tool_choice {
-                    let tc_type = tc.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    if (tc.as_str() == Some("required") || tc_type.eq_ignore_ascii_case("any")) && !last_is_tool {
-                        tc_note = " You MUST call at least one tool now.".to_string();
-                    } else if let Some(fn_name) = tc
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|n| n.as_str())
-                        .or_else(|| if tc_type.eq_ignore_ascii_case("tool") { tc.get("name").and_then(|n| n.as_str()) } else { None })
-                    {
-                        if !last_is_tool {
-                            tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
-                        }
-                    }
+        if let Some(tc) = tool_choice {
+            let tc_type = tc.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if (tc.as_str() == Some("required") || tc_type.eq_ignore_ascii_case("any")) && !last_is_tool {
+                tc_note = " You MUST call at least one tool now.".to_string();
+            } else if let Some(fn_name) = tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .or_else(|| if tc_type.eq_ignore_ascii_case("tool") { tc.get("name").and_then(|n| n.as_str()) } else { None })
+            {
+                if !last_is_tool {
+                    tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
                 }
-                // Use ONLY DeepSeek-V4.1's native DSML syntax (never dual-format `<tool_call>` JSON) so multi-turn
-                // coding agents never suffer JSON-vs-DSML split-brain or JSON-escaping failures on Windows/shell strings.
-                sys_parts.push(format!(
-                    "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using native DSML format:\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"DECLARED_TOOL_NAME\">\n<｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\nSet string=\"true\" for string parameters and string=\"false\" for JSON numbers, booleans, arrays, or objects. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
-                    tc_note,
-                    serde_json::to_string(ts).unwrap_or_default()
-                ));
             }
         }
+        // Use ONLY DeepSeek-V4.1's native DSML syntax (never dual-format `<tool_call>` JSON) so multi-turn
+        // coding agents never suffer JSON-vs-DSML split-brain or JSON-escaping failures on Windows/shell strings.
+        sys_parts.push(format!(
+            "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using native DSML format:\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"DECLARED_TOOL_NAME\">\n<｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\nSet string=\"true\" for string parameters and string=\"false\" for JSON numbers, booleans, arrays, or objects. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
+            tc_note,
+            serde_json::to_string(ts).unwrap_or_default()
+        ));
+    } else if no_tools_guard_enabled() && (tools.is_some() || prompt_implies_tool_execution(messages)) {
+        // Explicit `tools: []` or coding-agent system prompts without declared `tools`: clarify at the
+        // prompt layer so DeepSeek-V4.1 answers directly in plain text/markdown instead of emitting raw DSML.
+        sys_parts.push(NO_TOOLS_RUNTIME_NOTE.to_string());
     }
     if let Some(rf) = response_format {
         let rtype = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -967,5 +1031,26 @@ mod tests {
         assert!(rendered.contains("<｜DSML｜function_calls>"));
         assert!(rendered.contains("<｜DSML｜invoke name=\"pwsh\">"));
         assert!(!rendered.contains("<tool_call>"));
+    }
+
+    #[test]
+    fn no_tools_guard_targets_empty_tools_and_agent_prompts_without_touching_plain_chat() {
+        let plain = vec![
+            ChatMessage { role: "system".into(), content: json!("You are a helpful math tutor."), name: None, tool_call_id: None, tool_calls: None },
+            ChatMessage { role: "user".into(), content: json!("What is 17 * 23?"), name: None, tool_call_id: None, tool_calls: None },
+        ];
+        assert!(!prompt_implies_tool_execution(&plain));
+
+        let agent = vec![
+            ChatMessage { role: "system".into(), content: json!("You are a coding agent with pwsh and glob tools."), name: None, tool_call_id: None, tool_calls: None },
+            ChatMessage { role: "user".into(), content: json!("Run final checks."), name: None, tool_call_id: None, tool_calls: None },
+        ];
+        assert!(prompt_implies_tool_execution(&agent));
+
+        let cjk_agent = vec![
+            ChatMessage { role: "system".into(), content: json!("你负责检查工作区代码并执行命令汇报结果。"), name: None, tool_call_id: None, tool_calls: None },
+            ChatMessage { role: "user".into(), content: json!("开始检查。"), name: None, tool_call_id: None, tool_calls: None },
+        ];
+        assert!(prompt_implies_tool_execution(&cjk_agent));
     }
 }

@@ -7,7 +7,7 @@ use crate::template::{
 };
 use crate::tool_parser::{
     extract_tool_schema_hints, parse_tool_calls_from_text_with_hints,
-    strip_suppressed_dsml, StreamToolDelta, StreamToolParser,
+    strip_suppressed_dsml, StreamDsmlSuppressor, StreamToolDelta, StreamToolParser,
 };
 use crate::types::{
     merge_lora_cache_salt, now_unix, parse_stop, resolve_lora_scale_q8, AnthropicCountTokensReq,
@@ -683,6 +683,7 @@ pub(crate) async fn chat_completions_handler(
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
             let mut parser = StreamToolParser::with_hints(has_tools, tool_hints);
+            let mut dsml_suppressor = StreamDsmlSuppressor::new();
             let mut total_tool_calls = 0usize;
             let mut r_toks = 0usize;
             let mut last_was_reasoning = false;
@@ -735,10 +736,10 @@ pub(crate) async fn chat_completions_handler(
                             r_toks += 1;
                         }
                         if !allow_stream_tools {
-                            let clean_delta = if tools_disabled {
-                                strip_suppressed_dsml(&text_delta)
-                            } else {
+                            let clean_delta = if is_reasoning {
                                 text_delta
+                            } else {
+                                dsml_suppressor.push(&text_delta)
                             };
                             let d = if is_reasoning {
                                 json!({"reasoning_content": clean_delta})
@@ -859,7 +860,11 @@ pub(crate) async fn chat_completions_handler(
                     }
                     TokenEvent::PromptLogprobs { .. } => {}
                     TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
-                        let (tail_text, tail_deltas) = parser.finish_deltas();
+                        let (tail_text, tail_deltas) = if allow_stream_tools {
+                            parser.finish_deltas()
+                        } else {
+                            (dsml_suppressor.finish(), Vec::new())
+                        };
                         if !tail_text.is_empty() {
                             let d = if last_was_reasoning {
                                 json!({"reasoning_content": tail_text})
@@ -975,10 +980,8 @@ pub(crate) async fn chat_completions_handler(
         }
     }
 
-    let (mut clean_content, mut tool_calls) = if tools_disabled {
+    let (mut clean_content, mut tool_calls) = if !has_tools {
         (strip_suppressed_dsml(&content), None)
-    } else if !has_tools {
-        (content.clone(), None)
     } else {
         parse_tool_calls_from_text_with_hints(&content, &tool_hints)
     };
@@ -1390,6 +1393,7 @@ pub(crate) async fn anthropic_messages_handler(
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
             let mut parser = StreamToolParser::with_hints(has_tools, tool_hints);
+            let mut dsml_suppressor = StreamDsmlSuppressor::new();
             let allow_stream_tools = has_tools && !tools_disabled;
             let mut open_block: Option<(usize, &'static str)> = None;
             let mut next_block_idx = 0usize;
@@ -1505,10 +1509,10 @@ pub(crate) async fn anthropic_messages_handler(
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, .. } => {
                         if !allow_stream_tools {
-                            let clean_delta = if tools_disabled {
-                                strip_suppressed_dsml(&text_delta)
-                            } else {
+                            let clean_delta = if is_reasoning {
                                 text_delta
+                            } else {
+                                dsml_suppressor.push(&text_delta)
                             };
                             let kind = if is_reasoning { "thinking" } else { "text" };
                             if !emit_text_or_thinking(kind, &clean_delta, &mut open_block, &mut next_block_idx) {
@@ -1610,6 +1614,11 @@ pub(crate) async fn anthropic_messages_handler(
                                     }
                                 }
                             }
+                        } else {
+                            let tail_text = dsml_suppressor.finish();
+                            if !emit_text_or_thinking("text", &tail_text, &mut open_block, &mut next_block_idx) {
+                                return;
+                            }
                         }
                         if !close_open(&mut open_block) {
                             return;
@@ -1669,12 +1678,10 @@ pub(crate) async fn anthropic_messages_handler(
         }
     }
 
-    let (mut clean_text, mut parsed_tcs) = if tools_disabled {
+    let (mut clean_text, mut parsed_tcs) = if !has_tools {
         (strip_suppressed_dsml(&text), None)
-    } else if has_tools {
-        parse_tool_calls_from_text_with_hints(&text, &tool_hints)
     } else {
-        (text.clone(), None)
+        parse_tool_calls_from_text_with_hints(&text, &tool_hints)
     };
     if has_tools && parsed_tcs.is_none() && !thinking.is_empty() {
         let (clean_th, r_calls) = parse_tool_calls_from_text_with_hints(&thinking, &tool_hints);
@@ -1903,6 +1910,7 @@ pub(crate) async fn responses_handler(
             }
         }
     }
+    let content = strip_suppressed_dsml(&content);
     let resp_status = if finish_reason == "length" { "incomplete" } else { "completed" };
     let mut out_items = Vec::new();
     if !reasoning.is_empty() {
