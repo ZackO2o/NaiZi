@@ -685,6 +685,7 @@ pub(crate) async fn chat_completions_handler(
         tokio::spawn(async move {
             let mut parser = StreamToolParser::with_hints(has_tools, tool_hints);
             let mut dsml_suppressor = StreamDsmlSuppressor::new();
+            let mut reasoning_dsml_suppressor = StreamDsmlSuppressor::new();
             let mut total_tool_calls = 0usize;
             let mut r_toks = 0usize;
             let mut last_was_reasoning = false;
@@ -738,8 +739,14 @@ pub(crate) async fn chat_completions_handler(
                         }
                         if !allow_stream_tools {
                             let clean_delta = if is_reasoning {
-                                text_delta
+                                reasoning_dsml_suppressor.push(&text_delta)
                             } else {
+                                let r_tail = reasoning_dsml_suppressor.finish();
+                                if !r_tail.is_empty()
+                                    && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": r_tail}), Value::Null, None, None))).is_err()
+                                {
+                                    return;
+                                }
                                 dsml_suppressor.push(&text_delta)
                             };
                             let d = if is_reasoning {
@@ -864,6 +871,12 @@ pub(crate) async fn chat_completions_handler(
                         let (tail_text, tail_deltas) = if allow_stream_tools {
                             parser.finish_deltas()
                         } else {
+                            let r_tail = reasoning_dsml_suppressor.finish();
+                            if !r_tail.is_empty()
+                                && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": r_tail}), Value::Null, None, None))).is_err()
+                            {
+                                return;
+                            }
                             (dsml_suppressor.finish(), Vec::new())
                         };
                         if !tail_text.is_empty() {
@@ -982,6 +995,9 @@ pub(crate) async fn chat_completions_handler(
     }
 
     let (mut clean_content, mut tool_calls) = if !has_tools {
+        if !reasoning.is_empty() {
+            reasoning = strip_suppressed_dsml(&reasoning);
+        }
         (strip_suppressed_dsml(&content), None)
     } else {
         parse_tool_calls_from_text_with_hints(&content, &tool_hints)
@@ -1395,6 +1411,7 @@ pub(crate) async fn anthropic_messages_handler(
         tokio::spawn(async move {
             let mut parser = StreamToolParser::with_hints(has_tools, tool_hints);
             let mut dsml_suppressor = StreamDsmlSuppressor::new();
+            let mut reasoning_dsml_suppressor = StreamDsmlSuppressor::new();
             let allow_stream_tools = has_tools && !tools_disabled;
             let mut open_block: Option<(usize, &'static str)> = None;
             let mut next_block_idx = 0usize;
@@ -1511,8 +1528,14 @@ pub(crate) async fn anthropic_messages_handler(
                     TokenEvent::Token { text_delta, is_reasoning, .. } => {
                         if !allow_stream_tools {
                             let clean_delta = if is_reasoning {
-                                text_delta
+                                reasoning_dsml_suppressor.push(&text_delta)
                             } else {
+                                let r_tail = reasoning_dsml_suppressor.finish();
+                                if !r_tail.is_empty()
+                                    && !emit_text_or_thinking("thinking", &r_tail, &mut open_block, &mut next_block_idx)
+                                {
+                                    return;
+                                }
                                 dsml_suppressor.push(&text_delta)
                             };
                             let kind = if is_reasoning { "thinking" } else { "text" };
@@ -1616,6 +1639,12 @@ pub(crate) async fn anthropic_messages_handler(
                                 }
                             }
                         } else {
+                            let r_tail = reasoning_dsml_suppressor.finish();
+                            if !r_tail.is_empty()
+                                && !emit_text_or_thinking("thinking", &r_tail, &mut open_block, &mut next_block_idx)
+                            {
+                                return;
+                            }
                             let tail_text = dsml_suppressor.finish();
                             if !emit_text_or_thinking("text", &tail_text, &mut open_block, &mut next_block_idx) {
                                 return;
@@ -1680,6 +1709,9 @@ pub(crate) async fn anthropic_messages_handler(
     }
 
     let (mut clean_text, mut parsed_tcs) = if !has_tools {
+        if !thinking.is_empty() {
+            thinking = strip_suppressed_dsml(&thinking);
+        }
         (strip_suppressed_dsml(&text), None)
     } else {
         parse_tool_calls_from_text_with_hints(&text, &tool_hints)
@@ -1912,6 +1944,9 @@ pub(crate) async fn responses_handler(
         }
     }
     let content = strip_suppressed_dsml(&content);
+    if !reasoning.is_empty() {
+        reasoning = strip_suppressed_dsml(&reasoning);
+    }
     let resp_status = if finish_reason == "length" { "incomplete" } else { "completed" };
     let mut out_items = Vec::new();
     if !reasoning.is_empty() {

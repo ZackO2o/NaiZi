@@ -188,21 +188,41 @@ pub(crate) fn strip_dsml_wrapper_tags(s: &str) -> String {
     out
 }
 
+const DSML_CONTAINER_OPENERS: &[&str] = &[
+    "<｜DSML｜ calls>",
+    "<｜DSML｜calls>",
+    "<｜DSML｜ function_calls>",
+    "<｜DSML｜function_calls>",
+    "<|DSML| calls>",
+    "<|DSML|calls>",
+    "<|DSML| function_calls>",
+    "<|DSML|function_calls>",
+    "< | DSML | calls>",
+    "< | DSML | function_calls>",
+    "< ｜DSML｜ calls>",
+    "< ｜DSML｜ function_calls>",
+    "<dsml:calls>",
+    "<dsml:function_calls>",
+];
+
+const DSML_CONTAINER_CLOSERS: &[&str] = &[
+    "</｜DSML｜ calls>",
+    "</｜DSML｜calls>",
+    "</｜DSML｜ function_calls>",
+    "</｜DSML｜function_calls>",
+    "</|DSML| calls>",
+    "</|DSML|calls>",
+    "</|DSML| function_calls>",
+    "</|DSML|function_calls>",
+    "</ | DSML | calls>",
+    "</ | DSML | function_calls>",
+    "</ ｜DSML｜ calls>",
+    "</ ｜DSML｜ function_calls>",
+    "</dsml:calls>",
+    "</dsml:function_calls>",
+];
+
 const SUPPRESSED_CONTAINERS: &[(&str, &str)] = &[
-    ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
-    ("<｜DSML｜calls>", "</｜DSML｜calls>"),
-    ("<｜DSML｜ function_calls>", "</｜DSML｜ function_calls>"),
-    ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
-    ("<|DSML| calls>", "</|DSML| calls>"),
-    ("<|DSML|calls>", "</|DSML|calls>"),
-    ("<|DSML| function_calls>", "</|DSML| function_calls>"),
-    ("<|DSML|function_calls>", "</|DSML|function_calls>"),
-    ("< | DSML | calls>", "</ | DSML | calls>"),
-    ("< | DSML | function_calls>", "</ | DSML | function_calls>"),
-    ("< ｜DSML｜ calls>", "</ ｜DSML｜ calls>"),
-    ("< ｜DSML｜ function_calls>", "</ ｜DSML｜ function_calls>"),
-    ("<dsml:calls>", "</dsml:calls>"),
-    ("<dsml:function_calls>", "</dsml:function_calls>"),
     ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
     ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
     ("<tool_call>", "</tool_call>"),
@@ -240,6 +260,16 @@ fn strip_suppressed_dsml_unquoted(text: &str) -> String {
         return text.to_string();
     }
     let mut out = text.to_string();
+    // 1a. DSML container envelopes (tolerates mismatched closers e.g. `<｜DSML｜ calls>...</｜DSML｜ function_calls>`)
+    while let Some((s, open_len)) = find_earliest_tag_in(&out, DSML_CONTAINER_OPENERS) {
+        if let Some((e_rel, clen)) = find_earliest_tag_in(&out[s + open_len..], DSML_CONTAINER_CLOSERS) {
+            out.replace_range(s..s + open_len + e_rel + clen, "");
+        } else {
+            out.truncate(s);
+            break;
+        }
+    }
+    // 1b. Non-DSML paired containers (`<tool_call>`, `<｜tool▁calls▁begin｜>`, `<｜tool▁call▁begin｜>`)
     for &(open, close) in SUPPRESSED_CONTAINERS {
         while let Some(s) = out.find(open) {
             if let Some(e_rel) = out[s + open.len()..].find(close) {
@@ -1847,7 +1877,21 @@ impl StreamDsmlSuppressor {
             self.suppressing = false;
             return true;
         }
-        // 1. Paired container envelopes (`<｜DSML｜ calls>...</｜DSML｜ calls>`, `<tool_call>...</tool_call>`, etc.)
+        // 1a. DSML container envelopes (accepts any DSML container closer even on mismatched calls/function_calls tags)
+        for &open in DSML_CONTAINER_OPENERS {
+            if buf.starts_with(open) {
+                if let Some((rel, clen)) = find_earliest_tag_in(&buf[open.len()..], DSML_CONTAINER_CLOSERS) {
+                    let end = open.len() + rel + clen;
+                    let rem = buf[end..].to_string();
+                    self.supp_buf.clear();
+                    self.suppressing = false;
+                    self.pending.push_str(&rem);
+                    return true;
+                }
+                return false;
+            }
+        }
+        // 1b. Paired non-DSML container envelopes (`<tool_call>...</tool_call>`, `<｜tool▁calls▁begin｜>...`)
         for &(open, close) in SUPPRESSED_CONTAINERS {
             if buf.starts_with(open) {
                 if let Some(rel) = buf[open.len()..].find(close) {
@@ -1906,7 +1950,21 @@ impl StreamDsmlSuppressor {
             return false;
         };
         let header = &buf[..=gt_pos];
-        // Re-check container/invoke openers now that header is complete
+        // Re-check DSML container openers with flexible inner whitespace (e.g. `<｜DSML｜  calls >`)
+        let norm_hdr: String = header.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if !norm_hdr.starts_with("</")
+            && (norm_hdr.ends_with("calls>") || norm_hdr.ends_with("function_calls>"))
+        {
+            if let Some((rel, clen)) = find_earliest_tag_in(&buf[gt_pos + 1..], DSML_CONTAINER_CLOSERS) {
+                let end = gt_pos + 1 + rel + clen;
+                let rem = buf[end..].to_string();
+                self.supp_buf.clear();
+                self.suppressing = false;
+                self.pending.push_str(&rem);
+                return true;
+            }
+            return false;
+        }
         for &(open, close) in SUPPRESSED_CONTAINERS {
             if header == open {
                 if let Some(rel) = buf[open.len()..].find(close) {
@@ -2478,5 +2536,14 @@ mod tests {
         }
         out2.push_str(&sup2.finish());
         assert_eq!(out2, "准备就绪。");
+
+        // Mismatched container closer (`<｜DSML｜ calls>...</｜DSML｜ function_calls>`) must still close cleanly
+        let mut sup3 = StreamDsmlSuppressor::new();
+        let mut out3 = String::new();
+        for part in ["前文。", "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"></｜DSML｜ invoke></｜DSML｜ function_calls>", "后文。"] {
+            out3.push_str(&sup3.push(part));
+        }
+        out3.push_str(&sup3.finish());
+        assert_eq!(out3, "前文。后文。");
     }
 }
