@@ -160,15 +160,21 @@ pub fn check_oom_floor_admission(avail_mib: usize, floor_mib: usize) -> std::res
 }
 
 /// DeepSeek-V4.1 structural control tokens that MUST NOT be injected via untrusted user/tool_result text.
-const CONTROL_MARKERS: [&str; 10] = [
+const CONTROL_MARKERS: [&str; 16] = [
     "<｜begin▁of▁sentence｜>",
     "<｜end▁of▁sentence｜>",
+    "<｜System｜>",
     "<｜User｜>",
     "<｜Assistant｜>",
     "<｜DSML｜function_calls>",
     "</｜DSML｜function_calls>",
+    "<｜DSML｜calls>",
+    "</｜DSML｜calls>",
     "<｜DSML｜invoke",
+    "<｜DSML｜ invoke",
     "</｜DSML｜invoke>",
+    "<｜DSML｜parameter",
+    "</｜DSML｜parameter>",
     "<think>",
     "</think>",
 ];

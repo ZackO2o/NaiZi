@@ -732,10 +732,7 @@ impl SchedulerLoop {
         if prompt_tokens.len() < 128 || self.free_slots.len() < 4 {
             return;
         }
-        if self.engine.kv_pool_used_pages() * 2 >= self.engine.kv_pool_total_pages() {
-            return;
-        }
-        if !matches!(self.engine.parallel_mode, ParallelMode::Tp2 | ParallelMode::Tp4) {
+        if !matches!(self.engine.parallel_mode, ParallelMode::Tp1 | ParallelMode::Tp2 | ParallelMode::Tp4) {
             return;
         }
         if self.free_slots.iter().any(|&sid| {
@@ -743,12 +740,52 @@ impl SchedulerLoop {
         }) {
             return;
         }
+        // Zero-copy CoW fork shares all full pages via refcnt+=1 (<=4 new tail pages).
+        // If stale idle slots hold >85% of the KV pool, reclaim the oldest idle warm slots
+        // (demoting to L2 first) so warm replays & multi-turn agent checkpoints keep working!
+        let pool_total = self.engine.kv_pool_total_pages();
+        let target_used = pool_total.saturating_sub(64).min((pool_total * 85) / 100);
+        if pool_total > 64 && self.engine.kv_pool_used_pages() + 64 > pool_total {
+            let mut reclaimed = 0usize;
+            for fi in 0..self.free_slots.len() {
+                if self.engine.kv_pool_used_pages() <= target_used || reclaimed >= 4 {
+                    break;
+                }
+                let idle_sid = self.free_slots[fi];
+                let idx = idle_sid as usize;
+                if !self.slot_cache[idx].is_empty() {
+                    if self.slot_cache_salt[idx].is_none() && self.slot_image_sigs[idx].is_empty() {
+                        self.engine.kv_store_save_slot(
+                            idle_sid,
+                            &self.slot_cache[idx],
+                            self.slot_dspark_valid[idx],
+                        );
+                    }
+                    self.clear_slot_meta(idle_sid);
+                    self.engine.reset_slot(idle_sid);
+                    reclaimed += 1;
+                }
+            }
+            if self.engine.kv_pool_used_pages() + 16 > pool_total {
+                return;
+            }
+        }
         let pick_idx = self.free_slots
             .iter()
             .position(|&sid| self.slot_cache[sid as usize].is_empty())
             .unwrap_or(0);
         let Some(cache_sid) = self.free_slots.remove(pick_idx) else { return; };
         let cidx = cache_sid as usize;
+        if !self.slot_cache[cidx].is_empty()
+            && self.slot_cache_salt[cidx].is_none()
+            && self.slot_image_sigs[cidx].is_empty()
+        {
+            self.engine.kv_store_save_slot(
+                cache_sid,
+                &self.slot_cache[cidx],
+                self.slot_dspark_valid[cidx],
+            );
+        }
         self.clear_slot_meta(cache_sid);
         if self.engine.fork_slot_kv(src_sid, cache_sid, prompt_tokens.len()).is_some() {
             self.link_cow_lineage(src_sid, cache_sid);

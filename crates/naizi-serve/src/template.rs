@@ -673,10 +673,12 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         })
         .unwrap_or(false);
     let non_empty_tools = tools.and_then(|ts| ts.as_array().filter(|a| !a.is_empty()).map(|_| ts));
-    if tc_is_none {
+    let mut turn_tool_directive: Option<String> = None;
+    if tc_is_none && non_empty_tools.is_none() {
         sys_parts.push("Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer the user directly in plain text.".to_string());
     } else if let Some(ts) = non_empty_tools {
-        let mut tc_note = String::new();
+        // Keep the system Tools block 100% invariant across turns (even when tool_choice switches
+        // between "auto", "required", named tool, and "none") so KV prefix caches hit 100%!
         let last_is_tool = messages
             .last()
             .map(|m| {
@@ -687,26 +689,27 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                         .unwrap_or(false)
             })
             .unwrap_or(false);
-        if let Some(tc) = tool_choice {
-            let tc_type = tc.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            if (tc.as_str() == Some("required") || tc_type.eq_ignore_ascii_case("any")) && !last_is_tool {
-                tc_note = " You MUST call at least one tool now.".to_string();
-            } else if let Some(fn_name) = tc
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(|n| n.as_str())
-                .or_else(|| if tc_type.eq_ignore_ascii_case("tool") { tc.get("name").and_then(|n| n.as_str()) } else { None })
-            {
-                if !last_is_tool {
-                    tc_note = format!(" You MUST call the tool `{}` now.", fn_name);
+        if !tc_is_none {
+            if let Some(tc) = tool_choice {
+                let tc_type = tc.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if (tc.as_str() == Some("required") || tc_type.eq_ignore_ascii_case("any")) && !last_is_tool {
+                    turn_tool_directive = Some("\n\n[Note: You MUST call at least one declared tool now.]".to_string());
+                } else if let Some(fn_name) = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .or_else(|| if tc_type.eq_ignore_ascii_case("tool") { tc.get("name").and_then(|n| n.as_str()) } else { None })
+                {
+                    if !last_is_tool {
+                        turn_tool_directive = Some(format!("\n\n[Note: You MUST call the tool `{}` now.]", fn_name));
+                    }
                 }
             }
         }
         // Use ONLY DeepSeek-V4.1's native DSML syntax (never dual-format `<tool_call>` JSON) so multi-turn
         // coding agents never suffer JSON-vs-DSML split-brain or JSON-escaping failures on Windows/shell strings.
         sys_parts.push(format!(
-            "You have access to the following tools:{}\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using native DSML format:\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"DECLARED_TOOL_NAME\">\n<｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\nSet string=\"true\" for string parameters and string=\"false\" for JSON numbers, booleans, arrays, or objects. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
-            tc_note,
+            "You have access to the following tools:\nTo call a tool, use ONLY a tool name declared in Tools below (never invent a tool name like \"tool_call\"), using native DSML format:\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"DECLARED_TOOL_NAME\">\n<｜DSML｜parameter name=\"PARAM\" string=\"true\">VALUE</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\nSet string=\"true\" for string parameters and string=\"false\" for JSON numbers, booleans, arrays, or objects. When `<tool_response>` results are provided, use them to complete the task or call the next needed tool.\nTools:\n{}",
             serde_json::to_string(ts).unwrap_or_default()
         ));
     } else if no_tools_guard_enabled() && (tools.is_some() || prompt_implies_tool_execution(messages)) {
@@ -830,7 +833,7 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             "assistant" => {
                 saw_assistant_or_tool = true;
                 single_turn_doc_cp = None;
-                if enable_thinking && prepared_images.is_empty() && ids.len() >= 128 {
+                if prepared_images.is_empty() && ids.len() >= 128 {
                     let pre_asst_cp = ids.len() & !127;
                     if pre_asst_cp >= 128 {
                         shared_prefix_len = Some(shared_prefix_len.map_or(pre_asst_cp, |old| old.max(pre_asst_cp)));
@@ -894,22 +897,29 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
         }
     }
 
-    if saw_assistant_or_tool && single_turn_doc_cp.is_none() && enable_thinking && prepared_images.is_empty() && ids.len() >= 128 {
+    // Checkpoint multi-turn history (both thinking & non-thinking!) and Turn-1 thinking+tools
+    // right before the final assistant turn so Turn N+1 hits 95%+ KV prefix cache even when
+    // tool-call arguments re-serialize in canonical key order or thinking strips `<think>`.
+    if (saw_assistant_or_tool || (enable_thinking && non_empty_tools.is_some()))
+        && single_turn_doc_cp.is_none()
+        && prepared_images.is_empty()
+        && ids.len() >= 128
+    {
         let pre_asst_cp = ids.len() & !127;
         if pre_asst_cp >= 128 {
             shared_prefix_len = Some(shared_prefix_len.map_or(pre_asst_cp, |old| old.max(pre_asst_cp)));
         }
     }
 
-    // When tool_choice == "none", append the turn-level disable reminder AFTER the conversation history
-    // rather than replacing the system Tools block, keeping the entire system+history prefix cache intact!
-    let tc_is_none_tail = tool_choice
-        .and_then(|v| v.as_str())
-        .map(|s| s.eq_ignore_ascii_case("none"))
-        .unwrap_or(false);
-    if tc_is_none_tail {
+    // Append turn-level tool_choice directives AFTER conversation history so the entire
+    // system + Tools + history KV prefix cache remains 100% intact across turns!
+    if tc_is_none && non_empty_tools.is_some() {
         let note = "\n\n[Note: Tool calling is DISABLED for this turn. Do NOT call any tools or output any `<tool_call>` or DSML tags; answer directly in plain text.]";
         if let Ok(enc) = tokenizer.encode(note, false) {
+            ids.extend(enc.get_ids().iter().map(|&id| id as i32));
+        }
+    } else if let Some(ref directive) = turn_tool_directive {
+        if let Ok(enc) = tokenizer.encode(directive.as_str(), false) {
             ids.extend(enc.get_ids().iter().map(|&id| id as i32));
         }
     }
@@ -1095,5 +1105,37 @@ mod tests {
             ChatMessage { role: "user".into(), content: json!("开始检查。"), name: None, tool_call_id: None, tool_calls: None },
         ];
         assert!(prompt_implies_tool_execution(&cjk_agent));
+    }
+
+    #[test]
+    fn multi_turn_tool_choice_switches_preserve_system_prefix_and_advance_checkpoint() {
+        let json = r#"{
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>":0,"sys":1,"usr":2,"tool":3,"ans":4},
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": {"type": "Whitespace"}
+        }"#;
+        let tok = tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap();
+        let tools = json!([{"type": "function", "function": {"name": "pwsh", "parameters": {"type": "object"}}}]);
+        let sys_txt = "sys ".repeat(200);
+        let m1 = vec![
+            ChatMessage { role: "system".into(), content: json!(sys_txt), name: None, tool_call_id: None, tool_calls: None },
+            ChatMessage { role: "user".into(), content: json!("usr ".repeat(160)), name: None, tool_call_id: None, tool_calls: None },
+        ];
+        let (ids_req, cp_req, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &m1, &[], Some(&tools), Some(&json!("required")), None, false).unwrap();
+        let (ids_none, cp_none, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &m1, &[], Some(&tools), Some(&json!("none")), None, false).unwrap();
+        let cp = cp_req.expect("system prefix checkpoint");
+        assert_eq!(cp_req, cp_none);
+        assert_eq!(ids_req[..cp], ids_none[..cp], "tool_choice switch must keep system+Tools prefix bit-identical!");
+
+        // Turn 2 (non-thinking!) must advance checkpoint past Turn 1 + tool response
+        let mut m2 = m1;
+        m2.push(ChatMessage { role: "assistant".into(), content: json!(null), name: None, tool_call_id: None, tool_calls: Some(json!([{"id":"c1","type":"function","function":{"name":"pwsh","arguments":"{}"}}])) });
+        m2.push(ChatMessage { role: "tool".into(), content: json!("tool ".repeat(160)), name: Some("pwsh".into()), tool_call_id: Some("c1".into()), tool_calls: None });
+        let (_, cp2, _) = format_deepseek_chat_tokens(&tok, 0, 1, 2, &m2, &[], Some(&tools), Some(&json!("auto")), None, false).unwrap();
+        assert!(cp2.unwrap_or(0) > cp, "multi-turn non-thinking agent must advance shared_prefix_len: {:?} vs {}", cp2, cp);
     }
 }

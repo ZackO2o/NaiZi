@@ -313,12 +313,24 @@ enum ScopedMatch {
     Unclosed,
 }
 
-fn find_scoped_param_close(hay: &str, is_eof: bool) -> ScopedMatch {
+fn find_scoped_param_close(hay: &str, is_eof: bool, is_dsml_param: bool) -> ScopedMatch {
+    // When the opening tag is DSML-namespaced (`<｜DSML｜parameter `, `<|DSML|parameter `, `<dsml:parameter `),
+    // ignore bare HTML/XML `<parameter ` / `</parameter>` inside string payloads so code/docs edits never false-fail.
+    let open_tags = if is_dsml_param {
+        &DSML_PARAM_OPEN_PREFIXES[..DSML_PARAM_OPEN_PREFIXES.len() - 1]
+    } else {
+        DSML_PARAM_OPEN_PREFIXES
+    };
+    let close_tags = if is_dsml_param {
+        &DSML_PARAM_CLOSE_TAGS[..DSML_PARAM_CLOSE_TAGS.len() - 1]
+    } else {
+        DSML_PARAM_CLOSE_TAGS
+    };
     let mut depth = 0usize;
     let mut cur = 0usize;
     while cur < hay.len() {
-        let next_open = find_earliest_in(&hay[cur..], DSML_PARAM_OPEN_PREFIXES);
-        let next_close = find_earliest_in(&hay[cur..], DSML_PARAM_CLOSE_TAGS);
+        let next_open = find_earliest_in(&hay[cur..], open_tags);
+        let next_close = find_earliest_in(&hay[cur..], close_tags);
         match (next_open, next_close) {
             (Some((op, olen)), Some((cl, _))) if op < cl => {
                 if let Some(gt) = hay[cur + op + olen..].find('>') {
@@ -436,8 +448,9 @@ fn parse_one_scoped_dsml_invoke(text: &str, invoke_open_start: usize, is_eof: bo
             };
             let pname = &open_tag[ns..ns + ne];
             let force_string = open_tag.contains("string=\"true\"");
+            let is_dsml_param = open_tag.contains("DSML") || open_tag.contains("dsml:");
             let val_s = p_open_s + plen + pgt_rel + 1;
-            match find_scoped_param_close(&text[val_s..], is_eof) {
+            match find_scoped_param_close(&text[val_s..], is_eof, is_dsml_param) {
                 ScopedMatch::Found(val_e_rel, pclen) => {
                     let raw_v = &text[val_s..val_s + val_e_rel];
                     let jv = if force_string {
@@ -1441,7 +1454,17 @@ impl StreamToolParser {
                         }
                     }
                 }
-                None => {}
+                None => {
+                    // Drain any trailing/orphan DSML closing container tag (`</｜DSML｜function_calls>`, etc.)
+                    // immediately so post-tool-call streamed prose never stalls waiting for EOF / 16 KiB!
+                    if let Some((cl_pos, cl_len)) = find_earliest_in(&self.tool_buf, DSML_CONTAINER_CLOSERS) {
+                        if cl_pos > 0 {
+                            emit_text.push_str(&strip_dsml_wrapper_tags(&self.tool_buf[..cl_pos]));
+                        }
+                        self.tool_buf.drain(..cl_pos + cl_len);
+                        continue;
+                    }
+                }
             }
 
             const MAX_UNCLOSED_HEADER: usize = 16 * 1024;
@@ -1786,9 +1809,13 @@ const DSML_CONTAINER_CLOSERS: &[&str] = &[
     "</|DSML| function_calls>",
     "</|DSML|function_calls>",
     "</ | DSML | calls>",
+    "</ | DSML |calls>",
     "</ | DSML | function_calls>",
+    "</ | DSML |function_calls>",
     "</ ｜DSML｜ calls>",
+    "</ ｜DSML｜calls>",
     "</ ｜DSML｜ function_calls>",
+    "</ ｜DSML｜function_calls>",
     "</dsml:calls>",
     "</dsml:function_calls>",
 ];
@@ -1805,9 +1832,11 @@ const SUPPRESSED_INVOKE_OPENERS: &[&str] = &[
     "<|DSML| invoke",
     "<|DSML|invoke",
     "< | DSML | invoke",
+    "< | DSML |invoke",
     "< ｜DSML｜ invoke",
     "< ｜DSML｜invoke",
     "<dsml:invoke",
+    "<dsml: invoke",
 ];
 
 const SUPPRESSED_INVOKE_CLOSERS: &[&str] = &[
@@ -2581,5 +2610,21 @@ mod tests {
         assert!(!out.contains("pytest -q"), "unquoted DSML leaked in stream: {:?}", out);
         assert!(out.contains("<｜DSML｜ invoke name=\"ok\">"), "fenced DSML example lost: {:?}", out);
         assert!(out.contains("完成。"), "post-fence text lost: {:?}", out);
+    }
+
+    #[test]
+    fn stream_tool_parser_drains_closing_wrapper_without_stall_and_handles_xml_parameter_tag() {
+        // 1. After a streamed DSML tool call + closing `</｜DSML｜function_calls>`, buffering_tools must
+        //    clear immediately so trailing prose streams without stalling until EOF / 16 KiB!
+        let mut p = StreamToolParser::new(true);
+        let (t1, c1) = p.push_text(
+            "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"write_file\">\n<｜DSML｜parameter name=\"content\" string=\"true\">xml: <parameter name=\"x\">unclosed</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\nDone!",
+        );
+        assert_eq!(c1.len(), 1, "expected 1 parsed tool call");
+        assert_eq!(c1[0].name, "write_file");
+        let args: Value = serde_json::from_str(&c1[0].arguments).unwrap();
+        assert_eq!(args["content"], "xml: <parameter name=\"x\">unclosed");
+        assert!(!p.buffering_tools, "closing </｜DSML｜function_calls> must not stall buffering_tools");
+        assert!(t1.contains("Done!"), "post-tool prose stalled in tool_buf: {:?}", t1);
     }
 }

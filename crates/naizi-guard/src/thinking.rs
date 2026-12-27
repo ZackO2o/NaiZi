@@ -207,7 +207,7 @@ impl ThinkingGuard {
             .max(self.cfg.min_answer_reserve)
             .min(max_tokens.saturating_sub(1));
         let cap = max_tokens.saturating_sub(reserve);
-        raw.min(cap).max(16).min(max_tokens)
+        raw.min(cap).max(16.min(cap))
     }
 
     pub fn should_force_close(
@@ -343,7 +343,8 @@ mod tests {
         assert_eq!(resolve_thinking_budget(true, 16384, None, Some("medium")), 8192);
         assert_eq!(resolve_thinking_budget(true, 16384, None, Some("high")), 12288);
         assert_eq!(resolve_thinking_budget(true, 64, None, None), 32);
-        assert_eq!(resolve_thinking_budget(true, 12, None, None), 12);
+        // Tiny max_tokens <= 16 still reserves answer space (< max_tokens) so content is never empty
+        assert_eq!(resolve_thinking_budget(true, 12, None, None), 1);
         // LongMarkup profile: reserve 3712 answer tokens at 4096 (384 think) and 4096 at 8192
         // so both Base & LoRA models cleanly close standalone SVG/HTML in high effort mode.
         assert_eq!(
@@ -473,6 +474,9 @@ mod tests {
         assert_eq!(resolve_thinking_budget(false, 2048, None, None), 0);
         assert_eq!(resolve_thinking_budget(true, 0, Some(512), None), 0);
         assert_eq!(resolve_thinking_budget(true, 2048, Some(0), None), 16);
+        // Tiny max_tokens <= 16 must STILL reserve answer space (< max_tokens) so visible output is never empty!
+        assert!(resolve_thinking_budget(true, 16, None, Some("low")) < 16);
+        assert!(resolve_thinking_budget(true, 8, Some(100), None) < 8);
         assert!(
             resolve_thinking_budget(true, 32768, None, Some("max"))
                 > resolve_thinking_budget(true, 32768, None, Some("low"))

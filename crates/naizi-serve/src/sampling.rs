@@ -844,7 +844,8 @@ impl ActiveSlot {
             let reserve = (self.params.max_tokens / 4)
                 .max(48)
                 .min(self.params.max_tokens.saturating_sub(1));
-            self.params.max_tokens.saturating_sub(reserve).min(256).max(16)
+            let cap = self.params.max_tokens.saturating_sub(reserve).min(256);
+            cap.max(16.min(cap))
         }
     }
 
@@ -1015,6 +1016,38 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
         }
 
         if tok == TOK_THINK_START {
+            // Flush any clean pending visible text before transitioning into `<think>`
+            let (prev_text, prefix_bytes) = self.decode_incremental_tail(tokenizer);
+            let start = prefix_bytes + self.decoded_len;
+            if prev_text.len() > start && prev_text.is_char_boundary(start) {
+                let tail = prev_text[start..].replace('\u{fffd}', "");
+                if !tail.is_empty() {
+                    let _ = self.tx.send(TokenEvent::Token {
+                        _token_id: tok,
+                        text_delta: tail,
+                        is_reasoning: self.in_thinking,
+                        logprob: logprob.take(),
+                    });
+                }
+            }
+            // Prevent unbounded `<think>`/`</think>` oscillation after thinking budget exhaustion
+            let recent_reopens = self
+                .generated_ids
+                .iter()
+                .rev()
+                .take(8)
+                .filter(|&&t| t == TOK_THINK_START)
+                .count();
+            if self.thinking_tokens >= self.effective_thinking_cap() && recent_reopens >= 2 {
+                loop_breaks.thinking.fetch_add(1, Ordering::Relaxed);
+                let _ = self.tx.send(TokenEvent::Done {
+                    finish_reason: "stop".to_string(),
+                    prompt_tokens: self.prompt_len,
+                    completion_tokens: self.generated_ids.len(),
+                    cached_tokens: self.cached_tokens,
+                });
+                return true;
+            }
             self.in_thinking = true;
             self.force_close_think = false;
             self.generated_ids.push(tok);

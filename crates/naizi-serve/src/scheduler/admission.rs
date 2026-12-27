@@ -461,7 +461,8 @@ impl SchedulerLoop {
                         if let Some(res) = forked_opt {
                             res
                         } else {
-                            let Some(sid) = free_slots.remove(fi) else { continue; };
+                            let Some(w_pos) = free_slots.iter().position(|&s| s == warm_sid) else { continue; };
+                            let Some(sid) = free_slots.remove(w_pos) else { continue; };
                             prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
                             prefix_tokens_saved.fetch_add(best_hit_len as u64, Ordering::Relaxed);
                             let ds_ok = use_dspark

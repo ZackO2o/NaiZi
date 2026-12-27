@@ -629,7 +629,10 @@ pub(crate) async fn chat_completions_handler(
             req.reasoning_effort.as_ref().map(|v| match v {
                 Value::String(e) => {
                     let t = e.trim();
-                    !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.eq_ignore_ascii_case("off")
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("none")
+                        && !t.eq_ignore_ascii_case("off")
+                        && !t.eq_ignore_ascii_case("disabled")
                 }
                 Value::Number(n) => n.as_u64().unwrap_or(0) > 0,
                 _ => false,
@@ -643,8 +646,13 @@ pub(crate) async fn chat_completions_handler(
     let tools_disabled = req
         .tool_choice
         .as_ref()
-        .and_then(|v| v.as_str())
-        .map(|s| s.eq_ignore_ascii_case("none"))
+        .map(|v| {
+            v.as_str().map(|s| s.eq_ignore_ascii_case("none")).unwrap_or(false)
+                || v.get("type")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("none"))
+                    .unwrap_or(false)
+        })
         .unwrap_or(false);
 
     let prepared_images = match prepare_request_images(&st, collect_message_images(&req.messages), false).await {
