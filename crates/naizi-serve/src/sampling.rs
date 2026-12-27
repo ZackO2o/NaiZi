@@ -527,7 +527,7 @@ impl ActiveSlot {
             seen_sorted.clear();
             top64.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             // Check Top-64 first (fast path); if 0 of Top-64 satisfy the JSON schema, scan full vocab
-            // rather than silently falling back to unconstrained sampling (WenFeng #7)!
+            // rather than silently falling back to unconstrained sampling.
             if let Some(ref g) = self.json_grammar {
                 let mut allowed: Vec<(i32, f32)> = Vec::with_capacity(64);
                 for &(id, logit) in &top64 {

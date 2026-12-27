@@ -617,7 +617,7 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
             push_tokenized_with_images(tokenizer, &sys_body, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
         }
         // Record pure-text system prefix checkpoint even on multimodal requests (when no image appeared in system prompt),
-        // enabling L2/L3 pre-image text prefix reuse across image swaps (dgxtalk IF005 / MiaAI-Lab #265).
+        // enabling L2/L3 pre-image text prefix reuse across image swaps.
         if img_cursor == 0 && ids.len() >= 128 {
             shared_prefix_len = Some(ids.len() & !1);
         }

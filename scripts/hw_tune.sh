@@ -111,7 +111,7 @@ for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
 done
 
 # 5b. Disable deep ARM cpuidle states (latency > 100us, i.e., LPI-2/LPI-3) to prevent GB10 SBSA Generic Watchdog
-#     10s timeout hard resets under sustained cluster load (dgxtalk B085).
+#     10s timeout hard resets under sustained cluster load.
 cpuidle_disabled=0
 for st in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state*; do
   [[ -f "$st/latency" && -f "$st/disable" ]] || continue
@@ -122,7 +122,7 @@ for st in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state*; do
 done
 echo "[NaiZi hw-tune] Disabled deep cpuidle states (>100us): $cpuidle_disabled entries"
 
-# 6. GB10 GPU persistence mode, clock policy & EC-mailbox stuck-clock readback check (dgxtalk B017/B042)
+# 6. GB10 GPU persistence mode, clock policy & EC-mailbox stuck-clock readback check
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi -pm 1 >/dev/null 2>&1 || true
   if [[ "$CLOCK_RANGE" == "unlock" ]]; then

@@ -211,7 +211,7 @@ pub(crate) fn strip_suppressed_dsml(text: &str) -> String {
 }
 
 /// Return byte ranges of balanced markdown fenced code blocks (```` ```...``` ````) so quoted DSML inside code
-/// fences is preserved as text rather than hijacked as a live tool call (dgxtalk IO011).
+/// fences is preserved as text rather than hijacked as a live tool call.
 fn markdown_code_fence_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut in_fence: Option<usize> = None;
@@ -531,7 +531,7 @@ pub(crate) fn parse_tool_calls_from_text_with_hints(text: &str, hints: &[ToolSch
             args_map.insert(pname.to_string(), jv);
             pscan = val_s + val_e_rel + pclose_len;
         }
-        // Do not salvage a truncated invoke whose parameter was cut mid-flight by max_tokens (WenFeng #25).
+        // Do not salvage a truncated invoke whose parameter was cut mid-flight by max_tokens.
         if !fn_name.is_empty() && (has_explicit_close || !had_truncated_param) {
             dsml_calls.push(json!({
                 "id": next_tool_call_id(ts),
@@ -797,7 +797,7 @@ pub(crate) const STREAM_TOOL_TAGS_ALWAYS: &[&str] = &[
 
 // Do NOT trigger streaming tool buffering on ordinary markdown fences (` ```json ` / ` ```\n `) because
 // `drain_complete_xml_tool_calls` only drains XML/DSML calls — watching fences stalls SSE streaming on every
-// code block in tool-enabled chats (WenFeng #7)! Non-streaming fallback still recovers fenced JSON if needed.
+// code block in tool-enabled chats; non-streaming fallback still recovers fenced JSON if needed.
 pub(crate) fn find_earliest_tool_trigger(s: &str, _watch_fences: bool) -> Option<usize> {
     let mut best: Option<usize> = None;
     for tag in STREAM_TOOL_TAGS_ALWAYS {

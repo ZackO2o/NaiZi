@@ -42,7 +42,7 @@ fn read_worker_uma_avail_mib() -> Option<usize> {
     Some(kb / 1024)
 }
 
-/// Background GB10 UMA memory watchdog for worker ranks (dgxtalk B036):
+/// Background GB10 UMA memory watchdog for worker ranks:
 /// GB10 cudaMalloc memory is uncharged to cgroups so Linux OOM killer cannot stop a unified-memory freeze.
 /// Trips FatalWatchdog(UmaCriticalLow) cleanly if worker UMA stays below critical floor after malloc_trim(0).
 fn spawn_worker_uma_watchdog(rank: usize, wd: std::sync::Arc<FatalWatchdog>) {

@@ -295,7 +295,7 @@ impl SchedulerLoop {
                     }
 
                     // Allow multimodal requests to reuse pure-text pre-image prefixes from L2/L3 KV Store
-                    // (fixes cached=0 drop on image swap, dgxtalk IF005 / MiaAI-Lab #265)!
+                    // (prevents cached=0 drop when swapping images after a shared text prefix).
                     let l23_match = if req.cache_salt.is_some() {
                         None
                     } else if req_has_images {

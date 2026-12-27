@@ -27,7 +27,7 @@ use axum::{
 };
 
 /// Attach `X-Accel-Buffering: no` + `Cache-Control: no-cache` on SSE responses so nginx/reverse proxies
-/// never buffer 5s keepalive comments during long prefills (dgxtalk IF020 / fly9i #26).
+/// never buffer 5s keepalive comments during long prefills.
 fn sse_no_buffer_response(resp: Response) -> Response {
     let mut resp = resp;
     resp.headers_mut().insert(
@@ -449,7 +449,7 @@ fn admit_and_resolve_model(
     if let Some(avail_mib) = read_uma_mem_available_mib() {
         let floor = naizi_guard::oom_floor_mib();
         if naizi_guard::check_oom_floor_admission(avail_mib, floor).is_err() {
-            // Self-healing glibc arena trim before rejecting (dgxtalk B036 / WenFeng v1.3).
+            // Self-healing glibc arena trim before rejecting low-UMA admission.
             #[cfg(target_os = "linux")]
             // SAFETY: glibc malloc_trim(0) safely returns freed arena pages to the OS.
             unsafe { libc::malloc_trim(0); }
