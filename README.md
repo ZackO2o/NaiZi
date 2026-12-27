@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.2.0</h1>
+<h1 align="center">NaiZi v1.3.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,9 +14,9 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/release-v1.2.0-22d3ee?style=flat-square" alt="Release v1.2.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8" />
-  <img src="https://img.shields.io/badge/Quality-23.7_(12%2F12)-10b981?style=flat-square" alt="Quality 23.7 (12/12)" />
+  <img src="https://img.shields.io/badge/release-v1.3.0-22d3ee?style=flat-square" alt="Release v1.3.0" />
+  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_Default_%7C_87.4_Strict-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8 Default | 87.4 Strict" />
+  <img src="https://img.shields.io/badge/Quality-23.8_Strict_(12%2F12)-10b981?style=flat-square" alt="Quality 23.8 (12/12)" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
@@ -40,7 +40,7 @@
 
 | Capability | Verified Result | What This Means in Plain English | Technical Scope & Evidence |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8`** (`90.76`) | **`12/12` Quality checks (`16.0/16.0`) · `#1` Fidelity (`0.86942` NLL) · `#1` Native Concurrency (`7.3`)** | Single-session pure built-in defaults (`5cbd3dc`) · `24/24` needles · `6/6` capabilities PASS |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8` / `87.4` (`--strict`)** | **`12/12` Quality (`16.0/16.0`) · `0.86942` NLL · `Unchanged` + `Full Features` (`--strict`)** | Default `v1.2.0` (`5cbd3dc`, `90.8`, `#1` Native Concurrency `7.3`) · Strict BF16 `v1.3.0` (`aa4d152`, `87.4`, `6/6` + `8/8` reasoning supplement PASS) |
 | **Cold Reading Speed (`cached = 0`)** | **`17,512 tok/s`** | Reads an entire **25,000-word book in `1.95 s`** from scratch (zero cache) | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
 | **Multi-User Swarm (`C=2 → C=24`)** | **`660.0 tok/s`** | Serves **8–16 users coding at once** at **`44+ tok/s` each** on 4 desktop nodes | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`** (`7.3` #1) · `C=16` peak **`660.0`** · `C=24 + RST` **`271.8`** |
 | **Single-User Typing Speed (`C=1`)** | **`133–142 tok/s`** | **`3×–4×` faster than human reading speed** for live JSON, code & prose | Protocol 5 `varied-v1` (Base): Code **`102.2`** · Prose **`72.8`** · Structured **`133.1`** (`5/5` all gates) · Staggered C4 **`14.98 s`** (`14.42 s` R3) |
@@ -139,7 +139,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 
 ```text
 NaiZi/                              # 76,800+ LOC Pure Rust + CUDA (0 .py files, -D warnings)
-├── Cargo.toml                      # 10-crate Pure Rust workspace (v1.2.0, MITNC-1.0)
+├── Cargo.toml                      # 10-crate Pure Rust workspace (v1.3.0, MITNC-1.0)
 ├── ARCHITECTURE.md                 # Deep dive into sm_121a kernels, Ring-4 RDMA, Engram & KV pool
 ├── assets/
 │   ├── naizi_logo.png              # Official NaiZi emblem
@@ -225,7 +225,7 @@ sudo ./scripts/hw_tune.sh --mtu 9000
   --host 0.0.0.0 --port 8100
 ```
 
-> Add `--lora-dir /path/to/lora-adapter` on Rank 0 to simultaneously serve the runtime-isolated Uncensored LoRA model alongside official base weights on the same cluster.
+> Add `--strict` on all ranks (`worker` & `serve`) for pure BF16 reference-matching FlashAttention (`Q×K^T` & `P×V`), BF16 Ring-4 collectives, and full-vocabulary BF16 LM-head (`Unchanged` mode). Add `--lora-dir /path/to/lora-adapter` on Rank 0 to simultaneously serve the runtime-isolated Uncensored LoRA model alongside official base weights on the same cluster.
 
 ### Health & Telemetry Endpoints
 

@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.2.0</h1>
+<h1 align="center">NaiZi v1.3.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,9 +14,9 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/正式版-v1.2.0-22d3ee?style=flat-square" alt="Release v1.2.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8" />
-  <img src="https://img.shields.io/badge/Quality-23.7_(12%2F12)-10b981?style=flat-square" alt="Quality 23.7 (12/12)" />
+  <img src="https://img.shields.io/badge/正式版-v1.3.0-22d3ee?style=flat-square" alt="Release v1.3.0" />
+  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_默认_%7C_87.4_严格BF16-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8 / 87.4" />
+  <img src="https://img.shields.io/badge/Quality-23.8_Strict_(12%2F12)-10b981?style=flat-square" alt="Quality 23.8 (12/12)" />
   <img src="https://img.shields.io/badge/开源协议-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/精度契约-100%25_原生无损-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_锁频-2200_MHz-06b6d4?style=flat-square" alt="2200 MHz Locked" />
@@ -40,7 +40,7 @@
 
 | 核心能力 | 真机实测成绩 | 通俗换算（普通人一眼秒懂） | 专业测试口径与实证 |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8`** (`90.76`) | **质量 `12/12` 全通 (`16.0/16.0`) · 保真 `0.86942` 最低 NLL · 原生并发 `7.3` 第一** | 单会话纯默认参数（`5cbd3dc`）· `24/24` 针测 · `6/6` 能力探针全通 |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8` / `87.4` (`--strict`)** | **质量 `12/12` 全通 · 最低 NLL `0.86942` · `--strict` 原生纯 BF16 获 `Unchanged` 资格** | 默认模式 `v1.2.0`（`90.8`，并发 `7.3`）；`--strict` 严格纯 BF16 `v1.3.0`（`87.4`，`6/6` 能力探针 + `8/8` 推理模式全通） |
 | **冷启动长文阅读 (`cached=0`)** | **`17,512 tok/s`** | 从零读完一本 **2.5 万字中篇小说仅需 `1.95 秒`**（零缓存） | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
 | **多人高并发集群 (`C2 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`44+ tok/s`** | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`**（`7.3` 第一）· `C=16` 峰值 **`660.0`** · `C=24+RST` **`271.8`** |
 | **单人实时打字速度 (`C=1`)** | **`133–142 tok/s`** | 比人眼阅读速度快 **`3–4 倍`**，JSON、代码与长思考丝滑直出 | Protocol 5 `varied-v1`（原版）：代码 **`102.2`** · 散文 **`72.8`** · 结构化 **`133.1`**（`5/5` 全通）· 交错 C4 **`14.98 s`**（R3 **`14.42 s`**） |
@@ -78,7 +78,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 ## 4. 快速部署（`4× GB10 · 2200 MHz 锁频 · 零环境变量`）
 
 ```bash
-# 1. 编译、运行全部 162 项单测与 0-Spill SASS 门禁审计
+# 1. 编译、运行全部 163 项单测与 0-Spill SASS 门禁审计
 RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo build --release
 bash scripts/audit_sass.sh target/release/naizi
@@ -102,7 +102,7 @@ sudo ./scripts/hw_tune.sh --mtu 9000
   --host 0.0.0.0 --port 8100
 ```
 
-> 如需同时挂载运行时无审查 LoRA 模型，只需在 Rank 0 追加 `--lora-dir /path/to/lora-adapter`。
+> 在全部节点追加 `--strict` 可启用纯 BF16 注意力（`Q×K^T` 与 `P×V`）、纯 BF16 Ring-4 集合通信与全词表 BF16 LM-Head 严格参考模式。如需同时挂载运行时无审查 LoRA 模型，只需在 Rank 0 追加 `--lora-dir /path/to/lora-adapter`。
 
 ---
 
