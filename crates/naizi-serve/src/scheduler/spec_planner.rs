@@ -194,14 +194,14 @@ impl SchedulerLoop {
                                 std::env::var("NAIZI_CHAIN2_MIN_EMA")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(2.0f32)
+                                    .unwrap_or(2.15f32)
                             });
                             static CHAIN2_THRESH_T0: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
                             let c2_t0 = *CHAIN2_THRESH_T0.get_or_init(|| {
                                 std::env::var("NAIZI_CHAIN2_THRESH")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(0.36f32)
+                                    .unwrap_or(0.28f32)
                             });
                             let c2_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                 c2_t0
@@ -263,7 +263,7 @@ impl SchedulerLoop {
                                     std::env::var("NAIZI_CHAIN3_THRESH")
                                         .ok()
                                         .and_then(|v| v.parse::<f32>().ok())
-                                        .unwrap_or(0.42f32)
+                                        .unwrap_or(0.34f32)
                                 });
                                 let c3_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                     c3_t0
@@ -1395,7 +1395,7 @@ impl SchedulerLoop {
         let trace_dec = self.trace_dec;
         let adaptive_on = self.adaptive_on;
         let tokenizer = Arc::clone(&self.tokenizer);
-        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let loop_breaks = self.loop_breaks.clone();
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
         let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
         let use_emc = !all_greedy && DsparkSampleParams::emc_enabled_for(b);
@@ -1749,6 +1749,11 @@ impl SchedulerLoop {
                         if !done {
                             //KV-Cache-Exact Thinking Budget Enforcer: bonus_tok is NOT in KV yet!
                             if s.should_force_close_thinking() && bonus_tok != TOK_THINK_END {
+                                let reason = if s.force_close_think { "loop_guard" } else { "thinking_budget" };
+                                eprintln!(
+                                    "[NaiZi Guard] thinking_forced_close path=spec slot={} think_toks={} cap={} reason={}",
+                                    s.slot_id, s.thinking_tokens, s.params.max_thinking_tokens, reason
+                                );
                                 bonus_tok = TOK_THINK_END;
                                 thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
                             }

@@ -296,47 +296,50 @@ impl SpecMem {
         }
         let cap4 = max_len.min(SPEC_MEM_MAX_CONT);
         let bidx4 = Self::bucket_idx4(key);
-        let mut fallback_idx: Option<usize> = None;
-        let mut fallback_hits: u16 = 0;
-        for (wi, way) in self.buckets4[bidx4].iter().enumerate() {
+        let mut best_same: Option<(Vec<i32>, u16)> = None;
+        let mut best_any: Option<(Vec<i32>, u16)> = None;
+        for way in self.buckets4[bidx4].iter() {
             if way.valid && way.key == key {
-                if prompt_sig != 0 && way.prompt_sig == prompt_sig {
-                    let take_n = (way.cont_len as usize).min(cap4);
-                    let mut out = Vec::with_capacity(take_n);
-                    for &tok in &way.cont[..take_n] {
-                        if tok == eos || tok == TOK_EOT {
-                            break;
-                        }
-                        out.push(tok);
+                let take_n = (way.cont_len as usize).min(cap4);
+                let mut out = Vec::with_capacity(take_n);
+                for &tok in &way.cont[..take_n] {
+                    if tok == eos || tok == TOK_EOT {
+                        break;
                     }
-                    if !out.is_empty() {
-                        self.total_hits += 1;
-                        return (out, way.hits, 4, true);
+                    out.push(tok);
+                }
+                if out.is_empty() {
+                    continue;
+                }
+                let is_same = prompt_sig != 0 && way.prompt_sig == prompt_sig;
+                let slot = if is_same { &mut best_same } else { &mut best_any };
+                let replace = match slot {
+                    None => true,
+                    Some((prev_out, prev_hits)) => {
+                        // Prefer non-short (>=4) continuations over short hits, then longer/higher-hit ways!
+                        let prev_long = prev_out.len() >= 4;
+                        let cur_long = out.len() >= 4;
+                        (cur_long && !prev_long)
+                            || (cur_long == prev_long && (out.len() > prev_out.len() || (out.len() == prev_out.len() && way.hits > *prev_hits)))
                     }
-                } else if way.hits > fallback_hits {
-                    fallback_hits = way.hits;
-                    fallback_idx = Some(wi);
+                };
+                if replace {
+                    *slot = Some((out, way.hits));
                 }
             }
         }
-        if let Some(wi) = fallback_idx {
-            let way = &self.buckets4[bidx4][wi];
-            let take_n = (way.cont_len as usize).min(cap4);
-            let mut out = Vec::with_capacity(take_n);
-            for &tok in &way.cont[..take_n] {
-                if tok == eos || tok == TOK_EOT {
-                    break;
-                }
-                out.push(tok);
-            }
-            if !out.is_empty() {
-                self.total_hits += 1;
-                return (out, way.hits, 4, false);
-            }
+        if let Some((out, hits)) = best_same {
+            self.total_hits += 1;
+            return (out, hits, 4, true);
+        }
+        if let Some((out, hits)) = best_any {
+            self.total_hits += 1;
+            return (out, hits, 4, false);
         }
         let key3 = [key[1], key[2], key[3]];
         let cap3 = max_len.min(5);
         let bidx3 = Self::bucket_idx3(key3);
+        let mut best3: Option<(Vec<i32>, u16)> = None;
         for way in self.buckets3[bidx3].iter() {
             if way.valid && way.key == key3 {
                 let take_n = (way.cont_len as usize).min(cap3);
@@ -347,11 +350,23 @@ impl SpecMem {
                     }
                     out.push(tok);
                 }
-                if !out.is_empty() {
-                    self.total_hits += 1;
-                    return (out, way.hits, 3, false);
+                if out.is_empty() {
+                    continue;
+                }
+                let replace = match &best3 {
+                    None => true,
+                    Some((prev_out, prev_hits)) => {
+                        out.len() > prev_out.len() || (out.len() == prev_out.len() && way.hits > *prev_hits)
+                    }
+                };
+                if replace {
+                    best3 = Some((out, way.hits));
                 }
             }
+        }
+        if let Some((out, hits)) = best3 {
+            self.total_hits += 1;
+            return (out, hits, 3, false);
         }
         (Vec::new(), 0, 0, false)
     }

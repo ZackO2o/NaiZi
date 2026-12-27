@@ -223,58 +223,69 @@ impl DualRailRdmaAllReduce {
                 // SAFETY: Pointer and FFI invariants are upheld by the owning struct's lifecycle and bounds checks.
                 let ctrl = unsafe { &*ctrl_send.0 };
                 let ctx = ctx_send.0;
-                let mut next_seq: u32 = 1;
-                let mut last_active = std::time::Instant::now();
-                let mut idle_spins: u32 = 0;
-                while !stop_clone.load(Ordering::Relaxed) {
-                    let req = ctrl.gpu_req_seq.load(Ordering::Acquire);
-                    if req != u32::MAX && (req.wrapping_sub(next_seq) as i32) >= 0 {
-                        idle_spins = 0;
-                        let elems = ctrl.gpu_req_elems.load(Ordering::Relaxed);
-                        let custom_off = ctrl.gpu_req_tx_off.swap(u64::MAX, Ordering::Relaxed);
-                        let bytes = elems * 2; //BF16 = 2 bytes/elem
-                        let slot = next_seq & 1;
-                        let tx_off = if custom_off != u64::MAX {
-                            custom_off as usize
-                        } else if slot != 0 {
-                            tx1_off
-                        } else {
-                            tx0_off
-                        };
-                        // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
-                        let ret = unsafe { naizi_rdma_exchange(ctx, tx_off, slot, bytes, next_seq) };
-                        if ret != 0 {
-                            faulted_clone.store(true, Ordering::Release);
-                            // Wake waiting GPU kernel so CUDA stream cannot spin forever before watchdog exits
-                            ctrl.rdma_done_seq.store(u32::MAX, Ordering::Release);
-                            let kind = if ret == -7 {
-                                FatalFaultKind::RdmaExchangeTimeout
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut next_seq: u32 = 1;
+                    let mut last_active = std::time::Instant::now();
+                    let mut idle_spins: u32 = 0;
+                    while !stop_clone.load(Ordering::Relaxed) {
+                        let req = ctrl.gpu_req_seq.load(Ordering::Acquire);
+                        if req != u32::MAX && (req.wrapping_sub(next_seq) as i32) >= 0 {
+                            idle_spins = 0;
+                            let elems = ctrl.gpu_req_elems.load(Ordering::Relaxed);
+                            let custom_off = ctrl.gpu_req_tx_off.swap(u64::MAX, Ordering::Relaxed);
+                            let bytes = elems * 2; //BF16 = 2 bytes/elem
+                            let slot = next_seq & 1;
+                            let tx_off = if custom_off != u64::MAX {
+                                custom_off as usize
+                            } else if slot != 0 {
+                                tx1_off
                             } else {
-                                FatalFaultKind::RdmaPollError
+                                tx0_off
                             };
-                            let msg = format!("RDMA poller exchange error {} at seq={} bytes={}", ret, next_seq, bytes);
-                            eprintln!("[NaiZi RDMA] FATAL: {}", msg);
-                            if let Some(ref wd) = wd_clone {
-                                wd.trip(kind, msg);
+                            // SAFETY: RDMA/UMA handle is initialized and live for the duration of this FFI call on the pinned slab.
+                            let ret = unsafe { naizi_rdma_exchange(ctx, tx_off, slot, bytes, next_seq) };
+                            if ret != 0 {
+                                faulted_clone.store(true, Ordering::Release);
+                                // Wake waiting GPU kernel so CUDA stream cannot spin forever before watchdog exits
+                                ctrl.rdma_done_seq.store(u32::MAX, Ordering::Release);
+                                let kind = if ret == -7 {
+                                    FatalFaultKind::RdmaExchangeTimeout
+                                } else {
+                                    FatalFaultKind::RdmaPollError
+                                };
+                                let msg = format!("RDMA poller exchange error {} at seq={} bytes={}", ret, next_seq, bytes);
+                                eprintln!("[NaiZi RDMA] FATAL: {}", msg);
+                                if let Some(ref wd) = wd_clone {
+                                    wd.trip(kind, msg);
+                                }
+                                break;
                             }
-                            break;
+                            ctrl.rdma_done_seq.store(next_seq, Ordering::Release);
+                            next_seq = next_seq.wrapping_add(1);
+                            last_active = std::time::Instant::now();
+                        } else if always_spin || idle_spins < 65_536 {
+                            //Fast spin check (no syscall overhead during active Decode/DSpark/Prefill!)
+                            idle_spins = idle_spins.saturating_add(1);
+                            std::hint::spin_loop();
+                        } else if last_active.elapsed() < Duration::from_millis(120) {
+                            //Stay hot-awake across 10us..50ms inter-layer gaps (0.0us wakeup penalty on DSpark & Prefill!)
+                            idle_spins = 0;
+                            std::hint::spin_loop();
+                        } else if last_active.elapsed() < Duration::from_millis(500) {
+                            thread::sleep(Duration::from_micros(250));
+                        } else {
+                            // Thermal-first deep idle backoff: cuts idle Grace CPU wakeups 8x with zero active latency impact.
+                            thread::sleep(Duration::from_millis(deep_idle_ms));
                         }
-                        ctrl.rdma_done_seq.store(next_seq, Ordering::Release);
-                        next_seq = next_seq.wrapping_add(1);
-                        last_active = std::time::Instant::now();
-                    } else if always_spin || idle_spins < 65_536 {
-                        //Fast spin check (no syscall overhead during active Decode/DSpark/Prefill!)
-                        idle_spins = idle_spins.saturating_add(1);
-                        std::hint::spin_loop();
-                    } else if last_active.elapsed() < Duration::from_millis(120) {
-                        //Stay hot-awake across 10us..50ms inter-layer gaps (0.0us wakeup penalty on DSpark & Prefill!)
-                        idle_spins = 0;
-                        std::hint::spin_loop();
-                    } else if last_active.elapsed() < Duration::from_millis(500) {
-                        thread::sleep(Duration::from_micros(250));
-                    } else {
-                        // Thermal-first deep idle backoff: cuts idle Grace CPU wakeups 8x with zero active latency impact.
-                        thread::sleep(Duration::from_millis(deep_idle_ms));
+                    }
+                }));
+                if res.is_err() {
+                    faulted_clone.store(true, Ordering::Release);
+                    ctrl.rdma_done_seq.store(u32::MAX, Ordering::Release);
+                    let msg = "naizi-rdma-poller thread panicked".to_string();
+                    eprintln!("[NaiZi RDMA] FATAL: {}", msg);
+                    if let Some(ref wd) = wd_clone {
+                        wd.trip(FatalFaultKind::RdmaPollError, msg);
                     }
                 }
             })?;
@@ -496,75 +507,86 @@ impl DualRailRdmaAllReduce {
                 // SAFETY: `ctrl_host` and `ring4_ctx` remain alive until after `poller.join()` in `Drop`.
                 let ctrl = unsafe { &*ctrl_send.0 };
                 let ctx = ctx_send.0;
-                let mut next_seq: u32 = 1;
-                let mut last_active = std::time::Instant::now();
-                let mut idle_spins: u32 = 0;
-                while !stop_clone.load(Ordering::Relaxed) {
-                    let req = ctrl.gpu_req_seq.load(Ordering::Acquire);
-                    if req != u32::MAX && (req.wrapping_sub(next_seq) as i32) >= 0 {
-                        idle_spins = 0;
-                        let req_raw = ctrl.gpu_req_elems.load(Ordering::Relaxed);
-                        let is_large = (req_raw & NAIZI_RING4_OP_LARGE_AR) != 0;
-                        let is_rs2hop = (req_raw & NAIZI_RING4_OP_RS_2HOP) != 0;
-                        let is_rs_dblbuf = (req_raw & NAIZI_RING4_OP_RS_DBLBUF) != 0;
-                        let elems = req_raw & !(NAIZI_RING4_OP_LARGE_AR | NAIZI_RING4_OP_RS_2HOP | NAIZI_RING4_OP_RS_DBLBUF);
-                        let slot = next_seq & 1;
-                        let tx_off = if slot != 0 { tx1_off } else { tx0_off };
-                        let rx_p_off = if slot != 0 { rx_prev1_off } else { rx_prev0_off };
-                        let seq_tag = ((next_seq & 0x0FFF_FFFF).max(1)) * 8;
-                        // SAFETY: `ring4_ctx` is live and UMA offsets are bounds-checked by max_payload_bytes.
-                        let ret = unsafe {
-                            if is_rs2hop {
-                                let rs_half_off = if is_rs_dblbuf && slot != 0 { buf_sz / 2 } else { 0 };
-                                naizi_ring4_reduce_scatter_2hop(
-                                    ctx,
-                                    rs_tx_prev_off + rs_half_off,
-                                    rs_tx_next_off + rs_half_off,
-                                    rs_tx_opp_off + rs_half_off,
-                                    slot,
-                                    elems * 2,
-                                    seq_tag,
-                                )
-                            } else if is_large {
-                                naizi_ring4_allreduce_large_bf16(
-                                    ctx, tx_off, rx_prev0_off, rx_next0_off, elems, seq_tag,
-                                )
-                            } else {
-                                naizi_ring4_exchange_2hop(ctx, tx_off, rx_p_off, slot, elems * 2, seq_tag)
-                            }
-                        };
-                        if ret != 0 {
-                            faulted_clone.store(true, Ordering::Release);
-                            ctrl.rdma_done_seq.store(u32::MAX, Ordering::Release);
-                            let kind = if ret == -7 {
-                                FatalFaultKind::RdmaExchangeTimeout
-                            } else {
-                                FatalFaultKind::RdmaPollError
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut next_seq: u32 = 1;
+                    let mut last_active = std::time::Instant::now();
+                    let mut idle_spins: u32 = 0;
+                    while !stop_clone.load(Ordering::Relaxed) {
+                        let req = ctrl.gpu_req_seq.load(Ordering::Acquire);
+                        if req != u32::MAX && (req.wrapping_sub(next_seq) as i32) >= 0 {
+                            idle_spins = 0;
+                            let req_raw = ctrl.gpu_req_elems.load(Ordering::Relaxed);
+                            let is_large = (req_raw & NAIZI_RING4_OP_LARGE_AR) != 0;
+                            let is_rs2hop = (req_raw & NAIZI_RING4_OP_RS_2HOP) != 0;
+                            let is_rs_dblbuf = (req_raw & NAIZI_RING4_OP_RS_DBLBUF) != 0;
+                            let elems = req_raw & !(NAIZI_RING4_OP_LARGE_AR | NAIZI_RING4_OP_RS_2HOP | NAIZI_RING4_OP_RS_DBLBUF);
+                            let slot = next_seq & 1;
+                            let tx_off = if slot != 0 { tx1_off } else { tx0_off };
+                            let rx_p_off = if slot != 0 { rx_prev1_off } else { rx_prev0_off };
+                            let seq_tag = ((next_seq & 0x0FFF_FFFF).max(1)) * 8;
+                            // SAFETY: `ring4_ctx` is live and UMA offsets are bounds-checked by max_payload_bytes.
+                            let ret = unsafe {
+                                if is_rs2hop {
+                                    let rs_half_off = if is_rs_dblbuf && slot != 0 { buf_sz / 2 } else { 0 };
+                                    naizi_ring4_reduce_scatter_2hop(
+                                        ctx,
+                                        rs_tx_prev_off + rs_half_off,
+                                        rs_tx_next_off + rs_half_off,
+                                        rs_tx_opp_off + rs_half_off,
+                                        slot,
+                                        elems * 2,
+                                        seq_tag,
+                                    )
+                                } else if is_large {
+                                    naizi_ring4_allreduce_large_bf16(
+                                        ctx, tx_off, rx_prev0_off, rx_next0_off, elems, seq_tag,
+                                    )
+                                } else {
+                                    naizi_ring4_exchange_2hop(ctx, tx_off, rx_p_off, slot, elems * 2, seq_tag)
+                                }
                             };
-                            let msg = format!(
-                                "Ring4 RDMA poller error {} at seq={} large={} elems={}",
-                                ret, next_seq, is_large, elems
-                            );
-                            eprintln!("[NaiZi Ring4] FATAL: {}", msg);
-                            if let Some(ref wd) = wd_clone {
-                                wd.trip(kind, msg);
+                            if ret != 0 {
+                                faulted_clone.store(true, Ordering::Release);
+                                ctrl.rdma_done_seq.store(u32::MAX, Ordering::Release);
+                                let kind = if ret == -7 {
+                                    FatalFaultKind::RdmaExchangeTimeout
+                                } else {
+                                    FatalFaultKind::RdmaPollError
+                                };
+                                let msg = format!(
+                                    "Ring4 RDMA poller error {} at seq={} large={} elems={}",
+                                    ret, next_seq, is_large, elems
+                                );
+                                eprintln!("[NaiZi Ring4] FATAL: {}", msg);
+                                if let Some(ref wd) = wd_clone {
+                                    wd.trip(kind, msg);
+                                }
+                                break;
                             }
-                            break;
+                            ctrl.rdma_done_seq.store(next_seq, Ordering::Release);
+                            next_seq = next_seq.wrapping_add(1);
+                            last_active = std::time::Instant::now();
+                        } else if always_spin || idle_spins < 65_536 {
+                            idle_spins = idle_spins.saturating_add(1);
+                            std::hint::spin_loop();
+                        } else if last_active.elapsed() < Duration::from_millis(120) {
+                            idle_spins = 0;
+                            std::hint::spin_loop();
+                        } else if last_active.elapsed() < Duration::from_millis(500) {
+                            thread::sleep(Duration::from_micros(250));
+                        } else {
+                            // Thermal-first deep idle backoff: cuts idle Grace CPU wakeups 8x with zero active latency impact.
+                            thread::sleep(Duration::from_millis(deep_idle_ms));
                         }
-                        ctrl.rdma_done_seq.store(next_seq, Ordering::Release);
-                        next_seq = next_seq.wrapping_add(1);
-                        last_active = std::time::Instant::now();
-                    } else if always_spin || idle_spins < 65_536 {
-                        idle_spins = idle_spins.saturating_add(1);
-                        std::hint::spin_loop();
-                    } else if last_active.elapsed() < Duration::from_millis(120) {
-                        idle_spins = 0;
-                        std::hint::spin_loop();
-                    } else if last_active.elapsed() < Duration::from_millis(500) {
-                        thread::sleep(Duration::from_micros(250));
-                    } else {
-                        // Thermal-first deep idle backoff: cuts idle Grace CPU wakeups 8x with zero active latency impact.
-                        thread::sleep(Duration::from_millis(deep_idle_ms));
+                    }
+                }));
+                if res.is_err() {
+                    faulted_clone.store(true, Ordering::Release);
+                    ctrl.rdma_done_seq.store(u32::MAX, Ordering::Release);
+                    let msg = "naizi-ring4-poller thread panicked".to_string();
+                    eprintln!("[NaiZi Ring4] FATAL: {}", msg);
+                    if let Some(ref wd) = wd_clone {
+                        wd.trip(FatalFaultKind::RdmaPollError, msg);
                     }
                 }
             })?;
@@ -1557,6 +1579,15 @@ impl DualRailRdmaAllReduce {
     }
 
     #[inline]
+    pub fn rs_bf16_signal_only(&self, rows: i32, h: i32, stream: CudaStream) -> Result<()> {
+        cuda_check(
+            // SAFETY: Ring4 UMA ctrl block is live for this call.
+            unsafe { naizi_ring4_rs_bf16_signal_only(self.ctrl_dev, rows, h, stream) },
+            "naizi_ring4_rs_bf16_signal_only",
+        )
+    }
+
+    #[inline]
     pub fn rs_mxfp8_wait_only(&self, stream: CudaStream) -> Result<()> {
         self.check_healthy()?;
         cuda_check(
@@ -1614,6 +1645,56 @@ impl DualRailRdmaAllReduce {
                 )
             },
             "naizi_ring4_rs_mxfp8_mhc_post_slice",
+        )
+    }
+
+    #[inline]
+    pub fn rs_bf16_mhc_post_slice(
+        &self,
+        my_local_bf16: *const c_void,
+        shared_my_bf16: *const c_void,
+        residual_h4: *const c_void,
+        post_mix: *const f32,
+        comb_mix: *const f32,
+        out_h4: *mut c_void,
+        next_hc_fn: *const f32,
+        next_hc_scale: *const f32,
+        next_hc_base: *const f32,
+        out_pre_next: *mut f32,
+        out_post_next: *mut f32,
+        out_comb_next: *mut f32,
+        in_pre_cur: *const f32,
+        next_norm_w: *const c_void,
+        out_x_norm: *mut c_void,
+        out_x_fp8: *mut u8,
+        out_x_fp8_sf: *mut u8,
+        fp8_row_off: i32,
+        skip_bf16_x: i32,
+        rows: i32,
+        h: i32,
+        rms_eps: f32,
+        hc_eps: f32,
+        iters: i32,
+        slot_xor: i32,
+        stream: CudaStream,
+    ) -> Result<()> {
+        cuda_check(
+            // SAFETY: Ring4 UMA slab and device pointers are live for this call.
+            unsafe {
+                naizi_ring4_rs_bf16_mhc_post_slice(
+                    my_local_bf16, shared_my_bf16, residual_h4, post_mix, comb_mix,
+                    self.rx0_dev, self.rx1_dev,
+                    self.rx_next0_dev, self.rx_next1_dev,
+                    self.rx_opp0_dev, self.rx_opp1_dev,
+                    self.ctrl_dev, out_h4,
+                    next_hc_fn, next_hc_scale, next_hc_base,
+                    out_pre_next, out_post_next, out_comb_next,
+                    in_pre_cur, next_norm_w, out_x_norm,
+                    out_x_fp8, out_x_fp8_sf, fp8_row_off, skip_bf16_x,
+                    rows, h, rms_eps, hc_eps, iters, slot_xor, stream,
+                )
+            },
+            "naizi_ring4_rs_bf16_mhc_post_slice",
         )
     }
 

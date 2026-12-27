@@ -3515,6 +3515,31 @@ impl NaiZiEngine {
             mean_engram_ms: tot_eng_ms / d,
         }))
     }
+
+    /// Number of expected remote worker ranks (`world_size - 1`, 0 for TP1).
+    pub fn workers_expected(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Non-blocking TCP liveness count across all connected worker ranks (tolerates half-close FIN).
+    pub fn probe_workers_alive(&self) -> usize {
+        self.workers.probe_peers_alive()
+    }
+
+    /// Active idle keepalive heartbeat across all connected workers; trips `FatalWatchdog` on failure.
+    pub fn heartbeat_workers(&mut self) -> Result<()> {
+        if self.workers.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.workers.heartbeat_all() {
+            self.watchdog.trip(
+                naizi_core::FatalFaultKind::WorkerRpcDisconnect,
+                format!("Worker idle heartbeat failed: {}", e),
+            );
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for NaiZiEngine {

@@ -1137,7 +1137,39 @@ extern "C" int naizi_mxfp4_moe_gather_to_rs_mxfp8_slice(
         : nullptr;
     const int total_jobs = rows * (my_local_bf16 ? 4 : 3);
     const int grid_ctas = (total_jobs < 192) ? total_jobs : 192;
-    mxf_moe_gather_to_rs_mxfp8_slice_kernel<<<grid_ctas, 320, 0, stream>>>(
+    mxf_moe_gather_to_rs_mxfp8_slice_kernel<false><<<grid_ctas, 320, 0, stream>>>(
+        g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, tok_to_sorted, topk_weights,
+        reinterpret_cast<__nv_bfloat16*>(my_local_bf16),
+        reinterpret_cast<uint8_t*>(rs_tx_prev),
+        reinterpret_cast<uint8_t*>(rs_tx_next),
+        reinterpret_cast<uint8_t*>(rs_tx_opp),
+        seq_ptr, tx_half_bytes, rank, M_q, row_off, rows, topk, hidden
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int naizi_mxfp4_moe_gather_to_rs_bf16_slice(
+    const void* moe_group_scratch,
+    const float* topk_weights,
+    void* my_local_bf16,
+    void* rs_tx_prev, void* rs_tx_next, void* rs_tx_opp,
+    const void* ctrl_dev,
+    size_t tx_half_bytes,
+    int rank, int M_q, int row_off, int rows,
+    int topk, int hidden,
+    cudaStream_t stream
+) {
+    if (rows <= 0) return 0;
+    const size_t plan_bytes = (sizeof(MxMoeGroupPlan) + 255ull) & ~255ull;
+    const size_t max_slots = static_cast<size_t>(M_q * 4) * topk;
+    const int32_t* sorted_tok = reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(moe_group_scratch) + plan_bytes);
+    const int32_t* tok_to_sorted = sorted_tok + max_slots * 2;
+    const volatile uint32_t* seq_ptr = ctrl_dev
+        ? &reinterpret_cast<const naizi_rdma_ctrl_t*>(ctrl_dev)->gpu_seq_counter
+        : nullptr;
+    const int total_jobs = rows * (my_local_bf16 ? 4 : 3);
+    const int grid_ctas = (total_jobs < 192) ? total_jobs : 192;
+    mxf_moe_gather_to_rs_mxfp8_slice_kernel<true><<<grid_ctas, 320, 0, stream>>>(
         g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, tok_to_sorted, topk_weights,
         reinterpret_cast<__nv_bfloat16*>(my_local_bf16),
         reinterpret_cast<uint8_t*>(rs_tx_prev),
@@ -2070,7 +2102,9 @@ void cert_head_verify_bounds_kernel(
     const float xn = x_norms[row];
     const float en = __ldg(err_norm + v);
     const float sc = __ldg(approx_logits + static_cast<size_t>(row) * V_local + v);
-    const float ub = fmaf(xn, en, sc);
+    const float er = xn * en;
+    const float tol = 1e-5f * (fabsf(sc) + er);
+    const float ub = sc + er + tol;
     if (!isfinite(ub) || !isfinite(best_v) || ub >= best_v) {
         const uint32_t pos = atomicAdd(&ovf_cnt[row], 1u);
         if (pos < 128u) {

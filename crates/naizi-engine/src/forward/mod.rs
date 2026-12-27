@@ -234,8 +234,43 @@ impl<'a> ForwardCtx<'a> {
                     let mut eng_split_tp4 = false;
                     match eng_w.wkv {
                         EngramWkvWeight::Fp8 { w: w_ptr, s: s_ptr } => {
-                            // Native Blackwell MXFP8 cuBLASLt for Prefill M > 192 (keep M <= 192 Graph-capture safe)
-                            if eng_m > 192 {
+                            // TP4 Quarter-N Split Engram WKV for non-SP4 chunks up to M <= 512 (150 MiB -> 37.5 MiB/node, bit-exact)
+                            if !rs_active && !sp4_active && eng_m <= 512 && w.world_size == 4 && rdma.is_some() {
+                                let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
+                                let n_q = 6400usize;
+                                let k_u = eng_k_full as usize;
+                                let w_sub = w_ptr.add(w.rank * n_q * k_u);
+                                let s_sub = s_ptr.add(w.rank * (n_q >> 5) * (k_u >> 5));
+                                let chunk_elems = (eng_m as usize) * n_q;
+                                let my_out = s.d_engram_kv.add(w.rank * chunk_elems);
+                                if eng_m <= 192 {
+                                    cuda_check(
+                                        naizi_mxfp8_linear_bf16_ex(
+                                            eng_in_ptr, w_sub, s_sub,
+                                            my_out as *mut c_void,
+                                            eng_m, n_q as i32, eng_k_full, 0, 0, stream,
+                                        ),
+                                        "engram wkv mxfp8 tp4 split",
+                                    )?;
+                                } else {
+                                    cuda_check(
+                                        naizi_fp8_block32_mxfp8_linear_bf16(
+                                            eng_in_ptr, w_sub, s_sub,
+                                            my_out as *mut c_void,
+                                            eng_m, n_q as i32, eng_k_full, stream,
+                                        ),
+                                        "engram wkv mxfp8 tp4 split cublaslt",
+                                    )?;
+                                }
+                                r.allgather_bf16_4rank(
+                                    my_out as *const c_void,
+                                    s.d_engram_kv as *mut c_void,
+                                    chunk_elems as u32,
+                                    stream,
+                                )?;
+                                eng_split_tp4 = true;
+                            } else if eng_m > 192 {
+                                // Native Blackwell MXFP8 cuBLASLt for Prefill M > 192 (keep M <= 192 Graph-capture safe)
                                 cuda_check(
                                     naizi_fp8_block32_mxfp8_linear_bf16(
                                         eng_in_ptr, w_ptr, s_ptr,
@@ -244,30 +279,6 @@ impl<'a> ForwardCtx<'a> {
                                     ),
                                     "engram wkv mxfp8",
                                 )?;
-                            } else if !rs_active && eng_m <= 192 && w.world_size == 4 && rdma.is_some() {
-                                // TP4 Quarter-N Split Decode Engram WKV (150 MiB -> 37.5 MiB/node, M<=192, bit-exact)
-                                let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
-                                let n_q = 6400usize;
-                                let k_u = eng_k_full as usize;
-                                let w_sub = w_ptr.add(w.rank * n_q * k_u);
-                                let s_sub = s_ptr.add(w.rank * (n_q >> 5) * (k_u >> 5));
-                                let chunk_elems = (eng_m as usize) * n_q;
-                                let my_out = s.d_engram_kv.add(w.rank * chunk_elems);
-                                cuda_check(
-                                    naizi_mxfp8_linear_bf16_ex(
-                                        eng_in_ptr, w_sub, s_sub,
-                                        my_out as *mut c_void,
-                                        eng_m, n_q as i32, eng_k_full, 0, 0, stream,
-                                    ),
-                                    "engram wkv mxfp8 tp4 split",
-                                )?;
-                                r.allgather_bf16_4rank(
-                                    my_out as *const c_void,
-                                    s.d_engram_kv as *mut c_void,
-                                    chunk_elems as u32,
-                                    stream,
-                                )?;
-                                eng_split_tp4 = true;
                             } else if !rs_active && eng_m <= 128 && w.world_size == 2 && rdma.is_some() {
                                 // TP2 Half-N Split Decode Engram WKV (150 MiB -> 75 MiB/node, bit-exact)
                                 let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;

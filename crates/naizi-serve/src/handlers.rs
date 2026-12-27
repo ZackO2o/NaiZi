@@ -6,8 +6,8 @@ use crate::template::{
     map_reasoning_effort_budget,
 };
 use crate::tool_parser::{
-    extract_tool_schema_hints, parse_tool_calls_from_text_with_hints,
-    strip_suppressed_dsml, StreamDsmlSuppressor, StreamToolDelta, StreamToolParser,
+    extract_tool_schema_hints, parse_tool_calls_checked, strip_reasoning_tool_markup,
+    strip_suppressed_dsml, ParsedToolCall, StreamDsmlSuppressor, StreamToolParser,
 };
 use crate::types::{
     merge_lora_cache_salt, now_unix, parse_stop, resolve_lora_scale_q8, AnthropicCountTokensReq,
@@ -112,7 +112,8 @@ use naizi_core::ParallelMode;
 use naizi_guard::{
     classify_answer_reserve_profile, read_thermal_zone_c, read_uma_mem_available_mib,
     resolve_thinking_budget_for_profile, resolve_valid_model, AnswerReserveProfile,
-    uma_guard_min_mib,
+    uma_guard_min_mib, validate_response_format_strict, validate_responses_text_format,
+    validate_tools_array_strict, SchemaValidationError,
 };
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -174,13 +175,18 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
         json!({"enabled": false})
     };
     let tripped = st.watchdog.is_tripped();
-    let status_code = if tripped { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    let workers_alive = st.workers_alive.load(Ordering::Relaxed);
+    let workers_expected = st.workers_expected;
+    let degraded = tripped || workers_alive < workers_expected;
+    let status_code = if degraded { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
     (status_code, Json(json!({
-        "status": if tripped { "degraded" } else { "ok" },
+        "status": if degraded { "degraded" } else { "ok" },
         "engine": concat!("NaiZi v", env!("CARGO_PKG_VERSION"), " (Pure Rust + CUDA sm_121a)"),
         "model": st.cfg.model_name,
         "nodes": st.world_size,
         "gpus": st.world_size,
+        "workers_alive": workers_alive,
+        "workers_expected": workers_expected,
         "watchdog_tripped": tripped,
         "watchdog_total_trips": st.watchdog.total_trips(),
         "watchdog_first_fault_code": st.watchdog.first_fault_code(),
@@ -206,6 +212,10 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
         "default_thinking_min_max_tokens": default_thinking_min_max_tokens(),
         "default_thinking_short_cutoff": default_thinking_short_cutoff(),
         "loop_breaks": st.loop_breaks.load(Ordering::Relaxed),
+        "loop_breaks_thinking": st.loop_breaks_thinking.load(Ordering::Relaxed),
+        "loop_breaks_answer": st.loop_breaks_answer.load(Ordering::Relaxed),
+        "loop_breaks_spiral": st.loop_breaks_spiral.load(Ordering::Relaxed),
+        "tool_parse_errors": st.tool_parse_errors.load(Ordering::Relaxed),
         "prefix_cache_hits": st.prefix_cache_hits.load(Ordering::Relaxed),
         "prefix_tokens_saved": st.prefix_tokens_saved.load(Ordering::Relaxed),
         "cow_fork_hits": st.cow_fork_hits.load(Ordering::Relaxed),
@@ -372,10 +382,6 @@ fn default_thinking_short_cutoff() -> usize {
     })
 }
 
-/// Resolve thinking mode from optional explicit caller intent and requested output token cap.
-/// Explicit caller intent always takes precedence; when `default_on` is true and no thinking
-/// parameter was supplied, tight explicit budgets (`max_tokens < short_cutoff`) skip default
-/// thinking so short-answer callers and legacy harnesses do not lose their answer budget to CoT.
 #[inline]
 pub(crate) fn resolve_default_thinking_with_cutoff(
     explicit_thinking: Option<bool>,
@@ -433,6 +439,67 @@ fn infer_reserve_profile(messages: &[ChatMessage]) -> AnswerReserveProfile {
     }
 }
 
+fn schema_err_resp(err: SchemaValidationError, anthropic: bool) -> Response {
+    if anthropic {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": err.code,
+                    "param": err.param,
+                    "message": err.message
+                }
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": err.message,
+                    "type": "invalid_request_error",
+                    "param": err.param,
+                    "code": err.code
+                }
+            })),
+        )
+            .into_response()
+    }
+}
+
+fn tool_parse_err_resp(msg: String, anthropic: bool) -> Response {
+    let mut resp = if anthropic {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "code": "tool_parse_error",
+                    "message": msg
+                }
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "message": msg,
+                    "type": "server_error",
+                    "code": "tool_parse_error"
+                }
+            })),
+        )
+            .into_response()
+    };
+    resp.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
+    resp
+}
 /// Shared admission check (queue cap + UMA OOM floor + model validation) across all inference endpoints.
 fn admit_and_resolve_model(
     st: &Arc<AppState>,
@@ -519,6 +586,13 @@ pub(crate) async fn chat_completions_handler(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let validated_json_mode = match validate_response_format_strict(req.response_format.as_ref()) {
+        Ok(m) => m,
+        Err(e) => return schema_err_resp(e, false),
+    };
+    if let Err(e) = validate_tools_array_strict(req.tools.as_ref(), false) {
+        return schema_err_resp(e, false);
+    }
 
     let thinking_obj_flag = req.thinking.as_ref().and_then(|v| match v {
         Value::Bool(b) => Some(*b),
@@ -654,7 +728,7 @@ pub(crate) async fn chat_completions_handler(
         seed: req.seed.unwrap_or(0),
         explicit_seed: req.seed.is_some(),
         start_in_thinking: enable_thinking,
-        json_mode: naizi_guard::response_format_json_mode(req.response_format.as_ref()),
+        json_mode: validated_json_mode,
         json_schema: naizi_guard::CompiledSchema::from_response_format(req.response_format.as_ref()),
         logprobs: req.logprobs.unwrap_or(false),
         top_logprobs: req.top_logprobs.unwrap_or(0).min(20),
@@ -759,117 +833,103 @@ pub(crate) async fn chat_completions_handler(
                             }
                         } else if is_reasoning {
                             last_was_reasoning = true;
-                            let (emit_r, emit_deltas) = parser.push_reasoning_deltas(&text_delta);
+                            let emit_r = parser.push_reasoning(&text_delta);
                             if !emit_r.is_empty()
                                 && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": emit_r}), Value::Null, None, lp_json))).is_err()
                             {
                                 return;
                             }
-                            for ev in emit_deltas {
-                                let delta_opt = match ev {
-                                    StreamToolDelta::Start { index, id, name } => {
-                                        total_tool_calls += 1;
-                                        Some(json!({
-                                            "tool_calls": [{
-                                                "index": index,
-                                                "id": id,
-                                                "type": "function",
-                                                "function": { "name": name, "arguments": "" }
-                                            }]
-                                        }))
-                                    }
-                                    StreamToolDelta::ArgsDelta { index, delta } => {
-                                        if delta.is_empty() {
-                                            None
-                                        } else {
-                                            Some(json!({
-                                                "tool_calls": [{
-                                                    "index": index,
-                                                    "function": { "arguments": delta }
-                                                }]
-                                            }))
-                                        }
-                                    }
-                                    StreamToolDelta::End { .. } => None,
-                                };
-                                if let Some(delta) = delta_opt {
-                                    if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                        return;
-                                    }
-                                }
-                            }
                         } else {
                             if last_was_reasoning {
                                 last_was_reasoning = false;
-                                let (r_tail, r_calls) = parser.flush_reasoning_boundary();
+                                let r_tail = parser.flush_reasoning_boundary();
                                 if !r_tail.is_empty()
                                     && sse_tx.send(Ok(make_chunk(json!({"reasoning_content": r_tail}), Value::Null, None, None))).is_err()
                                 {
                                     return;
                                 }
-                                for tc in r_calls {
-                                    total_tool_calls += 1;
-                                    let delta = json!({
-                                        "tool_calls": [{
-                                            "index": tc.index,
-                                            "id": tc.id,
-                                            "type": "function",
-                                            "function": {
-                                                "name": tc.name,
-                                                "arguments": tc.arguments
-                                            }
-                                        }]
-                                    });
-                                    if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                        return;
-                                    }
-                                }
                             }
-                            let (emit_text, emit_deltas) = parser.push_text_deltas(&text_delta);
+                            let (emit_text, emit_calls) = parser.push_text(&text_delta);
+                            if let Some(err_msg) = parser.take_parse_error() {
+                                st_lp.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                let err_ev = json!({
+                                    "error": {
+                                        "message": err_msg,
+                                        "type": "server_error",
+                                        "code": "tool_parse_error"
+                                    }
+                                });
+                                let _ = sse_tx.send(Ok(Event::default().data(err_ev.to_string())));
+                                return;
+                            }
                             if !emit_text.is_empty()
                                 && sse_tx.send(Ok(make_chunk(json!({"content": emit_text}), Value::Null, None, lp_json))).is_err()
                             {
                                 return;
                             }
-                            for ev in emit_deltas {
-                                let delta_opt = match ev {
-                                    StreamToolDelta::Start { index, id, name } => {
-                                        total_tool_calls += 1;
-                                        Some(json!({
-                                            "tool_calls": [{
-                                                "index": index,
-                                                "id": id,
-                                                "type": "function",
-                                                "function": { "name": name, "arguments": "" }
-                                            }]
-                                        }))
-                                    }
-                                    StreamToolDelta::ArgsDelta { index, delta } => {
-                                        if delta.is_empty() {
-                                            None
-                                        } else {
-                                            Some(json!({
-                                                "tool_calls": [{
-                                                    "index": index,
-                                                    "function": { "arguments": delta }
-                                                }]
-                                            }))
+                            for tc in emit_calls {
+                                total_tool_calls += 1;
+                                let delta = json!({
+                                    "tool_calls": [{
+                                        "index": tc.index,
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc.name,
+                                            "arguments": tc.arguments
                                         }
-                                    }
-                                    StreamToolDelta::End { .. } => None,
-                                };
-                                if let Some(delta) = delta_opt {
-                                    if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                        return;
-                                    }
+                                    }]
+                                });
+                                if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
+                                    return;
                                 }
                             }
                         }
                     }
                     TokenEvent::PromptLogprobs { .. } => {}
                     TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
-                        let (tail_text, tail_deltas) = if allow_stream_tools {
-                            parser.finish_deltas()
+                        let hit_length = finish_reason == "length";
+                        if allow_stream_tools {
+                            let (tail_text, tail_calls, tail_err) = parser.finish_with_mode(hit_length);
+                            if let Some(err_msg) = tail_err {
+                                st_lp.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                let err_ev = json!({
+                                    "error": {
+                                        "message": err_msg,
+                                        "type": "server_error",
+                                        "code": "tool_parse_error"
+                                    }
+                                });
+                                let _ = sse_tx.send(Ok(Event::default().data(err_ev.to_string())));
+                                return;
+                            }
+                            if !tail_text.is_empty() {
+                                let d = if last_was_reasoning {
+                                    json!({"reasoning_content": tail_text})
+                                } else {
+                                    json!({"content": tail_text})
+                                };
+                                if sse_tx.send(Ok(make_chunk(d, Value::Null, None, None))).is_err() {
+                                    return;
+                                }
+                            }
+                            for tc in tail_calls {
+                                total_tool_calls += 1;
+                                let delta = json!({
+                                    "tool_calls": [{
+                                        "index": tc.index,
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc.name,
+                                            "arguments": tc.arguments
+                                        }
+                                    }]
+                                });
+                                if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
+                                    return;
+                                }
+                            }
                         } else {
                             let r_tail = reasoning_dsml_suppressor.finish();
                             if !r_tail.is_empty()
@@ -877,52 +937,16 @@ pub(crate) async fn chat_completions_handler(
                             {
                                 return;
                             }
-                            (dsml_suppressor.finish(), Vec::new())
-                        };
-                        if !tail_text.is_empty() {
-                            let d = if last_was_reasoning {
-                                json!({"reasoning_content": tail_text})
-                            } else {
-                                json!({"content": tail_text})
-                            };
-                            if sse_tx.send(Ok(make_chunk(d, Value::Null, None, None))).is_err() {
+                            let tail_text = dsml_suppressor.finish();
+                            if !tail_text.is_empty()
+                                && sse_tx.send(Ok(make_chunk(json!({"content": tail_text}), Value::Null, None, None))).is_err()
+                            {
                                 return;
                             }
                         }
-                        for ev in tail_deltas {
-                            let delta_opt = match ev {
-                                StreamToolDelta::Start { index, id, name } => {
-                                    total_tool_calls += 1;
-                                    Some(json!({
-                                        "tool_calls": [{
-                                            "index": index,
-                                            "id": id,
-                                            "type": "function",
-                                            "function": { "name": name, "arguments": "" }
-                                        }]
-                                    }))
-                                }
-                                StreamToolDelta::ArgsDelta { index, delta } => {
-                                    if delta.is_empty() {
-                                        None
-                                    } else {
-                                        Some(json!({
-                                            "tool_calls": [{
-                                                "index": index,
-                                                "function": { "arguments": delta }
-                                            }]
-                                        }))
-                                    }
-                                }
-                                StreamToolDelta::End { .. } => None,
-                            };
-                            if let Some(delta) = delta_opt {
-                                if sse_tx.send(Ok(make_chunk(delta, Value::Null, None, None))).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        let final_fr = if total_tool_calls > 0 {
+                        let final_fr = if hit_length {
+                            "length".to_string()
+                        } else if total_tool_calls > 0 {
                             "tool_calls".to_string()
                         } else {
                             finish_reason
@@ -994,24 +1018,25 @@ pub(crate) async fn chat_completions_handler(
         }
     }
 
-    let (mut clean_content, mut tool_calls) = if !has_tools {
+    if !reasoning.is_empty() {
+        reasoning = strip_reasoning_tool_markup(&reasoning);
+    }
+    let hit_length = finish_reason == "length";
+    let (clean_content, tool_calls) = if tools_disabled || !has_tools {
         if !reasoning.is_empty() {
             reasoning = strip_suppressed_dsml(&reasoning);
         }
         (strip_suppressed_dsml(&content), None)
     } else {
-        parse_tool_calls_from_text_with_hints(&content, &tool_hints)
-    };
-    // Thinking-mode DSML/tool-call fallback: DeepSeek-V4.1 may emit tool calls before `</think>`.
-    if !tools_disabled && has_tools && tool_calls.is_none() && !reasoning.is_empty() {
-        let (clean_r, r_calls) = parse_tool_calls_from_text_with_hints(&reasoning, &tool_hints);
-        if r_calls.is_some() {
-            reasoning = clean_r;
-            tool_calls = r_calls;
-            clean_content = clean_content.trim().to_string();
+        match parse_tool_calls_checked(&content, &tool_hints, hit_length) {
+            Ok(v) => v,
+            Err(err_msg) => {
+                st.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                return tool_parse_err_resp(err_msg, false);
+            }
         }
-    }
-    if tool_calls.is_some() {
+    };
+    if tool_calls.is_some() && !hit_length {
         finish_reason = "tool_calls".to_string();
     }
     let mut msg = json!({
@@ -1288,6 +1313,9 @@ pub(crate) async fn anthropic_messages_handler(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if let Err(e) = validate_tools_array_strict(req.tools.as_ref(), true) {
+        return schema_err_resp(e, true);
+    }
     let mut all_msgs = Vec::with_capacity(req.messages.len() + 1);
     if let Some(sys) = req.system {
         all_msgs.push(ChatMessage {
@@ -1407,6 +1435,7 @@ pub(crate) async fn anthropic_messages_handler(
     let tool_hints = if has_tools { extract_tool_schema_hints(req.tools.as_ref()) } else { Vec::new() };
 
     if req.stream.unwrap_or(false) {
+        let st_stream = Arc::clone(&st);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
             let mut parser = StreamToolParser::with_hints(has_tools, tool_hints);
@@ -1476,42 +1505,28 @@ pub(crate) async fn anthropic_messages_handler(
                 send_ev("content_block_delta", json!({"type": "content_block_delta", "index": block_idx, "delta": d_obj}))
             };
 
-            let emit_tool_delta = |ev: StreamToolDelta, open: &mut Option<(usize, &'static str)>, next_idx: &mut usize, total_tc: &mut usize| -> bool {
-                match ev {
-                    StreamToolDelta::Start { id, name, .. } => {
-                        if !close_open(open) {
-                            return false;
-                        }
-                        let idx = *next_idx;
-                        *next_idx += 1;
-                        *total_tc += 1;
-                        let tid = id.replace("call_nz_", "toolu_nz_");
-                        if !send_ev("content_block_start", json!({
-                            "type": "content_block_start",
-                            "index": idx,
-                            "content_block": {"type": "tool_use", "id": tid, "name": name, "input": {}}
-                        })) {
-                            return false;
-                        }
-                        *open = Some((idx, "tool_use"));
-                        true
-                    }
-                    StreamToolDelta::ArgsDelta { delta, .. } => {
-                        if delta.is_empty() {
-                            return true;
-                        }
-                        if let Some((idx, "tool_use")) = *open {
-                            send_ev("content_block_delta", json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {"type": "input_json_delta", "partial_json": delta}
-                            }))
-                        } else {
-                            true
-                        }
-                    }
-                    StreamToolDelta::End { .. } => close_open(open),
+            let emit_tool_use = |tc: ParsedToolCall, open: &mut Option<(usize, &'static str)>, next_idx: &mut usize| -> bool {
+                if !close_open(open) {
+                    return false;
                 }
+                let idx = *next_idx;
+                *next_idx += 1;
+                let tid = tc.id.replace("call_nz_", "toolu_nz_");
+                if !send_ev("content_block_start", json!({
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {"type": "tool_use", "id": tid, "name": tc.name, "input": {}}
+                })) {
+                    return false;
+                }
+                if !send_ev("content_block_delta", json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "input_json_delta", "partial_json": tc.arguments}
+                })) {
+                    return false;
+                }
+                send_ev("content_block_stop", json!({"type": "content_block_stop", "index": idx}))
             };
 
             let mut last_was_reasoning = false;
@@ -1544,98 +1559,69 @@ pub(crate) async fn anthropic_messages_handler(
                             }
                         } else if is_reasoning {
                             last_was_reasoning = true;
-                            let (emit_r, emit_deltas) = parser.push_reasoning_deltas(&text_delta);
-                            if matches!(open_block, Some((_, "tool_use"))) {
-                                for tev in emit_deltas {
-                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
-                                        return;
-                                    }
-                                }
-                                if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
-                                    return;
-                                }
-                            } else {
-                                if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
-                                    return;
-                                }
-                                for tev in emit_deltas {
-                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
-                                        return;
-                                    }
-                                }
+                            let emit_r = parser.push_reasoning(&text_delta);
+                            if !emit_text_or_thinking("thinking", &emit_r, &mut open_block, &mut next_block_idx) {
+                                return;
                             }
                         } else {
                             if last_was_reasoning {
                                 last_was_reasoning = false;
-                                let (r_tail, r_calls) = parser.flush_reasoning_boundary();
+                                let r_tail = parser.flush_reasoning_boundary();
                                 if !emit_text_or_thinking("thinking", &r_tail, &mut open_block, &mut next_block_idx) {
                                     return;
                                 }
-                                for tc in r_calls {
-                                    if !emit_tool_delta(
-                                        StreamToolDelta::Start { index: tc.index, id: tc.id, name: tc.name },
-                                        &mut open_block,
-                                        &mut next_block_idx,
-                                        &mut total_tool_calls,
-                                    ) || !emit_tool_delta(
-                                        StreamToolDelta::ArgsDelta { index: tc.index, delta: tc.arguments },
-                                        &mut open_block,
-                                        &mut next_block_idx,
-                                        &mut total_tool_calls,
-                                    ) || !emit_tool_delta(
-                                        StreamToolDelta::End { index: tc.index },
-                                        &mut open_block,
-                                        &mut next_block_idx,
-                                        &mut total_tool_calls,
-                                    ) {
-                                        return;
-                                    }
-                                }
                             }
-                            let (emit_text, emit_deltas) = parser.push_text_deltas(&text_delta);
-                            if matches!(open_block, Some((_, "tool_use"))) {
-                                for tev in emit_deltas {
-                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
-                                        return;
+                            let (emit_text, emit_calls) = parser.push_text(&text_delta);
+                            if let Some(err_msg) = parser.take_parse_error() {
+                                st_stream.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                let _ = close_open(&mut open_block);
+                                let _ = send_ev("error", json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "api_error",
+                                        "code": "tool_parse_error",
+                                        "message": err_msg
                                     }
-                                }
-                                if !emit_text_or_thinking("text", &emit_text, &mut open_block, &mut next_block_idx) {
+                                }));
+                                return;
+                            }
+                            if !emit_text_or_thinking("text", &emit_text, &mut open_block, &mut next_block_idx) {
+                                return;
+                            }
+                            for tc in emit_calls {
+                                total_tool_calls += 1;
+                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
                                     return;
-                                }
-                            } else {
-                                if !emit_text_or_thinking("text", &emit_text, &mut open_block, &mut next_block_idx) {
-                                    return;
-                                }
-                                for tev in emit_deltas {
-                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
-                                        return;
-                                    }
                                 }
                             }
                         }
                     }
                     TokenEvent::PromptLogprobs { .. } => {}
                     TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
+                        let hit_length = finish_reason == "length";
                         if allow_stream_tools {
-                            let (tail_text, tail_deltas) = parser.finish_deltas();
+                            let (tail_text, tail_calls, tail_err) = parser.finish_with_mode(hit_length);
+                            if let Some(err_msg) = tail_err {
+                                st_stream.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                let _ = close_open(&mut open_block);
+                                let _ = send_ev("error", json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "api_error",
+                                        "code": "tool_parse_error",
+                                        "message": err_msg
+                                    }
+                                }));
+                                return;
+                            }
                             let tail_kind = if last_was_reasoning { "thinking" } else { "text" };
-                            if matches!(open_block, Some((_, "tool_use"))) {
-                                for tev in tail_deltas {
-                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
-                                        return;
-                                    }
-                                }
-                                if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
+                            if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
+                                return;
+                            }
+                            for tc in tail_calls {
+                                total_tool_calls += 1;
+                                if !emit_tool_use(tc, &mut open_block, &mut next_block_idx) {
                                     return;
-                                }
-                            } else {
-                                if !emit_text_or_thinking(tail_kind, &tail_text, &mut open_block, &mut next_block_idx) {
-                                    return;
-                                }
-                                for tev in tail_deltas {
-                                    if !emit_tool_delta(tev, &mut open_block, &mut next_block_idx, &mut total_tool_calls) {
-                                        return;
-                                    }
                                 }
                             }
                         } else {
@@ -1653,10 +1639,10 @@ pub(crate) async fn anthropic_messages_handler(
                         if !close_open(&mut open_block) {
                             return;
                         }
-                        let sr = if total_tool_calls > 0 {
-                            "tool_use"
-                        } else if finish_reason == "length" {
+                        let sr = if hit_length {
                             "max_tokens"
+                        } else if total_tool_calls > 0 {
+                            "tool_use"
                         } else {
                             "end_turn"
                         };
@@ -1708,22 +1694,24 @@ pub(crate) async fn anthropic_messages_handler(
         }
     }
 
-    let (mut clean_text, mut parsed_tcs) = if !has_tools {
+    if !thinking.is_empty() {
+        thinking = strip_reasoning_tool_markup(&thinking);
+    }
+    let hit_length = stop_reason == "max_tokens";
+    let (clean_text, parsed_tcs) = if !has_tools {
         if !thinking.is_empty() {
             thinking = strip_suppressed_dsml(&thinking);
         }
         (strip_suppressed_dsml(&text), None)
     } else {
-        parse_tool_calls_from_text_with_hints(&text, &tool_hints)
-    };
-    if has_tools && parsed_tcs.is_none() && !thinking.is_empty() {
-        let (clean_th, r_calls) = parse_tool_calls_from_text_with_hints(&thinking, &tool_hints);
-        if r_calls.is_some() {
-            thinking = clean_th;
-            parsed_tcs = r_calls;
-            clean_text = clean_text.trim().to_string();
+        match parse_tool_calls_checked(&text, &tool_hints, hit_length) {
+            Ok(v) => v,
+            Err(err_msg) => {
+                st.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                return tool_parse_err_resp(err_msg, true);
+            }
         }
-    }
+    };
     let mut content_blocks = Vec::new();
     if !thinking.is_empty() {
         content_blocks.push(json!({"type": "thinking", "thinking": thinking}));
@@ -1733,7 +1721,9 @@ pub(crate) async fn anthropic_messages_handler(
     }
     if let Some(Value::Array(arr)) = parsed_tcs {
         if !arr.is_empty() {
-            stop_reason = "tool_use".to_string();
+            if !hit_length {
+                stop_reason = "tool_use".to_string();
+            }
             for item in arr {
                 let id = item
                     .get("id")
@@ -1784,6 +1774,10 @@ pub(crate) async fn responses_handler(
     let (_tok_guard, model) = match admit_and_resolve_model(&st, req.model.as_deref(), false) {
         Ok(v) => v,
         Err(resp) => return resp,
+    };
+    let validated_json_mode = match validate_responses_text_format(req.text.as_ref()) {
+        Ok(m) => m,
+        Err(e) => return schema_err_resp(e, false),
     };
     let samp = match naizi_guard::validate_sampling_bounds(req.temperature, req.top_p, None, None) {
         Ok(s) => s,
@@ -1888,7 +1882,7 @@ pub(crate) async fn responses_handler(
         seed: 0,
         explicit_seed: false,
         start_in_thinking: enable_thinking,
-        json_mode: None,
+        json_mode: validated_json_mode,
         json_schema: None,
         logprobs: false,
         top_logprobs: 0,
@@ -1945,7 +1939,7 @@ pub(crate) async fn responses_handler(
     }
     let content = strip_suppressed_dsml(&content);
     if !reasoning.is_empty() {
-        reasoning = strip_suppressed_dsml(&reasoning);
+        reasoning = strip_suppressed_dsml(&strip_reasoning_tool_markup(&reasoning));
     }
     let resp_status = if finish_reason == "length" { "incomplete" } else { "completed" };
     let mut out_items = Vec::new();

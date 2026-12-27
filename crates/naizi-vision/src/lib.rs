@@ -202,9 +202,40 @@ pub fn decode_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
         return Ok((w, h, rgb));
     }
 
-    // 2. WebP
+    // 2. WebP (static only; reject animated & duplicate primary chunks + bound decoder memory)
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        // Pre-validate RIFF chunk framing to reject duplicate VP8X/VP8/VP8L DoS payloads early.
+        let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let end = riff_len.saturating_add(8).min(bytes.len());
+        let mut off = 12usize;
+        let mut seen_vp8x = false;
+        let mut seen_image_chunk = false;
+        while off + 8 <= end {
+            let tag = &bytes[off..off + 4];
+            let clen = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as usize;
+            let padded = clen.checked_add(clen & 1).ok_or_else(|| anyhow::anyhow!("WebP chunk length overflow"))?;
+            let next = off.checked_add(8).and_then(|v| v.checked_add(padded)).ok_or_else(|| anyhow::anyhow!("WebP chunk offset overflow"))?;
+            if next > bytes.len() {
+                bail!("Truncated WebP RIFF chunk");
+            }
+            if tag == b"VP8X" {
+                if seen_vp8x {
+                    bail!("Duplicate WebP VP8X chunk");
+                }
+                seen_vp8x = true;
+            } else if tag == b"VP8 " || tag == b"VP8L" {
+                if seen_image_chunk {
+                    bail!("Duplicate WebP image bitstream chunk");
+                }
+                seen_image_chunk = true;
+            }
+            off = next;
+        }
         let mut dec = image_webp::WebPDecoder::new(Cursor::new(bytes)).context("WebP header decode failed")?;
+        dec.set_memory_limit(MAX_IMAGE_PIXELS.saturating_mul(4));
+        if dec.is_animated() {
+            bail!("Animated WebP images are not supported");
+        }
         let (w_u32, h_u32) = dec.dimensions();
         let (w, h) = (w_u32 as usize, h_u32 as usize);
         check_dimensions(w, h)?;

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 const MAX_QUERY_LEN: usize = 64;
-const MAX_LINK_PROPAGATE: usize = 16;
+const MAX_LINK_PROPAGATE: usize = 64;
 const REBUILD_TRIGGER: usize = 65_536;
 const REBUILD_KEEP: usize = 32_768;
 const SMALL_EDGE_CAP: usize = 8;
@@ -461,6 +461,27 @@ impl NaiziSuffixIndex {
         }
         if cur_len < 4 || st <= 0 {
             return (Vec::new(), 0);
+        }
+        // Walk up to 4 suffix-link hops if the deepest match sits at the exact tip (`p + 1 >= n`).
+        let mut hops = 0usize;
+        let mut cand_st = st;
+        let mut cand_len = cur_len;
+        while cand_st > 0 && cand_len >= 4 && hops < 4 {
+            let node = &self.nodes[cand_st as usize];
+            let p = node.last_end as usize;
+            let mlen = cand_len.min(node.len as usize);
+            if mlen >= 4 && p + 1 < n && p + 1 >= mlen {
+                st = cand_st;
+                cur_len = cand_len;
+                break;
+            }
+            let next_st = node.link;
+            if next_st <= 0 {
+                break;
+            }
+            cand_st = next_st;
+            cand_len = cand_len.min(self.nodes[cand_st as usize].len as usize);
+            hops += 1;
         }
         let node = &self.nodes[st as usize];
         let p = node.last_end as usize;

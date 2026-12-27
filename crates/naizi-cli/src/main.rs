@@ -24,8 +24,6 @@ fn apply_strict_mode() {
     const STRICT_ENVS: &[(&str, &str)] = &[
         ("NAIZI_STRICT_BF16_ATTN", "1"),
         ("NAIZI_SP4_WQB_FP8", "0"),
-        ("NAIZI_SP4_FUSED_WOA", "0"),
-        ("NAIZI_SP4_WOA_FP8", "0"),
         ("NAIZI_RING4_RS_FP8", "0"),
         ("NAIZI_R4_MXFP8_MIN_M", "0"),
         ("NAIZI_CERT_HEAD", "0"),

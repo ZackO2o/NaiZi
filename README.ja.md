@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.2.0</h1>
+<h1 align="center">NaiZi v1.3.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
@@ -14,9 +14,9 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/release-v1.2.0-22d3ee?style=flat-square" alt="Release v1.2.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_(2200_MHz)-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8" />
-  <img src="https://img.shields.io/badge/Quality-23.7_(12%2F12)-10b981?style=flat-square" alt="Quality 23.7 (12/12)" />
+  <img src="https://img.shields.io/badge/release-v1.3.0-22d3ee?style=flat-square" alt="Release v1.3.0" />
+  <img src="https://img.shields.io/badge/SparkIndex_2.3-90.8_Default_%7C_87.4_Strict-10b981?style=flat-square" alt="SparkIndex 2.3: 90.8 / 87.4" />
+  <img src="https://img.shields.io/badge/Quality-23.8_Strict_(12%2F12)-10b981?style=flat-square" alt="Quality 23.8 (12/12)" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
@@ -39,7 +39,7 @@
 
 | 項目 | 実機計測値 | わかりやすい体感換算 | 計測条件・エビデンス |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8`** (`90.76`) | **Quality `12/12` (`16.0/16.0`)・Fidelity `0.86942` NLL・Native Concurrency `7.3` (#1)** | 単一セッション標準設定 (`5cbd3dc`)・`24/24` 2-hop・`6/6` 能力プローブ合格 |
+| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`90.8` / `87.4` (`--strict`)** | **Quality `12/12`・NLL `0.86942`・`--strict` 純 BF16 `Unchanged` 対応** | 標準 `v1.2.0` (`90.8`, Concurrency `7.3`)・`--strict` `v1.3.0` (`87.4`, `6/6` + `8/8` 推論検証合格) |
 | **コールド長文読込 (`cached=0`)** | **`17,512 tok/s`** | **2.5 万語の書籍 1 冊をゼロから `1.95 秒`** で読了 | `128K` **`17,512`** · `256K` **`17,407`** · `64K` **`17,366`** · `32K` **`16,824`** · `1M` RULER **`3/3` (`73.9 s`)** |
 | **同時多人数処理 (`C=2 → C=24`)** | **`660.0 tok/s`** | 4 台の小型機で **8–16 名が同時コーディング**（1 名あたり **`44+ tok/s`**） | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`** (`7.3` #1) · `C=16` 最大 **`660.0`** · `C=24+RST` **`271.8`** |
 | **単一ユーザ生成速度 (`C=1`)** | **`133–142 tok/s`** | 人間の読書速度の **`3–4 倍`** で JSON・コード・思考を即時出力 | Protocol 5 `varied-v1`：Code **`102.2`** · Prose **`72.8`** · Structured **`133.1`** (`5/5`) · Staggered C4 **`14.98 s`** (`14.42 s` R3) |
@@ -57,7 +57,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/DeepSeek-V4.1-Flash-1214
 
-# 2. ビルド・186 件の全テスト・0-Spill SASS 監査
+# 2. ビルド・全テスト・0-Spill SASS 監査
 RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo build --release
 bash scripts/audit_sass.sh target/release/naizi

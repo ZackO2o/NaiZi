@@ -174,7 +174,7 @@ impl SchedulerLoop {
         let eos = self.eos;
         let max_ctx = self.max_ctx;
         let tokenizer = Arc::clone(&self.tokenizer);
-        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let loop_breaks = self.loop_breaks.clone();
         let _watchdog = Arc::clone(&self.watchdog);
                 //2. Zero-Copy CoW Shared-Prefix Admission:
                 //   - Dynamic Leader-Follower Coalescing: if an active prefilling leader shares >= 512 tokens

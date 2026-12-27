@@ -4,9 +4,190 @@ use crate::scratch::HeadMode;
 use anyhow::{bail, Result};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RPC_RANK_HANDSHAKE_MAGIC: u32 = 0x4E5A_524B; // "NZRK"
+const RPC_IO_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const RPC_IO_ABS_CAP: Duration = Duration::from_secs(300);
+const RPC_HEARTBEAT_ACK: u8 = 0xAC;
+
+fn configure_rpc_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let on: libc::c_int = 1;
+        let idle: libc::c_int = 10;
+        let intvl: libc::c_int = 5;
+        let cnt: libc::c_int = 3;
+        // SAFETY: Valid connected TCP socket fd with POD integer sockopt values.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE,
+                &on as *const _ as *const libc::c_void, std::mem::size_of_val(&on) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void, std::mem::size_of_val(&idle) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void, std::mem::size_of_val(&intvl) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void, std::mem::size_of_val(&cnt) as libc::socklen_t,
+            );
+        }
+    }
+}
+
+/// Progress-based bounded TCP write (30s no-progress idle timeout, 300s absolute cap).
+pub(crate) fn write_all_bounded(stream: &mut TcpStream, mut buf: &[u8]) -> Result<()> {
+    let start = Instant::now();
+    let mut last_progress = start;
+    let prev_wt = stream.write_timeout().ok().flatten();
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let res = loop {
+        if buf.is_empty() {
+            break Ok(());
+        }
+        if start.elapsed() >= RPC_IO_ABS_CAP {
+            break Err(anyhow::anyhow!("RPC TCP write exceeded 300s absolute cap"));
+        }
+        if last_progress.elapsed() >= RPC_IO_IDLE_TIMEOUT {
+            break Err(anyhow::anyhow!("RPC TCP write stalled with no progress for >30s"));
+        }
+        match stream.write(buf) {
+            Ok(0) => break Err(anyhow::anyhow!("RPC TCP write returned 0 bytes (peer closed)")),
+            Ok(n) => {
+                buf = &buf[n..];
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let _ = stream.set_write_timeout(prev_wt);
+    res
+}
+
+/// Progress-based bounded TCP read (30s no-progress idle timeout, 300s absolute cap).
+pub(crate) fn read_exact_bounded(stream: &mut TcpStream, mut buf: &mut [u8]) -> Result<()> {
+    let start = Instant::now();
+    let mut last_progress = start;
+    let prev_rt = stream.read_timeout().ok().flatten();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let res = loop {
+        if buf.is_empty() {
+            break Ok(());
+        }
+        if start.elapsed() >= RPC_IO_ABS_CAP {
+            break Err(anyhow::anyhow!("RPC TCP read exceeded 300s absolute cap"));
+        }
+        if last_progress.elapsed() >= RPC_IO_IDLE_TIMEOUT {
+            break Err(anyhow::anyhow!("RPC TCP read stalled with no progress for >30s"));
+        }
+        match stream.read(buf) {
+            Ok(0) => break Err(anyhow::anyhow!("RPC TCP unexpected EOF (peer closed)")),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let _ = stream.set_read_timeout(prev_rt);
+    res
+}
+
+/// Non-blocking peer socket liveness probe tolerating TCP half-close FIN (secondary POLLOUT + SO_ERROR check).
+pub fn probe_tcp_peer_alive(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
+            revents: 0,
+        };
+        // SAFETY: Valid pollfd pointing to a live TcpStream descriptor.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            return false;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLIN)) != 0 {
+            let mut b = [0u8; 1];
+            // SAFETY: Valid fd and 1-byte buffer with MSG_PEEK | MSG_DONTWAIT.
+            let peek = unsafe {
+                libc::recv(
+                    fd,
+                    b.as_mut_ptr() as *mut libc::c_void,
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if peek == 0 {
+                // Peer sent FIN: distinguish TCP half-close from fully dead/RST socket via POLLOUT + SO_ERROR.
+                let mut p_out = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
+                    revents: 0,
+                };
+                // SAFETY: Valid pollfd on live fd.
+                let rc2 = unsafe { libc::poll(&mut p_out, 1, 0) };
+                if rc2 < 0 || (p_out.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    return false;
+                }
+                let mut so_err: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: Valid getsockopt(SO_ERROR) on live fd.
+                let g_rc = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut so_err as *mut _ as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                if g_rc != 0 || so_err != 0 {
+                    return false;
+                }
+                return (p_out.revents & libc::POLLOUT) != 0;
+            }
+            if peek < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::WouldBlock && err.kind() != std::io::ErrorKind::Interrupted {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        stream.peer_addr().is_ok()
+    }
+}
 
 /// Generic pool of worker TCP control channels (`world_size - 1` workers, ordered by rank `1..world_size`).
 pub struct WorkerRpcPool {
@@ -33,15 +214,15 @@ impl WorkerRpcPool {
         let n_workers = world_size - 1;
         if n_workers == 1 {
             let (s, _addr) = listener.accept()?;
-            let _ = s.set_nodelay(true);
+            configure_rpc_socket(&s);
             return Ok(Self { streams: vec![s] });
         }
         let mut slots: Vec<Option<TcpStream>> = (0..n_workers).map(|_| None).collect();
         for _ in 0..n_workers {
             let (mut s, addr) = listener.accept()?;
-            let _ = s.set_nodelay(true);
+            configure_rpc_socket(&s);
             let mut hdr = [0u8; 8];
-            s.read_exact(&mut hdr)?;
+            read_exact_bounded(&mut s, &mut hdr)?;
             let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
             let rank = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
             if magic != RPC_RANK_HANDSHAKE_MAGIC {
@@ -74,12 +255,12 @@ impl WorkerRpcPool {
         for attempt in 0..300 {
             match TcpStream::connect(addr) {
                 Ok(mut s) => {
-                    let _ = s.set_nodelay(true);
+                    configure_rpc_socket(&s);
                     if world_size >= 3 {
                         let mut hdr = [0u8; 8];
                         hdr[0..4].copy_from_slice(&RPC_RANK_HANDSHAKE_MAGIC.to_le_bytes());
                         hdr[4..8].copy_from_slice(&(rank as u32).to_le_bytes());
-                        s.write_all(&hdr)?;
+                        write_all_bounded(&mut s, &hdr)?;
                     }
                     return Ok(s);
                 }
@@ -125,10 +306,32 @@ impl WorkerRpcPool {
         }
     }
 
+    /// Non-blocking liveness count across all connected worker TCP sockets (tolerates TCP half-close FIN).
+    pub fn probe_peers_alive(&self) -> usize {
+        self.streams.iter().filter(|s| probe_tcp_peer_alive(s)).count()
+    }
+
+    /// Idle RPC heartbeat round-trip across all connected workers (bounded <10s ACK per worker).
+    pub fn heartbeat_all(&mut self) -> Result<()> {
+        for (idx, s) in self.streams.iter_mut().enumerate() {
+            write_all_bounded(s, &[RPC_TAG_HEARTBEAT])?;
+            let prev_rt = s.read_timeout().ok().flatten();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut ack = [0u8; 1];
+            let r = s.read_exact(&mut ack);
+            let _ = s.set_read_timeout(prev_rt);
+            r.map_err(|e| anyhow::anyhow!("Worker rank {} heartbeat ACK failed: {}", idx + 1, e))?;
+            if ack[0] != RPC_HEARTBEAT_ACK {
+                bail!("Worker rank {} invalid heartbeat ACK 0x{:02x}", idx + 1, ack[0]);
+            }
+        }
+        Ok(())
+    }
+
     /// Broadcast a pre-framed RPC payload byte slice to ALL connected workers (`1..world_size`).
     pub fn broadcast_raw(&mut self, payload: &[u8]) -> Result<()> {
         for s in &mut self.streams {
-            s.write_all(payload)?;
+            write_all_bounded(s, payload)?;
         }
         Ok(())
     }
@@ -144,7 +347,7 @@ impl WorkerRpcPool {
         }
         if self.streams.len() <= 1 {
             for (s, p) in self.streams.iter_mut().zip(payloads.iter()) {
-                s.write_all(p)?;
+                write_all_bounded(s, p)?;
             }
             return Ok(());
         }
@@ -152,7 +355,7 @@ impl WorkerRpcPool {
             let mut handles = Vec::with_capacity(self.streams.len());
             for (s, p) in self.streams.iter_mut().zip(payloads.iter()) {
                 handles.push(sc.spawn(move || -> Result<()> {
-                    s.write_all(p)?;
+                    write_all_bounded(s, p)?;
                     Ok(())
                 }));
             }
@@ -205,8 +408,9 @@ pub(crate) const RPC_TAG_SET_LORA_MASK: u8 = 26;
 pub(crate) const RPC_TAG_SWAP_LORA: u8 = 27;
 pub(crate) const RPC_TAG_WARM_ENGRAM_L1: u8 = 28;
 pub(crate) const RPC_TAG_VERIFY_SPEC_STEP: u8 = 29;
-pub(crate) const RPC_TAG_SWAP_LORA_BYTES: u8 = 30;
-pub(crate) const RPC_TAG_PROJECT_WOB: u8 = 31;
+pub(crate) const RPC_TAG_HEARTBEAT: u8 = 30;
+pub(crate) const RPC_TAG_SWAP_LORA_BYTES: u8 = 31;
+pub(crate) const RPC_TAG_PROJECT_WOB: u8 = 32;
 
 #[inline]
 pub(crate) fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -242,19 +446,19 @@ pub(crate) fn read_u8(stream: &mut TcpStream) -> Result<u8> {
 #[inline]
 pub(crate) fn read_u32(stream: &mut TcpStream) -> Result<u32> {
     let mut b = [0u8; 4];
-    stream.read_exact(&mut b)?;
+    read_exact_bounded(stream, &mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 #[inline]
 pub(crate) fn read_i32(stream: &mut TcpStream) -> Result<i32> {
     let mut b = [0u8; 4];
-    stream.read_exact(&mut b)?;
+    read_exact_bounded(stream, &mut b)?;
     Ok(i32::from_le_bytes(b))
 }
 #[inline]
 pub(crate) fn read_u64(stream: &mut TcpStream) -> Result<u64> {
     let mut b = [0u8; 8];
-    stream.read_exact(&mut b)?;
+    read_exact_bounded(stream, &mut b)?;
     Ok(u64::from_le_bytes(b))
 }
 #[inline]
@@ -262,7 +466,7 @@ pub(crate) fn read_i32_vec(stream: &mut TcpStream, dst: &mut Vec<i32>, count: us
     dst.resize(count, 0);
     // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
     let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, count * 4) };
-    stream.read_exact(raw)?;
+    read_exact_bounded(stream, raw)?;
     Ok(())
 }
 #[inline]
@@ -270,7 +474,7 @@ pub(crate) fn read_u16_vec(stream: &mut TcpStream, dst: &mut Vec<u16>, count: us
     dst.resize(count, 0);
     // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
     let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, count * 2) };
-    stream.read_exact(raw)?;
+    read_exact_bounded(stream, raw)?;
     Ok(())
 }
 

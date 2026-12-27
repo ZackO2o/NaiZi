@@ -405,6 +405,26 @@ int naizi_csa2_flash_attn_qrope_bf16(
         const char* v = getenv("NAIZI_STRICT_BF16_ATTN");
         return (v && v[0] != '\0' && v[0] != '0') ? 1 : 0;
     }();
+    if (g_strict_bf16_attn && M >= 32 && H_local == 64) {
+        static bool smem_64h_bf16_cfg = false;
+        constexpr size_t dyn_bytes_64h_bf16 = 97808;
+        if (!smem_64h_bf16_cfg) {
+            cudaFuncSetAttribute(csa2_flash_attn_sp4_64h_bf16_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dyn_bytes_64h_bf16);
+            smem_64h_bf16_cfg = true;
+        }
+        csa2_flash_attn_sp4_64h_bf16_kernel<false><<<dim3(M), 512, dyn_bytes_64h_bf16, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
+            reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
+            kv_page_table, pool_ckv_q, pool_ckv_sf,
+            topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
+            reinterpret_cast<__nv_bfloat16*>(out_bf16),
+            nullptr, nullptr,
+            M, 0, layer_id, num_layers, kv_src_idx, max_comp_len, max_pages, ratio, index_topk, swa_window, swa_min_pos,
+            fuse_q_rope
+        );
+        return (int)cudaGetLastError();
+    }
     if (!g_strict_bf16_attn && !strict_det && M > 64 && (H_local % 32 == 0)) {
         static bool smem_configured = false;
         constexpr size_t dyn_bytes = (64 * 528) + 8192 + 4096 + 1024 + 512 + 128 + 64;
@@ -589,6 +609,32 @@ int naizi_csa2_flash_attn_sp4_mxfp8_woa(
 ) {
     if (M <= 0) return 0;
     if (M < 128 || (M & 15) != 0) return cudaErrorInvalidValue;
+    static const int g_strict_bf16_attn = []() {
+        const char* v = getenv("NAIZI_STRICT_BF16_ATTN");
+        return (v && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+    }();
+    if (g_strict_bf16_attn) {
+        static bool smem_64h_bf16_woa_cfg = false;
+        constexpr size_t dyn_bytes_64h_bf16 = 97808;
+        if (!smem_64h_bf16_woa_cfg) {
+            cudaFuncSetAttribute(csa2_flash_attn_sp4_64h_bf16_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dyn_bytes_64h_bf16);
+            smem_64h_bf16_woa_cfg = true;
+        }
+        const int m_pad = (M + 127) & ~127;
+        uint8_t* woa_q_base  = reinterpret_cast<uint8_t*>(out_woa_mxfp8_packed);
+        uint8_t* woa_sf_base = woa_q_base + 8ULL * static_cast<size_t>(M) * 4096;
+        csa2_flash_attn_sp4_64h_bf16_kernel<true><<<dim3(M), 512, dyn_bytes_64h_bf16, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
+            reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
+            kv_page_table, pool_ckv_q, pool_ckv_sf,
+            topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
+            nullptr, woa_q_base, woa_sf_base,
+            M, m_pad, layer_id, num_layers, kv_src_idx, max_comp_len, max_pages, ratio, index_topk, swa_window, swa_min_pos,
+            fuse_q_rope & 1
+        );
+        return (int)cudaGetLastError();
+    }
     static bool smem_sp4_configured = false;
     constexpr size_t dyn_bytes = 35904; // 32KB Q+KV + 1KB P + 1.5KB w0/w1/w2 + 512B qsf + 64B ksf/psf -> 2 CTAs/SM!
     constexpr size_t dyn_bytes_64h = 90624; // 32KB Q + 48KB 3x32 KV ring + 4KB P + 4.5KB soft/meta -> 1 CTA/SM 512T!

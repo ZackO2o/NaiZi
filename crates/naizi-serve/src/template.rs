@@ -19,32 +19,27 @@ pub(crate) fn parse_image_url_str(url: &str) -> Option<naizi_vision::ImageSource
     }
 }
 
-/// Format a single tool call as DeepSeek-V4.1's native `<｜DSML｜invoke>` block so multi-turn
-/// assistant history stays 100% consistent with the model's native post-training format and avoids
-/// JSON-vs-DSML split-brain (e.g. `<｜调用｜>{...} <｜DSML｜parameter...>` hybrid leaks).
-pub(crate) fn format_dsml_invoke(name: &str, args_val: &Value) -> String {
-    let mut out = format!("<｜DSML｜invoke name=\"{}\">\n", name);
-    if let Some(obj) = args_val.as_object() {
+/// Format a single tool call as DeepSeek-V4.1's native `<｜DSML｜invoke>` block, neutralizing
+/// any injected control tokens inside parameter values before assembling the contiguous DSML block.
+pub(crate) fn format_dsml_invoke(name: &str, args: &Value) -> String {
+    let mut s = format!("<｜DSML｜invoke name=\"{}\">\n", name);
+    if let Some(obj) = args.as_object() {
         for (k, v) in obj {
-            match v {
-                Value::String(s) => {
-                    out.push_str(&format!(
-                        "<｜DSML｜parameter name=\"{}\" string=\"true\">{}</｜DSML｜parameter>\n",
-                        k, s
-                    ));
-                }
-                other => {
-                    out.push_str(&format!(
-                        "<｜DSML｜parameter name=\"{}\" string=\"false\">{}</｜DSML｜parameter>\n",
-                        k,
-                        serde_json::to_string(other).unwrap_or_else(|_| "null".to_string())
-                    ));
-                }
-            }
+            let (is_str, raw_val) = match v {
+                Value::String(sv) => (true, sv.clone()),
+                other => (false, serde_json::to_string(other).unwrap_or_else(|_| "null".to_string())),
+            };
+            let safe_val = naizi_guard::neutralize_injected_control_tokens(&raw_val);
+            s.push_str(&format!(
+                "<｜DSML｜parameter name=\"{}\" string=\"{}\">{}</｜DSML｜parameter>\n",
+                k,
+                if is_str { "true" } else { "false" },
+                safe_val
+            ));
         }
     }
-    out.push_str("</｜DSML｜invoke>");
-    out
+    s.push_str("</｜DSML｜invoke>");
+    s
 }
 
 pub(crate) fn extract_content_text_and_images(
@@ -396,9 +391,49 @@ pub(crate) fn encode_text_chunked_fast(
     } else {
         miss_indices.extend(0..slices.len());
     }
-
     if !miss_indices.is_empty() {
-        let computed: Vec<(usize, Vec<i32>)> = if miss_indices.len() <= 2 {
+        // Global RAII worker-slot semaphore: caps process-wide extra tokenizer OS threads at 16
+        // and runs chunk 0 on the calling thread, gracefully falling back serially under high concurrency.
+        const MAX_GLOBAL_TOK_WORKERS: usize = 16;
+        static GLOBAL_TOK_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        struct TokPermit(usize);
+        impl Drop for TokPermit {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    GLOBAL_TOK_WORKERS.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+        }
+        let want_extra = if miss_indices.len() <= 2 {
+            0
+        } else {
+            miss_indices.len().min(12).saturating_sub(1)
+        };
+        let mut granted = 0usize;
+        if want_extra > 0 {
+            let mut cur = GLOBAL_TOK_WORKERS.load(std::sync::atomic::Ordering::Acquire);
+            loop {
+                let avail = MAX_GLOBAL_TOK_WORKERS.saturating_sub(cur);
+                let take = want_extra.min(avail);
+                if take == 0 {
+                    break;
+                }
+                match GLOBAL_TOK_WORKERS.compare_exchange_weak(
+                    cur,
+                    cur + take,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        granted = take;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        let _permit = TokPermit(granted);
+        let computed: Vec<(usize, Vec<i32>)> = if granted == 0 {
             let mut out = Vec::with_capacity(miss_indices.len());
             for &mi in &miss_indices {
                 let enc = tokenizer.encode_fast(slices[mi], false).map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -406,26 +441,36 @@ pub(crate) fn encode_text_chunked_fast(
             }
             out
         } else {
-            // Parallel multi-thread BPE tokenization across up to 12 Grace ARM cores (bit-exact chunk order!)
-            let n_workers = miss_indices.len().min(12);
+            let n_workers = granted + 1;
             let per = (miss_indices.len() + n_workers - 1) / n_workers;
+            let chunks: Vec<&[usize]> = miss_indices.chunks(per).collect();
             let slices_ref: &[&str] = &slices;
             let worker_res: Vec<Result<Vec<(usize, Vec<i32>)>>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_workers);
-                for chunk in miss_indices.chunks(per) {
+                let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
+                for chunk in chunks.iter().skip(1) {
                     handles.push(scope.spawn(move || -> Result<Vec<(usize, Vec<i32>)>> {
                         let mut local = Vec::with_capacity(chunk.len());
-                        for &mi in chunk {
+                        for &mi in *chunk {
                             let enc = tokenizer.encode_fast(slices_ref[mi], false).map_err(|e| anyhow::anyhow!("{}", e))?;
                             local.push((mi, enc.get_ids().iter().map(|&x| x as i32).collect()));
                         }
                         Ok(local)
                     }));
                 }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer worker panicked"))))
-                    .collect()
+                let first_res: Result<Vec<(usize, Vec<i32>)>> = (|| {
+                    let mut local = Vec::with_capacity(chunks[0].len());
+                    for &mi in chunks[0] {
+                        let enc = tokenizer.encode_fast(slices_ref[mi], false).map_err(|e| anyhow::anyhow!("{}", e))?;
+                        local.push((mi, enc.get_ids().iter().map(|&x| x as i32).collect()));
+                    }
+                    Ok(local)
+                })();
+                let mut out = Vec::with_capacity(chunks.len());
+                out.push(first_res);
+                for h in handles {
+                    out.push(h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer worker panicked"))));
+                }
+                out
             });
             let mut flat = Vec::with_capacity(miss_indices.len());
             for r in worker_res {
@@ -798,11 +843,20 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                 if emit_hist_think_end {
                     ids.push(TOK_THINK_END); //Exact match to DeepSeek-V4.1 Turn-1 token stream -> 100% KV prefix hit!
                 }
-                let mut txt = extract_content_text_and_images(&m.content, None);
+                let txt = extract_content_text_and_images(&m.content, None);
+                if !txt.is_empty() {
+                    push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
+                }
                 if let Some(tc) = &m.tool_calls {
                     if let Some(arr) = tc.as_array() {
                         if !arr.is_empty() {
-                            let mut invokes = String::new();
+                            // Literal-safe contiguous DSML re-encoding: neutralize injected control tokens inside
+                            // parameter values before assembling the native DSML block.
+                            let mut block = String::new();
+                            if !txt.is_empty() {
+                                block.push('\n');
+                            }
+                            block.push_str("<｜DSML｜function_calls>\n");
                             for item in arr {
                                 let fn_obj = item.get("function").unwrap_or(item);
                                 let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -811,18 +865,11 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                                     Some(other) => other.clone(),
                                     None => json!({}),
                                 };
-                                if !invokes.is_empty() {
-                                    invokes.push('\n');
-                                }
-                                invokes.push_str(&format_dsml_invoke(name, &args_val));
+                                block.push_str(&format_dsml_invoke(name, &args_val));
+                                block.push('\n');
                             }
-                            if !txt.is_empty() {
-                                txt.push('\n');
-                            }
-                            txt.push_str(&format!(
-                                "<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
-                                invokes
-                            ));
+                            block.push_str("</｜DSML｜function_calls>");
+                            encode_text_chunked_fast(tokenizer, &block, &mut ids)?;
                         }
                     } else if !tc.is_null() {
                         let fn_obj = tc.get("function").unwrap_or(tc);
@@ -832,16 +879,16 @@ pub(crate) fn format_deepseek_chat_tokens_with_effort(
                             Some(other) => other.clone(),
                             None => json!({}),
                         };
+                        let mut block = String::new();
                         if !txt.is_empty() {
-                            txt.push('\n');
+                            block.push('\n');
                         }
-                        txt.push_str(&format!(
-                            "<｜DSML｜function_calls>\n{}\n</｜DSML｜function_calls>",
-                            format_dsml_invoke(name, &args_val)
-                        ));
+                        block.push_str("<｜DSML｜function_calls>\n");
+                        block.push_str(&format_dsml_invoke(name, &args_val));
+                        block.push_str("\n</｜DSML｜function_calls>");
+                        encode_text_chunked_fast(tokenizer, &block, &mut ids)?;
                     }
                 }
-                push_tokenized_with_images(tokenizer, &txt, image_token_id, prepared_images, &mut img_cursor, &mut ids, &mut spans_out)?;
                 ids.push(eos_id);
                 mi += 1;
             }

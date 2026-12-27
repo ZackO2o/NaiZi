@@ -57,16 +57,19 @@ pub const ENGRAM_PRIMES: [[u64; 24]; 2] = [
 
 const DIRECT_ALIGN: usize = 4096;
 const PARALLEL_ENGRAM_WORKERS: usize = 8;
+const ENGRAM_WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+type SharedPackedScales = (std::sync::Arc<[u8]>, u8, usize);
 
 struct ParallelUringJob {
     fd0: i32,
     w_off0: u64,
     s_off0: u64,
-    ps0: Option<(usize, u8, usize)>, //(ptr as usize, base, num_rows)
+    ps0: Option<SharedPackedScales>,
     fd1: i32,
     w_off1: u64,
     s_off1: u64,
-    ps1: Option<(usize, u8, usize)>,
+    ps1: Option<SharedPackedScales>,
     items: Vec<(usize, usize, usize)>, //(u_idx, l_idx, row_id)
 }
 
@@ -74,6 +77,7 @@ struct ParallelUringPool {
     req_txs: Vec<std::sync::mpsc::Sender<ParallelUringJob>>,
     resp_rxs: Vec<std::sync::mpsc::Receiver<Result<Vec<(usize, [u16; 256])>>>>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    poisoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for ParallelUringPool {
@@ -88,10 +92,72 @@ impl Drop for ParallelUringPool {
 }
 
 impl ParallelUringPool {
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn dispatch_and_collect(
+        &self,
+        jobs: Vec<ParallelUringJob>,
+    ) -> Result<Vec<Vec<(usize, [u16; 256])>>> {
+        if self.is_poisoned() {
+            bail!("ParallelUringPool is poisoned after an earlier worker timeout or panic");
+        }
+        let mut active_w = 0usize;
+        let mut first_err: Option<anyhow::Error> = None;
+        for (wi, job) in jobs.into_iter().enumerate() {
+            if self.req_txs[wi].send(job).is_err() {
+                first_err = Some(anyhow::anyhow!("parallel uring worker {} closed on send", wi));
+                break;
+            }
+            active_w += 1;
+        }
+        let deadline = std::time::Instant::now() + ENGRAM_WORKER_JOIN_TIMEOUT;
+        let mut parts = Vec::with_capacity(active_w);
+        for wi in 0..active_w {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                self.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                eprintln!("[NaiZi Engram] FATAL: parallel uring worker {} timed out (>120s shared deadline); poisoning pool", wi);
+                return Err(first_err.unwrap_or_else(|| anyhow::anyhow!(
+                    "parallel uring worker {} timed out (>120s)", wi
+                )));
+            }
+            match self.resp_rxs[wi].recv_timeout(rem) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                    eprintln!("[NaiZi Engram] FATAL: parallel uring worker {} timed out (>120s); poisoning pool", wi);
+                    return Err(first_err.unwrap_or_else(|| anyhow::anyhow!(
+                        "parallel uring worker {} timed out (>120s)", wi
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("parallel uring worker {} recv closed", wi));
+                    }
+                }
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Ok(Ok(part)) => {
+                    parts.push(part);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(parts)
+    }
+
     fn new(fp8_lut: [f32; 256], ue8m0_lut: [f32; 256]) -> Result<Self> {
         let mut req_txs = Vec::with_capacity(PARALLEL_ENGRAM_WORKERS);
         let mut resp_rxs = Vec::with_capacity(PARALLEL_ENGRAM_WORKERS);
         let mut workers = Vec::with_capacity(PARALLEL_ENGRAM_WORKERS);
+        let poisoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for wi in 0..PARALLEL_ENGRAM_WORKERS {
             let (req_tx, req_rx) = std::sync::mpsc::channel::<ParallelUringJob>();
             let (resp_tx, resp_rx) = std::sync::mpsc::channel::<Result<Vec<(usize, [u16; 256])>>>();
@@ -102,9 +168,11 @@ impl ParallelUringPool {
             }
             let uring_addr = uring as usize;
             let pool = AlignedDirectPool::new(1024, 8192)?;
+            let poisoned_bg = std::sync::Arc::clone(&poisoned);
             let handle = std::thread::Builder::new()
                 .name(format!("naizi-eng-w{}", wi))
                 .spawn(move || {
+                    let guard_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Pin Engram io_uring workers strictly to Cortex-X925 big cores {6,7,8,9,16,17,18,19} (3.9 GHz),
                     // keeping Core 5 exclusively reserved for the busy-spinning Ring-4 RDMA poller (0 preemption!).
                     #[cfg(target_os = "linux")]
@@ -156,10 +224,10 @@ impl ParallelUringPool {
                             let mut last_s_slot: usize = 0;
 
                             for &(_u_idx, l_idx, r) in chunk.iter() {
-                                let (fd, w_foff, s_foff, ps_opt) = if l_idx == 0 {
-                                    (job.fd0, job.w_off0, job.s_off0, job.ps0)
+                                let (fd, w_foff, s_foff, has_ps) = if l_idx == 0 {
+                                    (job.fd0, job.w_off0, job.s_off0, job.ps0.is_some())
                                 } else {
-                                    (job.fd1, job.w_off1, job.s_off1, job.ps1)
+                                    (job.fd1, job.w_off1, job.s_off1, job.ps1.is_some())
                                 };
                                 let w_abs = w_foff + (r as u64) * (HD as u64);
                                 let w_aligned = w_abs & !((DIRECT_ALIGN as u64) - 1);
@@ -182,7 +250,7 @@ impl ParallelUringPool {
                                 w_buf_slots.push(w_slot);
                                 w_rel_offs.push(w_rel);
 
-                                if ps_opt.is_some() {
+                                if has_ps {
                                     s_buf_slots.push(usize::MAX);
                                     s_rel_offs.push(0);
                                 } else {
@@ -227,12 +295,11 @@ impl ParallelUringPool {
 
                             for (k, &(u_idx, l_idx, r)) in chunk.iter().enumerate() {
                                 let w_slice = &pool.slot_slice(w_buf_slots[k])[w_rel_offs[k]..w_rel_offs[k] + HD];
-                                let ps_opt = if l_idx == 0 { job.ps0 } else { job.ps1 };
-                                let s_arr: [u8; 8] = if let Some((ps_ptr, ps_base, ps_rows)) = ps_opt {
-                                    if r < ps_rows {
-                                        // SAFETY: `ps_ptr` points to immutable `PackedScaleTable.data` (3 bytes/row)
-                                        // owned by `DirectEngramTable` which outlives every synchronous worker job.
-                                        unsafe { unpack_scale_row_raw(ps_ptr as *const u8, ps_base, r) }
+                                let ps_opt = if l_idx == 0 { job.ps0.as_ref() } else { job.ps1.as_ref() };
+                                let s_arr: [u8; 8] = if let Some((ps_arc, ps_base, ps_rows)) = ps_opt {
+                                    if r < *ps_rows && (r + 1) * 3 <= ps_arc.len() {
+                                        // SAFETY: `ps_arc` is Arc-owned by this job and `(r + 1) * 3 <= ps_arc.len()`.
+                                        unsafe { unpack_scale_row_raw(ps_arc.as_ptr(), *ps_base, r) }
                                     } else {
                                         [127u8; 8]
                                     }
@@ -262,13 +329,18 @@ impl ParallelUringPool {
                     }
                     // SAFETY: File descriptor and aligned buffer pointers satisfy POSIX/Linux O_DIRECT & io_uring invariants.
                     unsafe { naizi_uring_close(uring_ptr) };
+                    }));
+                    if guard_res.is_err() {
+                        poisoned_bg.store(true, std::sync::atomic::Ordering::Release);
+                        eprintln!("[NaiZi Engram] FATAL: parallel io_uring worker {} panicked; poisoning pool", wi);
+                    }
                 })
                 .map_err(|e| anyhow::anyhow!("Failed spawning parallel engram io_uring worker: {}", e))?;
             req_txs.push(req_tx);
             resp_rxs.push(resp_rx);
             workers.push(handle);
         }
-        Ok(Self { req_txs, resp_rxs, workers })
+        Ok(Self { req_txs, resp_rxs, workers, poisoned })
     }
 }
 
@@ -347,7 +419,7 @@ impl Drop for AlignedDirectPool {
 pub struct PackedScaleTable {
     base: u8,
     num_rows: usize,
-    data: Vec<u8>,
+    data: std::sync::Arc<[u8]>,
 }
 
 #[inline(always)]
@@ -395,7 +467,7 @@ impl PackedScaleTable {
             data[off + 1] = ((bits >> 8) & 0xFF) as u8;
             data[off + 2] = ((bits >> 16) & 0xFF) as u8;
         }
-        Some(Self { base: min_v, num_rows, data })
+        Some(Self { base: min_v, num_rows, data: std::sync::Arc::from(data) })
     }
 
     #[inline(always)]
@@ -408,8 +480,8 @@ impl PackedScaleTable {
     }
 
     #[inline]
-    fn raw_parts(&self) -> (usize, u8, usize) {
-        (self.data.as_ptr() as usize, self.base, self.num_rows)
+    fn shared_parts(&self) -> SharedPackedScales {
+        (std::sync::Arc::clone(&self.data), self.base, self.num_rows)
     }
 
     /// Stream an `O_DIRECT` shard's `[num_rows, 8]` scale tensor (0 B OS page cache!) and
@@ -545,7 +617,7 @@ impl PackedScaleTable {
             let slack = 7u8.saturating_sub(s_max - s_min);
             let spec_base = s_min.saturating_sub(slack / 2);
             if scan_once(&mut min_v, &mut max_v, Some(spec_base), Some(&mut data))? {
-                return Ok(Some(Self { base: spec_base, num_rows, data }));
+                return Ok(Some(Self { base: spec_base, num_rows, data: std::sync::Arc::from(data) }));
             }
         }
         // Fallback exact 2-pass if speculative base missed an outlier
@@ -556,7 +628,7 @@ impl PackedScaleTable {
         let exact_base = min_v;
         let ok = scan_once(&mut min_v, &mut max_v, Some(exact_base), Some(&mut data))?;
         if ok {
-            Ok(Some(Self { base: exact_base, num_rows, data }))
+            Ok(Some(Self { base: exact_base, num_rows, data: std::sync::Arc::from(data) }))
         } else {
             Ok(None)
         }
@@ -908,28 +980,30 @@ impl EngramApstKeepalive {
                 std::thread::Builder::new()
                     .name("naizi-apst-ka".to_string())
                     .spawn(move || {
-                        if let Ok(buf) = AlignedDirectPool::new(1, DIRECT_ALIGN) {
-                            let sleep_dur = Duration::from_millis((interval_ms / 2).max(1));
-                            while !stop_c.load(Ordering::Acquire) {
-                                std::thread::sleep(sleep_dur);
-                                if stop_c.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                // Yield immediately while an active decode burst is already driving NVMe I/O.
-                                if active_c.load(Ordering::Acquire) {
-                                    continue;
-                                }
-                                let now_ns = epoch.elapsed().as_nanos() as u64;
-                                let prev_ns = last_c.load(Ordering::Acquire);
-                                if now_ns.saturating_sub(prev_ns) >= iv_ns {
-                                    // SAFETY: `buf.slot_ptr(0)` is 4096-byte aligned for O_DIRECT pread.
-                                    let _ = unsafe {
-                                        libc::pread(dup_fd, buf.slot_ptr(0), DIRECT_ALIGN, 0)
-                                    };
-                                    last_c.store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if let Ok(buf) = AlignedDirectPool::new(1, DIRECT_ALIGN) {
+                                let sleep_dur = Duration::from_millis((interval_ms / 2).max(1));
+                                while !stop_c.load(Ordering::Acquire) {
+                                    std::thread::sleep(sleep_dur);
+                                    if stop_c.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    // Yield immediately while an active decode burst is already driving NVMe I/O.
+                                    if active_c.load(Ordering::Acquire) {
+                                        continue;
+                                    }
+                                    let now_ns = epoch.elapsed().as_nanos() as u64;
+                                    let prev_ns = last_c.load(Ordering::Acquire);
+                                    if now_ns.saturating_sub(prev_ns) >= iv_ns {
+                                        // SAFETY: `buf.slot_ptr(0)` is 4096-byte aligned for O_DIRECT pread.
+                                        let _ = unsafe {
+                                            libc::pread(dup_fd, buf.slot_ptr(0), DIRECT_ALIGN, 0)
+                                        };
+                                        last_c.store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
+                                    }
                                 }
                             }
-                        }
+                        }));
                         // SAFETY: `dup_fd` is exclusively owned by this thread.
                         unsafe { libc::close(dup_fd) };
                     })
@@ -1139,8 +1213,8 @@ impl UringEngramReader {
         if order.len() >= par_min {
             let n_w = PARALLEL_ENGRAM_WORKERS.min((order.len() + 15) / 16).max(2);
             let per_w = (order.len() + n_w - 1) / n_w;
-            let ps0 = table.packed_scales.as_ref().map(|p| p.raw_parts());
-            let mut active_w = 0usize;
+            let ps0 = table.packed_scales.as_ref().map(|p| p.shared_parts());
+            let mut jobs = Vec::with_capacity(n_w);
             for wi in 0..n_w {
                 let st = wi * per_w;
                 if st >= order.len() {
@@ -1151,46 +1225,24 @@ impl UringEngramReader {
                 for &(r, u_idx) in &order[st..en] {
                     items.push((u_idx, 0usize, r));
                 }
-                let job = ParallelUringJob {
+                jobs.push(ParallelUringJob {
                     fd0: table.fd,
                     w_off0: table.w_file_off,
                     s_off0: table.s_file_off,
-                    ps0,
+                    ps0: ps0.clone(),
                     fd1: table.fd,
                     w_off1: table.w_file_off,
                     s_off1: table.s_file_off,
-                    ps1: ps0,
+                    ps1: ps0.clone(),
                     items,
-                };
-                self.par_pool.req_txs[wi]
-                    .send(job)
-                    .map_err(|_| anyhow::anyhow!("parallel uring worker {} closed", wi))?;
-                active_w += 1;
+                });
             }
-            let mut first_err: Option<anyhow::Error> = None;
-            for wi in 0..active_w {
-                match self.par_pool.resp_rxs[wi].recv() {
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(anyhow::anyhow!("parallel uring worker {} recv closed", wi));
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Ok(Ok(part)) => {
-                        for (u_idx, decoded) in part {
-                            let r = unique_misses[u_idx];
-                            decoded_unique[u_idx] = decoded;
-                            self.hot_cache.insert((table_tag << 40) | (r as u64), decoded);
-                        }
-                    }
+            for part in self.par_pool.dispatch_and_collect(jobs)? {
+                for (u_idx, decoded) in part {
+                    let r = unique_misses[u_idx];
+                    decoded_unique[u_idx] = decoded;
+                    self.hot_cache.insert((table_tag << 40) | (r as u64), decoded);
                 }
-            }
-            if let Some(e) = first_err {
-                return Err(e);
             }
             for (u_idx, out_idx) in copy_targets {
                 out_bf16[out_idx * hd..(out_idx + 1) * hd].copy_from_slice(&decoded_unique[u_idx]);
@@ -1359,8 +1411,8 @@ impl UringEngramReader {
         sorted_order.sort_unstable_by_key(|&u| unique_misses[u]);
 
         let mut decoded_unique: Vec<[u16; 256]> = vec![[0u16; 256]; unique_misses.len()];
-        let ps0 = tables[0].packed_scales.as_ref().map(|p| p.raw_parts());
-        let ps1 = tables[1].packed_scales.as_ref().map(|p| p.raw_parts());
+        let ps0 = tables[0].packed_scales.as_ref().map(|p| p.shared_parts());
+        let ps1 = tables[1].packed_scales.as_ref().map(|p| p.shared_parts());
         // On giant cold random-text prefill chunks (>= 8192 unique misses), only admit rows hit >= 2x into HotCache
         // so one-shot random tokens don't thrash warm prose/code n-grams or burn single-threaded CPU cycles!
         let bulk_cold = unique_misses.len() >= 8192;
@@ -1369,7 +1421,7 @@ impl UringEngramReader {
         if sorted_order.len() >= 256 {
             let n_w = PARALLEL_ENGRAM_WORKERS;
             let per_w = (sorted_order.len() + n_w - 1) / n_w;
-            let mut active_w = 0usize;
+            let mut jobs = Vec::with_capacity(n_w);
             for wi in 0..n_w {
                 let st = wi * per_w;
                 if st >= sorted_order.len() {
@@ -1381,50 +1433,26 @@ impl UringEngramReader {
                     let (l_idx, r) = unique_misses[u_idx];
                     items.push((u_idx, l_idx, r));
                 }
-                let job = ParallelUringJob {
+                jobs.push(ParallelUringJob {
                     fd0: tables[0].fd,
                     w_off0: tables[0].w_file_off,
                     s_off0: tables[0].s_file_off,
-                    ps0,
+                    ps0: ps0.clone(),
                     fd1: tables[1].fd,
                     w_off1: tables[1].w_file_off,
                     s_off1: tables[1].s_file_off,
-                    ps1,
+                    ps1: ps1.clone(),
                     items,
-                };
-                self.par_pool.req_txs[wi]
-                    .send(job)
-                    .map_err(|_| anyhow::anyhow!("parallel uring worker {} closed", wi))?;
-                active_w += 1;
+                });
             }
-            // Always drain all active workers before returning any error so worker threads
-            // cannot outlive borrowed `ps0`/`ps1` pointers or desynchronize future responses.
-            let mut first_err: Option<anyhow::Error> = None;
-            for wi in 0..active_w {
-                match self.par_pool.resp_rxs[wi].recv() {
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(anyhow::anyhow!("parallel uring worker {} recv closed", wi));
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Ok(Ok(part)) => {
-                        for (u_idx, decoded) in part {
-                            decoded_unique[u_idx] = decoded;
-                            if !bulk_cold || miss_counts[u_idx] >= 2 {
-                                let (l_idx, r) = unique_misses[u_idx];
-                                self.hot_cache.insert(((l_idx as u64) << 40) | (r as u64), decoded);
-                            }
-                        }
+            for part in self.par_pool.dispatch_and_collect(jobs)? {
+                for (u_idx, decoded) in part {
+                    decoded_unique[u_idx] = decoded;
+                    if !bulk_cold || miss_counts[u_idx] >= 2 {
+                        let (l_idx, r) = unique_misses[u_idx];
+                        self.hot_cache.insert(((l_idx as u64) << 40) | (r as u64), decoded);
                     }
                 }
-            }
-            if let Some(e) = first_err {
-                return Err(e);
             }
         } else {
             let mut fds = Vec::with_capacity(1024);
@@ -1592,11 +1620,11 @@ impl UringEngramReader {
         sorted_order.sort_unstable_by_key(|&u| unique_misses[u]);
 
         let mut decoded_unique: Vec<[u16; 256]> = vec![[0u16; 256]; unique_misses.len()];
-        let ps = table.packed_scales.as_ref().map(|p| p.raw_parts());
+        let ps = table.packed_scales.as_ref().map(|p| p.shared_parts());
         let bulk_cold = unique_misses.len() >= 8192;
-        let n_w = PARALLEL_ENGRAM_WORKERS;
+        let n_w = PARALLEL_ENGRAM_WORKERS.min((sorted_order.len() + 7) / 8).max(1);
         let per_w = (sorted_order.len() + n_w - 1) / n_w;
-        let mut active_w = 0usize;
+        let mut jobs = Vec::with_capacity(n_w);
         for wi in 0..n_w {
             let st = wi * per_w;
             if st >= sorted_order.len() {
@@ -1607,48 +1635,26 @@ impl UringEngramReader {
             for &u_idx in &sorted_order[st..en] {
                 items.push((u_idx, 0usize, unique_misses[u_idx]));
             }
-            let job = ParallelUringJob {
+            jobs.push(ParallelUringJob {
                 fd0: table.fd,
                 w_off0: table.w_file_off,
                 s_off0: table.s_file_off,
-                ps0: ps,
+                ps0: ps.clone(),
                 fd1: table.fd,
                 w_off1: table.w_file_off,
                 s_off1: table.s_file_off,
-                ps1: ps,
+                ps1: ps.clone(),
                 items,
-            };
-            self.par_pool.req_txs[wi]
-                .send(job)
-                .map_err(|_| anyhow::anyhow!("parallel uring worker {} closed", wi))?;
-            active_w += 1;
+            });
         }
-        let mut first_err: Option<anyhow::Error> = None;
-        for wi in 0..active_w {
-            match self.par_pool.resp_rxs[wi].recv() {
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("parallel uring worker {} recv closed", wi));
-                    }
-                }
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Ok(Ok(part)) => {
-                    for (u_idx, decoded) in part {
-                        decoded_unique[u_idx] = decoded;
-                        if !bulk_cold || miss_counts[u_idx] >= 2 {
-                            let r = unique_misses[u_idx];
-                            self.hot_cache.insert(tag | (r as u64), decoded);
-                        }
-                    }
+        for part in self.par_pool.dispatch_and_collect(jobs)? {
+            for (u_idx, decoded) in part {
+                decoded_unique[u_idx] = decoded;
+                if !bulk_cold || miss_counts[u_idx] >= 2 {
+                    let r = unique_misses[u_idx];
+                    self.hot_cache.insert(tag | (r as u64), decoded);
                 }
             }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
         }
         if copy_targets.len() >= 32768 {
             let out_addr = out.as_mut_ptr() as usize;

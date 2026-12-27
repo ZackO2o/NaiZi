@@ -444,6 +444,8 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
     let mut mcus_y = 0usize;
     let mut coef_grids: Vec<Vec<[i32; 64]>> = Vec::new();
     let mut decoded_any_scan = false;
+    let mut sos_count = 0usize;
+    const MAX_JPEG_SOS_SCANS: usize = 32;
 
     let mut pos = 2usize;
     while pos + 1 < bytes.len() {
@@ -541,6 +543,9 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
             }
             0xC0 | 0xC1 | 0xC2 => {
                 // SOF0 (Baseline), SOF1 (Extended Sequential), SOF2 (Progressive DCT)
+                if !comps.is_empty() {
+                    bail!("Duplicate JPEG SOF marker");
+                }
                 is_progressive = marker == 0xC2;
                 if seg.len() < 6 { bail!("Truncated JPEG SOF"); }
                 let prec = seg[0];
@@ -602,6 +607,10 @@ pub fn decode_jpeg_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
                 // SOS — Start of Scan (supports Baseline/Extended & Progressive multi-scan)
                 if comps.is_empty() || width == 0 || height == 0 {
                     bail!("JPEG SOS appeared before SOF");
+                }
+                sos_count += 1;
+                if sos_count > MAX_JPEG_SOS_SCANS {
+                    bail!("JPEG exceeds maximum scan count ({})", MAX_JPEG_SOS_SCANS);
                 }
                 if seg.is_empty() { bail!("Truncated JPEG SOS"); }
                 let ns = seg[0] as usize;

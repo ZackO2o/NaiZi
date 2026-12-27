@@ -318,6 +318,8 @@ pub(crate) struct ResponsesReq {
     #[serde(default)]
     pub(crate) include: Option<Value>,
     #[serde(default)]
+    pub(crate) text: Option<Value>,
+    #[serde(default)]
     pub(crate) cache_salt: Option<String>,
     #[serde(default)]
     pub(crate) prompt_cache_key: Option<String>,

@@ -10,7 +10,7 @@ impl SchedulerLoop {
         let max_ctx = self.max_ctx;
         let use_dspark = self.use_dspark;
         let tokenizer = Arc::clone(&self.tokenizer);
-        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let loop_breaks = self.loop_breaks.clone();
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
                             //Step A: Packed PrefillOnly on all body tokens [prefill_pos .. prompt_len - 1)
                             let mut b_sids: Vec<i32> = Vec::new();
@@ -141,6 +141,11 @@ impl SchedulerLoop {
                                     eos
                                 };
                                 if sl.should_force_close_thinking() && first_tok != TOK_THINK_END {
+                                    let reason = if sl.force_close_think { "loop_guard" } else { "thinking_budget" };
+                                    eprintln!(
+                                        "[NaiZi Guard] thinking_forced_close path=packed_prefill slot={} think_toks={} cap={} reason={}",
+                                        sl.slot_id, sl.thinking_tokens, sl.params.max_thinking_tokens, reason
+                                    );
                                     first_tok = TOK_THINK_END;
                                     thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -189,7 +194,7 @@ impl SchedulerLoop {
         let max_ctx = self.max_ctx;
         let use_dspark = self.use_dspark;
         let tokenizer = Arc::clone(&self.tokenizer);
-        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let loop_breaks = self.loop_breaks.clone();
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
         let (sum_acc, n_dec) = self
             .active
@@ -430,6 +435,11 @@ impl SchedulerLoop {
                             let mut first_tok = s.sample_from_logits_constrained(&logits, first_pos, eos, &tokenizer);
                             let forced_think = s.should_force_close_thinking() && first_tok != TOK_THINK_END;
                             if forced_think {
+                                let reason = if s.force_close_think { "loop_guard" } else { "thinking_budget" };
+                                eprintln!(
+                                    "[NaiZi Guard] thinking_forced_close path=chunk_prefill slot={} think_toks={} cap={} reason={}",
+                                    s.slot_id, s.thinking_tokens, s.params.max_thinking_tokens, reason
+                                );
                                 first_tok = TOK_THINK_END;
                                 thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
                             }

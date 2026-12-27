@@ -10,7 +10,7 @@ impl SchedulerLoop {
         let max_ctx = self.max_ctx;
         let use_dspark = self.use_dspark;
         let tokenizer = Arc::clone(&self.tokenizer);
-        let loop_breaks = Arc::clone(&self.loop_breaks);
+        let loop_breaks = self.loop_breaks.clone();
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
                 //   Fast Path B: True Continuous Batching (B = 1..max_slots in ONE 40-layer CUDA Graph!)
                 let b = dec_indices.len();
@@ -122,6 +122,11 @@ impl SchedulerLoop {
                 for (bi, &idx) in dec_indices.iter().enumerate() {
                     let s = &mut self.active[idx];
                     if s.should_force_close_thinking() && next_toks[bi] != TOK_THINK_END {
+                        let reason = if s.force_close_think { "loop_guard" } else { "thinking_budget" };
+                        eprintln!(
+                            "[NaiZi Guard] thinking_forced_close path=decode slot={} think_toks={} cap={} reason={}",
+                            s.slot_id, s.thinking_tokens, s.params.max_thinking_tokens, reason
+                        );
                         next_toks[bi] = TOK_THINK_END;
                         thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
                     }
