@@ -258,21 +258,24 @@ pub fn should_break_repetition_loop(ids: &[i32], in_thinking: bool, max_tokens: 
     false
 }
 
-/// Detect exact periodic repetition loops (`period 1..=64`) over generated token IDs.
+/// Detect exact periodic repetition loops (`period 1..=192`) over generated token IDs.
 pub fn has_repetition_loop(ids: &[i32], in_thinking: bool) -> bool {
     let n = ids.len();
     if n < 32 {
         return false;
     }
-    for period in 1..=64usize {
+    for period in 1..=192usize {
         let min_reps = if period <= 2 {
             if in_thinking { 16 } else { 20 }
         } else if period <= 8 {
             if in_thinking { 8 } else { 10 }
-        } else {
+        } else if period <= 64 {
             // Require 6 consecutive exact repeats in both thinking and answer phases so valid
             // structured SVG/CSS/code planning inside `<think>` is never falsely severed at 3 repeats.
             6
+        } else {
+            // Long paragraph/table cycles (65..=192 tokens): 4 consecutive exact repeats = 260..768 tokens.
+            4
         };
         let check_len = period * min_reps;
         if n < check_len {
@@ -285,6 +288,63 @@ pub fn has_repetition_loop(ids: &[i32], in_thinking: bool) -> bool {
         }
     }
     false
+}
+
+/// Normalized word-trigram soft-loop detector for `<think>` reasoning pivots.
+/// Catches semantic paraphrasing / self-recheck spinning ("Wait, let me check line 12...
+/// Hold on, let me check line 13...") that evades raw BPE token-trigram checks because digits
+/// and whitespace split differently. Normalizes ASCII/Unicode words to lowercase and collapses
+/// digit runs to `#`; triggers ONLY on clear low-entropy spinning over >=220 trailing words
+/// so legitimate deep reasoning / math proofs are never falsely pivoted.
+pub fn has_word_trigram_soft_loop(text: &str) -> bool {
+    if text.len() < 700 {
+        return false;
+    }
+    let mut words: Vec<String> = Vec::with_capacity(256);
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            // Treat CJK ideographs individually so Chinese semantic loops are caught accurately
+            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                if !cur.is_empty() {
+                    let w = std::mem::take(&mut cur);
+                    words.push(if w.bytes().all(|b| b.is_ascii_digit()) { "#".to_string() } else { w });
+                }
+                words.push(ch.to_string());
+            } else {
+                for lc in ch.to_lowercase() {
+                    cur.push(lc);
+                }
+            }
+        } else if !cur.is_empty() {
+            let w = std::mem::take(&mut cur);
+            words.push(if w.bytes().all(|b| b.is_ascii_digit()) { "#".to_string() } else { w });
+        }
+    }
+    if !cur.is_empty() {
+        words.push(if cur.bytes().all(|b| b.is_ascii_digit()) { "#".to_string() } else { cur });
+    }
+    const MIN_WORDS: usize = 220;
+    const WINDOW: usize = 180;
+    if words.len() < MIN_WORDS {
+        return false;
+    }
+    let tail = &words[words.len() - WINDOW..];
+    let mut counts: std::collections::HashMap<(&str, &str, &str), u16> =
+        std::collections::HashMap::with_capacity(WINDOW);
+    let mut max_rep: u16 = 0;
+    for w in tail.windows(3) {
+        let entry = counts.entry((w[0].as_str(), w[1].as_str(), w[2].as_str())).or_insert(0);
+        *entry = entry.saturating_add(1);
+        if *entry > max_rep {
+            max_rep = *entry;
+        }
+    }
+    let total = WINDOW - 2;
+    let unique = counts.len();
+    // Trigger soft `</think>` pivot ONLY on genuine low-entropy spinning (<35% unique word 3-grams
+    // over 180 trailing words, OR a single 3-word phrase repeating >=10 times inside 180 words).
+    unique * 100 < total * 35 || max_rep >= 10
 }
 
 /// Detect fuzzy semantic/token-level reasoning spirals where a trailing window has collapsed
@@ -478,6 +538,25 @@ mod tests {
         // Diverse long visible output (e.g., SVG/code/prose) never false-triggers.
         let diverse_long: Vec<i32> = (0..600).collect();
         assert!(!should_break_repetition_loop(&diverse_long, false, 8192));
+    }
+
+    #[test]
+    fn word_trigram_soft_loop_catches_digit_drifting_recheck_spin_without_false_positives() {
+        // Legitimate varied reasoning (~240 words) must NEVER trigger
+        let mut varied = String::new();
+        for i in 0..80 {
+            varied.push_str(&format!("step_{i} analyzes component_{i} invariant_{i} cleanly "));
+        }
+        assert!(!has_word_trigram_soft_loop(&varied));
+
+        // Digit-drifting self-doubt spin ("Wait let me double check line 12 again...")
+        let mut spin = String::new();
+        for i in 1..=45 {
+            spin.push_str(&format!(
+                "Wait let me double check line {i} again to be sure line {i} is redacted properly. "
+            ));
+        }
+        assert!(has_word_trigram_soft_loop(&spin));
     }
 
     #[test]

@@ -586,6 +586,7 @@ impl SchedulerLoop {
                                                     params: w_params,
                                                     rng_state: seed,
                                                     suffix_idx: crate::suffix_automaton::NaiziSuffixIndex::new(),
+                                                    tage_ras: crate::tage_ras::NaiziTageRas::new(),
                                                     prediction_oracle: crate::suffix_automaton::NaiziPredictionOracle::from_tokens(wreq.prediction_tokens),
                                                     ngram4: std::collections::HashMap::new(),
                                                     ngram3: std::collections::HashMap::new(),

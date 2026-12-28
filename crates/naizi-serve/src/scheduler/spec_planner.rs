@@ -594,6 +594,10 @@ impl SchedulerLoop {
             if b <= 4 {
                 if c4_long_ctx_cap && b >= 3 && max_b_pos >= 4096 {
                     k_draft = k_draft.min(c4_max_k);
+                } else if chain2_on {
+                    // Keep exact trained dspark_block_size=5 for b=2..4 so Chain-2 (5+5=10) fires
+                    // cleanly in-distribution instead of out-of-distribution single-pass K=7!
+                    k_draft = if draft_ema >= 1.6f32 { k_spec } else { 4usize.min(k_spec) };
                 } else {
                     k_draft = if draft_ema >= 2.8f32 {
                         7usize.min(batch_max_k)
@@ -693,7 +697,7 @@ impl SchedulerLoop {
                         slot_draft_q[bi].push(extract_q_slice(&r1_top32, bi * k_draft + j));
                     }
                 }
-                if chain2_on && k_draft == k_spec && b == 1 && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4) {
+                if chain2_on && k_draft == k_spec && b <= 4 && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4) {
                     let calib = self.active[idx].conf_calib;
                     let cpow = dspark_conf_pow();
                     let mut surv = 1.0f32;
@@ -702,7 +706,11 @@ impl SchedulerLoop {
                         surv *= (shaped * calib).min(0.995f32);
                     }
                     let last_tok = d1[k_draft - 1];
-                    let c2_th = if self.active[idx].params.temperature <= 0.01 { 0.36f32 } else { 0.54f32 };
+                    let c2_th = if b == 1 {
+                        if self.active[idx].params.temperature <= 0.01 { 0.36f32 } else { 0.54f32 }
+                    } else {
+                        if self.active[idx].params.temperature <= 0.01 { 0.44f32 } else { 0.60f32 }
+                    };
                     if last_tok != eos && last_tok != TOK_EOT && surv >= c2_th {
                         want_chain2 = true;
                     }
@@ -849,6 +857,16 @@ impl SchedulerLoop {
         tree_d_conf: f32,
         eos: i32,
     ) -> (Vec<usize>, usize, usize, usize, Vec<f32>) {
+        let slot0_constrained = dec_indices
+            .first()
+            .map(|&idx| {
+                let s = &self.active[idx];
+                s.json_grammar.is_some() || (s.params.repetition_penalty - 1.0).abs() > 1e-3
+            })
+            .unwrap_or(false);
+        let tree_has_b = tree_has_b && !slot0_constrained;
+        let tree_has_c = tree_has_c && !slot0_constrained;
+        let tree_has_d = tree_has_d && !slot0_constrained;
         let b = dec_indices.len();
         let max_b_pos_cap = dec_indices.iter().map(|&idx| self.active[idx].apos).max().unwrap_or(0);
         static C4_LONG_CTX_CAP_WF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1398,13 +1416,18 @@ impl SchedulerLoop {
         let loop_breaks = self.loop_breaks.clone();
         let thinking_forced_closes = Arc::clone(&self.thinking_forced_closes);
         let tree_active = k_b_use > 0 || k_c_use > 0 || k_d_use > 0;
-        let use_emc = !all_greedy && DsparkSampleParams::emc_enabled_for(b);
+        let any_constrained = dec_indices.iter().any(|&idx| {
+            let s = &self.active[idx];
+            s.json_grammar.is_some() || (s.params.repetition_penalty - 1.0).abs() > 1e-3
+        });
+        let use_argmax = all_greedy && !any_constrained;
+        let use_emc = !all_greedy && !any_constrained && DsparkSampleParams::emc_enabled_for(b);
         let ts_arg = tree_spec.map(|(sl, bp, ka, kb)| (sl, bp, ka, kb, &tree_mask_16, &tree_bidx_16));
 
                     //4d. ONE fused 1-RPC 40-layer Main Model Verify CUDA Graph (tree_set + snapshot_kv + early L1 Engram + Verify!)
                     let t_ver_start = if trace_dec { Some(std::time::Instant::now()) } else { None };
                     try_step!(self, (), self.engine.set_lora_rows(&v_lora_rows), "spec_verify_lora");
-                    let (target_toks, all_top64_opt, eng_ms, ver_ms): (Vec<i32>, Option<Vec<Vec<(i32, f32)>>>, f64, f64) = if all_greedy {
+                    let (target_toks, all_top64_opt, eng_ms, ver_ms): (Vec<i32>, Option<Vec<Vec<(i32, f32)>>>, f64, f64) = if use_argmax {
                         let (toks, ems, vms) = try_step!(self, (), self.engine.verify_spec_step_argmax(
                             ts_arg,
                             &snap_items,
@@ -1433,15 +1456,55 @@ impl SchedulerLoop {
                             &v_pos,
                             &v_ctx4,
                         ), "dspark_verify_top64");
-                        // Exact Coupled Gumbel-Max target sampling per row (100% unbiased target distribution p_T!)
+                        // Exact Coupled Gumbel-Max / Constrained target sampling per row (100% lossless!)
                         let mut sampled = vec![0i32; total_m_ver];
                         for (bi, &idx) in dec_indices.iter().enumerate() {
                             let s = &mut self.active[idx];
                             let v_off = v_offs[bi];
                             let m_ver_i = k_use_vec[bi] + 1;
                             let base_pos = s.apos + 1;
-                            for j in 0..m_ver_i {
-                                sampled[v_off + j] = s.sample_from_top64(&all_top64[v_off + j], (base_pos + 1 + j as i32) as usize);
+                            let is_slot_constrained = s.json_grammar.is_some()
+                                || (s.params.repetition_penalty - 1.0).abs() > 1e-3;
+                            if is_slot_constrained {
+                                let mut g_sim = s.json_grammar.clone();
+                                let mut sim_thinking = s.in_thinking;
+                                let mut extra_gen: Vec<i32> = Vec::with_capacity(m_ver_i);
+                                for j in 0..m_ver_i {
+                                    let tok = s.sample_from_top64_spec_constrained(
+                                        &all_top64[v_off + j],
+                                        (base_pos + 1 + j as i32) as usize,
+                                        eos,
+                                        &tokenizer,
+                                        g_sim.as_ref(),
+                                        sim_thinking,
+                                        &extra_gen,
+                                    );
+                                    sampled[v_off + j] = tok;
+                                    if j < k_use_vec[bi] && tok == slot_drafts[bi][j] {
+                                        if tok == crate::types::TOK_THINK_START {
+                                            sim_thinking = true;
+                                        } else if tok == TOK_THINK_END {
+                                            sim_thinking = false;
+                                        } else if !sim_thinking && tok >= 0 && tok != eos && tok != TOK_EOT {
+                                            if let Some(ref mut g) = g_sim {
+                                                if let Ok(piece) = tokenizer.decode(&[tok as u32], true) {
+                                                    if !piece.is_empty() {
+                                                        if let Some(nxt) = g.try_advance_str(&piece) {
+                                                            *g = nxt;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        extra_gen.push(tok);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for j in 0..m_ver_i {
+                                    sampled[v_off + j] = s.sample_from_top64(&all_top64[v_off + j], (base_pos + 1 + j as i32) as usize);
+                                }
                             }
                             if bi == 0 && tree_active {
                                 let b_start = v_off + m_ver_i;

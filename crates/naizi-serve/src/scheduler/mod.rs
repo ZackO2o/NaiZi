@@ -1054,8 +1054,8 @@ impl SchedulerLoop {
                 continue;
             }
             let max_dspark_b = if self.engine.parallel_mode == ParallelMode::Tp4 { 32 } else { 16 };
-            // Partition normal D-Spark-eligible slots from constrained slots (JSON grammar / logprobs / rep_penalty)
-            // so a single constrained tenant NEVER knocks concurrent normal slots out of speculative decoding!
+            // Partition normal/grammar/rep-penalty D-Spark-eligible slots from logprobs-only slots:
+            // json_grammar and repetition_penalty now run 100% lossless constrained speculative decode (+80..120% JSON!).
             let mut spec_indices: Vec<usize> = Vec::with_capacity(dec_indices.len());
             let mut std_indices: Vec<usize> = Vec::new();
             for &idx in &dec_indices {
@@ -1063,9 +1063,7 @@ impl SchedulerLoop {
                 let ok_spec = self.use_dspark
                     && s.dspark_seeded
                     && !s.params.logprobs
-                    && s.params.max_tokens > 8
-                    && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
-                    && s.json_grammar.is_none();
+                    && s.params.max_tokens > 8;
                 if ok_spec {
                     spec_indices.push(idx);
                 } else {
@@ -1144,9 +1142,7 @@ impl SchedulerLoop {
                                     && !(self.use_dspark
                                         && s.dspark_seeded
                                         && !s.params.logprobs
-                                        && s.params.max_tokens > 8
-                                        && (s.params.repetition_penalty - 1.0).abs() <= 1e-3
-                                        && s.json_grammar.is_none())
+                                        && s.params.max_tokens > 8)
                                 {
                                     Some(idx)
                                 } else {

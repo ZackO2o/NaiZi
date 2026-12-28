@@ -120,8 +120,9 @@ pub(crate) struct ActiveSlot {
     pub(crate) params: GenParams,
     pub(crate) rng_state: u64,
     pub(crate) conf_calib: f32,
-    // Incremental Suffix Automaton + Optional External Prediction Oracle + O(1) 4-gram/3-gram Lookup Index
+    // Incremental Suffix Automaton + Optional External Prediction Oracle + O(1) 4-gram/3-gram Lookup Index + TAGE-RAS
     pub(crate) suffix_idx: crate::suffix_automaton::NaiziSuffixIndex,
+    pub(crate) tage_ras: crate::tage_ras::NaiziTageRas,
     pub(crate) prediction_oracle: Option<crate::suffix_automaton::NaiziPredictionOracle>,
     pub(crate) ngram4: std::collections::HashMap<u64, usize>,
     pub(crate) ngram3: std::collections::HashMap<u64, usize>,
@@ -216,8 +217,16 @@ impl ActiveSlot {
                 return (pred_ext, pred_mlen);
             }
         }
-        self.suffix_idx
-            .query_tail_continuation(&self.all_tokens, drafts, max_ext, eos, TOK_EOT)
+        let (sam_ext, sam_mlen) = self.suffix_idx
+            .query_tail_continuation(&self.all_tokens, drafts, max_ext, eos, TOK_EOT);
+        if sam_mlen >= 3 && !sam_ext.is_empty() {
+            return (sam_ext, sam_mlen);
+        }
+        let (tage_ext, tage_ord) = self.tage_ras.extend_after_draft(&self.all_tokens, drafts, max_ext, eos, TOK_EOT);
+        if tage_ord >= 3 && !tage_ext.is_empty() {
+            return (tage_ext, tage_ord);
+        }
+        (sam_ext, sam_mlen)
     }
 
     /// Incremental Suffix Automaton + External Prediction Oracle + O(1) 4-gram/3-gram continuation lookup.
@@ -328,6 +337,14 @@ impl ActiveSlot {
         }
         if let Some((_p, mlen, out4)) = hit4 {
             return (out4, true, mlen);
+        }
+        // 3. Fallback: Multi-order TAGE geometric predictor (captures 2..12-tok idioms & repeating JSON/code patterns)
+        let (tage_cont, tage_ord) = self.tage_ras.query_chain(&self.all_tokens, max_len.min(8), 2, 2, eos, TOK_EOT);
+        if tage_ord >= 3 && tage_cont.len() >= 3 {
+            return (tage_cont, tage_ord >= 5, tage_ord);
+        }
+        if let Some(close_tok) = self.tage_ras.top_expected_close_tok() {
+            let _ = close_tok;
         }
         (Vec::new(), false, 0)
     }
@@ -507,6 +524,70 @@ impl ActiveSlot {
             }
         }
         self.sample_from_top64(pairs, abs_pos)
+    }
+
+    /// Exact lossless Top-64 constrained sampler for speculative verification (supports both
+    /// RFC 8259 `json_grammar` and `repetition_penalty` with hypothetical accepted `extra_gen` tokens).
+    pub(crate) fn sample_from_top64_spec_constrained(
+        &mut self,
+        pairs: &[(i32, f32)],
+        abs_pos: usize,
+        eos: i32,
+        tokenizer: &tokenizers::Tokenizer,
+        grammar: Option<&naizi_guard::JsonGrammarState>,
+        in_thinking_sim: bool,
+        extra_gen: &[i32],
+    ) -> i32 {
+        let rp = self.params.repetition_penalty;
+        let apply_rp = (rp - 1.0).abs() > 1e-3 && (!self.generated_ids.is_empty() || !extra_gen.is_empty());
+        let penalized: Vec<(i32, f32)>;
+        let work_pairs: &[(i32, f32)] = if apply_rp {
+            let start = self.generated_ids.len().saturating_sub(256);
+            let mut seen: Vec<i32> = Vec::with_capacity((self.generated_ids.len() - start) + extra_gen.len());
+            seen.extend_from_slice(&self.generated_ids[start..]);
+            seen.extend_from_slice(extra_gen);
+            seen.sort_unstable();
+            seen.dedup();
+            penalized = pairs
+                .iter()
+                .map(|&(id, raw_v)| {
+                    if seen.binary_search(&id).is_ok() {
+                        let v = if raw_v > 0.0 { raw_v / rp } else { raw_v * rp };
+                        (id, v)
+                    } else {
+                        (id, raw_v)
+                    }
+                })
+                .collect();
+            &penalized
+        } else {
+            pairs
+        };
+        if !in_thinking_sim {
+            if let Some(g) = grammar {
+                let mut allowed: Vec<(i32, f32)> = Vec::with_capacity(work_pairs.len());
+                for &(id, logit) in work_pairs {
+                    if id == eos || id == TOK_EOT {
+                        if g.can_finish() {
+                            allowed.push((id, logit));
+                        }
+                        continue;
+                    }
+                    if id < 0 {
+                        continue;
+                    }
+                    if let Ok(piece) = tokenizer.decode(&[id as u32], true) {
+                        if !piece.is_empty() && g.try_advance_str(&piece).is_some() {
+                            allowed.push((id, logit));
+                        }
+                    }
+                }
+                if !allowed.is_empty() {
+                    return self.sample_from_top64(&allowed, abs_pos);
+                }
+            }
+        }
+        self.sample_from_top64(work_pairs, abs_pos)
     }
 
     /// Sample from full vocabulary logits with optional RFC 8259 JSON Grammar Constraint (`response_format`).
@@ -1215,6 +1296,9 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
         }
 
         if !delta.is_empty() {
+            if !self.in_thinking {
+                self.tage_ras.observe_piece(tok, &delta);
+            }
             self.append_stop_tail(&delta);
             let _ = self.tx.send(TokenEvent::Token {
                 _token_id: tok,
@@ -1277,8 +1361,15 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
                     return true;
                 }
             } else if self.in_thinking
-                && self.thinking_tokens >= 1024
-                && naizi_guard::has_fuzzy_thinking_spiral(phase_ids, 512, 64)
+                && ((self.thinking_tokens >= 1024
+                    && naizi_guard::has_fuzzy_thinking_spiral(phase_ids, 512, 64))
+                    || (self.thinking_tokens >= 448
+                        && (self.thinking_tokens & 15) == 0
+                        && {
+                            let tail_lo = phase_ids.len().saturating_sub(480);
+                            let decoded_think = decode_visible_text(&phase_ids[tail_lo..], tokenizer);
+                            naizi_guard::has_word_trigram_soft_loop(&decoded_think)
+                        }))
             {
                 loop_breaks.total.fetch_add(1, Ordering::Relaxed);
                 loop_breaks.spiral.fetch_add(1, Ordering::Relaxed);
@@ -1417,6 +1508,7 @@ mod tests {
             rng_state: 7,
             conf_calib: 0.0,
             suffix_idx: crate::suffix_automaton::NaiziSuffixIndex::new(),
+            tage_ras: crate::tage_ras::NaiziTageRas::new(),
             prediction_oracle: None,
             ngram4: std::collections::HashMap::new(),
             ngram3: std::collections::HashMap::new(),

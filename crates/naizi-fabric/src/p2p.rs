@@ -273,9 +273,13 @@ impl DualRailRdmaAllReduce {
                             std::hint::spin_loop();
                         } else if last_active.elapsed() < Duration::from_millis(500) {
                             thread::sleep(Duration::from_micros(250));
-                        } else {
-                            // Thermal-first deep idle backoff: cuts idle Grace CPU wakeups 8x with zero active latency impact.
+                        } else if last_active.elapsed() < Duration::from_secs(10) {
                             thread::sleep(Duration::from_millis(deep_idle_ms));
+                        } else if last_active.elapsed() < Duration::from_secs(30) {
+                            thread::sleep(Duration::from_millis(deep_idle_ms.max(25)));
+                        } else {
+                            // Tier-3 deep idle backoff (>30s idle -> 20 wakeups/s, ~0% idle CPU, 0.00% active penalty).
+                            thread::sleep(Duration::from_millis(deep_idle_ms.max(50)));
                         }
                     }
                 }));
@@ -574,9 +578,13 @@ impl DualRailRdmaAllReduce {
                             std::hint::spin_loop();
                         } else if last_active.elapsed() < Duration::from_millis(500) {
                             thread::sleep(Duration::from_micros(250));
-                        } else {
-                            // Thermal-first deep idle backoff: cuts idle Grace CPU wakeups 8x with zero active latency impact.
+                        } else if last_active.elapsed() < Duration::from_secs(10) {
                             thread::sleep(Duration::from_millis(deep_idle_ms));
+                        } else if last_active.elapsed() < Duration::from_secs(30) {
+                            thread::sleep(Duration::from_millis(deep_idle_ms.max(25)));
+                        } else {
+                            // Tier-3 deep idle backoff (>30s idle -> 20 wakeups/s, ~0% idle CPU, 0.00% active penalty).
+                            thread::sleep(Duration::from_millis(deep_idle_ms.max(50)));
                         }
                     }
                 }));

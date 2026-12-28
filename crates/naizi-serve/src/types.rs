@@ -314,6 +314,12 @@ pub(crate) struct ResponsesReq {
     #[serde(default)]
     pub(crate) top_p: Option<f32>,
     #[serde(default)]
+    pub(crate) stream: Option<bool>,
+    #[serde(default)]
+    pub(crate) tools: Option<Value>,
+    #[serde(default)]
+    pub(crate) tool_choice: Option<Value>,
+    #[serde(default)]
     pub(crate) reasoning: Option<Value>,
     #[serde(default)]
     pub(crate) include: Option<Value>,
@@ -327,6 +333,14 @@ pub(crate) struct ResponsesReq {
     pub(crate) prediction: Option<Value>,
     #[serde(default)]
     pub(crate) lora_scale: Option<f32>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DetokenizeReq {
+    #[serde(default)]
+    pub(crate) tokens: Vec<i32>,
+    #[serde(default)]
+    pub(crate) skip_special_tokens: Option<bool>,
 }
 
 pub(crate) fn now_unix() -> u64 {

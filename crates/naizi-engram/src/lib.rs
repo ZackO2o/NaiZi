@@ -949,6 +949,7 @@ pub struct EngramApstKeepalive {
     stop: Arc<AtomicBool>,
     active_decode: Arc<AtomicBool>,
     last_io_ns: Arc<AtomicU64>,
+    last_real_activity_ns: Arc<AtomicU64>,
     epoch: Instant,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -962,10 +963,12 @@ impl EngramApstKeepalive {
     }
 
     /// Spawn a lightweight `O_DIRECT` 4 KB keepalive thread for `fd` (duplicates fd so lifetime is self-contained).
+    /// Automatically enters zero-IOPS deep sleep after 10s of cluster inactivity so idle NVMe & Grace CPU rest cleanly.
     pub fn start_for_fd(fd: i32, interval_ms: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let active_decode = Arc::new(AtomicBool::new(false));
         let last_io_ns = Arc::new(AtomicU64::new(0));
+        let last_real_activity_ns = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
 
         #[cfg(target_os = "linux")]
@@ -976,14 +979,24 @@ impl EngramApstKeepalive {
                 let stop_c = Arc::clone(&stop);
                 let active_c = Arc::clone(&active_decode);
                 let last_c = Arc::clone(&last_io_ns);
+                let real_c = Arc::clone(&last_real_activity_ns);
                 let iv_ns = interval_ms.saturating_mul(1_000_000);
+                const IDLE_GRACE_NS: u64 = 10_000_000_000; // 10s idle -> 0 NVMe IOPS
                 std::thread::Builder::new()
                     .name("naizi-apst-ka".to_string())
                     .spawn(move || {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if let Ok(buf) = AlignedDirectPool::new(1, DIRECT_ALIGN) {
                                 let sleep_dur = Duration::from_millis((interval_ms / 2).max(1));
+                                let idle_sleep = Duration::from_millis(50);
                                 while !stop_c.load(Ordering::Acquire) {
+                                    let now_ns = epoch.elapsed().as_nanos() as u64;
+                                    let last_real = real_c.load(Ordering::Acquire);
+                                    let is_active = active_c.load(Ordering::Acquire);
+                                    if !is_active && (last_real == 0 || now_ns.saturating_sub(last_real) >= IDLE_GRACE_NS) {
+                                        std::thread::sleep(idle_sleep);
+                                        continue;
+                                    }
                                     std::thread::sleep(sleep_dur);
                                     if stop_c.load(Ordering::Acquire) {
                                         break;
@@ -1025,6 +1038,7 @@ impl EngramApstKeepalive {
             stop,
             active_decode,
             last_io_ns,
+            last_real_activity_ns,
             epoch,
             handle,
         }
@@ -1032,12 +1046,17 @@ impl EngramApstKeepalive {
 
     #[inline]
     pub fn touch_io(&self) {
-        self.last_io_ns
-            .store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
+        let now = self.epoch.elapsed().as_nanos() as u64;
+        self.last_io_ns.store(now, Ordering::Release);
+        self.last_real_activity_ns.store(now, Ordering::Release);
     }
 
     #[inline]
     pub fn set_active_decode(&self, active: bool) {
+        if active {
+            self.last_real_activity_ns
+                .store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
+        }
         self.active_decode.store(active, Ordering::Release);
     }
 }

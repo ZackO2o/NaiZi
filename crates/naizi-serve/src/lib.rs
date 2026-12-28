@@ -7,6 +7,7 @@ pub mod sampling;
 pub mod scheduler;
 pub mod spec_mem;
 pub mod suffix_automaton;
+pub mod tage_ras;
 pub mod template;
 pub mod tool_parser;
 pub mod types;
@@ -75,7 +76,9 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(handlers::health_handler))
         .route("/metrics", get(metrics::metrics_handler))
         .route("/tokenize", post(handlers::tokenize_handler))
+        .route("/detokenize", post(handlers::detokenize_handler))
         .route("/v1/models", get(handlers::models_handler))
+        .route("/v1/models/{id}", get(handlers::model_by_id_handler))
         .route("/v1/chat/completions", post(handlers::chat_completions_handler))
         .route("/v1/completions", post(handlers::completions_handler))
         .route("/v1/messages", post(handlers::anthropic_messages_handler))

@@ -23,6 +23,6 @@ pub use system::{
 };
 pub use thinking::{
     classify_answer_reserve_profile, has_fuzzy_thinking_spiral, has_repetition_loop,
-    resolve_thinking_budget, resolve_thinking_budget_for_profile, should_break_repetition_loop,
-    AnswerReserveProfile, ThinkingGuard, ThinkingGuardConfig,
+    has_word_trigram_soft_loop, resolve_thinking_budget, resolve_thinking_budget_for_profile,
+    should_break_repetition_loop, AnswerReserveProfile, ThinkingGuard, ThinkingGuardConfig,
 };
