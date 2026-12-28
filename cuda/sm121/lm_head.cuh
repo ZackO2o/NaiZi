@@ -30,8 +30,6 @@ void bf16_mma_binv_splitk_kernel(
     const int kw = warp >> 1, wn = warp & 1;
     const int group = lane >> 2, tid = lane & 3;
     const int k_iters = (K + BK_TOT - 1) / BK_TOT;
-    const bool reuse_l2 = (gridDim.x > 1);
-    const uint64_t pol = make_evict_first_pol();
 
     extern __shared__ uint4 dyn_smem_u4[];
     __nv_bfloat16* dyn_bf16 = reinterpret_cast<__nv_bfloat16*>(dyn_smem_u4);
@@ -130,7 +128,7 @@ void bf16_mma_binv_splitk_bn8_kernel(
     int M, int N, int K
 ) {
     constexpr int MI_CNT = BM >> 4;
-    constexpr int BN = 8, KW = 4, BK_TOT = 128;
+    constexpr int BN = 8, BK_TOT = 128;
     const int bm = blockIdx.x * BM;
     const int bn = blockIdx.y * BN;
     if (bm >= M || bn >= N) return;

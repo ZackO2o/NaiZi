@@ -144,7 +144,7 @@ NaiZi/                              # 98,000+ LOC Pure Rust + CUDA (0 .py files,
 ├── ARCHITECTURE.md                 # Deep dive into sm_121a kernels, Ring-4 RDMA, Engram & KV pool
 ├── assets/
 │   ├── naizi_logo.png              # Official NaiZi emblem
-│   └── naizi_v1_0_benchmarks.jpg   # v1.0.0 Real-Silicon Certification Dashboard
+│   └── naizi_v1_0_benchmarks.jpg   # Real-Silicon Certification Dashboard
 ├── crates/
 │   ├── naizi-core/                 # Model config, BF16 math, TP1..TP8 topology, 12-path FatalWatchdog
 │   ├── naizi-guard/                # RFC 8259 + UTF-8 JSON Schema FSM, thinking/loop guards, GB10 UMA/thermal guards

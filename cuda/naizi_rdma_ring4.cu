@@ -86,12 +86,6 @@ __device__ __forceinline__ uint32_t r4_ld_sys_u32(const void* addr) {
     return val;
 }
 
-__device__ __forceinline__ uint8_t r4_ld_sys_u8(const uint8_t* addr) {
-    uint32_t val;
-    asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=r"(val) : "l"(addr));
-    return static_cast<uint8_t>(val);
-}
-
 __device__ __forceinline__ uint16_t r4_ld_sys_u16(const uint16_t* addr) {
     uint16_t val;
     asm volatile("ld.relaxed.sys.global.u16 %0, [%1];" : "=h"(val) : "l"(addr));
@@ -176,28 +170,6 @@ __device__ __forceinline__ uint4 r4_ld_ef_u4(const void* ptr, uint64_t pol) {
     (void)pol;
 #endif
     return v;
-}
-
-__device__ __forceinline__ uint32_t r4_ld_ef_u32(const void* ptr, uint64_t pol) {
-    uint32_t v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(ptr), "l"(pol));
-#else
-    v = __ldg(reinterpret_cast<const uint32_t*>(ptr));
-    (void)pol;
-#endif
-    return v;
-}
-
-__device__ __forceinline__ uint8_t r4_ld_ef_u8(const void* ptr, uint64_t pol) {
-    uint32_t v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u8 %0, [%1], %2;" : "=r"(v) : "l"(ptr), "l"(pol));
-#else
-    v = __ldg(reinterpret_cast<const uint8_t*>(ptr));
-    (void)pol;
-#endif
-    return static_cast<uint8_t>(v);
 }
 
 __device__ __forceinline__ float2 r4_sum4_bf162_to_f32(
@@ -2645,13 +2617,6 @@ __device__ __forceinline__ void r4_warp_select_topk(
         }
         __syncwarp();
     }
-}
-
-__device__ __forceinline__ void r4_warp_select_top32(
-    float* s_v, int32_t* s_i, int n_in,
-    float* out_v, int32_t* out_i, int lane
-) {
-    r4_warp_select_topk(s_v, s_i, n_in, out_v, out_i, 32, lane);
 }
 
 __device__ __forceinline__ void r4_warp_sample_top32_top3(

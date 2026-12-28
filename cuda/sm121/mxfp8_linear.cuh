@@ -1480,8 +1480,6 @@ void mxfp8_fused_qkv_1pass_kernel(
     const int wm = warp / WN_CNT, wn = warp - wm * WN_CNT;
     const int group = lane >> 2, tid = lane & 3;
     const int k_blks = K >> 5, k_iters = (K + 127) >> 7;
-    const bool reuse_l2 = (gridDim.x > 1);
-    const uint64_t pol = make_evict_first_pol();
 
     extern __shared__ uint4 dyn_smem_u4[];
     uint8_t* dyn_smem = reinterpret_cast<uint8_t*>(dyn_smem_u4);
@@ -1881,7 +1879,7 @@ void mxfp8_fused_qkv_splitk_kernel(
     int M, int K
 ) {
     constexpr int MI_CNT = BM >> 4;
-    constexpr int BN = 16, KW = 4, BK_TOT = 256, KS_TOT = 8;
+    constexpr int BN = 16, BK_TOT = 256, KS_TOT = 8;
     const int qa_tiles = (n_qa + 15) >> 4;
     const bool is_kv = (blockIdx.y >= qa_tiles);
     const int bn = (is_kv ? (blockIdx.y - qa_tiles) : blockIdx.y) << 4;
@@ -2006,7 +2004,7 @@ void mxfp8_shared_w13_swiglu_splitk_bn8_kernel(
     __nv_bfloat16* __restrict__ gate_out,
     int M, int N, int K, float swiglu_limit
 ) {
-    constexpr int BN = 8, KW = 4, BK_TOT = 256, KS_TOT = 8;
+    constexpr int BN = 8, BK_TOT = 256, KS_TOT = 8;
     constexpr int THREADS = (BM == 16) ? 128 : 256;
     constexpr int WM_CNT = (BM == 16) ? 1 : 2;
     constexpr int MI_CNT = (BM >> 4) / WM_CNT;
@@ -2355,7 +2353,7 @@ void mxfp8_fused_qkv_splitk_bn8_kernel(
     int M, int K
 ) {
     constexpr int MI_CNT = BM >> 4;
-    constexpr int BN = 8, KW = 4, BK_TOT = 256, KS_TOT = 8;
+    constexpr int BN = 8, BK_TOT = 256, KS_TOT = 8;
     const int qa_tiles = (n_qa + 7) >> 3;
     const bool is_kv = (blockIdx.y >= qa_tiles);
     const int bn = (is_kv ? (blockIdx.y - qa_tiles) : blockIdx.y) << 3;

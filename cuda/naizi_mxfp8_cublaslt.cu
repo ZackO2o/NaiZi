@@ -992,8 +992,6 @@ static const void* get_or_expand_w_sf(
     return g_ctx.d_w_sf;
 }
 
-static bool g_decode_lt_prewarmed = false;
-
 } // namespace naizi_lt
 
 using namespace naizi_lt;
@@ -1035,7 +1033,6 @@ extern "C" int naizi_fp8_block32_mxfp8_prewarm_decode(int max_m, int max_n, int 
             }
         }
     }
-    g_decode_lt_prewarmed = true;
     return 0;
 }
 

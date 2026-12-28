@@ -1,4 +1,4 @@
-# NaiZi v1.2.0 — System & Kernel Architecture
+# NaiZi v1.5.0 — System & Kernel Architecture
 
 **NaiZi** is a **100% Native Zero-Loss Pure Rust + Blackwell `sm_121a`** distributed inference engine engineered for **NVIDIA DGX Spark (GB10) Grace-Blackwell Unified Memory Architecture (UMA)** clusters interconnected by **ConnectX-7 RoCEv2** (`4× GB10` switchless `16× 200GbE` Ring-4 TP4 + SP4 flagship, plus unified TP1/TP2/PP2 support).
 

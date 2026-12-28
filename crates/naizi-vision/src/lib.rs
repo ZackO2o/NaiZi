@@ -174,12 +174,26 @@ pub fn decode_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
         let raw = &buf[..info.buffer_size()];
         let w = info.width as usize;
         let h = info.height as usize;
+        let alpha_over_white = |c: u8, a: u8| -> u8 {
+            if a == 255 {
+                c
+            } else if a == 0 {
+                255
+            } else {
+                let cv = c as u16;
+                let av = a as u16;
+                ((cv * av + 255u16 * (255u16 - av) + 127u16) / 255u16) as u8
+            }
+        };
         let rgb = match info.color_type {
             png::ColorType::Rgb => raw.to_vec(),
             png::ColorType::Rgba => {
                 let mut out = Vec::with_capacity(w * h * 3);
                 for px in raw.chunks_exact(4) {
-                    out.extend_from_slice(&px[0..3]);
+                    let a = px[3];
+                    out.push(alpha_over_white(px[0], a));
+                    out.push(alpha_over_white(px[1], a));
+                    out.push(alpha_over_white(px[2], a));
                 }
                 out
             }
@@ -193,7 +207,8 @@ pub fn decode_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
             png::ColorType::GrayscaleAlpha => {
                 let mut out = Vec::with_capacity(w * h * 3);
                 for px in raw.chunks_exact(2) {
-                    out.extend_from_slice(&[px[0], px[0], px[0]]);
+                    let v = alpha_over_white(px[0], px[1]);
+                    out.extend_from_slice(&[v, v, v]);
                 }
                 out
             }
@@ -555,5 +570,38 @@ mod tests {
         let prep = prepare_image(&ImageSource::Base64(b64), &sample_vc()).unwrap();
         assert_eq!(prep.patches_bf16.len(), prep.n_vit_h * prep.n_vit_w * 3 * 14 * 14);
         assert_eq!(prep.total_llm_tokens(), num_image_tokens(prep.n_llm_h, prep.n_llm_w));
+    }
+
+    #[test]
+    fn png_trns_colour_key_for_grayscale_and_rgb_composites_onto_white() {
+        // 1. Grayscale 2x1 PNG with tRNS colour-key = 0 (pixel 0 transparent -> white, pixel 1 opaque 42)
+        let mut g_buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut g_buf, 2, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_trns(vec![0u8, 0u8]);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0u8, 42u8]).unwrap();
+        }
+        let (gw, gh, grgb) = decode_rgb8(&g_buf).unwrap();
+        assert_eq!((gw, gh), (2, 1));
+        assert_eq!(&grgb[0..3], &[255, 255, 255]);
+        assert_eq!(&grgb[3..6], &[42, 42, 42]);
+
+        // 2. RGB 2x1 PNG with tRNS colour-key = (10, 20, 30) (pixel 0 transparent -> white, pixel 1 opaque)
+        let mut r_buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut r_buf, 2, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_trns(vec![0u8, 10u8, 0u8, 20u8, 0u8, 30u8]);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[10u8, 20u8, 30u8, 100u8, 150u8, 200u8]).unwrap();
+        }
+        let (rw, rh, rrgb) = decode_rgb8(&r_buf).unwrap();
+        assert_eq!((rw, rh), (2, 1));
+        assert_eq!(&rrgb[0..3], &[255, 255, 255]);
+        assert_eq!(&rrgb[3..6], &[100, 150, 200]);
     }
 }

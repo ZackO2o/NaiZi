@@ -324,16 +324,22 @@ pub fn validate_responses_text_format(
         "text" => Ok(None),
         "json_object" => Ok(Some(true)),
         "json_schema" => {
-            let schema = fobj
-                .get("schema")
-                .or_else(|| fobj.get("json_schema").and_then(|v| v.get("schema")))
-                .ok_or_else(|| {
-                    SchemaValidationError::invalid_schema(
-                        "text.format.schema",
-                        "text.format type 'json_schema' requires a 'schema' object",
-                    )
-                })?;
-            validate_strict_json_schema(schema, "text.format.schema")?;
+            let (schema, param) = if let Some(s) = fobj.get("schema") {
+                (s, "text.format.schema")
+            } else if let Some(s) = fobj.get("json_schema").and_then(|v| v.get("schema")) {
+                (s, "text.format.json_schema.schema")
+            } else {
+                let param = if fobj.contains_key("json_schema") {
+                    "text.format.json_schema.schema"
+                } else {
+                    "text.format.schema"
+                };
+                return Err(SchemaValidationError::invalid_schema(
+                    param,
+                    "text.format type 'json_schema' requires a 'schema' object",
+                ));
+            };
+            validate_strict_json_schema(schema, param)?;
             Ok(Some(false))
         }
         other => Err(SchemaValidationError::invalid_param(
@@ -473,6 +479,12 @@ mod tests {
             validate_responses_text_format(Some(&json!({"format": {"type": "json_schema"}}))).unwrap_err().code,
             "invalid_json_schema"
         );
+        let nested_err = validate_responses_text_format(Some(&json!({
+            "format": {"type": "json_schema", "json_schema": {"schema": {"type": "bogus"}}}
+        })))
+        .unwrap_err();
+        assert_eq!(nested_err.code, "invalid_json_schema");
+        assert_eq!(nested_err.param, "text.format.json_schema.schema");
         assert_eq!(
             validate_responses_text_format(Some(&json!({"format": {"type": "json_schema", "schema": {"type": "object"}}}))).unwrap(),
             Some(false)
