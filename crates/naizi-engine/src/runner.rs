@@ -639,8 +639,14 @@ impl LocalGpuRunner {
             for (_, ge) in self.graphs.drain() {
                 let _ = cudaGraphExecDestroy(ge);
             }
+            for (_, ges) in self.split_graphs.drain() {
+                for ge in ges {
+                    let _ = cudaGraphExecDestroy(ge);
+                }
+            }
         }
         self.graph_lru.clear();
+        self.split_graph_lru.clear();
         self.transient_graph_hits.clear();
         self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
         self.weights.lora = new_adapter;
@@ -697,8 +703,14 @@ impl LocalGpuRunner {
             for (_, ge) in self.graphs.drain() {
                 let _ = cudaGraphExecDestroy(ge);
             }
+            for (_, ges) in self.split_graphs.drain() {
+                for ge in ges {
+                    let _ = cudaGraphExecDestroy(ge);
+                }
+            }
         }
         self.graph_lru.clear();
+        self.split_graph_lru.clear();
         self.transient_graph_hits.clear();
         self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
         let summary = (

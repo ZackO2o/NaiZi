@@ -483,6 +483,21 @@ impl NaiZiEngine {
             let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
             let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
         }
+        let has_lora = self.runner.weights.lora.is_some();
+        if has_lora {
+            let lora_ctx0_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 20, 24, 32];
+            for &m in &lora_ctx0_ms {
+                let lora_rows = vec![100u8; m];
+                if self.set_lora_rows(&lora_rows).is_ok() {
+                    let slots = vec![0i32; m];
+                    let toks = vec![warm_tok; m];
+                    let pos: Vec<i32> = (0..m).map(|i| i as i32).collect();
+                    let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+                    let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
+                }
+            }
+            let _ = self.set_lora_rows(&[]);
+        }
         if self.has_dspark {
             let seed_pos: Vec<i32> = (0..16).collect();
             self.seed_dspark_from_last_batch(0, 0, &seed_pos);

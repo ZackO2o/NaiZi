@@ -48,6 +48,11 @@ impl<'a> ForwardCtx<'a> {
         // Uses disjoint scratch: shared_mlp writes d_splitk (using d_sh_gate/d_sh_up + g_mx.aq_dec),
         // while routed_moe writes d_moe_accum_f32 (using d_moe_gate + g_mx.moe_aq_dec).
         let is_native_ffn = matches!(lw.shared_w1, LinearWeight::MxFp8(_));
+        let lora_sh_w2 = if s.active_lora.load(std::sync::atomic::Ordering::Relaxed) {
+            w.lora.as_ref().and_then(|a| a.layers.get(local_lid)).and_then(|ll| ll.shared_w2.as_ref())
+        } else {
+            None
+        };
         static OVERLAP_SHARED_CFG: OnceLock<bool> = OnceLock::new();
         let overlap_shared_base = *OVERLAP_SHARED_CFG.get_or_init(|| {
             std::env::var("NAIZI_OVERLAP_SHARED_MOE").map(|v| v != "0").unwrap_or(true)
@@ -56,8 +61,9 @@ impl<'a> ForwardCtx<'a> {
             && !aux_start_ev.is_null()
             && !aux_done_ev.is_null()
             && m >= 1
-            && m <= 64
-            && !s.active_lora.load(std::sync::atomic::Ordering::Relaxed);
+            && m <= 64;
+        // Native MXFP8 Shared-MLP supports full aux_stream overlap WITH active LoRA:
+        // d_sh_gate, d_splitk, and d_lora_part are completely disjoint from main-stream Router + Routed MoE!
         let overlap_shared_native = overlap_shared_base && is_native_ffn;
         static OVERLAP_SHARED_EXL3_MAX_M: OnceLock<i32> = OnceLock::new();
         let overlap_exl3_max_m = *OVERLAP_SHARED_EXL3_MAX_M.get_or_init(|| {
@@ -69,6 +75,7 @@ impl<'a> ForwardCtx<'a> {
         });
         let overlap_shared_exl3 = overlap_shared_base
             && !is_native_ffn
+            && !s.active_lora.load(std::sync::atomic::Ordering::Relaxed)
             && m <= overlap_exl3_max_m
             && matches!(lw.routed, RoutedExpertsWeight::Exl3(_))
             && tc.num_experts_per_tok <= 6
@@ -91,6 +98,33 @@ impl<'a> ForwardCtx<'a> {
                     ),
                     "shared_mlp_mxfp8_aux",
                 )?;
+                if let Some(lt) = lora_sh_w2 {
+                    if m > 16 && sh_inter_local > 1280 {
+                        cuda_check(
+                            naizi_clamped_swiglu_bf16(
+                                s.d_sh_gate as *const c_void,
+                                s.d_sh_up as *const c_void,
+                                s.d_sh_gate as *mut c_void,
+                                m * sh_inter_local,
+                                tc.swiglu_limit,
+                                aux_stream,
+                            ),
+                            "shared_w2_lora_swiglu_aux",
+                        )?;
+                    }
+                    cuda_check(
+                        naizi_lora_add_sm121(
+                            s.d_sh_gate as *const c_void,
+                            lt.a_tp as *const c_void,
+                            lt.b_t as *const c_void,
+                            s.d_lora_rows,
+                            s.d_lora_part,
+                            s.d_splitk as *mut c_void,
+                            m, lt.k_local, lt.rank_r, lt.n_out, 1, aux_stream,
+                        ),
+                        "shared_w2_lora_aux",
+                    )?;
+                }
                 cuda_check(cudaEventRecord(aux_done_ev, aux_stream), "rec aux_done sh")?;
                 aux_pending = true;
                 cuda_check(
@@ -128,11 +162,6 @@ impl<'a> ForwardCtx<'a> {
         }
 
         let use_exl3_bf16_ffn = !is_native_ffn && m > 1024;
-        let lora_sh_w2 = if s.active_lora.load(std::sync::atomic::Ordering::Relaxed) {
-            w.lora.as_ref().and_then(|a| a.layers.get(local_lid)).and_then(|ll| ll.shared_w2.as_ref())
-        } else {
-            None
-        };
         let mut shared_done = false;
         if rs_active {
             let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
