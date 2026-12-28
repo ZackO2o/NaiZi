@@ -25,7 +25,8 @@ pub struct NaiZiRdmaCtrl {
     pub rdma_done_seq: std::sync::atomic::AtomicU32,
     pub _pad1: [u32; 15],
     pub gpu_seq_counter: u32,
-    pub _pad2: [u32; 15],
+    pub gpu_cta_barrier: u32,
+    pub _pad2: [u32; 14],
 }
 
 #[repr(C)]
@@ -2291,6 +2292,7 @@ mod tests {
     #[test]
     fn naizi_rdma_ctrl_alignment_is_64_bytes() {
         assert_eq!(std::mem::align_of::<NaiZiRdmaCtrl>(), 64);
+        assert_eq!(std::mem::size_of::<NaiZiRdmaCtrl>(), 192);
         assert_eq!(std::mem::size_of::<NaiZiRailEndpoint>(), 48);
     }
 }

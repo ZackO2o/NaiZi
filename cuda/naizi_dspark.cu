@@ -830,7 +830,7 @@ __global__ void spec_win_ring_snapshot_kernel(
     const int j     = blockIdx.z;
     const int layer = blockIdx.y;
     const int d     = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= snap_cnt || layer >= num_layers || d >= kHeadDim) return;
+    if (j >= snap_cnt || j >= kMaxSnap || layer >= num_layers || d >= kHeadDim) return;
     const int ridx = (base_pos + j) & (kSwaWin - 1);
     const size_t src = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWin) + ridx) * kHeadDim + d;
     const size_t dst = ((static_cast<size_t>(layer) * kMaxSnap) + j) * kHeadDim + d;

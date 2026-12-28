@@ -128,6 +128,7 @@ void mhc_proj_splitk_v2_bf16_kernel(
     const int m0  = blockIdx.z * MAX_M;
     const int rem = min(MAX_M, M - m0);
     if (rem <= 0 || row >= 24) return;
+    naizi_pdl_wait();
 
     const int n8 = H4 >> 3;
     const int base_c = n8 / k_splits;
@@ -260,6 +261,7 @@ void mhc_proj_splitk_v2_kernel(
     const int m0  = blockIdx.z * MAX_M;
     const int rem = min(MAX_M, M - m0);
     if (rem <= 0 || row >= 24) return;
+    naizi_pdl_wait();
 
     const int n8 = H4 >> 3; //H4 / 8 (2560 float4 of bf16 = 5120 float4 of f32!)
     const int base_c = n8 / k_splits;
@@ -618,6 +620,7 @@ void mhc_proj_tc_splitk_bf16_kernel(
     const int m_base = blockIdx.y * 16;
     const int m_rows = (M - m_base < 16) ? (M - m_base) : 16;
     if (m_rows <= 0) return;
+    naizi_pdl_wait();
 
     const int k_per_split = H4 / k_splits;
     const int k_start = sp * k_per_split;
@@ -1475,6 +1478,7 @@ void moe_gate_gemv_bf162_v2_kernel(
     const int m_base  = blockIdx.y * MAX_M;
     const int m_cnt   = (M - m_base < MAX_M) ? (M - m_base) : MAX_M;
     if (e >= E || m_cnt <= 0) return;
+    naizi_pdl_wait();
 
     const int h8 = H >> 3; //640 float4
     const int tid_in_exp = sub_w * 32 + lane;
@@ -1610,6 +1614,7 @@ void moe_gate_pack12_m16_sk4_tc_kernel(
     const int bn = blockIdx.x << 3;
     const int sk = blockIdx.y; // 0..3
     if (bn >= E || sk >= 4) return;
+    naizi_pdl_wait();
 
     const int t = threadIdx.x; // 0..63
     const int wid = t >> 5;    // 0..1

@@ -304,8 +304,15 @@ pub fn has_word_trigram_soft_loop(text: &str) -> bool {
     let mut cur = String::new();
     for ch in text.chars() {
         if ch.is_alphanumeric() || ch == '_' {
-            // Treat CJK ideographs individually so Chinese semantic loops are caught accurately
-            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            // Treat CJK ideographs (Unified + Ext A) and Japanese Hiragana/Katakana individually
+            // so Chinese and Japanese semantic loops are caught accurately without whitespace.
+            if matches!(
+                ch,
+                '\u{3400}'..='\u{4DBF}'
+                    | '\u{4E00}'..='\u{9FFF}'
+                    | '\u{3040}'..='\u{309F}'
+                    | '\u{30A0}'..='\u{30FF}'
+            ) {
                 if !cur.is_empty() {
                     let w = std::mem::take(&mut cur);
                     words.push(if w.bytes().all(|b| b.is_ascii_digit()) { "#".to_string() } else { w });
@@ -557,6 +564,15 @@ mod tests {
             ));
         }
         assert!(has_word_trigram_soft_loop(&spin));
+
+        // Japanese Hiragana/Katakana/Kanji semantic spin without spaces
+        let mut jp_spin = String::new();
+        for i in 1..=45 {
+            jp_spin.push_str(&format!(
+                "ちょっと待ってください、行{i}をもう一度確認します、行{i}が正しいか再確認します。"
+            ));
+        }
+        assert!(has_word_trigram_soft_loop(&jp_spin));
     }
 
     #[test]

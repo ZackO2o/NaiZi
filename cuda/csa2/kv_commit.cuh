@@ -268,6 +268,18 @@ __device__ __forceinline__ uint64_t csa_evict_first_pol() {
 #endif
 }
 
+__device__ __forceinline__ uint32_t csa_ld_ef_u32(const uint32_t* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldg(ptr);
+#endif
+}
+
 __device__ __forceinline__ void csa_pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -293,42 +305,6 @@ static inline void csa_launch_pdl(dim3 grid, dim3 block, size_t smem, cudaStream
     cfg.attrs = attr;
     cfg.numAttrs = 1;
     cudaLaunchKernelEx(&cfg, kernel, args...);
-}
-
-__device__ __forceinline__ uint2 csa_ld_ef_u2(const uint2* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint2 v;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
-                 : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ uint32_t csa_ld_ef_u32(const uint32_t* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t v;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-                 : "=r"(v) : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ uint8_t csa_ld_ef_u8(const uint8_t* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t v;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u8 %0, [%1], %2;"
-                 : "=r"(v) : "l"(ptr), "l"(pol));
-    return static_cast<uint8_t>(v);
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
 }
 
 __device__ __forceinline__ void csa_load_paged_comp_kv_16(

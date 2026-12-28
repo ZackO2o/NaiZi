@@ -307,7 +307,7 @@ impl NaiziTageRas {
 ///
 /// Purely structural and domain-agnostic (zero hardcoded schemas or strings):
 /// - Collapses contiguous ASCII digit runs in the recent token tail into `<INT>` wildcard spans.
-/// - Detects the shortest repeating skeleton period `P in 3..=48` confirmed across `>= 3` consecutive records.
+/// - Detects the shortest repeating skeleton period `P in 3..=64` confirmed across `>= 3` consecutive records.
 /// - Predicts each `<INT>` slot via strictly-confirmed finite differences:
 ///   - Order 0/1 (`d2 == 0`): confirmed across 3 consecutive records (constants, counters, arithmetic strides).
 ///   - Order 2 (`d2 != 0`): confirmed ONLY when 4 consecutive records satisfy `d2_cur == d2_prev` (quadratic/triangular).
@@ -315,15 +315,39 @@ impl NaiziTageRas {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PatternSpan {
     Tok(i32),
-    Int { val: i64, leading_space: bool },
+    Int { val: i64, leading_space: bool, pad_width: u8 },
 }
 
 #[inline]
 fn skeleton_eq(a: &PatternSpan, b: &PatternSpan) -> bool {
     match (a, b) {
         (PatternSpan::Tok(x), PatternSpan::Tok(y)) => x == y,
-        (PatternSpan::Int { leading_space: s1, .. }, PatternSpan::Int { leading_space: s2, .. }) => s1 == s2,
+        (
+            PatternSpan::Int { leading_space: s1, pad_width: p1, .. },
+            PatternSpan::Int { leading_space: s2, pad_width: p2, .. },
+        ) => s1 == s2 && p1 == p2,
         _ => false,
+    }
+}
+
+#[inline]
+fn infer_pad_width(digits: &str) -> u8 {
+    if digits.len() >= 2 && digits.as_bytes()[0] == b'0' {
+        digits.len().min(16) as u8
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn format_pattern_int(val: i64, pad_width: u8) -> Option<String> {
+    if pad_width > 0 {
+        if val < 0 {
+            return None;
+        }
+        Some(format!("{:0width$}", val, width = pad_width as usize))
+    } else {
+        Some(val.to_string())
     }
 }
 
@@ -401,7 +425,8 @@ where
                 return false;
             }
             if let Ok(v) = cur_digits.parse::<i64>() {
-                spans.push(PatternSpan::Int { val: v, leading_space: *cur_lead_sp });
+                let pad_width = infer_pad_width(cur_digits.as_str());
+                spans.push(PatternSpan::Int { val: v, leading_space: *cur_lead_sp, pad_width });
             } else {
                 cur_digits.clear();
                 return false;
@@ -459,7 +484,18 @@ where
         for k in 0..(2 * p) {
             let a = &spans[n - 1 - k];
             let b = &spans[n - 1 - k - p];
-            if !skeleton_eq(a, b) {
+            let eq = if k == 0 && tail_digits_raw.is_some() {
+                match (a, b) {
+                    (
+                        PatternSpan::Int { leading_space: s1, .. },
+                        PatternSpan::Int { leading_space: s2, .. },
+                    ) => s1 == s2,
+                    _ => false,
+                }
+            } else {
+                skeleton_eq(a, b)
+            };
+            if !eq {
                 ok = false;
                 break;
             }
@@ -485,7 +521,11 @@ where
     if let Some((lead_sp, cur_str)) = tail_digits_raw {
         let cur_idx = n - 1;
         let expected = predict_next_int_val(&spans, cur_idx, found_p)?;
-        let exp_str = expected.to_string();
+        let prev_pad_width = match spans[cur_idx - found_p] {
+            PatternSpan::Int { pad_width, .. } => pad_width,
+            _ => 0,
+        };
+        let exp_str = format_pattern_int(expected, prev_pad_width)?;
         if cur_str != exp_str {
             if let Some(rem_digits) = exp_str.strip_prefix(cur_str.as_str()) {
                 let rem_toks = encode_str(rem_digits)?;
@@ -501,7 +541,11 @@ where
                         return Some(out);
                     }
                 }
-                spans[cur_idx] = PatternSpan::Int { val: expected, leading_space: lead_sp };
+                spans[cur_idx] = PatternSpan::Int {
+                    val: expected,
+                    leading_space: lead_sp,
+                    pad_width: prev_pad_width,
+                };
             } else {
                 return None;
             }
@@ -520,14 +564,26 @@ where
                 out.push(tid);
                 spans.push(PatternSpan::Tok(tid));
             }
-            PatternSpan::Int { leading_space, .. } => {
+            PatternSpan::Int { leading_space, pad_width, .. } => {
                 let Some(v_next) = predict_next_int_val(&spans, next_idx, found_p) else {
                     break;
                 };
+                // Guard sign flips after a standalone `-` token (e.g. countdown `-3, -2, -1`
+                // crossing 0 into `v_next < 0` would otherwise emit `--1`).
+                if v_next < 0 {
+                    if let Some(PatternSpan::Tok(prev_tid)) = spans.last() {
+                        if decode_tok(*prev_tid).map(|p| p.ends_with('-')).unwrap_or(false) {
+                            break;
+                        }
+                    }
+                }
+                let Some(num_str) = format_pattern_int(v_next, pad_width) else {
+                    break;
+                };
                 let text = if leading_space {
-                    format!(" {}", v_next)
+                    format!(" {}", num_str)
                 } else {
-                    v_next.to_string()
+                    num_str
                 };
                 let Some(toks) = encode_str(&text) else {
                     break;
@@ -541,7 +597,7 @@ where
                         break;
                     }
                 }
-                spans.push(PatternSpan::Int { val: v_next, leading_space });
+                spans.push(PatternSpan::Int { val: v_next, leading_space, pad_width });
             }
         }
         step += 1;
@@ -684,6 +740,85 @@ mod tests {
             for b in v.to_string().bytes() {
                 hist.push(100 + (b - b'0') as i32);
             }
+            hist.push(201);
+        }
+        assert!(predict_spans_core(&hist, 8, 1, 2, dec, enc).is_none());
+    }
+
+    #[test]
+    fn pattern_spec_preserves_zero_padded_records_and_mid_splits() {
+        let dec = |tid: i32| -> Option<String> {
+            match tid {
+                100..=109 => Some(((b'0' + (tid - 100) as u8) as char).to_string()),
+                200 => Some("{\"id\":\"".to_string()),
+                201 => Some("\"},".to_string()),
+                _ => None,
+            }
+        };
+        let enc = |s: &str| -> Option<Vec<i32>> {
+            let mut out = Vec::new();
+            for b in s.bytes() {
+                if b.is_ascii_digit() {
+                    out.push(100 + (b - b'0') as i32);
+                } else {
+                    return None;
+                }
+            }
+            Some(out)
+        };
+        // 4 zero-padded records: "001", "002", "003", "004" -> next MUST be "005", "006" (NOT "5", "6")
+        let mut hist = Vec::new();
+        for i in 1..=4 {
+            hist.push(200);
+            for b in format!("{:03}", i).bytes() {
+                hist.push(100 + (b - b'0') as i32);
+            }
+            hist.push(201);
+        }
+        let pred = predict_spans_core(&hist, 10, 1, 2, dec, enc).unwrap();
+        assert_eq!(pred, vec![200, 100, 100, 105, 201, 200, 100, 100, 106, 201]);
+
+        // Mid-number split boundary: tip ends with {"id":"00 -> must emit '5', '"},', ...
+        hist.extend_from_slice(&[200, 100, 100]);
+        let pred_mid = predict_spans_core(&hist, 7, 1, 2, dec, enc).unwrap();
+        assert_eq!(pred_mid, vec![105, 201, 200, 100, 100, 106, 201]);
+
+        // Single leading zero mid-split: tip ends with {"id":"0 -> must emit '0', '5', '"},', ...
+        hist.pop();
+        let pred_mid1 = predict_spans_core(&hist, 8, 1, 2, dec, enc).unwrap();
+        assert_eq!(pred_mid1, vec![100, 105, 201, 200, 100, 100, 106, 201]);
+    }
+
+    #[test]
+    fn pattern_spec_bails_before_double_minus_on_negative_countdown() {
+        // Vocab: 100..=109 => '0'..='9', 200 => "v=-", 201 => ",", 202 => "-"
+        let dec = |tid: i32| -> Option<String> {
+            match tid {
+                100..=109 => Some(((b'0' + (tid - 100) as u8) as char).to_string()),
+                200 => Some("v=-".to_string()),
+                201 => Some(",".to_string()),
+                202 => Some("-".to_string()),
+                _ => None,
+            }
+        };
+        let enc = |s: &str| -> Option<Vec<i32>> {
+            let mut out = Vec::new();
+            for b in s.bytes() {
+                if b.is_ascii_digit() {
+                    out.push(100 + (b - b'0') as i32);
+                } else if b == b'-' {
+                    out.push(202);
+                } else {
+                    return None;
+                }
+            }
+            Some(out)
+        };
+        // v=-3, v=-2, v=-1, v=-0 -> next arithmetic value would be -1 after "v=-" => MUST bail before "--1"!
+        let mut hist = Vec::new();
+        for d in [3, 2, 1, 0] {
+            hist.push(200);
+            hist.push(100 + d);
             hist.push(201);
         }
         assert!(predict_spans_core(&hist, 8, 1, 2, dec, enc).is_none());

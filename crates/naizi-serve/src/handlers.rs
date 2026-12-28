@@ -284,6 +284,13 @@ pub(crate) async fn model_by_id_handler(
     State(st): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
+    if id.trim().is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": format!("Model '{}' not found", id), "type": "invalid_request_error", "code": "model_not_found"}})),
+        )
+            .into_response();
+    }
     let Some(resolved) = resolve_valid_model(Some(&id), &st.cfg.model_name) else {
         return (
             StatusCode::NOT_FOUND,
@@ -309,6 +316,13 @@ pub(crate) async fn model_by_id_handler(
             "json_mode": true,
             "prediction": true,
         },
+        "supported_thinking_params": [
+            "thinking",
+            "enable_thinking",
+            "reasoning_effort",
+            "max_thinking_tokens",
+            "thinking_budget",
+        ],
     }))
     .into_response()
 }
@@ -317,8 +331,26 @@ pub(crate) async fn detokenize_handler(
     State(st): State<Arc<AppState>>,
     Json(req): Json<crate::types::DetokenizeReq>,
 ) -> Response {
+    if req.tokens.len() > st.max_ctx {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("tokens length {} exceeds max_ctx {}", req.tokens.len(), st.max_ctx), "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
+    let vocab_size = st.tokenizer.get_vocab_size(true);
+    let mut ids_u32: Vec<u32> = Vec::with_capacity(req.tokens.len());
+    for &id in &req.tokens {
+        if id < 0 || (id as usize) >= vocab_size {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": format!("Token id {} is out of vocabulary range [0, {})", id, vocab_size), "type": "invalid_request_error"}})),
+            )
+                .into_response();
+        }
+        ids_u32.push(id as u32);
+    }
     let skip_special = req.skip_special_tokens.unwrap_or(false);
-    let ids_u32: Vec<u32> = req.tokens.iter().filter_map(|&id| u32::try_from(id).ok()).collect();
     let count = ids_u32.len();
     match st.tokenizer.decode(&ids_u32, skip_special) {
         Ok(text) => Json(json!({"text": text, "count": count})).into_response(),
@@ -1164,11 +1196,19 @@ pub(crate) async fn completions_handler(
             if req.add_special_tokens.unwrap_or(false) {
                 prompt_tokens.push(st.bos_id);
             }
+            let vocab_size = st.tokenizer.get_vocab_size(true);
             prompt_tokens.reserve(arr.len());
             for v in arr {
                 let Some(tid) = v.as_i64() else {
                     return (StatusCode::BAD_REQUEST, Json(json!({"error": "prompt token array must contain integers"}))).into_response();
                 };
+                if tid < 0 || (tid as usize) >= vocab_size {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": format!("prompt token id {} is out of vocabulary range [0, {})", tid, vocab_size), "type": "invalid_request_error"}})),
+                    )
+                        .into_response();
+                }
                 prompt_tokens.push(tid as i32);
             }
         }
@@ -1301,7 +1341,14 @@ pub(crate) async fn completions_handler(
                     let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
                 }
             }
-            while let Some(ev) = rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    _ = sse_tx.closed() => break,
+                    maybe_ev = rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 match ev {
                     TokenEvent::Token { text_delta, logprob, .. } => {
                         let lp_json = if want_lp {
@@ -1952,7 +1999,9 @@ pub(crate) async fn responses_handler(
         .and_then(|f| {
             let ft = f.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if ft == "json_schema" {
-                f.get("schema").map(|s| Arc::new(naizi_guard::CompiledSchema::compile(s)))
+                f.get("schema")
+                    .or_else(|| f.get("json_schema").and_then(|j| j.get("schema")))
+                    .map(|s| Arc::new(naizi_guard::CompiledSchema::compile(s)))
             } else {
                 None
             }
@@ -1962,7 +2011,8 @@ pub(crate) async fn responses_handler(
         if ft == "json_object" {
             Some(json!({"type": "json_object"}))
         } else if ft == "json_schema" {
-            Some(json!({"type": "json_schema", "json_schema": f}))
+            let inner = f.get("json_schema").unwrap_or(f);
+            Some(json!({"type": "json_schema", "json_schema": inner}))
         } else {
             None
         }
@@ -1991,6 +2041,9 @@ pub(crate) async fn responses_handler(
             .collect();
         Some(Value::Array(mapped))
     });
+    if let Err(e) = validate_tools_array_strict(normalized_tools.as_ref(), false) {
+        return schema_err_resp(e, false);
+    }
     let samp = match naizi_guard::validate_sampling_bounds(req.temperature, req.top_p, None, None) {
         Ok(s) => s,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string(), false),
@@ -2018,9 +2071,48 @@ pub(crate) async fn responses_handler(
         }),
         Value::Array(arr) => {
             for item in arr {
-                let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-                let content = item.get("content").cloned().unwrap_or(Value::String(String::new()));
-                msgs.push(ChatMessage { role, content, name: None, tool_call_id: None, tool_calls: None });
+                let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if item_type == "function_call_output" {
+                    let call_id = item.get("call_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let out_str = match item.get("output") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    msgs.push(ChatMessage {
+                        role: "tool".to_string(),
+                        content: Value::String(out_str),
+                        name: None,
+                        tool_call_id: call_id,
+                        tool_calls: None,
+                    });
+                } else if item_type == "function_call" {
+                    let cid = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("call_nz");
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let args = match item.get("arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => "{}".to_string(),
+                    };
+                    let tc_arr = json!([{
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args}
+                    }]);
+                    msgs.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: Value::String(String::new()),
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: Some(tc_arr),
+                    });
+                } else {
+                    let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                    let content = item.get("content").cloned().unwrap_or(Value::String(String::new()));
+                    let tool_call_id = item.get("tool_call_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let tool_calls = item.get("tool_calls").cloned();
+                    msgs.push(ChatMessage { role, content, name: None, tool_call_id, tool_calls });
+                }
             }
         }
         other => msgs.push(ChatMessage {
@@ -2136,8 +2228,15 @@ pub(crate) async fn responses_handler(
     st.prompt_tokens_total.fetch_add(p_tok_cnt, Ordering::Relaxed);
     let resp_id = format!("resp_nz_{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
     let created_at = now_unix();
-    let has_tools = normalized_tools.is_some();
-    let tool_hints = extract_tool_schema_hints(normalized_tools.as_ref());
+    let tools_disabled = req
+        .tool_choice
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    let has_tools = normalized_tools.is_some() && !tools_disabled;
+    let tool_hints = extract_tool_schema_hints(if has_tools { normalized_tools.as_ref() } else { None });
+    let st_resp = Arc::clone(&st);
 
     if req.stream.unwrap_or(false) {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
@@ -2148,13 +2247,22 @@ pub(crate) async fn responses_handler(
             let mut full_text = String::new();
             let mut full_reason = String::new();
             let mut r_toks = 0usize;
+            let mut last_was_reasoning = false;
             let mut tool_calls_emitted: Vec<ParsedToolCall> = Vec::new();
             let init_ev = json!({"type": "response.created", "response": {"id": resp_id, "object": "response", "created_at": created_at, "status": "in_progress", "model": model}});
             let _ = sse_tx.send(Ok(Event::default().event("response.created").data(init_ev.to_string())));
-            while let Some(ev) = rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    _ = sse_tx.closed() => break,
+                    maybe_ev = rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, .. } => {
                         if is_reasoning {
+                            last_was_reasoning = true;
                             r_toks += 1;
                             let r_clean = if has_tools { parser.push_reasoning(&text_delta) } else { r_sup.push(&text_delta) };
                             if !r_clean.is_empty() {
@@ -2164,23 +2272,39 @@ pub(crate) async fn responses_handler(
                                     break;
                                 }
                             }
-                        } else if has_tools {
-                            let (vis, calls) = parser.push_text(&text_delta);
-                            if !vis.is_empty() {
-                                full_text.push_str(&vis);
-                                let d = json!({"type": "response.output_text.delta", "delta": vis});
-                                if sse_tx.send(Ok(Event::default().event("response.output_text.delta").data(d.to_string()))).is_err() {
-                                    break;
+                        } else {
+                            if last_was_reasoning {
+                                last_was_reasoning = false;
+                                let r_tail = if has_tools { parser.flush_reasoning_boundary() } else { r_sup.finish() };
+                                if !r_tail.is_empty() {
+                                    full_reason.push_str(&r_tail);
+                                    let d = json!({"type": "response.reasoning_summary_text.delta", "delta": r_tail});
+                                    if sse_tx.send(Ok(Event::default().event("response.reasoning_summary_text.delta").data(d.to_string()))).is_err() {
+                                        break;
+                                    }
                                 }
                             }
-                            tool_calls_emitted.extend(calls);
-                        } else {
-                            let vis = dsml_sup.push(&text_delta);
-                            if !vis.is_empty() {
-                                full_text.push_str(&vis);
-                                let d = json!({"type": "response.output_text.delta", "delta": vis});
-                                if sse_tx.send(Ok(Event::default().event("response.output_text.delta").data(d.to_string()))).is_err() {
-                                    break;
+                            if has_tools {
+                                let (vis, calls) = parser.push_text(&text_delta);
+                                if let Some(_err_msg) = parser.take_parse_error() {
+                                    st_resp.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if !vis.is_empty() {
+                                    full_text.push_str(&vis);
+                                    let d = json!({"type": "response.output_text.delta", "delta": vis});
+                                    if sse_tx.send(Ok(Event::default().event("response.output_text.delta").data(d.to_string()))).is_err() {
+                                        break;
+                                    }
+                                }
+                                tool_calls_emitted.extend(calls);
+                            } else {
+                                let vis = dsml_sup.push(&text_delta);
+                                if !vis.is_empty() {
+                                    full_text.push_str(&vis);
+                                    let d = json!({"type": "response.output_text.delta", "delta": vis});
+                                    if sse_tx.send(Ok(Event::default().event("response.output_text.delta").data(d.to_string()))).is_err() {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2188,7 +2312,18 @@ pub(crate) async fn responses_handler(
                     TokenEvent::PromptLogprobs { .. } => {}
                     TokenEvent::Done { finish_reason, prompt_tokens, completion_tokens, cached_tokens } => {
                         if has_tools {
-                            let (tail_txt, tail_calls, _) = parser.finish_with_mode(finish_reason == "length");
+                            if last_was_reasoning {
+                                let r_tail = parser.flush_reasoning_boundary();
+                                if !r_tail.is_empty() {
+                                    full_reason.push_str(&r_tail);
+                                    let d = json!({"type": "response.reasoning_summary_text.delta", "delta": r_tail});
+                                    let _ = sse_tx.send(Ok(Event::default().event("response.reasoning_summary_text.delta").data(d.to_string())));
+                                }
+                            }
+                            let (tail_txt, tail_calls, tail_err) = parser.finish_with_mode(finish_reason == "length");
+                            if tail_err.is_some() {
+                                st_resp.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                            }
                             if !tail_txt.is_empty() {
                                 full_text.push_str(&tail_txt);
                                 let d = json!({"type": "response.output_text.delta", "delta": tail_txt});
@@ -2196,6 +2331,12 @@ pub(crate) async fn responses_handler(
                             }
                             tool_calls_emitted.extend(tail_calls);
                         } else {
+                            let r_tail = r_sup.finish();
+                            if !r_tail.is_empty() {
+                                full_reason.push_str(&r_tail);
+                                let d = json!({"type": "response.reasoning_summary_text.delta", "delta": r_tail});
+                                let _ = sse_tx.send(Ok(Event::default().event("response.reasoning_summary_text.delta").data(d.to_string())));
+                            }
                             let tail_txt = dsml_sup.finish();
                             if !tail_txt.is_empty() {
                                 full_text.push_str(&tail_txt);
@@ -2274,7 +2415,11 @@ pub(crate) async fn responses_handler(
                 }
                 clean
             }
-            _ => strip_suppressed_dsml(&content),
+            Ok((clean, _)) => clean,
+            Err(_) => {
+                st.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
+                strip_suppressed_dsml(&content)
+            }
         }
     } else {
         strip_suppressed_dsml(&content)

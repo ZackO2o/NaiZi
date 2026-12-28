@@ -440,7 +440,7 @@ impl SchedulerLoop {
                     );
 
                     // 4a2. Online Confidence Calibration + Marginal-Gain Waterfill AdaptiveDraftHorizon (+ 2-Level Tree A/B/C/D for B==1!)
-                    let (k_use_vec, k_b_use, k_c_use, k_d_use, pred_gain_vec) = self.select_speculative_horizon(
+                    let (mut k_use_vec, k_b_use, k_c_use, k_d_use, pred_gain_vec) = self.select_speculative_horizon(
                         dec_indices,
                         &slot_drafts,
                         &slot_confs,
@@ -459,6 +459,11 @@ impl SchedulerLoop {
                         tree_d_conf,
                         eos,
                     );
+                    // Defense-in-depth: enforce hard per-slot M<=32 (K<=31) invariant uniformly across
+                    // snapshot spans, verify batch sizing, and verification rollback.
+                    for ku in &mut k_use_vec {
+                        *ku = (*ku).min(31);
+                    }
 
                     //4b & 4c. Build variable-length verify inputs + fused snapshot/tree metadata (1-RPC verify!)
                     let (total_m_ver, v_slots, v_toks, v_pos, v_ctx4, v_lora_rows, v_offs, tree_mask_16, tree_bidx_16, snap_items, tree_spec) =
@@ -1711,7 +1716,9 @@ impl SchedulerLoop {
                                 s.draft_width_guard.observe_dspark(k_match, k_use_i, self.k_spec, &self.ver_ms_ema_b1);
                             }
                         }
-                        if all_top64_opt.is_none() && won_branch == 0 && k_match < k_use_i {
+                        let is_slot_constrained = s.json_grammar.is_some()
+                            || (s.params.repetition_penalty - 1.0).abs() > 1e-3;
+                        if all_top64_opt.is_none() && !is_slot_constrained && won_branch == 0 && k_match < k_use_i {
                             let hint_start_idx = v_off + k_match + 1;
                             let hint_end_idx = v_off + m_ver_i;
                             if hint_start_idx < hint_end_idx {

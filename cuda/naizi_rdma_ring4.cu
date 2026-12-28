@@ -805,7 +805,7 @@ void r4_allreduce_mhc_post_and_pre_norm_m2_15_kernel(
     float sq = 0.0f;
     for (uint32_t d8 = tid; d8 < H8; d8 += 512) {
         const bool is_p0 = (d8 == tid);
-        const uint4 ta = is_p0 ? ta_0 : __ldg(tx4 + d8);
+        const uint4 ta = is_p0 ? ta_0 : r4_ld_sys_u4(tx4 + d8);
         const uint4 tb = r4_ld_sys_u4(rp4 + d8);
         const uint4 tc = r4_ld_sys_u4(rn4 + d8);
         const uint4 td = r4_ld_sys_u4(ro4 + d8);
@@ -1382,7 +1382,7 @@ void r4_mhc_post_and_pre_norm_multi_cta_kernel(
     float sq = 0.0f;
     for (uint32_t d8 = tid; d8 < H8; d8 += 512) {
         const bool is_p0 = (d8 == tid);
-        const uint4 ta = is_p0 ? ta_0 : __ldg(tx4 + d8);
+        const uint4 ta = is_p0 ? ta_0 : r4_ld_sys_u4(tx4 + d8);
         const uint4 tb = r4_ld_sys_u4(rp4 + d8);
         const uint4 tc = r4_ld_sys_u4(rn4 + d8);
         const uint4 td = r4_ld_sys_u4(ro4 + d8);

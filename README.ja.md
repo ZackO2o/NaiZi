@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.4.0</h1>
+<h1 align="center">NaiZi v1.5.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
@@ -14,13 +14,13 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/release-v1.4.0-22d3ee?style=flat-square" alt="Release v1.4.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_P5-85.3_Default_%7C_83.5_Strict-10b981?style=flat-square" alt="SparkIndex P5: 85.3 / 83.5" />
-  <img src="https://img.shields.io/badge/Quality-12%2F12_(16.0%2F16.0)-10b981?style=flat-square" alt="Quality 12/12 (16.0/16.0)" />
+  <img src="https://img.shields.io/badge/release-v1.5.0-22d3ee?style=flat-square" alt="Release v1.5.0" />
+  <img src="https://img.shields.io/badge/Quality-12%2F12_FULL_PASS-10b981?style=flat-square" alt="Quality 12/12 Full Pass" />
+  <img src="https://img.shields.io/badge/Structured_Decode-290.7_tok%2Fs-10b981?style=flat-square" alt="290.7 tok/s Structured Decode" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
-  <img src="https://img.shields.io/badge/Prefill_Peak-17%2C521_Default_%7C_15%2C429_Strict-06b6d4?style=flat-square" alt="17,521 / 15,429 Cold Prefill" />
+  <img src="https://img.shields.io/badge/Cold_Prefill_128K-17%2C118_tok%2Fs-06b6d4?style=flat-square" alt="17,118 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/Swarm_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K_Short_TTFT-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT" />
   <img src="https://img.shields.io/badge/SASS_Audit-0--Spill_Verified-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
@@ -28,7 +28,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/naizi_v1_0_benchmarks.jpg" alt="NaiZi v1.0.0 実機ベンチマーク認証ボード" width="100%" />
+  <img src="assets/naizi_v1_0_benchmarks.jpg" alt="NaiZi 実機ベンチマーク認証ボード" width="100%" />
 </p>
 
 ---
@@ -39,14 +39,14 @@
 
 | 項目 | 実機計測値 | わかりやすい体感換算 | 計測条件・エビデンス |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`85.3` / `83.5` (`--strict`)** | **Quality `12/12`・Strict NLL `0.87075`・`Unchanged` + `Full Features`** | 標準 `v1.2.0` (`85.3`)・`--strict` **`v1.4.0`** (`2c05735`, **`83.5`**, **128K コールド `15,429 tok/s` +30.5%**, `6/6` + `8/8` 推論検証合格) |
-| **コールド長文読込 (`cached=0`)** | **`17,512` / `15,429` (`--strict`)** | **2.5 万語の書籍 1 冊をゼロから `1.95–2.20 秒`** で読了 | 標準 `128K` **`17,512`**・Strict `v1.4.0`：`8K` **`11,809`**・`32K` **`14,878`**・`64K` **`15,301`**・`128K` **`15,429`**・`256K` **`15,330 tok/s`** |
-| **同時多人数処理 (`C=2 → C=24`)** | **`660.0 tok/s`** | 4 台の小型機で **8–16 名が同時コーディング**（1 名あたり **`44+ tok/s`**） | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`** (`7.3` #1) · `C=16` 最大 **`660.0`** · `C=24+RST` **`271.8`** |
-| **単一ユーザ生成速度 (`C=1`)** | **`133–142 tok/s`** | 人間の読書速度の **`3–4 倍`** で JSON・コード・思考を即時出力 | Protocol 5 `varied-v1`：Code **`102.2`** · Prose **`72.8`** · Structured **`133.1`** (`5/5`) · Staggered C4 **`14.98 s`** (`14.42 s` R3) |
-| **長文キャッシュ即時再生** | **`30.47M tok/s`** | **`13.1万–65.4万` トークンを `4–120 ms`** で完全一致リプレイ | `128K` ウォーム **`4.3 ms`** (`30.47M tok/s`) · `256K` **`10.8 ms`** (`24.3M tok/s`) · `654K` **`120.4 ms`** |
-| **高負荷時の低遅延プリエンプション** | **`340.7 ms` P50** | 他ユーザが **36 万トークン** を読込中でも短文チャットは **`0.34 秒`** で即答 | `361,879` トークン読込中の並列短文 `16/16` 全完走 · Staggered C4 最大ギャップ **`1.23 s`** (`TTFT 1.16..1.73 s`) |
+| **単一ユーザ生成速度 (`C=1`, `v1.5.0`)** | **`290.7 tok/s`** | 構造化 JSON で人間の読書速度の **`7 倍`**、Code **`103.9`**・Prose **`71.8 tok/s`** | `v1.5.0` 無損失（`KL = 0`, `5/5`）：Structured **`290.7`** · Code **`103.9`** · Prose **`71.8`** · Staggered C4 **`15.31 s`** |
+| **コールド長文読込 (`cached=0`, `v1.5.0`)** | **`17,118 tok/s`** | **2.5 万語の書籍 1 冊をゼロから `1.95 秒`** で読了 | `v1.5.0` 純 BF16 `ldmatrix.x4` + PDL：`64K` **`16,956`**・`128K` **`17,058`**（最大 **`17,118`**）・`256K` **`16,986 tok/s`** |
+| **同時多人数処理 (`C=1 → C=24`)** | **`660.0 tok/s`** | 4 台の小型機で **8–16 名が同時コーディング**（1 名あたり **`44+ tok/s`**） | `v1.5.0` `C1/C2/C4/C8` **`97.2 / 157.7 / 207.9 / 286.4`** · 貪欲 `C=8` **`404.1`** · `C=16` 最大 **`660.0`** · `C=24+RST` **`271.8`** |
+| **長文キャッシュ即時再生** | **`30.47M tok/s`** | **`13.1万–65.4万` トークンを `4–120 ms`** で完全一致リプレイ | `128K` ウォーム **`4.3 ms`** (`30.47M tok/s`) · `256K` **`11.9 ms`** (`21.98M tok/s`) · `654K` **`120.4 ms`** |
+| **高負荷時の低遅延プリエンプション** | **`340.7 ms` P50** | 他ユーザが **36 万トークン** を読込中でも短文チャットは **`0.34 秒`** で即答 | `361,879` トークン読込中の並列短文 `16/16` 全完走 · Staggered C4 最大ギャップ **`1.23 s`** |
 | **ネイティブ 32 層 BF16 視覚** | **`95.4 ms` Warm** | 画像の追加質問は **`0.1 秒未満`**（**`4.8×`** 高速化）、画像間混線ゼロ | 初回 `459.4 ms` → 2 ターン目 **`95.4 ms`**（`92.7%` KV ヒット）· 衝突率 `0%` |
-| **無損失精度・24/7 連続稼働品質** | **全カーネル 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | Prompt NLL **`0.86942`** / **`0.87075`** (`--strict`, `0` non-finite) · **`24/24`** 2-hop · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 エラー |
+| **品質・機能・マルチホップ検索** | **`12/12` · `24/24`** | コーディング・ツール呼出・推論・視覚・`256K` 検索 **100% 合格** | **`12/12`** 品質ゲート（`1,126` 件中 `0` `tool_parse_errors`）· **`24/24`** `16K–256K` 針測 · **`6/6`** 機能 |
+| **無損失精度・24/7 連続稼働品質** | **全カーネル 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | Prompt NLL **`0.815956`**（`ppl = 2.2613`, `0` non-finite）· `0` `LDL/STL` · `0 B` Swap · `0` CX-7 エラー · `0` Xid |
 
 ---
 

@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.4.0</h1>
+<h1 align="center">NaiZi v1.5.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,13 +14,13 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/release-v1.4.0-22d3ee?style=flat-square" alt="Release v1.4.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_P5-85.3_Default_%7C_83.5_Strict-10b981?style=flat-square" alt="SparkIndex P5: 85.3 Default | 83.5 Strict" />
-  <img src="https://img.shields.io/badge/Quality-12%2F12_(16.0%2F16.0)-10b981?style=flat-square" alt="Quality 12/12 (16.0/16.0)" />
+  <img src="https://img.shields.io/badge/release-v1.5.0-22d3ee?style=flat-square" alt="Release v1.5.0" />
+  <img src="https://img.shields.io/badge/Quality-12%2F12_FULL_PASS-10b981?style=flat-square" alt="Quality 12/12 Full Pass" />
+  <img src="https://img.shields.io/badge/Structured_Decode-290.7_tok%2Fs-10b981?style=flat-square" alt="290.7 tok/s Structured Decode" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
-  <img src="https://img.shields.io/badge/Prefill_Peak-17%2C521_Default_%7C_15%2C429_Strict-06b6d4?style=flat-square" alt="17,521 Default | 15,429 Strict Cold Prefill" />
+  <img src="https://img.shields.io/badge/Cold_Prefill_128K-17%2C118_tok%2Fs-06b6d4?style=flat-square" alt="17,118 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/Swarm_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K_Short_TTFT-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT During 362K Prefill" />
   <img src="https://img.shields.io/badge/SASS_Audit-0--Spill_Verified-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/naizi_v1_0_benchmarks.jpg" alt="NaiZi v1.0.0 Real-Silicon Certified Benchmarks" width="100%" />
+  <img src="assets/naizi_v1_0_benchmarks.jpg" alt="NaiZi Real-Silicon Certified Benchmarks" width="100%" />
 </p>
 
 ---
@@ -40,14 +40,14 @@
 
 | Capability | Verified Result | What This Means in Plain English | Technical Scope & Evidence |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`85.3` / `83.5` (`--strict`)** | **`12/12` Quality (`16.0/16.0`) · `0.87075` Strict NLL · `Unchanged` + `Full Features` (`--strict`)** | Default `v1.2.0` (`5cbd3dc`, `85.3`) · Strict BF16 **`v1.4.0`** (`2c05735`, **`83.5`**, **`15,429 tok/s` +30.5% cold prefill**, `6/6` + `8/8` reasoning supplement PASS) |
-| **Cold Reading Speed (`cached = 0`)** | **`17,512` / `15,429` (`--strict`)** | Reads an entire **25,000-word book in `1.95–2.20 s`** from scratch (zero cache) | Default `128K` **`17,512`** · Strict BF16 `v1.4.0`: `8K` **`11,809`** · `32K` **`14,878`** · `64K` **`15,301`** · `128K` **`15,429`** · `256K` **`15,330 tok/s`** |
-| **Multi-User Swarm (`C=2 → C=24`)** | **`660.0 tok/s`** | Serves **8–16 users coding at once** at **`44+ tok/s` each** on 4 desktop nodes | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`** (`7.3` #1) · `C=16` peak **`660.0`** · `C=24 + RST` **`271.8`** |
-| **Single-User Typing Speed (`C=1`)** | **`133–142 tok/s`** | **`3×–4×` faster than human reading speed** for live JSON, code & prose | Protocol 5 `varied-v1` (Base): Code **`102.2`** · Prose **`72.8`** · Structured **`133.1`** (`5/5` all gates) · Staggered C4 **`14.98 s`** (`14.42 s` R3) |
-| **Instant Context Memory Replay** | **`30.47M tok/s`** | Re-reads **`131K–654K` tokens in `4–120 ms`** with exact zero-loss cache hit | `128K` warm replay **`4.3 ms`** (`30.47M tok/s`) · `256K` **`10.8 ms`** (`24.3M tok/s`) · `654K` **`120.4 ms`** |
-| **Zero-Lag Under Heavy Load** | **`340.7 ms` P50** | Short chats still reply in **`0.34 s`** even while another user loads a `362K`-token repo | `16/16` short requests preempt `361,879`-tok cold prefill cleanly · Staggered C4 longest gap **`1.23 s`** (`TTFTs 1.16..1.73 s`) |
+| **Single-User Typing Speed (`C=1`, `v1.5.0`)** | **`290.7 tok/s`** | **`7×` faster than human reading speed** on structured JSON; **`103.9 tok/s`** code & **`71.8 tok/s`** prose | `v1.5.0` lossless (`KL = 0`, `5/5` all gates): Structured **`290.7`** · Code **`103.9`** · Prose **`71.8 tok/s`** · Staggered C4 **`15.31 s`** |
+| **Cold Reading Speed (`cached = 0`, `v1.5.0`)** | **`17,118 tok/s`** | Reads an entire **25,000-word book in `1.95 s`** from scratch (zero cache) | `v1.5.0` pure BF16 `ldmatrix.x4` + PDL: `64K` **`16,956`** · `128K` **`17,058`** (peak **`17,118`**) · `256K` **`16,986 tok/s`** |
+| **Multi-User Swarm (`C=1 → C=24`)** | **`660.0 tok/s`** | Serves **8–16 users coding at once** at **`44+ tok/s` each** on 4 desktop nodes | `v1.5.0` thinking `C1/C2/C4/C8` **`97.2 / 157.7 / 207.9 / 286.4`** · greedy `C=8` **`404.1`** · `C=16` peak **`660.0`** · `C=24 + RST` **`271.8`** |
+| **Instant Context Memory Replay** | **`30.47M tok/s`** | Re-reads **`131K–654K` tokens in `4–120 ms`** with exact zero-loss cache hit | `128K` warm replay **`4.3 ms`** (`30.47M tok/s`) · `256K` **`11.9 ms`** (`21.98M tok/s`) · `654K` **`120.4 ms`** |
+| **Zero-Lag Under Heavy Load** | **`340.7 ms` P50** | Short chats still reply in **`0.34 s`** even while another user loads a `362K`-token repo | `16/16` short requests preempt `361,879`-tok cold prefill cleanly · Staggered C4 longest gap **`1.23 s`** |
 | **Native 32L BF16 Vision** | **`95.4 ms` Warm** | Follow-up image Q&A responds in **under `0.1 s`** (`4.8×` faster) with zero bleed | Cold `459.4 ms` → Turn-2 warm **`95.4 ms`** (`92.7%` KV hit) · `0%` cross-image cache collision |
-| **Exact Fidelity & 24/7 Stability** | **`0-Spill` SASS Verified** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | Prompt NLL **`0.86942`** / **`0.87075`** (`--strict`, `0` non-finite) · **`24/24`** 2-hop needles · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 err |
+| **Quality, Capabilities & Needles** | **`12/12` · `24/24`** | **100% pass** across coding, tool-calling, reasoning, vision, and `256K` multi-hop needles | **`12/12`** quality suite (`0` `tool_parse_errors` / `1,126` reqs) · **`24/24`** `16K–256K` needles · **`6/6`** capabilities |
+| **Exact Fidelity & 24/7 Stability** | **`0-Spill` SASS Verified** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | Prompt NLL **`0.815956`** (`ppl = 2.2613`, `0` non-finite) · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 err · `0` Xids |
 
 ---
 
@@ -140,7 +140,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 
 ```text
 NaiZi/                              # 98,000+ LOC Pure Rust + CUDA (0 .py files, -D warnings)
-├── Cargo.toml                      # 10-crate Pure Rust workspace (v1.4.0, MITNC-1.0)
+├── Cargo.toml                      # 10-crate Pure Rust workspace (v1.5.0, MITNC-1.0)
 ├── ARCHITECTURE.md                 # Deep dive into sm_121a kernels, Ring-4 RDMA, Engram & KV pool
 ├── assets/
 │   ├── naizi_logo.png              # Official NaiZi emblem

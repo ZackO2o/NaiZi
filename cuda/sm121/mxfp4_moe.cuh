@@ -303,10 +303,6 @@ void mxfp4_moe_reduce_sorted_bf16_kernel(
         if (pos >= 0) {
             const uint4* wp = reinterpret_cast<const uint4*>(w2_slot_bf16) + static_cast<size_t>(pos) * h8 + n8;
             const uint4 raw = __ldg(wp);
-            __syncwarp();
-            if ((n8 & 7) == 0) {
-                l2_discard_128b(const_cast<uint4*>(wp));
-            }
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
             float2 f0 = __bfloat1622float2(b2[0]);
             float2 f1 = __bfloat1622float2(b2[1]);
@@ -314,6 +310,14 @@ void mxfp4_moe_reduce_sorted_bf16_kernel(
             float2 f3 = __bfloat1622float2(b2[3]);
             a0.x += f0.x; a0.y += f0.y; a0.z += f1.x; a0.w += f1.y;
             a1.x += f2.x; a1.y += f2.y; a1.z += f3.x; a1.w += f3.y;
+            // Discard L2 line strictly AFTER all 8 lanes in the quarter-warp have consumed `raw`
+            // (register-use scoreboard guarantees LDG completion before bar.warp.sync + discard).
+            if ((hidden & 63) == 0) {
+                __syncwarp(0xFFu << (threadIdx.x & 24));
+                if ((n8 & 7) == 0) {
+                    l2_discard_128b(const_cast<uint4*>(wp));
+                }
+            }
         }
     }
     yf4[0] = a0;
@@ -3493,10 +3497,6 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                 const float sc = s_wt[0] * ue8m0_to_f32(__ldg(w2_sf + static_cast<size_t>(p0) * H_blks + kb));
                 const uint4* w2_p0 = w2_u4 + static_cast<size_t>(p0) * H16 + d16;
                 const uint4 q = mx_ld_cs_u4(w2_p0);
-                __syncwarp();
-                if ((H & 127) == 0 && (d16 & 7) == 0) {
-                    l2_discard_128b(const_cast<uint4*>(w2_p0));
-                }
                 const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
                 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
@@ -3512,6 +3512,12 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                     acc[w * 4 + 2] = f1.x * sc;
                     acc[w * 4 + 3] = f1.y * sc;
                 }
+                if ((H & 127) == 0) {
+                    __syncwarp(qmask);
+                    if ((d16 & 7) == 0) {
+                        l2_discard_128b(const_cast<uint4*>(w2_p0));
+                    }
+                }
             } else {
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
@@ -3519,10 +3525,6 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                     const float sc = wt * ue8m0_to_f32(__ldg(w2_sf + static_cast<size_t>(p) * H_blks + kb));
                     const uint4* w2_p = w2_u4 + static_cast<size_t>(p) * H16 + d16;
                     const uint4 q = mx_ld_cs_u4(w2_p);
-                    __syncwarp();
-                    if ((H & 127) == 0 && (d16 & 7) == 0) {
-                        l2_discard_128b(const_cast<uint4*>(w2_p));
-                    }
                     const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
                     #pragma unroll
                     for (int w = 0; w < 4; ++w) {
@@ -3537,6 +3539,12 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                         acc[w * 4 + 1] = fmaf(f0.y, sc, acc[w * 4 + 1]);
                         acc[w * 4 + 2] = fmaf(f1.x, sc, acc[w * 4 + 2]);
                         acc[w * 4 + 3] = fmaf(f1.y, sc, acc[w * 4 + 3]);
+                    }
+                    if ((H & 127) == 0) {
+                        __syncwarp(qmask);
+                        if ((d16 & 7) == 0) {
+                            l2_discard_128b(const_cast<uint4*>(w2_p));
+                        }
                     }
                 };
                 if (n_act == 2) {
@@ -3558,15 +3566,6 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                     const uint4 q3 = mx_ld_cs_u4(wp3);
                     const uint4 q4 = mx_ld_cs_u4(wp4);
                     const uint4 q5 = mx_ld_cs_u4(wp5);
-                    __syncwarp();
-                    if ((H & 127) == 0 && (d16 & 7) == 0) {
-                        l2_discard_128b(const_cast<uint4*>(wp0));
-                        l2_discard_128b(const_cast<uint4*>(wp1));
-                        l2_discard_128b(const_cast<uint4*>(wp2));
-                        l2_discard_128b(const_cast<uint4*>(wp3));
-                        l2_discard_128b(const_cast<uint4*>(wp4));
-                        l2_discard_128b(const_cast<uint4*>(wp5));
-                    }
                     const uint8_t sf0 = __ldg(w2_sf + static_cast<size_t>(p0) * H_blks + kb);
                     const uint8_t sf1 = __ldg(w2_sf + static_cast<size_t>(p1) * H_blks + kb);
                     const uint8_t sf2 = __ldg(w2_sf + static_cast<size_t>(p2) * H_blks + kb);
@@ -3597,6 +3596,17 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                     accum_loaded(q3, sf3, s_wt[3]);
                     accum_loaded(q4, sf4, s_wt[4]);
                     accum_loaded(q5, sf5, s_wt[5]);
+                    if ((H & 127) == 0) {
+                        __syncwarp(qmask);
+                        if ((d16 & 7) == 0) {
+                            l2_discard_128b(const_cast<uint4*>(wp0));
+                            l2_discard_128b(const_cast<uint4*>(wp1));
+                            l2_discard_128b(const_cast<uint4*>(wp2));
+                            l2_discard_128b(const_cast<uint4*>(wp3));
+                            l2_discard_128b(const_cast<uint4*>(wp4));
+                            l2_discard_128b(const_cast<uint4*>(wp5));
+                        }
+                    }
                 } else {
                     for (int k = 0; k < n_act; ++k) accum_one(s_pos[k], s_wt[k]);
                 }
@@ -3737,10 +3747,6 @@ void mxf_moe_gather_band_to_2half_rs_kernel(
                 const float sc = wt * ue8m0_to_f32(__ldg(w2_band_sf + static_cast<size_t>(p) * band_blks + kb_loc));
                 const uint4* qptr = w2_u4 + static_cast<size_t>(p) * band_H16 + lane;
                 const uint4 q = __ldg(qptr);
-                __syncwarp(full_m);
-                if ((lane & 7) == 0) {
-                    l2_discard_128b(const_cast<uint4*>(qptr));
-                }
                 const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
                 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
@@ -3756,6 +3762,12 @@ void mxf_moe_gather_band_to_2half_rs_kernel(
                     acc[w * 4 + 2] = fmaf(f1.x, sc, acc[w * 4 + 2]);
                     acc[w * 4 + 3] = fmaf(f1.y, sc, acc[w * 4 + 3]);
                 }
+                if ((band_H16 & 7) == 0) {
+                    __syncwarp(full_m);
+                    if ((lane & 7) == 0) {
+                        l2_discard_128b(const_cast<uint4*>(qptr));
+                    }
+                }
             }
         }
         if (tk > 6) {
@@ -3767,10 +3779,6 @@ void mxf_moe_gather_band_to_2half_rs_kernel(
                     const float sc = wt * ue8m0_to_f32(__ldg(w2_band_sf + static_cast<size_t>(p) * band_blks + kb_loc));
                     const uint4* qptr = w2_u4 + static_cast<size_t>(p) * band_H16 + lane;
                     const uint4 q = __ldg(qptr);
-                    __syncwarp(full_m);
-                    if ((lane & 7) == 0) {
-                        l2_discard_128b(const_cast<uint4*>(qptr));
-                    }
                     const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
                     #pragma unroll
                     for (int w = 0; w < 4; ++w) {
@@ -3785,6 +3793,12 @@ void mxf_moe_gather_band_to_2half_rs_kernel(
                         acc[w * 4 + 1] = fmaf(f0.y, sc, acc[w * 4 + 1]);
                         acc[w * 4 + 2] = fmaf(f1.x, sc, acc[w * 4 + 2]);
                         acc[w * 4 + 3] = fmaf(f1.y, sc, acc[w * 4 + 3]);
+                    }
+                    if ((band_H16 & 7) == 0) {
+                        __syncwarp(full_m);
+                        if ((lane & 7) == 0) {
+                            l2_discard_128b(const_cast<uint4*>(qptr));
+                        }
                     }
                 }
             }

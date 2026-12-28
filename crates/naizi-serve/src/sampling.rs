@@ -534,10 +534,17 @@ impl ActiveSlot {
         let apply_rp = (rp - 1.0).abs() > 1e-3 && (!self.generated_ids.is_empty() || !extra_gen.is_empty());
         let penalized: Vec<(i32, f32)>;
         let work_pairs: &[(i32, f32)] = if apply_rp {
-            let start = self.generated_ids.len().saturating_sub(256);
-            let mut seen: Vec<i32> = Vec::with_capacity((self.generated_ids.len() - start) + extra_gen.len());
+            const RP_WIN: usize = 256;
+            let extra_tail = if extra_gen.len() > RP_WIN {
+                &extra_gen[extra_gen.len() - RP_WIN..]
+            } else {
+                extra_gen
+            };
+            let keep_gen = RP_WIN.saturating_sub(extra_tail.len());
+            let start = self.generated_ids.len().saturating_sub(keep_gen);
+            let mut seen: Vec<i32> = Vec::with_capacity((self.generated_ids.len() - start) + extra_tail.len());
             seen.extend_from_slice(&self.generated_ids[start..]);
-            seen.extend_from_slice(extra_gen);
+            seen.extend_from_slice(extra_tail);
             seen.sort_unstable();
             seen.dedup();
             penalized = pairs

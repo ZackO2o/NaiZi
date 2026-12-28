@@ -2,7 +2,7 @@
   <img src="assets/naizi_logo.png" alt="NaiZi Logo" width="180" />
 </p>
 
-<h1 align="center">NaiZi v1.4.0</h1>
+<h1 align="center">NaiZi v1.5.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
@@ -14,13 +14,13 @@
 
 <p align="center">
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
-  <img src="https://img.shields.io/badge/正式版-v1.4.0-22d3ee?style=flat-square" alt="Release v1.4.0" />
-  <img src="https://img.shields.io/badge/SparkIndex_P5-85.3_默认_%7C_83.5_严格BF16-10b981?style=flat-square" alt="SparkIndex P5: 85.3 / 83.5" />
-  <img src="https://img.shields.io/badge/Quality-12%2F12_(16.0%2F16.0)-10b981?style=flat-square" alt="Quality 12/12 (16.0/16.0)" />
+  <img src="https://img.shields.io/badge/正式版-v1.5.0-22d3ee?style=flat-square" alt="Release v1.5.0" />
+  <img src="https://img.shields.io/badge/Quality-12%2F12_全通-10b981?style=flat-square" alt="Quality 12/12" />
+  <img src="https://img.shields.io/badge/结构化解码-290.7_tok%2Fs-10b981?style=flat-square" alt="290.7 tok/s Structured Decode" />
   <img src="https://img.shields.io/badge/开源协议-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/精度契约-100%25_原生无损-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_锁频-2200_MHz-06b6d4?style=flat-square" alt="2200 MHz Locked" />
-  <img src="https://img.shields.io/badge/冷预填峰值-17%2C521_默认_%7C_15%2C429_严格BF16-06b6d4?style=flat-square" alt="17,521 / 15,429 Cold Prefill" />
+  <img src="https://img.shields.io/badge/128K冷预填-17%2C118_tok%2Fs-06b6d4?style=flat-square" alt="17,118 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/16并发吞吐-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K下短请求-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT" />
   <img src="https://img.shields.io/badge/SASS_零溢出-全算子_0--Spill-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/naizi_v1_0_benchmarks.jpg" alt="NaiZi v1.0.0 真机实测认证全景图" width="100%" />
+  <img src="assets/naizi_v1_0_benchmarks.jpg" alt="NaiZi 真机实测认证全景图" width="100%" />
 </p>
 
 ---
@@ -40,14 +40,14 @@
 
 | 核心能力 | 真机实测成绩 | 通俗换算（普通人一眼秒懂） | 专业测试口径与实证 |
 | :--- | :---: | :--- | :--- |
-| **SparkModelBench Protocol 5 (`2200 MHz`)** | **`85.3` / `83.5` (`--strict`)** | **质量 `12/12` 全通 · 严格 BF16 NLL `0.87075` · `Unchanged` + `Full Features`** | 默认模式 `v1.2.0`（`85.3`）；`--strict` 严格纯 BF16 **`v1.4.0`**（`2c05735`，**`83.5`**，**128K 冷预填 `15,429 tok/s` 暴涨 +30.5%**，`6/6` + `8/8` 推理模式全通） |
-| **冷启动长文阅读 (`cached=0`)** | **`17,512` / `15,429` (`--strict`)** | 从零读完一本 **2.5 万字中篇小说仅需 `1.95–2.20 秒`**（零缓存） | 默认 `128K` **`17,512`** · 严格 BF16 `v1.4.0`：`8K` **`11,809`** · `32K` **`14,878`** · `64K` **`15,301`** · `128K` **`15,429`** · `256K` **`15,330 tok/s`** |
-| **多人高并发集群 (`C2 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`44+ tok/s`** | Protocol 5 `C1/C2/C4/C8` **`115.3 / 153.7 / 207.7 / 307.1`**（`7.3` 第一）· `C=16` 峰值 **`660.0`** · `C=24+RST` **`271.8`** |
-| **单人实时打字速度 (`C=1`)** | **`133–142 tok/s`** | 比人眼阅读速度快 **`3–4 倍`**，JSON、代码与长思考丝滑直出 | Protocol 5 `varied-v1`（原版）：代码 **`102.2`** · 散文 **`72.8`** · 结构化 **`133.1`**（`5/5` 全通）· 交错 C4 **`14.98 s`**（R3 **`14.42 s`**） |
-| **长上下文瞬时记忆复现** | **`30.47M tok/s`** | 再次读取 **`13.1万–65.4万` Token 超长文档只需 `4–120 ms`** | `128K` 热命中 **`4.3 ms`**（`30.47M tok/s`）· `256K` **`10.8 ms`**（`24.3M tok/s`）· `654K` **`120.4 ms`** |
-| **重载下绝不卡顿（短请求抢占）** | **`340.7 ms` P50** | 哪怕别人正在灌入 **36 万 Token 代码库**，你的短提问依然 **`0.34 秒` 秒回** | `361,879` Token 冷预填期间并发 `16/16` 短请求全通 · 交错 C4 最大可见间隙 **`1.23 s`**（`TTFT 1.16..1.73 s`） |
+| **单人实时打字速度 (`C=1`, `v1.5.0`)** | **`290.7 tok/s`** | 结构化 JSON 比人眼快 **`7 倍`**；代码 **`103.9`**、散文 **`71.8 tok/s`** | `v1.5.0` 原版无损（`KL = 0`，`5/5` 全通）：结构化 **`290.7`** · 代码 **`103.9`** · 散文 **`71.8`** · 交错 C4 **`15.31 s`** |
+| **冷启动长文阅读 (`cached=0`, `v1.5.0`)** | **`17,118 tok/s`** | 从零读完一本 **2.5 万字中篇小说仅需 `1.95 秒`**（零缓存） | `v1.5.0` 纯 BF16 `ldmatrix.x4` + PDL：`64K` **`16,956`** · `128K` **`17,058`**（峰 **`17,118`**）· `256K` **`16,986 tok/s`** |
+| **多人高并发集群 (`C1 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`44+ tok/s`** | `v1.5.0` 思考 `C1/C2/C4/C8` **`97.2 / 157.7 / 207.9 / 286.4`** · 贪心 `C=8` **`404.1`** · `C=16` 峰 **`660.0`** · `C=24+RST` **`271.8`** |
+| **长上下文瞬时记忆复现** | **`30.47M tok/s`** | 再次读取 **`13.1万–65.4万` Token 超长文档只需 `4–120 ms`** | `128K` 热命中 **`4.3 ms`**（`30.47M tok/s`）· `256K` **`11.9 ms`**（`21.98M tok/s`）· `654K` **`120.4 ms`** |
+| **重载下绝不卡顿（短请求抢占）** | **`340.7 ms` P50** | 哪怕别人正在灌入 **36 万 Token 代码库**，你的短提问依然 **`0.34 秒` 秒回** | `361,879` Token 冷预填期间并发 `16/16` 短请求全通 · 交错 C4 最大可见间隙 **`1.23 s`** |
 | **原生 32 层 BF16 视觉理解** | **`95.4 ms` 二轮** | 同一张图多轮追问 **不到 `0.1 秒`** 响应（提速 **`4.8×`**），跨图零串扰 | 首轮冷启 `459.4 ms` → 二轮温命中 **`95.4 ms`**（`92.7%` KV 命中）· `0%` 跨图冲突 |
-| **100% 原生无损 & 7×24 稳态** | **全算子 `0-Spill`** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | Prompt NLL **`0.86942`** / **`0.87075`**（`--strict`，`0` non-finite）· **`24/24`** 2-hop 针测 · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 错包 |
+| **质量、能力与多跳针测** | **`12/12` · `24/24`** | 编码、工具调用、推理、视觉与 `256K` 多跳检索 **100% 全通** | **`12/12`** 质量门禁（`1,126` 次请求 `0` `tool_parse_errors`）· **`24/24`** `16K–256K` 针测 · **`6/6`** 全能力 |
+| **100% 原生无损 & 7×24 稳态** | **全算子 `0-Spill`** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | Prompt NLL **`0.815956`**（`ppl = 2.2613`，`0` non-finite）· `0` `LDL/STL` · `0 B` Swap · `0` CX-7 错包 · `0` Xid |
 
 ---
 
