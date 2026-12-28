@@ -774,7 +774,7 @@ impl SchedulerLoop {
             let (ref lk, is4, is_same_sm, mlen) = lk_drafts[bi];
             let mut lk_cap = if b == 1 {
                 if mlen >= 24 {
-                    lk.len().min(47usize.max(wide_k))
+                    lk.len().min(31usize.max(wide_k))
                 } else if is_same_sm || mlen >= 16 {
                     lk.len().min(wide_k)
                 } else if mlen >= 10 {
@@ -890,7 +890,7 @@ impl SchedulerLoop {
                 let rem_budget = s.params.max_tokens.saturating_sub(s.generated_ids.len() + 1);
                 let rem_think = s.remaining_thinking_budget().unwrap_or(usize::MAX);
                 let base_cap = if b == 1 {
-                    if is_lookup_slot[0] { 47usize.max(wide_k) } else { 19usize }
+                    if is_lookup_slot[0] { 31usize.max(wide_k) } else { 19usize }
                 } else if is_lookup_slot[bi] {
                     if long_c4_m16 { 8usize.min(wide_k) } else if b <= 4 { 12usize.min(wide_k) } else if b <= 8 { 10usize.min(wide_k) } else { 6usize }
                 } else if long_c4_m16 {
@@ -1140,14 +1140,14 @@ impl SchedulerLoop {
                     if let Some(pat_draft) = crate::tage_ras::predict_structured_numeric_draft(
                         &self.active[idx].all_tokens,
                         &self.tokenizer,
-                        47usize.max(max_lk),
+                        31usize.max(max_lk),
                         eos,
                         TOK_EOT,
                     ) {
                         if pat_draft.len() >= 6 && pat_draft.len() > lk.len() {
                             lk = pat_draft;
                             is4 = true;
-                            mlen = 47;
+                            mlen = 31;
                             is_same_prompt_sm = true;
                         }
                     }
@@ -1246,13 +1246,14 @@ impl SchedulerLoop {
 
         for (bi, &idx) in dec_indices.iter().enumerate() {
             v_offs.push(v_slots.len());
-            let m_ver_i = k_use_vec[bi] + 1;
+            let k_clamped = k_use_vec[bi].min(31);
+            let m_ver_i = k_clamped + 1;
             let s = &self.active[idx];
             let base_pos = s.apos + 1;
             let d_slice = &slot_drafts[bi];
             let mut s_vtoks = [0i32; 32];
             s_vtoks[0] = s.root_tok;
-            for j in 0..k_use_vec[bi] {
+            for j in 0..k_clamped {
                 s_vtoks[1 + j] = d_slice[j];
             }
             let base_len = s.all_tokens.len() - 1;
