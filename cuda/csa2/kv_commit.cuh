@@ -258,11 +258,85 @@ __device__ __forceinline__ float2 csa_e2m1x2_to_f32x2_h2sc(uint8_t packed, __hal
     return __half22float2(scaled);
 }
 
+__device__ __forceinline__ uint64_t csa_evict_first_pol() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ void csa_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void csa_pdl_launch() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+template <typename KernelT, typename... Args>
+static inline void csa_launch_pdl(dim3 grid, dim3 block, size_t smem, cudaStream_t stream, KernelT kernel, Args... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
+__device__ __forceinline__ uint2 csa_ld_ef_u2(const uint2* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
+                 : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint32_t csa_ld_ef_u32(const uint32_t* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint8_t csa_ld_ef_u8(const uint8_t* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u8 %0, [%1], %2;"
+                 : "=r"(v) : "l"(ptr), "l"(pol));
+    return static_cast<uint8_t>(v);
+#else
+    (void)pol;
+    return __ldg(ptr);
+#endif
+}
+
 __device__ __forceinline__ void csa_load_paged_comp_kv_16(
     const uint8_t* __restrict__ pool_ckv_q,
     const uint8_t* __restrict__ pool_ckv_sf,
     size_t entry, int lane, float out[16]
 ) {
+    // Keep L2-cached __ldg here: concurrent C=4..8 decode streams and 16 GQA heads reuse the same paged KV lines!
     const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(pool_ckv_q + entry * 256u) + lane);
     const uint8_t sfb = __ldg(pool_ckv_sf + entry * 32u + lane);
     const __nv_fp8_e4m3 sf_fp8 = *reinterpret_cast<const __nv_fp8_e4m3*>(&sfb);

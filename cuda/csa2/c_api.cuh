@@ -511,51 +511,51 @@ int naizi_csa2_flash_attn_qrope_bf16(
             }
             const int h_groups = H_local / 16;
         if (M <= 8) {
-            csa2_flash_attn_splitk_gqa16_kernel<8><<<dim3(M, 8, h_groups), 256, 0, stream>>>(
+            csa_launch_pdl(dim3(M, 8, h_groups), dim3(256), 0, stream, csa2_flash_attn_splitk_gqa16_kernel<8>,
                 reinterpret_cast<const __nv_bfloat16*>(q_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
                 reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
                 kv_page_table, pool_ckv_q, pool_ckv_sf,
                 topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
                 g_csa_sk4_o, g_csa_sk4_ml,
-                g_d_tree,
+                static_cast<const CsaTreeState*>(g_d_tree),
                 M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_pages, ratio, index_topk, swa_window, swa_min_pos,
                 fuse_q_rope
             );
-            csa2_flash_attn_splitk_reduce_gqa16_kernel<8><<<dim3(M, H_local), 256, 0, stream>>>(
-                g_csa_sk4_o, g_csa_sk4_ml, positions, inv_freqs,
+            csa_launch_pdl(dim3(M, H_local), dim3(256), 0, stream, csa2_flash_attn_splitk_reduce_gqa16_kernel<8>,
+                static_cast<const float*>(g_csa_sk4_o), static_cast<const float*>(g_csa_sk4_ml), positions, inv_freqs,
                 reinterpret_cast<__nv_bfloat16*>(out_bf16), M, H_local
             );
         } else if (M <= 24) {
-            csa2_flash_attn_splitk_gqa16_kernel<4><<<dim3(M, 4, h_groups), 256, 0, stream>>>(
+            csa_launch_pdl(dim3(M, 4, h_groups), dim3(256), 0, stream, csa2_flash_attn_splitk_gqa16_kernel<4>,
                 reinterpret_cast<const __nv_bfloat16*>(q_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
                 reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
                 kv_page_table, pool_ckv_q, pool_ckv_sf,
                 topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
                 g_csa_sk4_o, g_csa_sk4_ml,
-                g_d_tree,
+                static_cast<const CsaTreeState*>(g_d_tree),
                 M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_pages, ratio, index_topk, swa_window, swa_min_pos,
                 fuse_q_rope
             );
-            csa2_flash_attn_splitk_reduce_gqa16_kernel<4><<<dim3(M, H_local), 256, 0, stream>>>(
-                g_csa_sk4_o, g_csa_sk4_ml, positions, inv_freqs,
+            csa_launch_pdl(dim3(M, H_local), dim3(256), 0, stream, csa2_flash_attn_splitk_reduce_gqa16_kernel<4>,
+                static_cast<const float*>(g_csa_sk4_o), static_cast<const float*>(g_csa_sk4_ml), positions, inv_freqs,
                 reinterpret_cast<__nv_bfloat16*>(out_bf16), M, H_local
             );
         } else {
-            csa2_flash_attn_splitk_gqa16_kernel<2><<<dim3(M, 2, h_groups), 256, 0, stream>>>(
+            csa_launch_pdl(dim3(M, 2, h_groups), dim3(256), 0, stream, csa2_flash_attn_splitk_gqa16_kernel<2>,
                 reinterpret_cast<const __nv_bfloat16*>(q_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
                 reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
                 kv_page_table, pool_ckv_q, pool_ckv_sf,
                 topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
                 g_csa_sk4_o, g_csa_sk4_ml,
-                g_d_tree,
+                static_cast<const CsaTreeState*>(g_d_tree),
                 M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_pages, ratio, index_topk, swa_window, swa_min_pos,
                 fuse_q_rope
             );
-            csa2_flash_attn_splitk_reduce_gqa16_kernel<2><<<dim3(M, H_local), 256, 0, stream>>>(
-                g_csa_sk4_o, g_csa_sk4_ml, positions, inv_freqs,
+            csa_launch_pdl(dim3(M, H_local), dim3(256), 0, stream, csa2_flash_attn_splitk_reduce_gqa16_kernel<2>,
+                static_cast<const float*>(g_csa_sk4_o), static_cast<const float*>(g_csa_sk4_ml), positions, inv_freqs,
                 reinterpret_cast<__nv_bfloat16*>(out_bf16), M, H_local
             );
         }

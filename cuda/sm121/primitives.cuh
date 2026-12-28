@@ -105,6 +105,15 @@ __device__ __forceinline__ void st_cs_u32(void* dst, uint32_t v) {
 #endif
 }
 
+// Discard a 128-byte aligned dead scratch cache line in L2 without dirty DRAM writeback (0-ULP).
+__device__ __forceinline__ void l2_discard_128b(void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(ptr) : "memory");
+#else
+    (void)ptr;
+#endif
+}
+
 __device__ __forceinline__ uint32_t mx_ld_acquire_sys_u32(const volatile uint32_t* p) {
     uint32_t v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700

@@ -338,14 +338,6 @@ impl ActiveSlot {
         if let Some((_p, mlen, out4)) = hit4 {
             return (out4, true, mlen);
         }
-        // 3. Fallback: Multi-order TAGE geometric predictor (captures 2..12-tok idioms & repeating JSON/code patterns)
-        let (tage_cont, tage_ord) = self.tage_ras.query_chain(&self.all_tokens, max_len.min(8), 2, 2, eos, TOK_EOT);
-        if tage_ord >= 3 && tage_cont.len() >= 3 {
-            return (tage_cont, tage_ord >= 5, tage_ord);
-        }
-        if let Some(close_tok) = self.tage_ras.top_expected_close_tok() {
-            let _ = close_tok;
-        }
         (Vec::new(), false, 0)
     }
 
@@ -1363,10 +1355,10 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
             } else if self.in_thinking
                 && ((self.thinking_tokens >= 1024
                     && naizi_guard::has_fuzzy_thinking_spiral(phase_ids, 512, 64))
-                    || (self.thinking_tokens >= 448
-                        && (self.thinking_tokens & 15) == 0
+                    || (self.thinking_tokens >= 1536
+                        && (self.thinking_tokens & 31) == 0
                         && {
-                            let tail_lo = phase_ids.len().saturating_sub(480);
+                            let tail_lo = phase_ids.len().saturating_sub(640);
                             let decoded_think = decode_visible_text(&phase_ids[tail_lo..], tokenizer);
                             naizi_guard::has_word_trigram_soft_loop(&decoded_think)
                         }))

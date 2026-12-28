@@ -324,8 +324,8 @@ pub fn has_word_trigram_soft_loop(text: &str) -> bool {
     if !cur.is_empty() {
         words.push(if cur.bytes().all(|b| b.is_ascii_digit()) { "#".to_string() } else { cur });
     }
-    const MIN_WORDS: usize = 220;
-    const WINDOW: usize = 180;
+    const MIN_WORDS: usize = 260;
+    const WINDOW: usize = 220;
     if words.len() < MIN_WORDS {
         return false;
     }
@@ -342,9 +342,9 @@ pub fn has_word_trigram_soft_loop(text: &str) -> bool {
     }
     let total = WINDOW - 2;
     let unique = counts.len();
-    // Trigger soft `</think>` pivot ONLY on genuine low-entropy spinning (<35% unique word 3-grams
-    // over 180 trailing words, OR a single 3-word phrase repeating >=10 times inside 180 words).
-    unique * 100 < total * 35 || max_rep >= 10
+    // Trigger soft `</think>` pivot ONLY on genuine low-entropy spinning (<30% unique word 3-grams
+    // over 220 trailing words, OR a single 3-word phrase repeating >=14 times inside 220 words).
+    unique * 100 < total * 30 || max_rep >= 14
 }
 
 /// Detect fuzzy semantic/token-level reasoning spirals where a trailing window has collapsed

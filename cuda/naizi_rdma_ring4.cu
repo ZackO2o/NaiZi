@@ -565,6 +565,7 @@ void r4_allreduce_mhc_post_and_pre_norm_m1_kernel(
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31;
     const uint32_t num_elems = static_cast<uint32_t>(H);
+    r4_pdl_wait();
 
     if (tid == 0) {
         uint32_t seq = r4_ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u;
@@ -675,6 +676,221 @@ void r4_allreduce_mhc_post_and_pre_norm_m1_kernel(
         float2 xv = (d2 < 2560u) ? s_x2[d2] : __bfloat1622float2(xm[d2]);
         xm[d2] = __floats2bfloat162_rn(xv.x * ir * wv.x, xv.y * ir * wv.y);
     }
+    __syncthreads();
+    r4_pdl_launch_dependents();
+}
+
+// Single-Kernel 0-ULP Fused Ring-4 AllReduce + mHC Post + Pre-RMSNorm for M=2..15!
+// Eliminates 61-80 kernel launches/step in single-stream spec decode (M=6..15) & C=2..3,
+// parallelizes TX staging across M SMs, and keeps pass-0 local TX values in registers (0 tx4 reload!).
+template <bool INPUT_F32>
+__global__ __launch_bounds__(512)
+void r4_allreduce_mhc_post_and_pre_norm_m2_15_kernel(
+    const void* __restrict__ local_in,
+    const __nv_bfloat16* __restrict__ res_h4,
+    const float* __restrict__ post_mix,
+    const float* __restrict__ comb_mix,
+    const float* __restrict__ in_pre_cur,
+    const __nv_bfloat16* __restrict__ next_norm_w,
+    __nv_bfloat16* __restrict__ tx0, __nv_bfloat16* __restrict__ tx1,
+    const __nv_bfloat16* __restrict__ rx_p0, const __nv_bfloat16* __restrict__ rx_p1,
+    const __nv_bfloat16* __restrict__ rx_n0, const __nv_bfloat16* __restrict__ rx_n1,
+    const __nv_bfloat16* __restrict__ rx_o0, const __nv_bfloat16* __restrict__ rx_o1,
+    naizi_rdma_ctrl_t* __restrict__ ctrl,
+    __nv_bfloat16* __restrict__ out_h4,
+    __nv_bfloat16* __restrict__ out_x_norm,
+    int M, int H, float rms_eps
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    __shared__ uint32_t s_seq;
+    __shared__ float sm_sq[16];
+    __shared__ float sm_inv_rms;
+    __shared__ float2 s_x2[2560];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31;
+    r4_pdl_wait();
+
+    if (tid == 0) {
+        s_seq = r4_ld_acquire_sys_u32(&ctrl->gpu_seq_counter) + 1u;
+    }
+    __syncthreads();
+
+    const uint32_t seq = s_seq;
+    const uint32_t slot = seq & 1u;
+    const uint32_t H8 = static_cast<uint32_t>(H >> 3);
+    const size_t base8 = static_cast<size_t>(m) * H8;
+    uint4* tx4 = reinterpret_cast<uint4*>(slot ? tx1 : tx0) + base8;
+    const uint4* rp4 = reinterpret_cast<const uint4*>(slot ? rx_p1 : rx_p0) + base8;
+    const uint4* rn4 = reinterpret_cast<const uint4*>(slot ? rx_n1 : rx_n0) + base8;
+    const uint4* ro4 = reinterpret_cast<const uint4*>(slot ? rx_o1 : rx_o0) + base8;
+
+    // Parallel M-CTA TX staging: keep pass-0 (d8 == tid) in register ta_0 (zero tx4 L2 reload!).
+    uint4 ta_0 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (INPUT_F32) {
+        const float4* src4 = reinterpret_cast<const float4*>(local_in) + (base8 << 1);
+        for (uint32_t d8 = tid; d8 < H8; d8 += 512) {
+            float4 v0 = __ldg(src4 + (d8 << 1));
+            float4 v1 = __ldg(src4 + (d8 << 1) + 1u);
+            __nv_bfloat162 b[4];
+            b[0] = __floats2bfloat162_rn(v0.x, v0.y);
+            b[1] = __floats2bfloat162_rn(v0.z, v0.w);
+            b[2] = __floats2bfloat162_rn(v1.x, v1.y);
+            b[3] = __floats2bfloat162_rn(v1.z, v1.w);
+            const uint4 packed = *reinterpret_cast<const uint4*>(b);
+            tx4[d8] = packed;
+            if (d8 == tid) ta_0 = packed;
+        }
+    } else {
+        const uint4* src4 = reinterpret_cast<const uint4*>(local_in) + base8;
+        for (uint32_t d8 = tid; d8 < H8; d8 += 512) {
+            const uint4 packed = __ldg(src4 + d8);
+            tx4[d8] = packed;
+            if (d8 == tid) ta_0 = packed;
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t arrived = r4_atom_acq_rel_gpu_add_u32(&ctrl->gpu_cta_barrier, 1u) + 1u;
+        if (arrived == static_cast<uint32_t>(M)) {
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&ctrl->gpu_cta_barrier), "r"(0u) : "memory");
+            r4_st_release_sys_u32(&ctrl->gpu_seq_counter, seq);
+            ctrl->gpu_req_elems = static_cast<uint32_t>(M * H);
+            r4_st_release_sys_u32(&ctrl->gpu_req_seq, seq);
+        }
+    }
+
+    const float* cm = comb_mix + m * 16;
+    const float* pm = post_mix + m * 4;
+    const float pr0 = in_pre_cur[m * 4 + 0], pr1 = in_pre_cur[m * 4 + 1];
+    const float pr2 = in_pre_cur[m * 4 + 2], pr3 = in_pre_cur[m * 4 + 3];
+    const float pm0 = pm[0], pm1 = pm[1], pm2 = pm[2], pm3 = pm[3];
+    const float c00 = cm[0],  c10 = cm[4],  c20 = cm[8],  c30 = cm[12];
+    const float c01 = cm[1],  c11 = cm[5],  c21 = cm[9],  c31 = cm[13];
+    const float c02 = cm[2],  c12 = cm[6],  c22 = cm[10], c32 = cm[14];
+    const float c03 = cm[3],  c13 = cm[7],  c23 = cm[11], c33 = cm[15];
+
+    const uint4* nw4 = reinterpret_cast<const uint4*>(next_norm_w);
+    uint4* xm4 = reinterpret_cast<uint4*>(out_x_norm) + base8;
+    const uint4* r0p = reinterpret_cast<const uint4*>(res_h4 + (static_cast<size_t>(m) * 4 + 0) * H);
+    const uint4* r1p = reinterpret_cast<const uint4*>(res_h4 + (static_cast<size_t>(m) * 4 + 1) * H);
+    const uint4* r2p = reinterpret_cast<const uint4*>(res_h4 + (static_cast<size_t>(m) * 4 + 2) * H);
+    const uint4* r3p = reinterpret_cast<const uint4*>(res_h4 + (static_cast<size_t>(m) * 4 + 3) * H);
+    uint4* o0p = reinterpret_cast<uint4*>(out_h4 + (static_cast<size_t>(m) * 4 + 0) * H);
+    uint4* o1p = reinterpret_cast<uint4*>(out_h4 + (static_cast<size_t>(m) * 4 + 1) * H);
+    uint4* o2p = reinterpret_cast<uint4*>(out_h4 + (static_cast<size_t>(m) * 4 + 2) * H);
+    uint4* o3p = reinterpret_cast<uint4*>(out_h4 + (static_cast<size_t>(m) * 4 + 3) * H);
+
+    // Overlap res_h4 preload behind CX-7 RDMA flight!
+    uint4 v0_0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v1_0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v2_0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v3_0 = make_uint4(0u, 0u, 0u, 0u);
+    if (tid < H8) {
+        v0_0 = __ldg(r0p + tid);
+        v1_0 = __ldg(r1p + tid);
+        v2_0 = __ldg(r2p + tid);
+        v3_0 = __ldg(r3p + tid);
+        asm volatile("" : "+r"(ta_0.x), "+r"(v0_0.x), "+r"(v1_0.x), "+r"(v2_0.x), "+r"(v3_0.x));
+    }
+    if (tid == 0) {
+        r4_spin_wait_seq(ctrl, seq);
+    }
+    __syncthreads();
+
+    float sq = 0.0f;
+    for (uint32_t d8 = tid; d8 < H8; d8 += 512) {
+        const bool is_p0 = (d8 == tid);
+        const uint4 ta = is_p0 ? ta_0 : __ldg(tx4 + d8);
+        const uint4 tb = r4_ld_sys_u4(rp4 + d8);
+        const uint4 tc = r4_ld_sys_u4(rn4 + d8);
+        const uint4 td = r4_ld_sys_u4(ro4 + d8);
+        const uint4 v0 = is_p0 ? v0_0 : __ldg(r0p + d8);
+        const uint4 v1 = is_p0 ? v1_0 : __ldg(r1p + d8);
+        const uint4 v2 = is_p0 ? v2_0 : __ldg(r2p + d8);
+        const uint4 v3 = is_p0 ? v3_0 : __ldg(r3p + d8);
+        const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&ta);
+        const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&tb);
+        const __nv_bfloat162* pc = reinterpret_cast<const __nv_bfloat162*>(&tc);
+        const __nv_bfloat162* pd = reinterpret_cast<const __nv_bfloat162*>(&td);
+        const __nv_bfloat162* pr0v = reinterpret_cast<const __nv_bfloat162*>(&v0);
+        const __nv_bfloat162* pr1v = reinterpret_cast<const __nv_bfloat162*>(&v1);
+        const __nv_bfloat162* pr2v = reinterpret_cast<const __nv_bfloat162*>(&v2);
+        const __nv_bfloat162* pr3v = reinterpret_cast<const __nv_bfloat162*>(&v3);
+
+        uint4 uo0, uo1, uo2, uo3, uxm;
+        __nv_bfloat162* b0a = reinterpret_cast<__nv_bfloat162*>(&uo0);
+        __nv_bfloat162* b1a = reinterpret_cast<__nv_bfloat162*>(&uo1);
+        __nv_bfloat162* b2a = reinterpret_cast<__nv_bfloat162*>(&uo2);
+        __nv_bfloat162* b3a = reinterpret_cast<__nv_bfloat162*>(&uo3);
+        __nv_bfloat162* xma = reinterpret_cast<__nv_bfloat162*>(&uxm);
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 s = r4_sum4_bf162_to_f32(pa[j], pb[j], pc[j], pd[j]);
+            const float2 r0 = __bfloat1622float2(pr0v[j]);
+            const float2 r1 = __bfloat1622float2(pr1v[j]);
+            const float2 r2 = __bfloat1622float2(pr2v[j]);
+            const float2 r3 = __bfloat1622float2(pr3v[j]);
+
+            __nv_bfloat162 b0 = __floats2bfloat162_rn(
+                fmaf(pm0, s.x, fmaf(c00, r0.x, fmaf(c10, r1.x, fmaf(c20, r2.x, c30 * r3.x)))),
+                fmaf(pm0, s.y, fmaf(c00, r0.y, fmaf(c10, r1.y, fmaf(c20, r2.y, c30 * r3.y)))));
+            __nv_bfloat162 b1 = __floats2bfloat162_rn(
+                fmaf(pm1, s.x, fmaf(c01, r0.x, fmaf(c11, r1.x, fmaf(c21, r2.x, c31 * r3.x)))),
+                fmaf(pm1, s.y, fmaf(c01, r0.y, fmaf(c11, r1.y, fmaf(c21, r2.y, c31 * r3.y)))));
+            __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                fmaf(pm2, s.x, fmaf(c02, r0.x, fmaf(c12, r1.x, fmaf(c22, r2.x, c32 * r3.x)))),
+                fmaf(pm2, s.y, fmaf(c02, r0.y, fmaf(c12, r1.y, fmaf(c22, r2.y, c32 * r3.y)))));
+            __nv_bfloat162 b3 = __floats2bfloat162_rn(
+                fmaf(pm3, s.x, fmaf(c03, r0.x, fmaf(c13, r1.x, fmaf(c23, r2.x, c33 * r3.x)))),
+                fmaf(pm3, s.y, fmaf(c03, r0.y, fmaf(c13, r1.y, fmaf(c23, r2.y, c33 * r3.y)))));
+            b0a[j] = b0; b1a[j] = b1; b2a[j] = b2; b3a[j] = b3;
+
+            float2 f0 = __bfloat1622float2(b0), f1 = __bfloat1622float2(b1);
+            float2 f2 = __bfloat1622float2(b2), f3 = __bfloat1622float2(b3);
+            float xx = fmaf(pr0, f0.x, fmaf(pr1, f1.x, fmaf(pr2, f2.x, pr3 * f3.x)));
+            float xy = fmaf(pr0, f0.y, fmaf(pr1, f1.y, fmaf(pr2, f2.y, pr3 * f3.y)));
+            const uint32_t d2 = (d8 << 2) + static_cast<uint32_t>(j);
+            if (d2 < 2560u) s_x2[d2] = make_float2(xx, xy);
+            else xma[j] = __floats2bfloat162_rn(xx, xy);
+            sq = fmaf(xx, xx, fmaf(xy, xy, sq));
+        }
+        o0p[d8] = uo0; o1p[d8] = uo1; o2p[d8] = uo2; o3p[d8] = uo3;
+        if ((d8 << 2) >= 2560u) xm4[d8] = uxm;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    if (lane == 0) sm_sq[wid] = sq;
+    __syncthreads();
+    if (wid == 0 && lane < 16) {
+        float v = sm_sq[lane];
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) v += __shfl_xor_sync(0x0000FFFFu, v, off);
+        if (lane == 0) sm_inv_rms = rsqrtf(v / static_cast<float>(H) + rms_eps);
+    }
+    __syncthreads();
+    const float ir = sm_inv_rms;
+    for (uint32_t d8 = tid; d8 < H8; d8 += 512) {
+        const uint4 wv4 = __ldg(nw4 + d8);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv4);
+        uint4 uxm = ((d8 << 2) >= 2560u) ? xm4[d8] : make_uint4(0u, 0u, 0u, 0u);
+        __nv_bfloat162* xp = reinterpret_cast<__nv_bfloat162*>(&uxm);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t d2 = (d8 << 2) + static_cast<uint32_t>(j);
+            float2 wv = __bfloat1622float2(wp[j]);
+            float2 xv = (d2 < 2560u) ? s_x2[d2] : __bfloat1622float2(xp[j]);
+            xp[j] = __floats2bfloat162_rn(xv.x * ir * wv.x, xv.y * ir * wv.y);
+        }
+        xm4[d8] = uxm;
+    }
+    __syncthreads();
+    r4_pdl_launch_dependents();
 }
 
 // Block-32 MXFP8 Wire-Compressed Stage for Decode Ring4 (M >= 16 -> 1.94x smaller RDMA + 2x fewer ld.sys!)
@@ -791,6 +1007,7 @@ void r4_mhc_post_and_pre_norm_multi_cta_mxfp8_kernel(
     __shared__ float s_pr[4];
     __shared__ float2 s_x2[2560];
     const uint32_t tid = threadIdx.x;
+    r4_pdl_wait();
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31;
 
@@ -1106,6 +1323,7 @@ void r4_mhc_post_and_pre_norm_multi_cta_kernel(
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31;
+    r4_pdl_wait();
 
     const float* cm = comb_mix + m * 16;
     const float* pm = post_mix + m * 4;
@@ -2114,6 +2332,7 @@ void r4_qkv_split4_unpack_norm_rope_kernel(
 
     __shared__ const __nv_bfloat16* s_rptr[4];
     __shared__ float sm_sq[8];
+    r4_pdl_wait();
     if (tid == 0) {
         uint32_t seq = r4_ld_acquire_sys_u32(&ctrl->gpu_seq_counter);
         r4_spin_wait_seq(ctrl, seq);
@@ -2126,7 +2345,7 @@ void r4_qkv_split4_unpack_norm_rope_kernel(
     __syncthreads();
 
     if (blockIdx.x == 0) {
-        __shared__ float sm_q[1280];
+        __shared__ float sm_q[1536];
         float sq = 0.0f;
         for (int d = tid; d < n_qa; d += 256) {
             const int r = d / n_qa_q;
@@ -2135,7 +2354,7 @@ void r4_qkv_split4_unpack_norm_rope_kernel(
             uint16_t raw = (r == rank) ? *reinterpret_cast<const uint16_t*>(p)
                                        : static_cast<uint16_t>(r4_ld_sys_u16(reinterpret_cast<const uint16_t*>(p)));
             const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
-            if (d < 1280) sm_q[d] = v;
+            if (d < 1536) sm_q[d] = v;
             sq = fmaf(v, v, sq);
         }
         float ws = naizi::warp_reduce_sum(sq);
@@ -2151,7 +2370,7 @@ void r4_qkv_split4_unpack_norm_rope_kernel(
         __nv_bfloat16* qdst = qr_out + static_cast<size_t>(m) * n_qa;
         for (int d = tid; d < n_qa; d += 256) {
             float v_raw;
-            if (d < 1280) {
+            if (d < 1536) {
                 v_raw = sm_q[d];
             } else {
                 const int r = d / n_qa_q;
@@ -3113,7 +3332,8 @@ int naizi_ring4_allreduce_mhc_post_and_pre_norm_small(
     const uint32_t ne = static_cast<uint32_t>(M * H);
     if (M == 1) {
         if (input_is_f32) {
-            r4_allreduce_mhc_post_and_pre_norm_m1_kernel<true><<<1, 512, 0, stream>>>(
+            r4_launch_pdl(
+                dim3(1), dim3(512), stream, r4_allreduce_mhc_post_and_pre_norm_m1_kernel<true>,
                 local_in, reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
                 post_mix, comb_mix, in_pre_cur, reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
                 reinterpret_cast<__nv_bfloat16*>(tx0), reinterpret_cast<__nv_bfloat16*>(tx1),
@@ -3124,7 +3344,8 @@ int naizi_ring4_allreduce_mhc_post_and_pre_norm_small(
                 reinterpret_cast<__nv_bfloat16*>(out_x_norm_bf16), H, rms_eps
             );
         } else {
-            r4_allreduce_mhc_post_and_pre_norm_m1_kernel<false><<<1, 512, 0, stream>>>(
+            r4_launch_pdl(
+                dim3(1), dim3(512), stream, r4_allreduce_mhc_post_and_pre_norm_m1_kernel<false>,
                 local_in, reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
                 post_mix, comb_mix, in_pre_cur, reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
                 reinterpret_cast<__nv_bfloat16*>(tx0), reinterpret_cast<__nv_bfloat16*>(tx1),
@@ -3133,6 +3354,39 @@ int naizi_ring4_allreduce_mhc_post_and_pre_norm_small(
                 reinterpret_cast<const __nv_bfloat16*>(rx_o0), reinterpret_cast<const __nv_bfloat16*>(rx_o1),
                 ctrl_dev, reinterpret_cast<__nv_bfloat16*>(out_h4_bf16),
                 reinterpret_cast<__nv_bfloat16*>(out_x_norm_bf16), H, rms_eps
+            );
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    static int r4_fuse_m2_15 = -1;
+    if (r4_fuse_m2_15 < 0) {
+        const char* env_f = getenv("NAIZI_R4_FUSE_M2_15");
+        r4_fuse_m2_15 = (env_f && env_f[0] == '0') ? 0 : 1;
+    }
+    if (r4_fuse_m2_15 && M >= 2 && M <= 15 && (H & 7) == 0) {
+        if (input_is_f32) {
+            r4_launch_pdl(
+                dim3(static_cast<uint32_t>(M)), dim3(512), stream, r4_allreduce_mhc_post_and_pre_norm_m2_15_kernel<true>,
+                local_in, reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
+                post_mix, comb_mix, in_pre_cur, reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
+                reinterpret_cast<__nv_bfloat16*>(tx0), reinterpret_cast<__nv_bfloat16*>(tx1),
+                reinterpret_cast<const __nv_bfloat16*>(rx_p0), reinterpret_cast<const __nv_bfloat16*>(rx_p1),
+                reinterpret_cast<const __nv_bfloat16*>(rx_n0), reinterpret_cast<const __nv_bfloat16*>(rx_n1),
+                reinterpret_cast<const __nv_bfloat16*>(rx_o0), reinterpret_cast<const __nv_bfloat16*>(rx_o1),
+                ctrl_dev, reinterpret_cast<__nv_bfloat16*>(out_h4_bf16),
+                reinterpret_cast<__nv_bfloat16*>(out_x_norm_bf16), M, H, rms_eps
+            );
+        } else {
+            r4_launch_pdl(
+                dim3(static_cast<uint32_t>(M)), dim3(512), stream, r4_allreduce_mhc_post_and_pre_norm_m2_15_kernel<false>,
+                local_in, reinterpret_cast<const __nv_bfloat16*>(residual_h4_bf16),
+                post_mix, comb_mix, in_pre_cur, reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
+                reinterpret_cast<__nv_bfloat16*>(tx0), reinterpret_cast<__nv_bfloat16*>(tx1),
+                reinterpret_cast<const __nv_bfloat16*>(rx_p0), reinterpret_cast<const __nv_bfloat16*>(rx_p1),
+                reinterpret_cast<const __nv_bfloat16*>(rx_n0), reinterpret_cast<const __nv_bfloat16*>(rx_n1),
+                reinterpret_cast<const __nv_bfloat16*>(rx_o0), reinterpret_cast<const __nv_bfloat16*>(rx_o1),
+                ctrl_dev, reinterpret_cast<__nv_bfloat16*>(out_h4_bf16),
+                reinterpret_cast<__nv_bfloat16*>(out_x_norm_bf16), M, H, rms_eps
             );
         }
         return static_cast<int>(cudaGetLastError());

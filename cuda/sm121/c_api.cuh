@@ -800,23 +800,26 @@ extern "C" int naizi_mxfp4_moe_prequant_mxfp8_w2_stage_split4(
         }
         if (use_bn64) {
             dim3 g13(inter >> 6, pers_y);
-            mxfp4_moe_w13_pre128_bn64_e4m3_kernel<true><<<g13, 256, 0, stream>>>(
-                plan, sorted_tok, nullptr, nullptr,
+            launch_pdl(g13, dim3(256), 0, stream, mxfp4_moe_w13_pre128_bn64_e4m3_kernel<true>,
+                static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
+                static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
                 w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
                 g_mx.gq, g_mx.gsf, inter, hidden, swiglu_limit, sp4
             );
         } else {
             dim3 g13((inter + 127) >> 7, pers_y);
-            mxfp4_moe_w13_pre128_e4m3_kernel<true><<<g13, 512, 0, stream>>>(
-                plan, sorted_tok, nullptr, nullptr,
+            launch_pdl(g13, dim3(512), 0, stream, mxfp4_moe_w13_pre128_e4m3_kernel<true>,
+                static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
+                static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
                 w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
                 g_mx.gq, g_mx.gsf, inter, hidden, swiglu_limit, sp4
             );
         }
     } else {
         dim3 g13((inter + 127) >> 7, pers_y);
-        mxfp4_moe_w13_pre128_e4m3_kernel<true><<<g13, 512, 0, stream>>>(
-            plan, sorted_tok, nullptr, nullptr,
+        launch_pdl(g13, dim3(512), 0, stream, mxfp4_moe_w13_pre128_e4m3_kernel<true>,
+            static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
+            static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
             w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
             g_mx.gq, g_mx.gsf, inter, hidden, swiglu_limit, sp4
         );
@@ -824,13 +827,15 @@ extern "C" int naizi_mxfp4_moe_prequant_mxfp8_w2_stage_split4(
     {
         dim3 g2((hidden + 127) >> 7, pers_y);
         if (inter <= 1152 && (inter & 63) == 0) {
-            mxfp4_moe_w2_pre128_e4m3_fp8out_kernel<true><<<g2, 256, 0, stream>>>(
-                plan, g_mx.gq, g_mx.gsf, w2_ptrs, s2_ptrs,
+            launch_pdl(g2, dim3(256), 0, stream, mxfp4_moe_w2_pre128_e4m3_fp8out_kernel<true>,
+                static_cast<const MxMoeGroupPlan*>(plan),
+                static_cast<const uint8_t*>(g_mx.gq), static_cast<const uint8_t*>(g_mx.gsf), w2_ptrs, s2_ptrs,
                 g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, hidden, inter
             );
         } else {
-            mxfp4_moe_w2_pre128_e4m3_fp8out_kernel<false><<<g2, 256, 0, stream>>>(
-                plan, g_mx.gq, g_mx.gsf, w2_ptrs, s2_ptrs,
+            launch_pdl(g2, dim3(256), 0, stream, mxfp4_moe_w2_pre128_e4m3_fp8out_kernel<false>,
+                static_cast<const MxMoeGroupPlan*>(plan),
+                static_cast<const uint8_t*>(g_mx.gq), static_cast<const uint8_t*>(g_mx.gsf), w2_ptrs, s2_ptrs,
                 g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, hidden, inter
             );
         }
@@ -913,15 +918,15 @@ extern "C" int naizi_mxfp4_moe_prequant_mxfp8_w2_banded_2half_rs_split4(
 
     if ((inter & 63) == 0 && (inter & 127) != 0) {
         dim3 g13(inter >> 6, pers_y);
-        mxfp4_moe_w13_pre128_bn64_e4m3_kernel<true><<<g13, 256, 0, stream>>>(
-            plan, sorted_tok, nullptr, nullptr,
+        launch_pdl(g13, dim3(256), 0, stream, mxfp4_moe_w13_pre128_bn64_e4m3_kernel<true>,
+            plan, sorted_tok, static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
             w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
             g_mx.gq, g_mx.gsf, inter, hidden, swiglu_limit, sp4
         );
     } else {
         dim3 g13((inter + 127) >> 7, pers_y);
-        mxfp4_moe_w13_pre128_e4m3_kernel<true><<<g13, 512, 0, stream>>>(
-            plan, sorted_tok, nullptr, nullptr,
+        launch_pdl(g13, dim3(512), 0, stream, mxfp4_moe_w13_pre128_e4m3_kernel<true>,
+            plan, sorted_tok, static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
             w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
             g_mx.gq, g_mx.gsf, inter, hidden, swiglu_limit, sp4
         );
@@ -963,18 +968,19 @@ extern "C" int naizi_mxfp4_moe_prequant_mxfp8_w2_banded_2half_rs_split4(
     for (int n_base = 0; n_base < hidden; n_base += n_band) {
         dim3 g2(n_band >> 7, pers_y);
         if (fast_k36) {
-            mxfp4_moe_w2_pre128_e4m3_fp8out_banded_kernel<true><<<g2, 256, 0, stream>>>(
-                plan, g_mx.gq, g_mx.gsf, w2_ptrs, s2_ptrs,
+            launch_pdl(g2, dim3(256), 0, stream, mxfp4_moe_w2_pre128_e4m3_fp8out_banded_kernel<true>,
+                plan, static_cast<const uint8_t*>(g_mx.gq), static_cast<const uint8_t*>(g_mx.gsf), w2_ptrs, s2_ptrs,
                 g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, hidden, inter, n_base, n_band
             );
         } else {
-            mxfp4_moe_w2_pre128_e4m3_fp8out_banded_kernel<false><<<g2, 256, 0, stream>>>(
-                plan, g_mx.gq, g_mx.gsf, w2_ptrs, s2_ptrs,
+            launch_pdl(g2, dim3(256), 0, stream, mxfp4_moe_w2_pre128_e4m3_fp8out_banded_kernel<false>,
+                plan, static_cast<const uint8_t*>(g_mx.gq), static_cast<const uint8_t*>(g_mx.gsf), w2_ptrs, s2_ptrs,
                 g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, hidden, inter, n_base, n_band
             );
         }
-        mxf_moe_gather_band_to_2half_rs_kernel<<<gather_grid, 256, 0, stream>>>(
-            g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, tok_to_sorted, topk_weights,
+        launch_pdl(dim3(gather_grid), dim3(256), 0, stream, mxf_moe_gather_band_to_2half_rs_kernel,
+            static_cast<const uint8_t*>(g_mx.w2_sorted_q8), static_cast<const uint8_t*>(g_mx.w2_sorted_sf),
+            static_cast<const int32_t*>(tok_to_sorted), topk_weights,
             reinterpret_cast<__nv_bfloat16*>(my_local_bf16),
             reinterpret_cast<uint8_t*>(rs_tx_prev),
             reinterpret_cast<uint8_t*>(rs_tx_next),
@@ -1137,7 +1143,7 @@ extern "C" int naizi_mxfp4_moe_gather_to_rs_mxfp8_slice(
         : nullptr;
     const int total_jobs = rows * (my_local_bf16 ? 4 : 3);
     const int grid_ctas = (total_jobs < 192) ? total_jobs : 192;
-    mxf_moe_gather_to_rs_mxfp8_slice_kernel<false><<<grid_ctas, 320, 0, stream>>>(
+    launch_pdl(dim3(grid_ctas), dim3(320), 0, stream, mxf_moe_gather_to_rs_mxfp8_slice_kernel<false>,
         g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, tok_to_sorted, topk_weights,
         reinterpret_cast<__nv_bfloat16*>(my_local_bf16),
         reinterpret_cast<uint8_t*>(rs_tx_prev),
@@ -1169,7 +1175,7 @@ extern "C" int naizi_mxfp4_moe_gather_to_rs_bf16_slice(
         : nullptr;
     const int total_jobs = rows * (my_local_bf16 ? 4 : 3);
     const int grid_ctas = (total_jobs < 192) ? total_jobs : 192;
-    mxf_moe_gather_to_rs_mxfp8_slice_kernel<true><<<grid_ctas, 320, 0, stream>>>(
+    launch_pdl(dim3(grid_ctas), dim3(320), 0, stream, mxf_moe_gather_to_rs_mxfp8_slice_kernel<true>,
         g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, tok_to_sorted, topk_weights,
         reinterpret_cast<__nv_bfloat16*>(my_local_bf16),
         reinterpret_cast<uint8_t*>(rs_tx_prev),
@@ -1284,7 +1290,7 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
         if (bufs_ok) {
         const bool use_dec16 = in_short_pre
             ? (M <= short_pre_dec16_max_cfg)
-            : (in_dec16_band || (in_hybrid_band ? (M < 32) : (M <= dec16_max_m_cfg)));
+            : (in_dec16_band || in_hybrid_band || (M <= dec16_max_m_cfg));
         const int hot_min = in_short_pre ? 1 : (in_hybrid_band ? hybrid_hot_min_cfg : hot_min_cached);
         const int hot_bm = use_dec16 ? 16 : 32;
         mxfp4_moe_build_plan_split_kernel<<<1, 256, 0, stream>>>(
@@ -1304,26 +1310,30 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
             dim3 g2_h((hidden + 63) >> 6, pers_y);
             dim3 g13_h((inter + 31) >> 5, pers_y);
             if (use_dec16) {
-                mxfp4_moe_w13_dec16_kw2_e4m3_kernel<<<g13_h, 128, 0, stream>>>(
-                    plan, sorted_tok, aq_buf, asf_buf,
+                launch_pdl(g13_h, dim3(128), 0, stream, mxfp4_moe_w13_dec16_kw2_e4m3_kernel,
+                    static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
+                    static_cast<const uint8_t*>(aq_buf), static_cast<const uint8_t*>(asf_buf),
                     w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
                     gq_buf, gsf_buf, inter, hidden, swiglu_limit
                 );
                 const uint64_t* const* s2_u64_h = lookup_packed_s2_u64(s2_ptrs, inter);
-                mxfp4_moe_w2_dec16_kw2_e4m3_kernel<<<g2_h, 128, 0, stream>>>(
-                    plan, sorted_tok, sorted_slot, topk_weights,
-                    gq_buf, gsf_buf,
+                launch_pdl(g2_h, dim3(128), 0, stream, mxfp4_moe_w2_dec16_kw2_e4m3_kernel,
+                    static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
+                    static_cast<const int32_t*>(sorted_slot), topk_weights,
+                    static_cast<const uint8_t*>(gq_buf), static_cast<const uint8_t*>(gsf_buf),
                     w2_ptrs, s2_ptrs, s2_u64_h, y_accum_f32, det_slot_bf16, hidden, inter
                 );
             } else {
-                mxfp4_moe_w13_dec32_e4m3_kernel<<<g13_h, 128, 0, stream>>>(
-                    plan, sorted_tok, aq_buf, asf_buf,
+                launch_pdl(g13_h, dim3(128), 0, stream, mxfp4_moe_w13_dec32_e4m3_kernel,
+                    static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
+                    static_cast<const uint8_t*>(aq_buf), static_cast<const uint8_t*>(asf_buf),
                     w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
                     gq_buf, gsf_buf, inter, hidden, swiglu_limit
                 );
-                mxfp4_moe_w2_dec32_e4m3_kernel<<<g2_h, 128, 0, stream>>>(
-                    plan, sorted_tok, sorted_slot, topk_weights,
-                    gq_buf, gsf_buf,
+                launch_pdl(g2_h, dim3(128), 0, stream, mxfp4_moe_w2_dec32_e4m3_kernel,
+                    static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
+                    static_cast<const int32_t*>(sorted_slot), topk_weights,
+                    static_cast<const uint8_t*>(gq_buf), static_cast<const uint8_t*>(gsf_buf),
                     w2_ptrs, s2_ptrs, y_accum_f32, det_slot_bf16, hidden, inter
                 );
             }
@@ -1971,6 +1981,7 @@ void cert_head_rescore_top64_part_kernel(
     const int cta = blockIdx.x;   // 0..7 (8 candidates per CTA -> 64 total)
     const int row = blockIdx.y;   // 0..M-1
     if (row >= M) return;
+    pdl_wait();
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int ci = cta * 8 + warp;
@@ -2026,6 +2037,7 @@ void cert_head_rescore_top64_part_kernel(
         }
         stage_pairs[static_cast<size_t>(row) * 8 + cta] = best;
     }
+    pdl_launch();
 }
 
 __global__ __launch_bounds__(32)
@@ -2036,6 +2048,7 @@ void cert_head_rescore_final_kernel(
 ) {
     const int row = blockIdx.x;
     if (row >= M || threadIdx.x != 0) return;
+    pdl_wait();
     const CertHeadValIdPair* p = stage_pairs + static_cast<size_t>(row) * 8;
     CertHeadValIdPair best = p[0];
     #pragma unroll
@@ -2206,7 +2219,7 @@ extern "C" int naizi_cert_head_rescore_top64_bf16(
     dim3 grid(8, M);
     const int v_arg = (out_local_pairs_8b == nullptr) ? -V_local : V_local;
     void* eff_stage = use_interval_cert ? g_dsp_head_fp4.d_stage_pairs : stage_pairs_8b;
-    cert_head_rescore_top64_part_kernel<<<grid, 256, 0, stream>>>(
+    launch_pdl(grid, dim3(256), 0, stream, cert_head_rescore_top64_part_kernel,
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<const CertHeadValIdPair*>(top64_pairs_8b),
@@ -2214,8 +2227,8 @@ extern "C" int naizi_cert_head_rescore_top64_bf16(
         M, v_arg, K, vocab_off
     );
     if (out_local_pairs_8b != nullptr) {
-        cert_head_rescore_final_kernel<<<M, 32, 0, stream>>>(
-            reinterpret_cast<const CertHeadValIdPair*>(eff_stage),
+        launch_pdl(dim3(M), dim3(32), 0, stream, cert_head_rescore_final_kernel,
+            static_cast<const CertHeadValIdPair*>(reinterpret_cast<CertHeadValIdPair*>(eff_stage)),
             reinterpret_cast<CertHeadValIdPair*>(out_local_pairs_8b),
             M
         );

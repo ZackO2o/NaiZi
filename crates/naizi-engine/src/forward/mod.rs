@@ -969,7 +969,7 @@ pub(crate) fn emit_40_layers_and_head(
     });
     let single_stream_fuse_small = fuse_mhc_small_env && rdma.is_some() && !lagged_mhc && m_in >= 2 && m_in <= 31 && w.layer_start == 0;
     let l2_prefetch = *L2_PREFETCH_CFG.get_or_init(|| {
-        std::env::var("NAIZI_L2_PREFETCH").map(|v| v == "1").unwrap_or(false)
+        std::env::var("NAIZI_L2_PREFETCH").map(|v| v != "0").unwrap_or(true)
     }) && !rs_active && !aux_stream.is_null() && m_in <= 32;
 
     // SAFETY: All GPU pointers inside `w` and `s` are allocated for at least `m_in` tokens on the active CUDA device.

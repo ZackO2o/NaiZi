@@ -62,6 +62,10 @@ void mxfp4_moe_build_plan_kernel(
     __shared__ int32_t s_cnt[kMxMaxExperts];
     __shared__ int32_t s_off[kMxMaxExperts];
     __shared__ int32_t s_act[kMxMaxExperts];
+    __shared__ int32_t s_c_save[kMxMaxExperts];
+    __shared__ int32_t s_rem_mo[kMxMaxExperts];
+    __shared__ int32_t s_rem_next[kMxMaxExperts];
+    __shared__ int32_t s_rem_head[129];
     __shared__ uint32_t s_wsum[8];
     __shared__ int32_t s_na;
 
@@ -101,17 +105,35 @@ void mxfp4_moe_build_plan_kernel(
     if (tid == 0) {
         const int na = s_na;
         int off = 0, nt = 0;
+        // O(N) LPT Descending Tile Emission: full tile_bm tiles first, then partial tails sorted descending by cnt!
+        const int bmax = (tile_bm <= 128) ? tile_bm : 128;
+        for (int b = 0; b < bmax; ++b) s_rem_head[b] = -1;
         for (int i = 0; i < na; ++i) {
             const int e = s_act[i];
             const int c = s_cnt[e];
             s_off[e] = off;
+            s_c_save[i] = c;
             s_cnt[e] = 0;
             plan->active_exp[i] = e;
-            for (int mo = 0; mo < c && nt < kMxMaxTiles; mo += tile_bm) {
-                int tc = (c - mo > tile_bm) ? tile_bm : (c - mo);
-                plan->tiles[nt++] = {e, off + mo, tc};
+            int mo = 0;
+            for (; mo + tile_bm <= c && nt < kMxMaxTiles; mo += tile_bm) {
+                plan->tiles[nt++] = {e, off + mo, tile_bm};
+            }
+            const int rem = c - mo;
+            if (rem > 0) {
+                const int bk = (rem < bmax) ? rem : (bmax - 1);
+                s_rem_mo[i] = mo;
+                s_rem_next[i] = s_rem_head[bk];
+                s_rem_head[bk] = i;
             }
             off += c;
+        }
+        for (int bk = bmax - 1; bk >= 1; --bk) {
+            for (int i = s_rem_head[bk]; i >= 0 && nt < kMxMaxTiles; i = s_rem_next[i]) {
+                const int e = s_act[i];
+                const int mo = s_rem_mo[i];
+                plan->tiles[nt++] = {e, s_off[e] + mo, s_c_save[i] - mo};
+            }
         }
         plan->exp_off[exp_count] = off;
         plan->num_active = na;
@@ -155,6 +177,10 @@ void mxfp4_moe_build_plan_split_kernel(
     __shared__ int32_t s_cnt[kMxMaxExperts];
     __shared__ int32_t s_off[kMxMaxExperts];
     __shared__ int32_t s_act[kMxMaxExperts];
+    __shared__ int32_t s_c_save[kMxMaxExperts];
+    __shared__ int32_t s_rem_mo[kMxMaxExperts];
+    __shared__ int32_t s_rem_next[kMxMaxExperts];
+    __shared__ int32_t s_rem_head[129];
     __shared__ uint32_t s_wsum[8];
     __shared__ int32_t s_na;
 
@@ -192,23 +218,48 @@ void mxfp4_moe_build_plan_split_kernel(
     if (tid == 0) {
         const int na = s_na;
         int off = 0, nt_cold = 0, nt_hot = 0;
+        // O(N) LPT Descending Emission for both cold tiles (cnt desc) and hot tiles (full hot_bm first, then partial desc)!
+        const int bmax_h = (hot_bm <= 128) ? hot_bm : 128;
+        const int bmax_c = (hot_min <= 128) ? hot_min : 128;
+        for (int b = 0; b < 129; ++b) s_rem_head[b] = -1;
         for (int i = 0; i < na; ++i) {
             const int e = s_act[i];
             const int c = s_cnt[e];
             s_off[e] = off;
+            s_c_save[i] = c;
             s_cnt[e] = 0;
             plan->active_exp[i] = e;
             if (c < hot_min) {
-                if (nt_cold < kMxMaxTiles) {
-                    plan->tiles[nt_cold++] = {e, off, c};
-                }
+                const int bk = (c < bmax_c) ? c : (bmax_c - 1);
+                s_rem_mo[i] = -1; // mark as cold bucket
+                s_rem_next[i] = s_rem_head[bk];
+                s_rem_head[bk] = i;
             } else {
-                for (int mo = 0; mo < c && nt_hot < kMxMaxHotTiles; mo += hot_bm) {
-                    int tc = (c - mo > hot_bm) ? hot_bm : (c - mo);
-                    plan->hot_tiles[nt_hot++] = {e, off + mo, tc};
+                int mo = 0;
+                for (; mo + hot_bm <= c && nt_hot < kMxMaxHotTiles; mo += hot_bm) {
+                    plan->hot_tiles[nt_hot++] = {e, off + mo, hot_bm};
+                }
+                const int rem = c - mo;
+                if (rem > 0) {
+                    const int bk = (rem < bmax_h) ? rem : (bmax_h - 1);
+                    s_rem_mo[i] = mo;
+                    s_rem_next[i] = s_rem_head[bk];
+                    s_rem_head[bk] = i;
                 }
             }
             off += c;
+        }
+        const int bk_top = (bmax_h > bmax_c ? bmax_h : bmax_c) - 1;
+        for (int bk = bk_top; bk >= 1; --bk) {
+            for (int i = s_rem_head[bk]; i >= 0; i = s_rem_next[i]) {
+                const int e = s_act[i];
+                const int mo = s_rem_mo[i];
+                if (mo < 0) {
+                    if (nt_cold < kMxMaxTiles) plan->tiles[nt_cold++] = {e, s_off[e], s_c_save[i]};
+                } else {
+                    if (nt_hot < kMxMaxHotTiles) plan->hot_tiles[nt_hot++] = {e, s_off[e] + mo, s_c_save[i] - mo};
+                }
+            }
         }
         plan->exp_off[exp_count] = off;
         plan->num_active = na;
@@ -250,7 +301,12 @@ void mxfp4_moe_reduce_sorted_bf16_kernel(
     for (int k = 0; k < topk; ++k) {
         const int pos = __ldg(t2s + k);
         if (pos >= 0) {
-            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(w2_slot_bf16) + static_cast<size_t>(pos) * h8 + n8);
+            const uint4* wp = reinterpret_cast<const uint4*>(w2_slot_bf16) + static_cast<size_t>(pos) * h8 + n8;
+            const uint4 raw = __ldg(wp);
+            __syncwarp();
+            if ((n8 & 7) == 0) {
+                l2_discard_128b(const_cast<uint4*>(wp));
+            }
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
             float2 f0 = __bfloat1622float2(b2[0]);
             float2 f1 = __bfloat1622float2(b2[1]);
@@ -293,20 +349,40 @@ void mxfp4_moe_prefix_plan_kernel(
     MxMoeGroupPlan* __restrict__ plan,
     int exp_count, int tile_bm
 ) {
+    __shared__ int32_t s_rem_head[129];
+    __shared__ int32_t s_rem_next[kMxMaxExperts];
+    __shared__ int32_t s_rem_mo[kMxMaxExperts];
+    __shared__ int32_t s_c_save[kMxMaxExperts];
     if (threadIdx.x == 0) {
         int off = 0, na = 0, nt = 0;
+        const int bmax = (tile_bm <= 128) ? tile_bm : 128;
+        for (int b = 0; b < bmax; ++b) s_rem_head[b] = -1;
         for (int e = 0; e < exp_count; ++e) {
             int c = plan->exp_cnt[e];
             plan->exp_off[e] = off;
+            s_c_save[e] = c;
             if (c > 0) {
                 plan->active_exp[na++] = e;
-                for (int mo = 0; mo < c && nt < kMxMaxTiles; mo += tile_bm) {
-                    int tc = (c - mo > tile_bm) ? tile_bm : (c - mo);
-                    plan->tiles[nt++] = {e, off + mo, tc};
+                int mo = 0;
+                for (; mo + tile_bm <= c && nt < kMxMaxTiles; mo += tile_bm) {
+                    plan->tiles[nt++] = {e, off + mo, tile_bm};
+                }
+                const int rem = c - mo;
+                if (rem > 0) {
+                    const int bk = (rem < bmax) ? rem : (bmax - 1);
+                    s_rem_mo[e] = mo;
+                    s_rem_next[e] = s_rem_head[bk];
+                    s_rem_head[bk] = e;
                 }
             }
             off += c;
             plan->exp_cnt[e] = 0;
+        }
+        for (int bk = bmax - 1; bk >= 1; --bk) {
+            for (int e = s_rem_head[bk]; e >= 0 && nt < kMxMaxTiles; e = s_rem_next[e]) {
+                const int mo = s_rem_mo[e];
+                plan->tiles[nt++] = {e, plan->exp_off[e] + mo, s_c_save[e] - mo};
+            }
         }
         plan->exp_off[exp_count] = off;
         plan->num_active = na;
@@ -1718,6 +1794,7 @@ void mxfp4_moe_w13_pre128_e4m3_kernel(
     constexpr int BM = 128, BN = 128;
     const int bn = blockIdx.x << 7;
     if (bn >= N) return;
+    pdl_wait();
     const int num_tiles = plan->num_tiles;
     if (blockIdx.y >= num_tiles) return;
 
@@ -1906,6 +1983,7 @@ void mxfp4_moe_w13_pre128_e4m3_kernel(
         }
         __syncthreads();
     }
+    pdl_launch();
 }
 
 // Exact-576 Zero-Padding Prefill W13+SwiGLU+MXFP8Quant (BM=128, BN=64, 256t = 2 CTAs/SM, 32.5 KB SMEM, 0% wasted N-padding on inter=576, 0-Spill SASS!)
@@ -1926,6 +2004,7 @@ void mxfp4_moe_w13_pre128_bn64_e4m3_kernel(
     constexpr int BM = 128, BN = 64;
     const int bn = blockIdx.x << 6;
     if (bn >= N) return;
+    pdl_wait();
     const int num_tiles = plan->num_tiles;
     if (blockIdx.y >= num_tiles) return;
 
@@ -2134,6 +2213,7 @@ void mxfp4_moe_w13_pre128_bn64_e4m3_kernel(
         }
         __syncthreads();
     }
+    pdl_launch();
 }
 
 template <bool FAST_K36 = false>
@@ -2173,6 +2253,7 @@ void mxfp4_moe_w2_pre128_e4m3_fp8out_kernel(
     const int br_l = t >> 1, bc_l = (t & 1) << 4;
     // Zero-bank-conflict XOR swizzle on sm_b (45.0 KB total SMEM for FAST_K36 3-stage = 2 CTAs/SM!)
     const int bsc_l = bc_l ^ (((br_l >> 2) & 1) << 4);
+    pdl_wait();
 
     for (int tile_id = blockIdx.y; tile_id < num_tiles; tile_id += gridDim.y) {
         const MxMoeTile td = plan->tiles[tile_id];
@@ -2335,6 +2416,7 @@ void mxfp4_moe_w2_pre128_e4m3_fp8out_kernel(
         }
         __syncthreads();
     }
+    pdl_launch();
 }
 
 // L2-Resident Banded W2 Prefill Kernel (n_band = 256 or 512 -> 12 MiB fits 100% in GB10 persisting L2!)
@@ -2376,6 +2458,7 @@ void mxfp4_moe_w2_pre128_e4m3_fp8out_banded_kernel(
     const int asc1 = ac_l ^ ((ar1 & 3) << 4);
     const int br_l = t >> 1, bc_l = (t & 1) << 4;
     const int bsc_l = bc_l ^ (((br_l >> 2) & 1) << 4);
+    pdl_wait();
 
     for (int tile_id = blockIdx.y; tile_id < num_tiles; tile_id += gridDim.y) {
         const MxMoeTile td = plan->tiles[tile_id];
@@ -2519,6 +2602,7 @@ void mxfp4_moe_w2_pre128_e4m3_fp8out_banded_kernel(
         }
         __syncthreads();
     }
+    pdl_launch();
 }
 
 
@@ -2540,6 +2624,7 @@ void mxfp4_moe_w13_dec32_e4m3_kernel(
     constexpr int BM = 32, BN = 32;
     const int bn = blockIdx.x << 5;
     if (bn >= N) return;
+    pdl_wait();
     const int num_ht = plan->num_hot_tiles;
     if (blockIdx.y >= num_ht) return;
 
@@ -2690,6 +2775,7 @@ void mxfp4_moe_w13_dec32_e4m3_kernel(
     }
     __syncthreads();
     } // end persistent tile loop
+    pdl_launch();
 }
 
 __global__ __launch_bounds__(128, 4)
@@ -2725,6 +2811,7 @@ void mxfp4_moe_w2_dec32_e4m3_kernel(
 
     const int ar_l = t >> 2, ac_l = (t & 3) << 4, asc_l = ac_l ^ ((ar_l & 3) << 4);
     const int br_l = t >> 1, bc_l = (t & 1) << 4;
+    pdl_wait();
 
     for (int tile_id = blockIdx.y; tile_id < num_ht; tile_id += gridDim.y) {
     const MxMoeTile td = plan->hot_tiles[tile_id];
@@ -2843,6 +2930,7 @@ void mxfp4_moe_w2_dec32_e4m3_kernel(
     }
     __syncthreads();
     } // end persistent tile loop
+    pdl_launch();
 }
 
 // Zero-Idle-Warp Zero-Loss Decode BM=16 BN=32 KW=2 BK=256 128t (26.6 KB SMEM -> 3 CTAs/SM, 128B cache-line coalesced, 0-Spill SASS!)
@@ -2861,6 +2949,7 @@ void mxfp4_moe_w13_dec16_kw2_e4m3_kernel(
     constexpr int BM = 16, BN = 32;
     const int bn = blockIdx.x << 5;
     if (bn >= N) return;
+    pdl_wait();
     const int num_ht = plan->num_hot_tiles;
     if (blockIdx.y >= num_ht) return;
 
@@ -3023,6 +3112,7 @@ void mxfp4_moe_w13_dec16_kw2_e4m3_kernel(
         }
         __syncthreads();
     }
+    pdl_launch();
 }
 
 // Zero-Idle-Warp Zero-Loss Decode W2 BM=16 BN=64 KW=2 BK=256 128t (29.8 KB SMEM -> 3 CTAs/SM, 128B coalesced, 3 k_iters for inter=576!)
@@ -3060,6 +3150,7 @@ void mxfp4_moe_w2_dec16_kw2_e4m3_kernel(
 
     const int ar_l = t >> 4, ac_l = (t & 15) << 4, asc_l = ac_l ^ ((ar_l & 3) << 4);
     const int br_l = t >> 3, bc_l = (t & 7) << 4; // 8 threads x 16B = exact 128B DRAM cache line!
+    pdl_wait();
 
     for (int tile_id = blockIdx.y; tile_id < num_ht; tile_id += gridDim.y) {
         const MxMoeTile td = plan->hot_tiles[tile_id];
@@ -3195,6 +3286,7 @@ void mxfp4_moe_w2_dec16_kw2_e4m3_kernel(
         }
         __syncthreads();
     }
+    pdl_launch();
 }
 
 // Unified 128-Thread BM=32 BN=32 KW=2 MoE W13+SwiGLU+FP4Quant (18 N-tiles/expert = 2x CTAs/SM, 25.6KB SMEM = 3 CTAs/SM!)
@@ -3316,6 +3408,7 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
     int my_rank, int M_q, int row_off, int rows,
     int topk, int H
 ) {
+    pdl_wait();
     __shared__ uint32_t s_slot;
     __shared__ int s_pos[8];
     __shared__ float s_wt[8];
@@ -3398,7 +3491,12 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
             if (n_act == 1) {
                 const int p0 = s_pos[0];
                 const float sc = s_wt[0] * ue8m0_to_f32(__ldg(w2_sf + static_cast<size_t>(p0) * H_blks + kb));
-                const uint4 q = mx_ld_cs_u4(w2_u4 + static_cast<size_t>(p0) * H16 + d16);
+                const uint4* w2_p0 = w2_u4 + static_cast<size_t>(p0) * H16 + d16;
+                const uint4 q = mx_ld_cs_u4(w2_p0);
+                __syncwarp();
+                if ((H & 127) == 0 && (d16 & 7) == 0) {
+                    l2_discard_128b(const_cast<uint4*>(w2_p0));
+                }
                 const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
                 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
@@ -3419,7 +3517,12 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                 for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
                 auto accum_one = [&](int p, float wt) {
                     const float sc = wt * ue8m0_to_f32(__ldg(w2_sf + static_cast<size_t>(p) * H_blks + kb));
-                    const uint4 q = mx_ld_cs_u4(w2_u4 + static_cast<size_t>(p) * H16 + d16);
+                    const uint4* w2_p = w2_u4 + static_cast<size_t>(p) * H16 + d16;
+                    const uint4 q = mx_ld_cs_u4(w2_p);
+                    __syncwarp();
+                    if ((H & 127) == 0 && (d16 & 7) == 0) {
+                        l2_discard_128b(const_cast<uint4*>(w2_p));
+                    }
                     const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
                     #pragma unroll
                     for (int w = 0; w < 4; ++w) {
@@ -3443,12 +3546,27 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
                     // 6-way Memory-Level Parallelism: pre-issue all 6 scattered row loads simultaneously before FMA!
                     const int p0 = s_pos[0], p1 = s_pos[1], p2 = s_pos[2];
                     const int p3 = s_pos[3], p4 = s_pos[4], p5 = s_pos[5];
-                    const uint4 q0 = mx_ld_cs_u4(w2_u4 + static_cast<size_t>(p0) * H16 + d16);
-                    const uint4 q1 = mx_ld_cs_u4(w2_u4 + static_cast<size_t>(p1) * H16 + d16);
-                    const uint4 q2 = mx_ld_cs_u4(w2_u4 + static_cast<size_t>(p2) * H16 + d16);
-                    const uint4 q3 = mx_ld_cs_u4(w2_u4 + static_cast<size_t>(p3) * H16 + d16);
-                    const uint4 q4 = mx_ld_cs_u4(w2_u4 + static_cast<size_t>(p4) * H16 + d16);
-                    const uint4 q5 = mx_ld_cs_u4(w2_u4 + static_cast<size_t>(p5) * H16 + d16);
+                    const uint4* wp0 = w2_u4 + static_cast<size_t>(p0) * H16 + d16;
+                    const uint4* wp1 = w2_u4 + static_cast<size_t>(p1) * H16 + d16;
+                    const uint4* wp2 = w2_u4 + static_cast<size_t>(p2) * H16 + d16;
+                    const uint4* wp3 = w2_u4 + static_cast<size_t>(p3) * H16 + d16;
+                    const uint4* wp4 = w2_u4 + static_cast<size_t>(p4) * H16 + d16;
+                    const uint4* wp5 = w2_u4 + static_cast<size_t>(p5) * H16 + d16;
+                    const uint4 q0 = mx_ld_cs_u4(wp0);
+                    const uint4 q1 = mx_ld_cs_u4(wp1);
+                    const uint4 q2 = mx_ld_cs_u4(wp2);
+                    const uint4 q3 = mx_ld_cs_u4(wp3);
+                    const uint4 q4 = mx_ld_cs_u4(wp4);
+                    const uint4 q5 = mx_ld_cs_u4(wp5);
+                    __syncwarp();
+                    if ((H & 127) == 0 && (d16 & 7) == 0) {
+                        l2_discard_128b(const_cast<uint4*>(wp0));
+                        l2_discard_128b(const_cast<uint4*>(wp1));
+                        l2_discard_128b(const_cast<uint4*>(wp2));
+                        l2_discard_128b(const_cast<uint4*>(wp3));
+                        l2_discard_128b(const_cast<uint4*>(wp4));
+                        l2_discard_128b(const_cast<uint4*>(wp5));
+                    }
                     const uint8_t sf0 = __ldg(w2_sf + static_cast<size_t>(p0) * H_blks + kb);
                     const uint8_t sf1 = __ldg(w2_sf + static_cast<size_t>(p1) * H_blks + kb);
                     const uint8_t sf2 = __ldg(w2_sf + static_cast<size_t>(p2) * H_blks + kb);
@@ -3535,6 +3653,7 @@ void mxf_moe_gather_to_rs_mxfp8_slice_kernel(
         }
         __syncthreads();
     }
+    pdl_launch();
 }
 
 // Warp-Per-Row L2-Resident Band Gather directly into my_local_bf16 + 2-Half Ping-Pong RS TX Slabs!
@@ -3579,6 +3698,7 @@ void mxf_moe_gather_band_to_2half_rs_kernel(
     const unsigned qmask = 0xFFu << (lane & 24);
     const bool lane_act = (lane < band_H16);
     const int kb_loc = lane >> 1;
+    pdl_wait();
 
     for (int job = blockIdx.x * 8 + wid; job < total_jobs; job += gridDim.x * 8) {
         const int local_r = skip_my ? (job / 3) : (job >> 2);
@@ -3615,7 +3735,12 @@ void mxf_moe_gather_band_to_2half_rs_kernel(
             if (p >= 0) {
                 any_act = true;
                 const float sc = wt * ue8m0_to_f32(__ldg(w2_band_sf + static_cast<size_t>(p) * band_blks + kb_loc));
-                const uint4 q = __ldg(w2_u4 + static_cast<size_t>(p) * band_H16 + lane);
+                const uint4* qptr = w2_u4 + static_cast<size_t>(p) * band_H16 + lane;
+                const uint4 q = __ldg(qptr);
+                __syncwarp(full_m);
+                if ((lane & 7) == 0) {
+                    l2_discard_128b(const_cast<uint4*>(qptr));
+                }
                 const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
                 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
@@ -3640,7 +3765,12 @@ void mxf_moe_gather_band_to_2half_rs_kernel(
                 if (p >= 0) {
                     any_act = true;
                     const float sc = wt * ue8m0_to_f32(__ldg(w2_band_sf + static_cast<size_t>(p) * band_blks + kb_loc));
-                    const uint4 q = __ldg(w2_u4 + static_cast<size_t>(p) * band_H16 + lane);
+                    const uint4* qptr = w2_u4 + static_cast<size_t>(p) * band_H16 + lane;
+                    const uint4 q = __ldg(qptr);
+                    __syncwarp(full_m);
+                    if ((lane & 7) == 0) {
+                        l2_discard_128b(const_cast<uint4*>(qptr));
+                    }
                     const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
                     #pragma unroll
                     for (int w = 0; w < 4; ++w) {
@@ -3718,6 +3848,7 @@ void mxf_moe_gather_band_to_2half_rs_kernel(
             }
         }
     }
+    pdl_launch();
 }
 
 // Atomic-Free Coalesced Weighted Gather (eliminates 251M random atomicAdd stalls -> ~0.6 ms!)

@@ -529,6 +529,7 @@ void csa2_flash_attn_splitk_gqa16_kernel(
     const int hg = blockIdx.z; // 0..H_local/16 - 1
     const int h_base = hg * 16;
     if (m >= M || sp >= SPLITS || h_base >= H_local) return;
+    csa_pdl_wait();
 
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;
@@ -777,6 +778,8 @@ void csa2_flash_attn_splitk_gqa16_kernel(
         ml_p[0] = s_m[tid];
         ml_p[1] = s_l[tid];
     }
+    __syncthreads();
+    csa_pdl_launch();
 }
 
 template <int SPLITS>
@@ -793,6 +796,7 @@ void csa2_flash_attn_splitk_reduce_gqa16_kernel(
     const int h = blockIdx.y;
     const int tid = threadIdx.x; // 0..255 -> pair (2*tid, 2*tid+1)
     if (m >= M || h >= H_local) return;
+    csa_pdl_wait();
 
     float ms[SPLITS], ls[SPLITS];
     float m_max = -1e30f;
@@ -835,6 +839,7 @@ void csa2_flash_attn_splitk_reduce_gqa16_kernel(
     *reinterpret_cast<__nv_bfloat162*>(
         out_bf16 + (static_cast<size_t>(m) * H_local + h) * kHeadDim + tid * 2
     ) = __floats2bfloat162_rn(r0, r1);
+    csa_pdl_launch();
 }
 
 //============================================================================

@@ -197,6 +197,7 @@ impl NaiziTageRas {
 
     /// Predict a zero-GPU-cost continuation chain starting from `all_tokens`.
     /// Returns `(tokens, max_matched_order)`.
+    #[cfg(test)]
     pub(crate) fn query_chain(
         &mut self,
         all_tokens: &[i32],
@@ -291,6 +292,7 @@ impl NaiziTageRas {
     }
 
     /// Return the learned closing-delimiter token for the innermost open scope, if known.
+    #[cfg(test)]
     pub(crate) fn top_expected_close_tok(&self) -> Option<i32> {
         if self.scope_depth == 0 {
             return None;
@@ -299,6 +301,278 @@ impl NaiziTageRas {
         let tok = *self.learned_close_tok.get(kind)?;
         if tok >= 0 { Some(tok) } else { None }
     }
+}
+
+/// Generalized Hardware Stride / Order-0..2 Polynomial Value Predictor over Repeating Record Skeletons.
+///
+/// Purely structural and domain-agnostic (zero hardcoded schemas or strings):
+/// - Collapses contiguous ASCII digit runs in the recent token tail into `<INT>` wildcard spans.
+/// - Detects the shortest repeating skeleton period `P in 3..=48` confirmed across `>= 3` consecutive records.
+/// - Predicts each `<INT>` slot via strictly-confirmed finite differences:
+///   - Order 0/1 (`d2 == 0`): confirmed across 3 consecutive records (constants, counters, arithmetic strides).
+///   - Order 2 (`d2 != 0`): confirmed ONLY when 4 consecutive records satisfy `d2_cur == d2_prev` (quadratic/triangular).
+/// - All predicted tokens are verified by the unmodified target model (`0-ULP`, `KL = 0`, 100% lossless).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PatternSpan {
+    Tok(i32),
+    Int { val: i64, leading_space: bool },
+}
+
+#[inline]
+fn skeleton_eq(a: &PatternSpan, b: &PatternSpan) -> bool {
+    match (a, b) {
+        (PatternSpan::Tok(x), PatternSpan::Tok(y)) => x == y,
+        (PatternSpan::Int { leading_space: s1, .. }, PatternSpan::Int { leading_space: s2, .. }) => s1 == s2,
+        _ => false,
+    }
+}
+
+fn parse_digit_piece(piece: &str) -> Option<(bool, &str)> {
+    if piece.is_empty() {
+        return None;
+    }
+    if let Some(rest) = piece.strip_prefix(' ') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((true, rest));
+        }
+        return None;
+    }
+    if piece.bytes().all(|b| b.is_ascii_digit()) {
+        return Some((false, piece));
+    }
+    None
+}
+
+fn predict_next_int_val(spans: &[PatternSpan], idx: usize, period: usize) -> Option<i64> {
+    if idx < 3 * period {
+        return None;
+    }
+    let v1 = match spans[idx - period] { PatternSpan::Int { val, .. } => val, _ => return None };
+    let v2 = match spans[idx - 2 * period] { PatternSpan::Int { val, .. } => val, _ => return None };
+    let v3 = match spans[idx - 3 * period] { PatternSpan::Int { val, .. } => val, _ => return None };
+    let d1_a = v1.checked_sub(v2)?;
+    let d1_b = v2.checked_sub(v3)?;
+    let d2_a = d1_a.checked_sub(d1_b)?;
+    if d2_a == 0 {
+        return v1.checked_add(d1_a);
+    }
+    // Order-2 polynomial requires a 4th historical record confirming constant 2nd difference.
+    if idx < 4 * period {
+        return None;
+    }
+    let v4 = match spans[idx - 4 * period] { PatternSpan::Int { val, .. } => val, _ => return None };
+    let d1_c = v3.checked_sub(v4)?;
+    let d2_b = d1_b.checked_sub(d1_c)?;
+    if d2_a != d2_b {
+        return None;
+    }
+    v1.checked_add(d1_a.checked_add(d2_a)?)
+}
+
+fn predict_spans_core<FDec, FEnc>(
+    history: &[i32],
+    max_draft: usize,
+    eos: i32,
+    eot: i32,
+    decode_tok: FDec,
+    encode_str: FEnc,
+) -> Option<Vec<i32>>
+where
+    FDec: Fn(i32) -> Option<String>,
+    FEnc: Fn(&str) -> Option<Vec<i32>>,
+{
+    const TAIL_WIN: usize = 320;
+    if history.len() < 12 || max_draft < 4 {
+        return None;
+    }
+    let start = history.len().saturating_sub(TAIL_WIN);
+    let tail = &history[start..];
+
+    let mut spans: Vec<PatternSpan> = Vec::with_capacity(tail.len());
+    let mut cur_digits = String::new();
+    let mut cur_lead_sp = false;
+    let mut in_num = false;
+
+    let flush_num = |in_num: &mut bool, cur_digits: &mut String, cur_lead_sp: &mut bool, spans: &mut Vec<PatternSpan>| -> bool {
+        if *in_num {
+            *in_num = false;
+            if cur_digits.len() > 16 {
+                cur_digits.clear();
+                return false;
+            }
+            if let Ok(v) = cur_digits.parse::<i64>() {
+                spans.push(PatternSpan::Int { val: v, leading_space: *cur_lead_sp });
+            } else {
+                cur_digits.clear();
+                return false;
+            }
+            cur_digits.clear();
+            *cur_lead_sp = false;
+        }
+        true
+    };
+
+    for &tid in tail {
+        if tid < 0 || tid == eos || tid == eot {
+            if !flush_num(&mut in_num, &mut cur_digits, &mut cur_lead_sp, &mut spans) {
+                return None;
+            }
+            spans.push(PatternSpan::Tok(tid));
+            continue;
+        }
+        let piece = decode_tok(tid)?;
+        if let Some((lead_sp, digs)) = parse_digit_piece(&piece) {
+            if in_num && !lead_sp {
+                cur_digits.push_str(digs);
+            } else {
+                if !flush_num(&mut in_num, &mut cur_digits, &mut cur_lead_sp, &mut spans) {
+                    return None;
+                }
+                in_num = true;
+                cur_lead_sp = lead_sp;
+                cur_digits.push_str(digs);
+            }
+        } else {
+            if !flush_num(&mut in_num, &mut cur_digits, &mut cur_lead_sp, &mut spans) {
+                return None;
+            }
+            spans.push(PatternSpan::Tok(tid));
+        }
+    }
+    let tail_digits_raw = if in_num { Some((cur_lead_sp, cur_digits.clone())) } else { None };
+    if !flush_num(&mut in_num, &mut cur_digits, &mut cur_lead_sp, &mut spans) {
+        return None;
+    }
+
+    let n = spans.len();
+    if n < 12 {
+        return None;
+    }
+
+    // Find shortest repeating skeleton period P in 3..=64 confirmed over >= 3 consecutive records.
+    let max_p = (n / 3).min(64);
+    let mut found_p = 0usize;
+    for p in 3..=max_p {
+        let mut ok = true;
+        let mut has_int = false;
+        let mut has_tok = false;
+        for k in 0..(2 * p) {
+            let a = &spans[n - 1 - k];
+            let b = &spans[n - 1 - k - p];
+            if !skeleton_eq(a, b) {
+                ok = false;
+                break;
+            }
+            if k < p {
+                match a {
+                    PatternSpan::Int { .. } => has_int = true,
+                    PatternSpan::Tok(_) => has_tok = true,
+                }
+            }
+        }
+        if ok && has_int && has_tok {
+            found_p = p;
+            break;
+        }
+    }
+    if found_p == 0 {
+        return None;
+    }
+
+    let mut out: Vec<i32> = Vec::with_capacity(max_draft);
+
+    // Handle mid-integer split BPE boundary cleanly when the tail ends inside an integer span.
+    if let Some((lead_sp, cur_str)) = tail_digits_raw {
+        let cur_idx = n - 1;
+        let expected = predict_next_int_val(&spans, cur_idx, found_p)?;
+        let exp_str = expected.to_string();
+        if cur_str != exp_str {
+            if let Some(rem_digits) = exp_str.strip_prefix(cur_str.as_str()) {
+                let rem_toks = encode_str(rem_digits)?;
+                if rem_toks.is_empty() {
+                    return None;
+                }
+                for t in rem_toks {
+                    if t == eos || t == eot {
+                        return None;
+                    }
+                    out.push(t);
+                    if out.len() >= max_draft {
+                        return Some(out);
+                    }
+                }
+                spans[cur_idx] = PatternSpan::Int { val: expected, leading_space: lead_sp };
+            } else {
+                return None;
+            }
+        }
+    }
+
+    // Roll forward along the confirmed repeating skeleton up to max_draft tokens.
+    let mut step = 0usize;
+    while out.len() < max_draft && step < max_draft + 8 {
+        let next_idx = spans.len();
+        match spans[next_idx - found_p] {
+            PatternSpan::Tok(tid) => {
+                if tid < 0 || tid == eos || tid == eot {
+                    break;
+                }
+                out.push(tid);
+                spans.push(PatternSpan::Tok(tid));
+            }
+            PatternSpan::Int { leading_space, .. } => {
+                let Some(v_next) = predict_next_int_val(&spans, next_idx, found_p) else {
+                    break;
+                };
+                let text = if leading_space {
+                    format!(" {}", v_next)
+                } else {
+                    v_next.to_string()
+                };
+                let Some(toks) = encode_str(&text) else {
+                    break;
+                };
+                if toks.is_empty() || toks.iter().any(|&t| t < 0 || t == eos || t == eot) {
+                    break;
+                }
+                for t in toks {
+                    out.push(t);
+                    if out.len() >= max_draft {
+                        break;
+                    }
+                }
+                spans.push(PatternSpan::Int { val: v_next, leading_space });
+            }
+        }
+        step += 1;
+    }
+
+    if out.len() >= 4 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Public entry point called from scheduler speculative lookup for repeating structured/numeric streams.
+pub(crate) fn predict_structured_numeric_draft(
+    history: &[i32],
+    tokenizer: &tokenizers::Tokenizer,
+    max_draft: usize,
+    eos: i32,
+    eot: i32,
+) -> Option<Vec<i32>> {
+    predict_spans_core(
+        history,
+        max_draft,
+        eos,
+        eot,
+        |tid| tokenizer.decode(&[tid as u32], false).ok(),
+        |s| {
+            let enc = tokenizer.encode(s, false).ok()?;
+            Some(enc.get_ids().iter().map(|&id| id as i32).collect())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -339,5 +613,79 @@ mod tests {
         assert_eq!(tr.top_expected_close_tok(), Some(901));
         tr.observe_piece(901, "}");
         assert_eq!(tr.top_expected_close_tok(), None);
+    }
+
+    #[test]
+    fn pattern_spec_predicts_linear_and_quadratic_records_and_mid_digit_splits() {
+        // Synthetic single-digit vocab: 100..=109 => '0'..='9', 200='{"a":', 201=',"b":', 202='},'
+        let dec = |tid: i32| -> Option<String> {
+            match tid {
+                100..=109 => Some(((b'0' + (tid - 100) as u8) as char).to_string()),
+                200 => Some("{\"a\":".to_string()),
+                201 => Some(",\"b\":".to_string()),
+                202 => Some("},".to_string()),
+                _ => None,
+            }
+        };
+        let enc = |s: &str| -> Option<Vec<i32>> {
+            let mut out = Vec::new();
+            for b in s.bytes() {
+                if b.is_ascii_digit() {
+                    out.push(100 + (b - b'0') as i32);
+                } else {
+                    return None;
+                }
+            }
+            Some(out)
+        };
+        let push_int = |v: &mut Vec<i32>, n: i64| {
+            for b in n.to_string().bytes() {
+                v.push(100 + (b - b'0') as i32);
+            }
+        };
+
+        // 4 records: (1,1), (2,4), (3,9), (4,16) -> next must be (5,25), (6,36)!
+        let mut hist = Vec::new();
+        for i in 1..=4i64 {
+            hist.push(200);
+            push_int(&mut hist, i);
+            hist.push(201);
+            push_int(&mut hist, i * i);
+            hist.push(202);
+        }
+        let pred = predict_spans_core(&hist, 12, 1, 2, dec, enc).unwrap();
+        // {"a": 5 ,"b": 2 5 }, {"a": 6 ,"b": 3 6 },
+        assert_eq!(pred, vec![200, 105, 201, 102, 105, 202, 200, 106, 201, 103, 106, 202]);
+
+        // Mid-number split boundary: tip ends with {"a": 5 ,"b": 2 (first digit of 25!)
+        hist.extend_from_slice(&[200, 105, 201, 102]);
+        let pred_mid = predict_spans_core(&hist, 8, 1, 2, dec, enc).unwrap();
+        // Must complete '5' then "}," then {"a": 6 ,"b": 3 6 },
+        assert_eq!(pred_mid, vec![105, 202, 200, 106, 201, 103, 106, 202]);
+    }
+
+    #[test]
+    fn pattern_spec_bails_on_non_polynomial_values() {
+        let dec = |tid: i32| -> Option<String> {
+            match tid {
+                100..=109 => Some(((b'0' + (tid - 100) as u8) as char).to_string()),
+                200 => Some("id=".to_string()),
+                201 => Some(";".to_string()),
+                _ => None,
+            }
+        };
+        let enc = |s: &str| -> Option<Vec<i32>> {
+            Some(s.bytes().map(|b| 100 + (b - b'0') as i32).collect())
+        };
+        // Non-polynomial sequence: 1, 2, 4, 8 (exponential: d2_a=2 != d2_b=1) -> must NOT hallucinate!
+        let mut hist = Vec::new();
+        for &v in &[1i64, 2, 4, 8] {
+            hist.push(200);
+            for b in v.to_string().bytes() {
+                hist.push(100 + (b - b'0') as i32);
+            }
+            hist.push(201);
+        }
+        assert!(predict_spans_core(&hist, 8, 1, 2, dec, enc).is_none());
     }
 }

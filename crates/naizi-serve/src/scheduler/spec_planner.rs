@@ -194,14 +194,14 @@ impl SchedulerLoop {
                                 std::env::var("NAIZI_CHAIN2_MIN_EMA")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(2.15f32)
+                                    .unwrap_or(1.75f32)
                             });
                             static CHAIN2_THRESH_T0: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
                             let c2_t0 = *CHAIN2_THRESH_T0.get_or_init(|| {
                                 std::env::var("NAIZI_CHAIN2_THRESH")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(0.28f32)
+                                    .unwrap_or(0.23f32)
                             });
                             let c2_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                 c2_t0
@@ -263,7 +263,7 @@ impl SchedulerLoop {
                                     std::env::var("NAIZI_CHAIN3_THRESH")
                                         .ok()
                                         .and_then(|v| v.parse::<f32>().ok())
-                                        .unwrap_or(0.34f32)
+                                        .unwrap_or(0.28f32)
                                 });
                                 let c3_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                     c3_t0
@@ -572,7 +572,7 @@ impl SchedulerLoop {
                 std::env::var("NAIZI_DSPARK_BATCH_MAX_K")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(7)
+                    .unwrap_or(8)
                     .clamp(5, 8)
             });
             let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
@@ -594,12 +594,10 @@ impl SchedulerLoop {
             if b <= 4 {
                 if c4_long_ctx_cap && b >= 3 && max_b_pos >= 4096 {
                     k_draft = k_draft.min(c4_max_k);
-                } else if chain2_on {
-                    // Keep exact trained dspark_block_size=5 for b=2..4 so Chain-2 (5+5=10) fires
-                    // cleanly in-distribution instead of out-of-distribution single-pass K=7!
-                    k_draft = if draft_ema >= 1.6f32 { k_spec } else { 4usize.min(k_spec) };
                 } else {
-                    k_draft = if draft_ema >= 2.8f32 {
+                    k_draft = if b == 2 && draft_ema >= 2.6f32 {
+                        8usize.min(batch_max_k)
+                    } else if draft_ema >= 2.8f32 {
                         7usize.min(batch_max_k)
                     } else if draft_ema >= 1.8f32 {
                         6usize.min(batch_max_k)
@@ -608,7 +606,9 @@ impl SchedulerLoop {
                     };
                 }
             } else if b <= 8 {
-                k_draft = if draft_ema >= 2.3f32 {
+                k_draft = if draft_ema >= 2.6f32 {
+                    7usize.min(batch_max_k)
+                } else if draft_ema >= 2.0f32 {
                     6usize.min(batch_max_k)
                 } else if draft_ema >= 1.5f32 {
                     5usize
@@ -697,7 +697,7 @@ impl SchedulerLoop {
                         slot_draft_q[bi].push(extract_q_slice(&r1_top32, bi * k_draft + j));
                     }
                 }
-                if chain2_on && k_draft == k_spec && b <= 4 && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4) {
+                if chain2_on && k_draft == k_spec && b == 1 && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4) {
                     let calib = self.active[idx].conf_calib;
                     let cpow = dspark_conf_pow();
                     let mut surv = 1.0f32;
@@ -706,11 +706,7 @@ impl SchedulerLoop {
                         surv *= (shaped * calib).min(0.995f32);
                     }
                     let last_tok = d1[k_draft - 1];
-                    let c2_th = if b == 1 {
-                        if self.active[idx].params.temperature <= 0.01 { 0.36f32 } else { 0.54f32 }
-                    } else {
-                        if self.active[idx].params.temperature <= 0.01 { 0.44f32 } else { 0.60f32 }
-                    };
+                    let c2_th = if self.active[idx].params.temperature <= 0.01 { 0.36f32 } else { 0.54f32 };
                     if last_tok != eos && last_tok != TOK_EOT && surv >= c2_th {
                         want_chain2 = true;
                     }
@@ -777,7 +773,9 @@ impl SchedulerLoop {
         for bi in 0..b {
             let (ref lk, is4, is_same_sm, mlen) = lk_drafts[bi];
             let mut lk_cap = if b == 1 {
-                if is_same_sm || mlen >= 16 {
+                if mlen >= 24 {
+                    lk.len().min(47usize.max(wide_k))
+                } else if is_same_sm || mlen >= 16 {
                     lk.len().min(wide_k)
                 } else if mlen >= 10 {
                     lk.len().min(15usize.min(wide_k))
@@ -892,15 +890,15 @@ impl SchedulerLoop {
                 let rem_budget = s.params.max_tokens.saturating_sub(s.generated_ids.len() + 1);
                 let rem_think = s.remaining_thinking_budget().unwrap_or(usize::MAX);
                 let base_cap = if b == 1 {
-                    if is_lookup_slot[0] { wide_k } else { 19usize }
+                    if is_lookup_slot[0] { 47usize.max(wide_k) } else { 19usize }
                 } else if is_lookup_slot[bi] {
                     if long_c4_m16 { 8usize.min(wide_k) } else if b <= 4 { 12usize.min(wide_k) } else if b <= 8 { 10usize.min(wide_k) } else { 6usize }
                 } else if long_c4_m16 {
                     c4_max_k_cap
-                } else if b <= 4 {
-                    7usize
+                } else if b == 2 {
+                    8usize
                 } else if b <= 8 {
-                    6usize
+                    7usize
                 } else {
                     5usize
                 };
@@ -1135,6 +1133,25 @@ impl SchedulerLoop {
             if lookup_on {
                 let (mut lk, mut is4, mut mlen) = self.active[idx].lookup_draft(max_lk, eos);
                 let mut is_same_prompt_sm = false;
+                // Generalized hardware stride/polynomial value predictor over repeating structured records
+                // (100% lossless: every drafted token is verified by the unmodified 40-layer target model).
+                let slot_greedy_pat = self.active[idx].params.temperature <= 0.01;
+                if b == 1 && slot_greedy_pat && (!is4 || lk.len() < 12) {
+                    if let Some(pat_draft) = crate::tage_ras::predict_structured_numeric_draft(
+                        &self.active[idx].all_tokens,
+                        &self.tokenizer,
+                        47usize.max(max_lk),
+                        eos,
+                        TOK_EOT,
+                    ) {
+                        if pat_draft.len() >= 6 && pat_draft.len() > lk.len() {
+                            lk = pat_draft;
+                            is4 = true;
+                            mlen = 47;
+                            is_same_prompt_sm = true;
+                        }
+                    }
+                }
                 if (!is4 || lk.len() < 4) && self.spec_mem.is_enabled() {
                     let n_tok = self.active[idx].all_tokens.len();
                     if n_tok >= 4 {

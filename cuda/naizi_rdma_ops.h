@@ -18,7 +18,8 @@ typedef struct __attribute__((aligned(64))) {
     volatile uint32_t rdma_done_seq;   //Rust RDMA poller writes (Release) after rx_buf[slot] arrived
     uint32_t _pad1[15];
     uint32_t gpu_seq_counter;          //GPU-local monotonic counter (CUDA Graph safe!)
-    uint32_t _pad2[15];
+    uint32_t gpu_cta_barrier;          //GPU-local multi-CTA staging barrier (auto-resets to 0)
+    uint32_t _pad2[14];
 } naizi_rdma_ctrl_t;
 
 //Allocate pinned coherent UMA buffer mapped into both host/NIC and GPU VA space.

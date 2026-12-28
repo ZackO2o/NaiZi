@@ -1261,6 +1261,20 @@ pub(crate) async fn completions_handler(
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let p_tok_cnt = prompt_tokens.len() as u64;
+    let (echo_tok_strs, echo_tok_offs) = if prompt_echo_logprobs {
+        let mut ts = Vec::with_capacity(prompt_tokens.len());
+        let mut offs = Vec::with_capacity(prompt_tokens.len());
+        let mut cur_off = 0usize;
+        for &tid in &prompt_tokens {
+            let s = st.tokenizer.decode(&[tid as u32], false).unwrap_or_default();
+            offs.push(cur_off);
+            cur_off += s.len();
+            ts.push(s);
+        }
+        (ts, offs)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let prediction_tokens = extract_prediction_tokens(&st.tokenizer, req.prediction.as_ref());
     if st.req_tx.send(PendingRequest { prompt_tokens, prediction_tokens, shared_prefix_len: None, cache_salt: eff_cache_salt, images: Vec::new(), params, tx }).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Engine unavailable"}))).into_response();
@@ -1319,9 +1333,17 @@ pub(crate) async fn completions_handler(
                     TokenEvent::PromptLogprobs { token_logprobs } => {
                         let echo_txt = echo_s.as_deref().unwrap_or("");
                         byte_off += echo_txt.len();
+                        let mut lp_obj = json!({
+                            "tokens": echo_tok_strs,
+                            "token_logprobs": token_logprobs,
+                            "text_offset": echo_tok_offs,
+                        });
+                        if want_lp_top > 0 {
+                            lp_obj["top_logprobs"] = json!(vec![Value::Null; token_logprobs.len()]);
+                        }
                         let chunk = json!({
                             "id": req_id, "object": "text_completion", "created": created, "model": model,
-                            "choices": [{"text": echo_txt, "index": 0, "logprobs": {"token_logprobs": token_logprobs}, "finish_reason": Value::Null}]
+                            "choices": [{"text": echo_txt, "index": 0, "logprobs": lp_obj, "finish_reason": Value::Null}]
                         });
                         let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
                     }
@@ -1403,8 +1425,25 @@ pub(crate) async fn completions_handler(
     }
     let mut choice0 = json!({"text": text, "index": 0, "finish_reason": finish_reason});
     if let Some(mut lps) = echoed_lps {
+        let n_echo = lps.len();
+        let mut all_tokens = echo_tok_strs;
+        all_tokens.resize(n_echo, String::new());
+        all_tokens.extend(gen_tokens);
+        let mut all_offsets = echo_tok_offs;
+        all_offsets.resize(n_echo, base_off);
+        all_offsets.extend(gen_offsets);
         lps.extend(gen_lps);
-        choice0["logprobs"] = json!({"token_logprobs": lps});
+        let mut lp_obj = json!({
+            "tokens": all_tokens,
+            "token_logprobs": lps,
+            "text_offset": all_offsets,
+        });
+        if want_lp_top > 0 {
+            let mut all_tops = vec![Value::Null; n_echo];
+            all_tops.extend(gen_tops);
+            lp_obj["top_logprobs"] = json!(all_tops);
+        }
+        choice0["logprobs"] = lp_obj;
     } else if want_lp {
         let mut lp_obj = json!({
             "tokens": gen_tokens,
