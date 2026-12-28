@@ -414,7 +414,8 @@ fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_
         gain_c[2] = surv_c1 + surv_c1 * inp.tree_c_confs[1];
     }
     let _ = inp.is_greedy;
-    let ka_floor = 1usize;
+    // Prevent premature ka=1 truncation when D-Spark already paid for a 5-token draft.
+    let ka_floor = if lim_a >= 2 && cal_confs[0] >= 0.30f32 { 2usize } else { 1usize };
     let mut best = (0usize, 0usize, 0usize, 0usize, 0.0f32);
     let mut best_u = 1.0f32 / step_cost_ms(1);
     for ka in ka_floor..=lim_a {

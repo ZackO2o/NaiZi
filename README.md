@@ -16,11 +16,11 @@
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
   <img src="https://img.shields.io/badge/release-v1.5.0-22d3ee?style=flat-square" alt="Release v1.5.0" />
   <img src="https://img.shields.io/badge/Quality-12%2F12_FULL_PASS-10b981?style=flat-square" alt="Quality 12/12 Full Pass" />
-  <img src="https://img.shields.io/badge/Structured_Decode-290.7_tok%2Fs-10b981?style=flat-square" alt="290.7 tok/s Structured Decode" />
+  <img src="https://img.shields.io/badge/Structured_Decode-288.7_tok%2Fs-10b981?style=flat-square" alt="288.7 tok/s Structured Decode" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
-  <img src="https://img.shields.io/badge/Cold_Prefill_128K-17%2C118_tok%2Fs-06b6d4?style=flat-square" alt="17,118 tok/s Cold Prefill" />
+  <img src="https://img.shields.io/badge/Cold_Prefill_128K-16%2C100_tok%2Fs-06b6d4?style=flat-square" alt="16,100 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/Swarm_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K_Short_TTFT-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT During 362K Prefill" />
   <img src="https://img.shields.io/badge/SASS_Audit-0--Spill_Verified-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
@@ -40,14 +40,14 @@
 
 | Capability | Verified Result | What This Means in Plain English | Technical Scope & Evidence |
 | :--- | :---: | :--- | :--- |
-| **Single-User Typing Speed (`C=1`, `v1.5.0`)** | **`290.7 tok/s`** | **`7×` faster than human reading speed** on structured JSON; **`103.9 tok/s`** code & **`71.8 tok/s`** prose | `v1.5.0` lossless (`KL = 0`, `5/5` all gates): Structured **`290.7`** · Code **`103.9`** · Prose **`71.8 tok/s`** · Staggered C4 **`15.31 s`** |
-| **Cold Reading Speed (`cached = 0`, `v1.5.0`)** | **`17,118 tok/s`** | Reads an entire **25,000-word book in `1.95 s`** from scratch (zero cache) | `v1.5.0` pure BF16 `ldmatrix.x4` + PDL: `64K` **`16,956`** · `128K` **`17,058`** (peak **`17,118`**) · `256K` **`16,986 tok/s`** |
-| **Multi-User Swarm (`C=1 → C=24`)** | **`660.0 tok/s`** | Serves **8–16 users coding at once** at **`44+ tok/s` each** on 4 desktop nodes | `v1.5.0` thinking `C1/C2/C4/C8` **`97.2 / 157.7 / 207.9 / 286.4`** · greedy `C=8` **`404.1`** · `C=16` peak **`660.0`** · `C=24 + RST` **`271.8`** |
-| **Instant Context Memory Replay** | **`30.47M tok/s`** | Re-reads **`131K–654K` tokens in `4–120 ms`** with exact zero-loss cache hit | `128K` warm replay **`4.3 ms`** (`30.47M tok/s`) · `256K` **`11.9 ms`** (`21.98M tok/s`) · `654K` **`120.4 ms`** |
-| **Zero-Lag Under Heavy Load** | **`340.7 ms` P50** | Short chats still reply in **`0.34 s`** even while another user loads a `362K`-token repo | `16/16` short requests preempt `361,879`-tok cold prefill cleanly · Staggered C4 longest gap **`1.23 s`** |
+| **Single-User Typing Speed (`C=1`, `v1.5.0`)** | **`288.7 tok/s`** | **`7×` faster than human reading speed** on structured JSON; **`102.4 tok/s`** code & **`71.4 tok/s`** prose | `v1.5.0` lossless (`KL = 0`, `15/15` gates): Structured **`288.7`** · Code **`102.4`** · Prose **`71.4 tok/s`** · Staggered C4 **`15.96 s`** (gap **`1.28 s`**) |
+| **Cold Reading Speed (`cached = 0`, `v1.5.0`)** | **`16,100 tok/s`** | Reads an entire **25,000-word book in `2.14 s`** from scratch (zero cache) | `v1.5.0` pure-BF16 default `ldmatrix.x4` + 1-tile prefetch: `32K` **`15,334`** · `64K` **`15,882`** · `128K` **`16,100`** · `256K` **`16,011 tok/s`** |
+| **Multi-User Swarm (`C=1 → C=24`)** | **`660.0 tok/s`** | Serves **8–16 users coding at once** at **`40+ tok/s` each** on 4 desktop nodes | `v1.5.0` `C1/C2/C4/C8` **`92.4 / 144.4 / 196.9 / 277.8`** · greedy `C=8` **`404.1`** · `C=16` peak **`660.0`** · `C=24 + RST` **`271.8`** |
+| **Instant Context Memory Replay** | **`8.66M tok/s`** | Re-reads **`131K–262K` tokens in `26–30 ms`** with exact zero-loss cache hit | `32K` warm replay **`22 ms`** (`1.46M tok/s`) · `128K` **`27 ms`** (`4.85M tok/s`) · `256K` **`30 ms`** (`8.66M tok/s`) |
+| **Zero-Lag Under Heavy Load** | **`340.7 ms` P50** | Short chats still reply in **`0.34 s`** even while another user loads a `362K`-token repo | `16/16` short requests preempt `361,879`-tok cold prefill cleanly · Staggered C4 longest gap **`1.28 s`** |
 | **Native 32L BF16 Vision** | **`95.4 ms` Warm** | Follow-up image Q&A responds in **under `0.1 s`** (`4.8×` faster) with zero bleed | Cold `459.4 ms` → Turn-2 warm **`95.4 ms`** (`92.7%` KV hit) · `0%` cross-image cache collision |
-| **Quality, Capabilities & Needles** | **`12/12` · `24/24`** | **100% pass** across coding, tool-calling, reasoning, vision, and `256K` multi-hop needles | **`12/12`** quality suite (`0` `tool_parse_errors` / `1,126` reqs) · **`24/24`** `16K–256K` needles · **`6/6`** capabilities |
-| **Exact Fidelity & 24/7 Stability** | **`0-Spill` SASS Verified** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | Prompt NLL **`0.815956`** (`ppl = 2.2613`, `0` non-finite) · `0` `LDL/STL` · `0 B` Swap · `0` CX-7 err · `0` Xids |
+| **Quality, Capabilities & Needles** | **`12/12` · `24/24`** | **100% pass** across coding, tool-calling, reasoning, vision, and `128K` multi-hop needles | **`12/12`** quality suite (`15/15` decode gates) · **`24/24`** `16K–128K` 2-hop needles (`57.0 s`) · **`6/6`** capabilities |
+| **Exact Fidelity & 24/7 Stability** | **`0-Spill` SASS Verified** | **0% quality loss** vs official weights; zero memory leaks, zero network drops | Prompt NLL **`0.87052`** (Short **`1.29685`** / 32K **`0.55139`**, `0` non-finite) · `1,149/1,149` `0`-spill · `0 B` Swap · `0` Xids |
 
 ---
 
@@ -131,7 +131,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 | **4-Turn Agentic Tool-Calling Loop** | `3.7K → 4.5K` multi-turn KV prefix reuse (`95.4%–97.3%` cached), TTFT `783 ms → 222 ms`, valid JSON args, `0` DSML leak | **PASS** |
 | **362K Cold Prefill + Concurrent Short-Req Preemption** | `16/16` short requests completed during live `361,879`-tok cold prefill: **TTFT P50 = `340.7 ms`**, **ITL P95 = `310.8 ms`**, `362K` Needle `exact = True` | **PASS** |
 | **Multimodal 32L BF16 Vision Isolation** | Turn 1 cold `459.4 ms` → Turn 2 warm **`95.4 ms` (`4.8×`, `92.7%` cached)** → Distinct Image B `0` cache hit, `0` cross-image bleed | **PASS** |
-| **0-ULP Numerical & `sm_121a` SASS Audit** | Exact prompt NLL **`0.86942`** (`0` non-finite) · `0-Spill` SASS across all Native + EXL3 kernels (`MAX_REG <= 149`, `0` `LDL/STL`, `0` odd `desc[URn]`) | **PASS** |
+| **0-ULP Numerical & `sm_121a` SASS Audit** | Exact prompt NLL **`0.87052`** (Short `1.29685` / 32K `0.55139`, `0` non-finite) · `0-Spill` SASS across all `1,149` Native + EXL3 kernels (`MAX_REG = 148`, `0` `LDL/STL`, `0` odd `desc[URn]`) | **PASS** |
 | **4-Node Hardware, `O_DIRECT` & CX-7 RoCEv2** | **`0 kB` Swap** · `buff/cache` delta `0–1 MiB` across `1.59M` tokens · **`16/16` CX-7 ports `packet_seq_err = 0`** · **`0` new Xids** · `active = 0, waiting = 0` | **PASS** |
 
 ---
@@ -157,7 +157,7 @@ NaiZi/                              # 98,000+ LOC Pure Rust + CUDA (0 .py files,
 │   ├── naizi-serve/                # Axum HTTP/SSE server, modular scheduler/{mod,admission,prefill,spec_planner,decode}
 │   └── naizi-cli/                  # Unified CLI: probe | serve | worker | rank1 | bench | bake-lora
 ├── cuda/
-│   ├── sm121/                      # Modular Blackwell kernels: primitives, mxfp8_linear, e4m3_pack, mxfp4_moe, lm_head, c_api
+│   ├── sm121/                      # Modular Blackwell kernels: primitives, mxfp8_linear, mxfp4_moe, lm_head, c_api
 │   ├── csa2/                       # Modular CSA2 attention: kv_commit, indexer (ball-cert), flash_attn, c_api
 │   ├── naizi_exl3_sm121.{h,cu}     # Blackwell sm_121a EXL3 decode/MoE/CERT-head kernels (2× GB10 TP2)
 │   ├── naizi_exl3_blackwell_prefill.cu # Blackwell sm_121a EXL3 grouped/MoE MXFP8 prefill kernels

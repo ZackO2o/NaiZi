@@ -108,10 +108,6 @@ impl<'a> ForwardCtx<'a> {
                     static ZC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     *ZC.get_or_init(|| std::env::var("NAIZI_SP4_ZEROCOPY_AG").map(|v| v != "0").unwrap_or(true))
                 };
-                let overlap_my_moe = use_zc_ag && m_q >= 2048 && {
-                    static OV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *OV.get_or_init(|| std::env::var("NAIZI_SP4_OVERLAP_MY_MOE").map(|v| v == "1").unwrap_or(false))
-                };
 
                 // 0. Pre-Router Zero-Copy AG #1: x_q8 + x_sf (99.1% of payload!) is ALREADY in ag_tx -> fire BEFORE Router!
                 //    Overlaps BOTH moe_router_sp4 + shared_mlp behind 800GbE wire AND eliminates 130 MB/L unpack copy!
@@ -277,27 +273,6 @@ impl<'a> ForwardCtx<'a> {
                 }
                 prof_mark!(prof, stream, p_rtr_sh);
 
-                // 3b. Overlap my_rank's local m_q MoE (~8.5 ms/L!) behind AG #1 (x_q8+x_sf, 8.95 ms/L over PCIe Gen5 x4)!
-                //     100% hides AG #1 wire latency AND computes my_local_bf16 directly into d_sub_out[0..m_q] (-25% gather)!
-                if overlap_my_moe {
-                    cuda_check(
-                        naizi_mxfp4_moe_prequant_mxfp8_to_bf16(
-                            x_act_my, x_sf_my,
-                            s.d_topk_ids.add(my_start * topk_u),
-                            s.d_topk_wts.add(my_start * topk_u),
-                            r_exp.w1_ptrs, r_exp.s1_ptrs,
-                            r_exp.w3_ptrs, r_exp.s3_ptrs,
-                            r_exp.w2_ptrs, r_exp.s2_ptrs,
-                            s.d_sub_out as *mut c_void,
-                            s.d_moe_group_scratch,
-                            m_q, topk_u as i32, h, r_exp.inter,
-                            r_exp.exp_start, r_exp.exp_count, tc.swiglu_limit, stream,
-                        ),
-                        "moe_sp4_my_local_overlap",
-                    )?;
-                    prof_mark!(prof, stream, p_moe);
-                }
-
                 if use_zc_ag {
                     // Wait AG #1 (x_q8 + x_sf in slot S), then tiny AG #2 (ids + wts, 0.4 MB in slot S^1)!
                     r.rs_mxfp8_wait_only(stream)?;
@@ -332,43 +307,11 @@ impl<'a> ForwardCtx<'a> {
                     && !(has_dspark && (37..=39).contains(&next_lid));
 
                 if use_2half_rs {
-                    let use_banded_w2 = rs_fp8
-                        && use_zc_ag
-                        && (h & 511) == 0
-                        && m_q >= 1024
-                        && {
-                            static BW2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                            *BW2.get_or_init(|| std::env::var("NAIZI_SP4_BANDED_W2").map(|v| v == "1").unwrap_or(false))
-                        };
-                    let my_local_buf = if overlap_my_moe { std::ptr::null_mut() } else { s.d_sub_out as *mut c_void };
-                    if use_banded_w2 {
-                        // 4. L2-Resident Banded W2 + Fused 2-Half Ping-Pong RS Gather (0-ULP, eliminates 246-492 MB/L w2_sorted DRAM!)
+                    let my_local_buf = s.d_sub_out as *mut c_void;
+                    if use_zc_ag {
                         let (rx_p0, rx_p1, rx_n0, rx_n1, rx_o0, rx_o1, ag_ctrl) = r.ag_rx_ptrs_and_ctrl();
                         let sf_off = ((b0 as usize) + 15) & !15;
-                        let split_flags = if overlap_my_moe { 1 | 2 } else { 1 };
-                        cuda_check(
-                            naizi_mxfp4_moe_prequant_mxfp8_w2_banded_2half_rs_split4(
-                                x_act_my, x_sf_my,
-                                rx_p0, rx_p1, rx_n0, rx_n1, rx_o0, rx_o1, ag_ctrl,
-                                w.rank as i32, m_q, sf_off, split_flags,
-                                s.d_topk_ids, s.d_topk_wts,
-                                r_exp.w1_ptrs, r_exp.s1_ptrs,
-                                r_exp.w3_ptrs, r_exp.s3_ptrs,
-                                r_exp.w2_ptrs, r_exp.s2_ptrs,
-                                s.d_moe_group_scratch,
-                                my_local_buf,
-                                rs_tx_prev, rs_tx_next, rs_tx_opp, rs_ctrl, rs_tx_half_bytes,
-                                h0, h1,
-                                m, topk_u as i32, h, r_exp.inter,
-                                r_exp.exp_start, r_exp.exp_count, tc.swiglu_limit, stream,
-                            ),
-                            "moe_sp4_mxfp8_w2_banded_2half_rs_split4",
-                        )?;
-                        prof_mark!(prof, stream, p_moe);
-                    } else if use_zc_ag {
-                        let (rx_p0, rx_p1, rx_n0, rx_n1, rx_o0, rx_o1, ag_ctrl) = r.ag_rx_ptrs_and_ctrl();
-                        let sf_off = ((b0 as usize) + 15) & !15;
-                        let split_flags = if overlap_my_moe { 1 | 2 } else { 1 };
+                        let split_flags = 1;
                         cuda_check(
                             naizi_mxfp4_moe_prequant_mxfp8_w2_stage_split4(
                                 x_act_my, x_sf_my,
@@ -402,8 +345,7 @@ impl<'a> ForwardCtx<'a> {
                     }
 
                     // 5. 3-Slice Unequal Ping-Pong Overlapped MXFP8 Reduce-Scatter + mHC Post + Next Pre!
-                    //    (When `use_banded_w2` is active, both halves h0/h1 are ALREADY packed in rs_tx slots a & b!)
-                    let use_3slice_rs = !use_banded_w2 && {
+                    let use_3slice_rs = {
                         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         *ON.get_or_init(|| std::env::var("NAIZI_SP4_3SLICE_RS").map(|v| v != "0").unwrap_or(true))
                     } && h0_cfg == 0 && m_q >= 2048;
@@ -533,17 +475,6 @@ impl<'a> ForwardCtx<'a> {
                         r.rs_mxfp8_wait_only(stream)?;
                         prof_mark!(prof, stream, p_rs_wait);
                         run_post_half(slices[n - 1].0, slices[n - 1].1, 0)?;
-                    } else if use_banded_w2 {
-                        r.rs_mxfp8_signal_only(h0, h, stream)?;
-                        prof_mark!(prof, stream, p_sig0);
-                        r.rs_mxfp8_wait_only(stream)?;
-                        r.rs_mxfp8_signal_only(h1, h, stream)?;
-                        prof_mark!(prof, stream, p_rs_wait);
-                        run_post_half(0, h0, 1)?;
-                        prof_mark!(prof, stream, p_rdma_ffn);
-                        r.rs_mxfp8_wait_only(stream)?;
-                        prof_mark!(prof, stream, p_rs_wait);
-                        run_post_half(h0, h1, 0)?;
                     } else if use_3slice_rs {
                         let s0 = ((m_q * 3 / 10) + 15) & !15;
                         let s2 = s0;

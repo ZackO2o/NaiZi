@@ -198,7 +198,7 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
             ParallelMode::Pp2 => "2x NVIDIA DGX Spark GB10 Asymmetric PP2 (L0-19+Engram / L20-39+Head+DSpark) + Dual-Rail 200GbE CX-7 Pipeline",
         },
         "dspark_enabled": st.has_dspark && st.cfg.enable_dspark,
-        "strict_bf16": std::env::var("NAIZI_STRICT_BF16_ATTN").map(|v| !v.is_empty() && v != "0").unwrap_or(false),
+        "strict_bf16": std::env::var("NAIZI_STRICT_BF16_ATTN").map(|v| v != "0").unwrap_or(true),
         "engram_uring_ready": st.engram_warm.load(Ordering::Relaxed),
         "vision_enabled": st.has_vision,
         "max_slots": st.max_slots,
@@ -1218,7 +1218,7 @@ pub(crate) async fn completions_handler(
         }
         Value::String(s) => {
             prompt_tokens.reserve(s.len() / 4 + 8);
-            let add_bos = req.add_special_tokens.unwrap_or(true);
+            let add_bos = req.add_special_tokens.unwrap_or(false);
             if let Err(e) = crate::template::encode_text_chunked_fast(&st.tokenizer, s.as_str(), &mut prompt_tokens) {
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response();
             }
@@ -1229,7 +1229,7 @@ pub(crate) async fn completions_handler(
         Value::Array(arr) => {
             let s = arr.first().and_then(|v| v.as_str()).unwrap_or("");
             prompt_tokens.reserve(s.len() / 4 + 8);
-            let add_bos = req.add_special_tokens.unwrap_or(true);
+            let add_bos = req.add_special_tokens.unwrap_or(false);
             if let Err(e) = crate::template::encode_text_chunked_fast(&st.tokenizer, s, &mut prompt_tokens) {
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response();
             }

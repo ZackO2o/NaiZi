@@ -475,7 +475,7 @@ impl NaiZiEngine {
         let t0 = Instant::now();
         let pad = self.cfg.pad_token_id;
         let warm_tok = if pad == 1 { 2 } else { 1 };
-        let ctx0_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 28, 32, 40, 48, 56];
+        let ctx0_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 28, 32, 40, 48, 56, 64];
         for &m in &ctx0_ms {
             let slots = vec![0i32; m];
             let toks = vec![warm_tok; m];
@@ -507,11 +507,16 @@ impl NaiZiEngine {
             let _ = self.draft_dspark_batch_chain2(&[(0, warm_tok, 15, 20)], &[DsparkSampleParams::greedy()]);
             let _ = self.draft_dspark_batch_chain_round(&[(0, warm_tok, 15, 25)], &[DsparkSampleParams::greedy()], 3);
             let _ = self.draft_dspark_batch_chain_round(&[(0, warm_tok, 15, 30)], &[DsparkSampleParams::greedy()], 4);
-            // Pre-warm B=2 & B=4 D-Spark graphs so Staggered C4 ramp has zero cold captures
-            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15), (0, warm_tok, 15)], 4, &[DsparkSampleParams::greedy(); 2]);
-            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15), (0, warm_tok, 15)], 5, &[DsparkSampleParams::greedy(); 2]);
-            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 4], 4, &[DsparkSampleParams::greedy(); 4]);
-            let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 4], 5, &[DsparkSampleParams::greedy(); 4]);
+            // Pre-warm B=2, B=4 & B=8 D-Spark graphs so C2/C4/C8 ramps have zero cold captures
+            for k in [4usize, 5, 6, 7, 8] {
+                let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 2], k, &[DsparkSampleParams::greedy(); 2]);
+            }
+            for k in [4usize, 5, 6, 7] {
+                let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 4], k, &[DsparkSampleParams::greedy(); 4]);
+            }
+            for k in [4usize, 5, 6, 7] {
+                let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 8], k, &[DsparkSampleParams::greedy(); 8]);
+            }
         }
         // Populate 512 + 512 tokens on slot 0 (~110 ms) to pre-capture ctx_b=1 (`512..1023`), ctx_b=2 (`1024..8191`),
         // and ctx_b=3 (`8192..24575`, tight L2-hot C4 16K bucket; freed cleanly by `reset_slot(0)`).

@@ -165,13 +165,6 @@ impl LocalGpuRunner {
                     "prepack s13_u32",
                 )?;
             }
-            let pack12_rtr = std::env::var("NAIZI_ROUTER_PACK12").map(|v| v == "1").unwrap_or(false);
-            if pack12_rtr && !lw.gate_w_bf16.is_null() {
-                cuda_check(
-                    unsafe { naizi_prepack_router_pack12_bf16(lw.gate_w_bf16 as *const c_void, cfg.text_config.n_routed_experts as i32, h_dim, stream) },
-                    "prepack router_pack12",
-                )?;
-            }
         }
         if is_native {
             let g_local = (cfg.text_config.o_groups / weights.world_size) as i32;
@@ -180,12 +173,8 @@ impl LocalGpuRunner {
             if weights.world_size == 4 {
                 cuda_check(unsafe { naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(stream) }, "prewarm_prefill_sp4_lt")?;
             }
-            let pack_e4m3_on = std::env::var("NAIZI_LOSSLESS_E4M3_PACK").map(|v| v == "1").unwrap_or(false);
             let precache_fp8 = |f: Fp8Weight| -> Result<()> {
                 cuda_check(unsafe { naizi_fp8_block32_mxfp8_precache_wsf(f.s, f.n, f.k, stream) }, "precache_wsf")?;
-                if pack_e4m3_on && (f.n & 31) == 0 && (f.k & 63) == 0 && f.n >= 512 && f.k >= 512 {
-                    cuda_check(unsafe { naizi_e4m3_lossless_prepack(f.w, f.n, f.k, stream) }, "prepack_e4m3_lossless")?;
-                }
                 Ok(())
             };
             let precache_lin = |lin: LinearWeight| -> Result<()> {
@@ -241,12 +230,6 @@ impl LocalGpuRunner {
                     cuda_check(
                         unsafe { naizi_mxfp4_prepack_s13_u32(r_exp.s1_ptrs, r_exp.s3_ptrs, r_exp.exp_count, h_dim, r_exp.inter, stream) },
                         "prepack dsp s13_u32",
-                    )?;
-                }
-                if std::env::var("NAIZI_ROUTER_PACK12").map(|v| v == "1").unwrap_or(false) && !lw.gate_w_bf16.is_null() {
-                    cuda_check(
-                        unsafe { naizi_prepack_router_pack12_bf16(lw.gate_w_bf16 as *const c_void, cfg.text_config.dspark_n_routed_experts as i32, h_dim, stream) },
-                        "prepack dsp router_pack12",
                     )?;
                 }
                 if dsp_fp4 {
@@ -636,18 +619,28 @@ impl LocalGpuRunner {
 
         unsafe {
             cuda_check(cudaStreamSynchronize(self.stream), "swap_lora sync")?;
-            for (_, ge) in self.graphs.drain() {
-                let _ = cudaGraphExecDestroy(ge);
-            }
-            for (_, ges) in self.split_graphs.drain() {
-                for ge in ges {
-                    let _ = cudaGraphExecDestroy(ge);
+            self.graphs.retain(|k, ge| {
+                if k.5 {
+                    let _ = cudaGraphExecDestroy(*ge);
+                    false
+                } else {
+                    true
                 }
-            }
+            });
+            self.split_graphs.retain(|k, ges| {
+                if k.4 {
+                    for ge in ges.iter() {
+                        let _ = cudaGraphExecDestroy(*ge);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
         }
-        self.graph_lru.clear();
-        self.split_graph_lru.clear();
-        self.transient_graph_hits.clear();
+        self.graph_lru.retain(|k| !k.5);
+        self.split_graph_lru.retain(|k| !k.4);
+        self.transient_graph_hits.retain(|k, _| !k.5);
         self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
         self.weights.lora = new_adapter;
 
@@ -700,18 +693,28 @@ impl LocalGpuRunner {
         // SAFETY: Stream and graphs are exclusively owned by `LocalGpuRunner`.
         unsafe {
             cuda_check(cudaStreamSynchronize(self.stream), "swap_lora_bytes sync")?;
-            for (_, ge) in self.graphs.drain() {
-                let _ = cudaGraphExecDestroy(ge);
-            }
-            for (_, ges) in self.split_graphs.drain() {
-                for ge in ges {
-                    let _ = cudaGraphExecDestroy(ge);
+            self.graphs.retain(|k, ge| {
+                if k.5 {
+                    let _ = cudaGraphExecDestroy(*ge);
+                    false
+                } else {
+                    true
                 }
-            }
+            });
+            self.split_graphs.retain(|k, ges| {
+                if k.4 {
+                    for ge in ges.iter() {
+                        let _ = cudaGraphExecDestroy(*ge);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
         }
-        self.graph_lru.clear();
-        self.split_graph_lru.clear();
-        self.transient_graph_hits.clear();
+        self.graph_lru.retain(|k| !k.5);
+        self.split_graph_lru.retain(|k| !k.4);
+        self.transient_graph_hits.retain(|k, _| !k.5);
         self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
         let summary = (
             adapter.name.clone(),

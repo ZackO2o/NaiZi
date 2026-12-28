@@ -257,11 +257,21 @@ impl SchedulerLoop {
                             && yoco_cfg_keep > 0
                             && s.shared_prefix_len.is_none();
                         let calc_chunk_end = |st: usize, prompt_len: usize| -> usize {
-                            // Prefix-Aligned YOCO Chunking for TP4: emit the unaligned `prompt_len % 64` prefix
-                            // FIRST with `yoco_keep=0` (L0..L19 only, ~12-22ms!), leaving ALL subsequent chunks
-                            // 100% 64-aligned SP4 (`m_q % 16 == 0`) with ZERO 40-layer residual tail chunk!
-                            if allow_prefix_align && st == 0 && prompt_len >= 4096 && (prompt_len & 63) != 0 {
-                                return prompt_len & 63;
+                            // Prefix-Aligned YOCO Chunking for TP4: emit small `prompt_len % chunk_cap` (<= 512)
+                            // or `prompt_len & 63` prefix FIRST with `yoco_keep=0` (L0..L19 only, ~15-30ms!),
+                            // leaving ALL subsequent chunks exact 32768-aligned SP4 (ZERO 16K split penalty on 32K/64K/128K/256K!).
+                            if allow_prefix_align && st == 0 && prompt_len >= 4096 {
+                                let rem_cap = if chunk_cap >= 4096 && prompt_len > chunk_cap {
+                                    prompt_len % chunk_cap
+                                } else {
+                                    0
+                                };
+                                if rem_cap > 0 && rem_cap <= 512 {
+                                    return rem_cap;
+                                }
+                                if (prompt_len & 63) != 0 {
+                                    return prompt_len & 63;
+                                }
                             }
                             let mut en = balance_continuation_chunk_end(st, prompt_len, chunk_cap);
                             if en == prompt_len && (en - st) > 1024 {

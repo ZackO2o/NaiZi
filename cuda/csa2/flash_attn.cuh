@@ -2937,47 +2937,58 @@ void csa2_flash_attn_sp4_64h_bf16_kernel(
     const int v_ld_c8_off = lane >> 4;
     const int v_ld_swz    = lane & 7;
 
+    auto prefetch_kv_tile = [&](int k_base, float4& kv0, float4& kv1, uint8_t& vld) {
+        const int rem_k = min(16, total_keys - k_base);
+        const int j = wid;
+        if (j < rem_k) {
+            const int ki = k_base + j;
+            if (ki < win_len) {
+                const int in_m = s_win_m_map[ki];
+                const __nv_bfloat16* kv_ptr = (in_m >= 0)
+                    ? (kv_win_cur + static_cast<size_t>(in_m) * kHeadDim)
+                    : (ring_base + static_cast<size_t>((win_start + ki) & (kSwaWin - 1)) * kHeadDim);
+                const float4* kp4 = reinterpret_cast<const float4*>(kv_ptr + d16_lane);
+                kv0 = __ldg(kp4 + 0);
+                kv1 = __ldg(kp4 + 1);
+                vld = 1u;
+            } else {
+                const int c_idx = tk_row[ki - win_len];
+                if (c_idx >= 0) {
+                    float kv_f[16];
+                    const size_t entry = csa_paged_entry(kv_page_table, slot, kv_src_idx, max_pages, c_idx);
+                    csa_load_paged_comp_kv_16(pool_ckv_q, pool_ckv_sf, entry, lane, kv_f);
+                    __nv_bfloat162 b2[8];
+                    #pragma unroll
+                    for (int ii = 0; ii < 8; ++ii) b2[ii] = __floats2bfloat162_rn(kv_f[2 * ii], kv_f[2 * ii + 1]);
+                    kv0 = reinterpret_cast<const float4*>(b2)[0];
+                    kv1 = reinterpret_cast<const float4*>(b2)[1];
+                    vld = 1u;
+                } else {
+                    kv0 = make_float4(0, 0, 0, 0);
+                    kv1 = make_float4(0, 0, 0, 0);
+                    vld = 0u;
+                }
+            }
+        } else {
+            kv0 = make_float4(0, 0, 0, 0);
+            kv1 = make_float4(0, 0, 0, 0);
+            vld = 0u;
+        }
+    };
+
+    float4 cur_kv0 = make_float4(0, 0, 0, 0), cur_kv1 = make_float4(0, 0, 0, 0);
+    uint8_t cur_vld = 0u;
+    if (total_keys > 0) {
+        prefetch_kv_tile(0, cur_kv0, cur_kv1, cur_vld);
+    }
+
     for (int k0 = 0; k0 < total_keys; k0 += 16) {
         const int rem = min(16, total_keys - k0);
 
-        // 2. All 16 warps load 16 KV rows in parallel (1 warp per key, 4x less DRAM/dequant than gqa16!)
-        {
-            const int j = wid;
-            if (j < rem) {
-                const int ki = k0 + j;
-                if (ki < win_len) {
-                    const int in_m = s_win_m_map[ki];
-                    const __nv_bfloat16* kv_ptr = (in_m >= 0)
-                        ? (kv_win_cur + static_cast<size_t>(in_m) * kHeadDim)
-                        : (ring_base + static_cast<size_t>((win_start + ki) & (kSwaWin - 1)) * kHeadDim);
-                    const float4* kp4 = reinterpret_cast<const float4*>(kv_ptr + d16_lane);
-                    *reinterpret_cast<float4*>(&s_kv[j][sw(j, d16_lane)])     = __ldg(kp4 + 0);
-                    *reinterpret_cast<float4*>(&s_kv[j][sw(j, d16_lane + 8)]) = __ldg(kp4 + 1);
-                    if (lane == 0) s_valid[j] = 1u;
-                } else {
-                    const int c_idx = tk_row[ki - win_len];
-                    if (c_idx >= 0) {
-                        float kv_f[16];
-                        const size_t entry = csa_paged_entry(kv_page_table, slot, kv_src_idx, max_pages, c_idx);
-                        csa_load_paged_comp_kv_16(pool_ckv_q, pool_ckv_sf, entry, lane, kv_f);
-                        __nv_bfloat162 b2[8];
-                        #pragma unroll
-                        for (int ii = 0; ii < 8; ++ii) b2[ii] = __floats2bfloat162_rn(kv_f[2 * ii], kv_f[2 * ii + 1]);
-                        *reinterpret_cast<float4*>(&s_kv[j][sw(j, d16_lane)])     = reinterpret_cast<const float4*>(b2)[0];
-                        *reinterpret_cast<float4*>(&s_kv[j][sw(j, d16_lane + 8)]) = reinterpret_cast<const float4*>(b2)[1];
-                        if (lane == 0) s_valid[j] = 1u;
-                    } else {
-                        *reinterpret_cast<float4*>(&s_kv[j][sw(j, d16_lane)])     = make_float4(0, 0, 0, 0);
-                        *reinterpret_cast<float4*>(&s_kv[j][sw(j, d16_lane + 8)]) = make_float4(0, 0, 0, 0);
-                        if (lane == 0) s_valid[j] = 0u;
-                    }
-                }
-            } else {
-                *reinterpret_cast<float4*>(&s_kv[j][sw(j, d16_lane)])     = make_float4(0, 0, 0, 0);
-                *reinterpret_cast<float4*>(&s_kv[j][sw(j, d16_lane + 8)]) = make_float4(0, 0, 0, 0);
-                if (lane == 0) s_valid[j] = 0u;
-            }
-        }
+        // 2. Commit prefetched 16 KV rows into XOR-swizzled SMEM (1 warp per key, 4x less DRAM than gqa16)
+        *reinterpret_cast<float4*>(&s_kv[wid][sw(wid, d16_lane)])     = cur_kv0;
+        *reinterpret_cast<float4*>(&s_kv[wid][sw(wid, d16_lane + 8)]) = cur_kv1;
+        if (lane == 0) s_valid[wid] = cur_vld;
         __syncthreads();
 
         // 3. Pure BF16 Q * K^T via bank-conflict-free ldmatrix.x4 + mma_m16n8k16_f32_bf16 (8 k16 steps/warp)
@@ -3057,7 +3068,7 @@ void csa2_flash_attn_sp4_64h_bf16_kernel(
         }
         __syncthreads();
 
-        // 5. Pure BF16 P * V via bank-conflict-free ldmatrix.x4.trans + mma_m16n8k16_f32_bf16 (8 loads for 16 N-tiles!)
+        // 5. Pure BF16 P * V overlapped with 1-tile-ahead KV global prefetch into registers (0 extra SMEM!)
         {
             const float alpha0 = s_alpha[hr0];
             const float alpha1 = s_alpha[hr1];
@@ -3068,7 +3079,26 @@ void csa2_flash_attn_sp4_64h_bf16_kernel(
             const uint32_t p3 = *reinterpret_cast<const uint32_t*>(&s_p[hr1][tid4 * 2 + 8]);
 
             #pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
+            for (int ni = 0; ni < 4; ++ni) {
+                const int nt0 = ni << 1;
+                const int nt1 = nt0 + 1;
+                const int c8  = c8_start + nt0;
+                uint32_t b0_0, b1_0, b0_1, b1_1;
+                csa_ldmatrix_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_kv[v_ld_r][((c8 + v_ld_c8_off) ^ v_ld_swz) << 3]);
+                if (need_sc) {
+                    o[nt0][0] *= alpha0; o[nt0][1] *= alpha0;
+                    o[nt0][2] *= alpha1; o[nt0][3] *= alpha1;
+                    o[nt1][0] *= alpha0; o[nt1][1] *= alpha0;
+                    o[nt1][2] *= alpha1; o[nt1][3] *= alpha1;
+                }
+                mma_m16n8k16_f32_bf16(o[nt0][0], o[nt0][1], o[nt0][2], o[nt0][3], p0, p1, p2, p3, b0_0, b1_0);
+                mma_m16n8k16_f32_bf16(o[nt1][0], o[nt1][1], o[nt1][2], o[nt1][3], p0, p1, p2, p3, b0_1, b1_1);
+            }
+            if (k0 + 16 < total_keys) {
+                prefetch_kv_tile(k0 + 16, cur_kv0, cur_kv1, cur_vld);
+            }
+            #pragma unroll
+            for (int ni = 4; ni < 8; ++ni) {
                 const int nt0 = ni << 1;
                 const int nt1 = nt0 + 1;
                 const int c8  = c8_start + nt0;

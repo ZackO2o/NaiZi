@@ -23,7 +23,7 @@ impl NaiziSliceController {
         let target_itl_ms = std::env::var("NAIZI_INTERLEAVE_ITL_MS")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(1350.0)
+            .unwrap_or(1050.0)
             .clamp(55.0, 2000.0);
         Self {
             enabled,
@@ -78,7 +78,7 @@ impl NaiziSliceController {
         }
         if n_prefilling >= 2 {
             // Keep multi-prefill SP4 slices at 16384 so 15K-16K staggered C4 prompts read 552B weights 1x
-            // instead of 4x (keeps c4_gap ~1.3s <= 2.0s while cutting C4 wall time by ~2.5s!).
+            // instead of 2x (keeps c4_gap ~1.27s <= 2.0s while cutting C4 wall time by ~0.9s!).
             static MULTI_SLICE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let multi_slice = *MULTI_SLICE.get_or_init(|| {
                 std::env::var("NAIZI_MULTI_PREFILL_SLICE")

@@ -194,32 +194,35 @@ impl SchedulerLoop {
                                 std::env::var("NAIZI_CHAIN2_MIN_EMA")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(1.75f32)
+                                    .unwrap_or(1.65f32)
                             });
                             static CHAIN2_THRESH_T0: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
                             let c2_t0 = *CHAIN2_THRESH_T0.get_or_init(|| {
+                                // Gate Chain-2 to high-survival stretches without starving code/structured runs.
                                 std::env::var("NAIZI_CHAIN2_THRESH")
                                     .ok()
                                     .and_then(|v| v.parse::<f32>().ok())
-                                    .unwrap_or(0.23f32)
+                                    .unwrap_or(0.30f32)
                             });
                             let c2_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                 c2_t0
                             } else if self.active[idx0].params.temperature <= 0.35 {
-                                (c2_t0 + 0.14f32).min(0.60f32)
+                                (c2_t0 + 0.14f32).min(0.66f32)
                             } else {
-                                (c2_t0 + 0.26f32).min(0.72f32)
+                                (c2_t0 + 0.24f32).min(0.76f32)
                             };
                             if chain2_on
                                 && k_tree == 5
                                 && self.active[idx0].accept_ema >= chain2_min_ema
                                 && prefix_unpruned
+                                && cal5[4] >= 0.62f32
                                 && last_tok != eos
                                 && last_tok != TOK_EOT
                                 && surv >= c2_thresh
                             {
-                                // Overlap Round-1 a0..a4 L1 Engram NVMe fetch behind 2.9 ms Chain-2 GPU draft!
-                                let warm_r1 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 0, 5, pad, img_tok);
+                                // Overlap Round-1 a0..a4 L1 Engram NVMe fetch behind ~2.4 ms Chain-2 GPU draft!
+                                // Only warm when Chain-2 actually runs so we never serialize ahead of start_split_l1_l14.
+                                let warm_r1 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 0, base_a, pad, img_tok);
                                 self.engine.warm_engram_l1(&warm_r1);
                                 let slot_id0 = self.active[idx0].slot_id;
                                 let orig_apos0 = self.active[idx0].apos;
@@ -243,17 +246,20 @@ impl SchedulerLoop {
                                 t_draft_est_ms += (c2_ms as f32).clamp(1.2f32, 4.5f32);
                                 slot_drafts[0].extend_from_slice(&r2_drafts[0..5]);
                                 let mut surv_c2 = 1.0f32;
+                                let mut cal_c2_last = 0.0f32;
                                 for &cf in &r2_confs[0..5] {
                                     let adj = (cf * 0.98f32).clamp(0.0, 1.0);
                                     slot_confs[0].push(adj);
-                                    surv_c2 *= map_c(adj);
+                                    let mc = map_c(adj);
+                                    cal_c2_last = mc;
+                                    surv_c2 *= mc;
                                 }
                                 if !r2_top32.is_empty() {
                                     for j in 0..5 {
                                         slot_draft_q[0].push(extract_q_slice(&r2_top32, j));
                                     }
                                 }
-                                // Adaptive Chain-3 (K=15 -> M=16 Hybrid TC!) & Chain-4 (K=19 -> M=20) on high-survival Code/Structured!
+                                // Adaptive Chain-3 (K=15 -> M=16) & Chain-4 (K=19 -> M=20) on high-survival Code/Structured!
                                 static CHAIN3_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                                 let chain3_on = *CHAIN3_ON.get_or_init(|| {
                                     std::env::var("NAIZI_CHAIN3").map(|v| v != "0").unwrap_or(true)
@@ -263,12 +269,12 @@ impl SchedulerLoop {
                                     std::env::var("NAIZI_CHAIN3_THRESH")
                                         .ok()
                                         .and_then(|v| v.parse::<f32>().ok())
-                                        .unwrap_or(0.28f32)
+                                        .unwrap_or(0.36f32)
                                 });
                                 let c3_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                     c3_t0
                                 } else {
-                                    (c3_t0 + 0.16f32).min(0.68f32)
+                                    (c3_t0 + 0.16f32).min(0.72f32)
                                 };
                                 let last_tok2 = *slot_drafts[0].last().unwrap_or(&-1);
                                 let rem_for_c3 = self.active[idx0]
@@ -277,6 +283,7 @@ impl SchedulerLoop {
                                     .saturating_sub(self.active[idx0].generated_ids.len() + 1);
                                 if chain3_on
                                     && rem_for_c3 >= 12
+                                    && cal_c2_last >= 0.68f32
                                     && last_tok2 != eos
                                     && last_tok2 != TOK_EOT
                                     && surv_c2 >= c3_thresh
@@ -325,7 +332,7 @@ impl SchedulerLoop {
                                         && rem_for_c3 >= 18
                                         && last_tok3 != eos
                                         && last_tok3 != TOK_EOT
-                                        && surv_c3 >= 0.48f32
+                                        && surv_c3 >= 0.58f32
                                     {
                                         // Overlap Round-3 a10..a14 L1 Engram NVMe fetch behind ~2.8 ms Chain-4 GPU draft!
                                         let warm_r3 = Self::slot_draft_span_ctx4(&self.active[idx0], &slot_drafts[0], 10, 15, pad, img_tok);
@@ -1128,7 +1135,7 @@ impl SchedulerLoop {
             std::env::var("NAIZI_PLD_BYPASS_MIN_MATCH")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(10)
+                .unwrap_or(6)
         });
         let b = dec_indices.len();
         let mut lk_drafts: Vec<(Vec<i32>, bool, bool, usize)> = Vec::with_capacity(b);

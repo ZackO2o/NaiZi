@@ -1222,10 +1222,12 @@ impl UringEngramReader {
         let has_packed = table.packed_scales.is_some();
         static PAR_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let par_min = *PAR_MIN.get_or_init(|| {
+            // Single-ring io_uring (0 thread wakeups, 1 doorbell) cuts B=1 M=3..8 L1 Engram wait from
+            // 1.72ms -> 0.57-0.82ms; multi-ring pool engages at >=128 misses to prevent C4/C8 M=16..20 spikes.
             std::env::var("NAIZI_ENGRAM_PAR_MIN")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(24)
+                .unwrap_or(128)
                 .clamp(16, 1024)
         });
         // Parallel Cortex-X925 io_uring dispatch for decode misses >= par_min (small batches run 0-wakeup single-ring!)

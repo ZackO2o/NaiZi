@@ -2188,158 +2188,6 @@ static void launch_mxfp8_mma_prequant(
     disp(std::integral_constant<int, 128>{});
 }
 
-
-// Zero-Quant Fused BF16-In MXFP8 MMA (M<=16, K%128==0, N%64==0):
-// Eliminates separate quant_bf16_to_mxfp8 launch + SM drain barrier; preloads B_sf; 100% warp-uniform shfl.
-template <int BN, int STAGES, int MIN_BLKS>
-__global__ __launch_bounds__((BN == 32 ? 128 : 256), MIN_BLKS)
-void mxfp8_fused_bf16in_16xN_kernel(
-    const __nv_bfloat16* __restrict__ a_bf16,
-    const uint8_t* __restrict__ b_q,
-    const uint8_t* __restrict__ b_sf,
-    __nv_bfloat16* __restrict__ y,
-    int M, int N, int K
-) {
-    constexpr int BM = 16, BK = 128, KS = 4, U4_ROW = 8;
-    constexpr int THREADS = (BN == 32 ? 128 : 256);
-    constexpr int BN_G = BN >> 5;
-    const int bm = blockIdx.x * BM, bn = blockIdx.y * BN;
-    if (bm >= M || bn >= N) return;
-    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    const int wn = warp, group = lane >> 2, tid = lane & 3;
-    const int k_blks = K >> 5, k_iters = K >> 7;
-
-    extern __shared__ uint4 dyn_u4[];
-    uint8_t* dyn = reinterpret_cast<uint8_t*>(dyn_u4);
-    uint8_t (*sm_a)[BM][BK]  = reinterpret_cast<uint8_t (*)[BM][BK]>(dyn);
-    uint8_t (*sm_b)[BN][BK]  = reinterpret_cast<uint8_t (*)[BN][BK]>(dyn + STAGES * BM * BK);
-    uint8_t (*sm_as)[BM][KS] = reinterpret_cast<uint8_t (*)[BM][KS]>(dyn + STAGES * (BM + BN) * BK);
-    uint8_t* sm_bs = dyn + STAGES * (BM + BN) * BK + STAGES * BM * KS;
-
-    for (int idx = t; idx < BN_G * k_blks; idx += THREADS) {
-        int g = idx / k_blks, kb = idx - g * k_blks;
-        sm_bs[idx] = __ldg(b_sf + static_cast<size_t>((bn >> 5) + g) * k_blks + kb);
-    }
-
-    auto issue_b = [&](int st, int ki) {
-        const int k0 = ki << 7;
-        #pragma unroll
-        for (int idx = t; idx < BN * U4_ROW; idx += THREADS) {
-            const int r = idx >> 3, c16 = (idx & 7) << 4, sc = c16 ^ ((r & 3) << 4);
-            cp_async16(&sm_b[st][r][sc], b_q + static_cast<size_t>(bn + r) * K + k0 + c16);
-        }
-        asm volatile("cp.async.commit_group;\n");
-    };
-
-    auto quant_a_tile = [&](int st, int ki) {
-        const int k0 = ki << 7;
-        if (t < 128) {
-            const int blk64 = t >> 1;
-            const int half = t & 1;
-            const int r = blk64 >> 2;
-            const int ks = blk64 & 3;
-            const int sc = ((ks << 5) + (half << 4)) ^ ((r & 3) << 4);
-            const bool valid = (bm + r < M);
-            float f[16];
-            float am = 0.0f;
-            if (valid) {
-                const uint4* xp = reinterpret_cast<const uint4*>(
-                    a_bf16 + static_cast<size_t>(bm + r) * K + k0 + (ks << 5) + (half << 4)
-                );
-                uint4 v0 = __ldg(xp), v1 = __ldg(xp + 1);
-                const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v0);
-                const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&v1);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    float2 a = __bfloat1622float2(p2[i]); f[2*i] = a.x; f[2*i+1] = a.y;
-                    am = fmaxf(am, fmaxf(fabsf(a.x), fabsf(a.y)));
-                }
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    float2 a = __bfloat1622float2(q2[i]); f[8+2*i] = a.x; f[8+2*i+1] = a.y;
-                    am = fmaxf(am, fmaxf(fabsf(a.x), fabsf(a.y)));
-                }
-            }
-            // Unconditional across all 4 warps (t < 128): ZERO warp divergence!
-            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
-            if (valid) {
-                uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
-                uint8_t exp = (am == 0.0f) ? 127u : static_cast<uint8_t>(
-                    min(254, max(1, static_cast<int>((bits >> 23) & 0xFFu) + (((bits & 0x7FFFFFu) != 0u) ? 1 : 0)))
-                );
-                if (half == 0) sm_as[st][r][ks] = exp;
-                float inv = __uint_as_float((254u - exp) << 23);
-                uint16_t out[8];
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out[i]) : "f"(f[2*i]*inv), "f"(f[2*i+1]*inv));
-                }
-                *reinterpret_cast<uint4*>(&sm_a[st][r][sc]) = *reinterpret_cast<const uint4*>(out);
-            } else {
-                if (half == 0) sm_as[st][r][ks] = 127u;
-                *reinterpret_cast<uint4*>(&sm_a[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
-    };
-
-    #pragma unroll
-    for (int s = 0; s < STAGES - 1; ++s) {
-        if (s < k_iters) { issue_b(s, s); quant_a_tile(s, s); }
-    }
-
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const int r0 = group, r1 = r0 + 8;
-    const int sw0 = (r0 & 3) << 4, sw1 = (r1 & 3) << 4;
-    const int c0 = wn * 8 + group, swb = (c0 & 3) << 4;
-    const int sfa_row = r0 + ((tid & 1) << 3);
-    const int sfb_grp = c0 >> 5;
-
-    for (int ki = 0; ki < k_iters; ++ki) {
-        const int st = ki % STAGES;
-        const int nxt = ki + (STAGES - 1);
-        if (nxt < k_iters) {
-            issue_b(nxt % STAGES, nxt);
-            quant_a_tile(nxt % STAGES, nxt);
-        }
-        if constexpr (STAGES == 4) {
-            if (nxt < k_iters) asm volatile("cp.async.wait_group 3;\n");
-            else if (ki + 2 < k_iters) asm volatile("cp.async.wait_group 2;\n");
-            else if (ki + 1 < k_iters) asm volatile("cp.async.wait_group 1;\n");
-            else asm volatile("cp.async.wait_group 0;\n");
-        } else {
-            if (nxt < k_iters) asm volatile("cp.async.wait_group 2;\n");
-            else if (ki + 1 < k_iters) asm volatile("cp.async.wait_group 1;\n");
-            else asm volatile("cp.async.wait_group 0;\n");
-        }
-        __syncthreads();
-        const int kb0 = ki << 2;
-        #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const int koff = ks << 5;
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r0][(koff ^ sw0) + tid * 4]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r1][(koff ^ sw1) + tid * 4]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r0][((koff + 16) ^ sw0) + tid * 4]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r1][((koff + 16) ^ sw1) + tid * 4]);
-            uint32_t sfa = sm_as[st][sfa_row][ks];
-            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][(koff ^ swb) + tid * 4]);
-            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][((koff + 16) ^ swb) + tid * 4]);
-            uint32_t sfb = sm_bs[sfb_grp * k_blks + kb0 + ks];
-            #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-            asm volatile(
-                "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};"
-                : "+f"(acc[0]),"+f"(acc[1]),"+f"(acc[2]),"+f"(acc[3])
-                : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(sfa),"r"(sfb)
-            );
-            #endif
-        }
-        __syncthreads();
-    }
-    const int yr0 = bm + r0, yr1 = bm + r1, c = bn + wn * 8 + tid * 2;
-    if (yr0 < M) *reinterpret_cast<__nv_bfloat162*>(y + static_cast<size_t>(yr0) * N + c) = __floats2bfloat162_rn(acc[0], acc[1]);
-    if (yr1 < M) *reinterpret_cast<__nv_bfloat162*>(y + static_cast<size_t>(yr1) * N + c) = __floats2bfloat162_rn(acc[2], acc[3]);
-}
-
 // 128-Thread Intra-CTA Split-K Pre-Quantized Fused wq_a+wkv (BN=8 -> 56-64 CTAs on 48 SMs, KW=4, BK=256, 0-Spill SASS!)
 template <int BM>
 __global__ __launch_bounds__(128, (BM <= 16) ? 4 : 2)
@@ -2464,4 +2312,39 @@ void mxfp8_fused_qkv_splitk_bn8_kernel(
         }
     }
 }
+
+static int run_mxfp8_mma_gemm(
+    const void* x_bf16, const uint8_t* w_fp8, const uint8_t* w_sc,
+    void* y_out, int M, int N, int K, int ldY, int out_f32, int accum_f32, cudaStream_t stream
+) {
+    if (M >= 1 && M <= 16 && (N & 31) == 0 && (K & 255) == 0 && K >= 1024) {
+        // 256B-coalesced 4-CTA/SM pre-quantized TC: BN=32 BK=256 (PDL, 0-Spill!)
+        uint8_t *aq = nullptr, *asf = nullptr;
+        cudaError_t err = get_mxfp8_act_bufs(static_cast<size_t>(M) * K, static_cast<size_t>(M) * (K >> 5), aq, asf);
+        if (err != cudaSuccess) return err;
+        const int q_blocks = static_cast<int>(((static_cast<size_t>(M) * (K >> 5)) * 8 + 255) / 256);
+        quant_bf16_to_mxfp8_rowmajor_kernel<<<q_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), aq, asf, M, K
+        );
+        dim3 grid(1, N >> 5);
+        if (out_f32 && accum_f32) {
+            launch_pdl(grid, dim3(128), 0, stream, mxfp8_mma_m16_n32_k256_kernel<true, true>, aq, asf, w_fp8, w_sc, y_out, M, N, K, K, K >> 5, ldY);
+        } else if (out_f32) {
+            launch_pdl(grid, dim3(128), 0, stream, mxfp8_mma_m16_n32_k256_kernel<true, false>, aq, asf, w_fp8, w_sc, y_out, M, N, K, K, K >> 5, ldY);
+        } else {
+            launch_pdl(grid, dim3(128), 0, stream, mxfp8_mma_m16_n32_k256_kernel<false, false>, aq, asf, w_fp8, w_sc, y_out, M, N, K, K, K >> 5, ldY);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    uint8_t *aq = nullptr, *asf = nullptr;
+    cudaError_t err = get_mxfp8_act_bufs(static_cast<size_t>(M) * K, static_cast<size_t>(M) * (K >> 5), aq, asf);
+    if (err != cudaSuccess) return err;
+    const int q_blocks = static_cast<int>(((static_cast<size_t>(M) * (K >> 5)) * 8 + 255) / 256);
+    quant_bf16_to_mxfp8_rowmajor_kernel<<<q_blocks, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16), aq, asf, M, K
+    );
+    launch_mxfp8_mma_prequant(aq, asf, w_fp8, w_sc, y_out, M, N, K, ldY, out_f32, accum_f32, stream);
+    return static_cast<int>(cudaGetLastError());
+}
+
 

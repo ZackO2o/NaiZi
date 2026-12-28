@@ -59,7 +59,6 @@ fn main() {
         "naizi_ibv_bridge.c",
         "sm121/primitives.cuh",
         "sm121/mxfp8_linear.cuh",
-        "sm121/e4m3_pack.cuh",
         "sm121/mxfp4_moe.cuh",
         "sm121/lm_head.cuh",
         "sm121/c_api.cuh",

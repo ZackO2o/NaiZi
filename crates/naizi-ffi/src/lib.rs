@@ -744,12 +744,6 @@ extern "C" {
         h: c_int,
         stream: CudaStream,
     ) -> c_int;
-    pub fn naizi_prepack_router_pack12_bf16(
-        gate_w_bf16: *const c_void,
-        num_experts: c_int,
-        h: c_int,
-        stream: CudaStream,
-    ) -> c_int;
     pub fn naizi_mhc_sinkhorn20_bf16(
         cublas: CublasHandle,
         h4_bf16: *const c_void, hc_fn_f32: *const c_float, hc_scale_f32: *const c_float, hc_base_f32: *const c_float,
@@ -1542,30 +1536,6 @@ extern "C" {
         swiglu_limit: c_float,
         stream: CudaStream,
     ) -> c_int;
-    pub fn naizi_mxfp4_moe_prequant_mxfp8_w2_banded_2half_rs_split4(
-        my_x_q8: *const u8,
-        my_x_sf: *const u8,
-        rx_p0: *const c_void, rx_p1: *const c_void,
-        rx_n0: *const c_void, rx_n1: *const c_void,
-        rx_o0: *const c_void, rx_o1: *const c_void,
-        ag_ctrl_dev: *const c_void,
-        my_rank: c_int, m_q: c_int, sf_off: size_t, slot_xor: c_int,
-        topk_ids: *const i32,
-        topk_weights: *const c_float,
-        w1_ptrs: *const *const u8, s1_ptrs: *const *const u8,
-        w3_ptrs: *const *const u8, s3_ptrs: *const *const u8,
-        w2_ptrs: *const *const u8, s2_ptrs: *const *const u8,
-        moe_group_scratch: *mut c_void,
-        my_local_bf16: *mut c_void,
-        rs_tx_prev: *mut c_void, rs_tx_next: *mut c_void, rs_tx_opp: *mut c_void,
-        rs_ctrl_dev: *const c_void,
-        tx_half_bytes: size_t,
-        h0: c_int, h1: c_int,
-        m: c_int, topk: c_int, hidden: c_int, inter: c_int,
-        exp_start: c_int, exp_count: c_int,
-        swiglu_limit: c_float,
-        stream: CudaStream,
-    ) -> c_int;
     pub fn naizi_mxfp4_moe_prequant_mxfp8_w2_stage(
         x_q8: *const u8,
         x_sf: *const u8,
@@ -1643,11 +1613,6 @@ extern "C" {
         m: c_int, n: c_int, k: c_int,
         stream: CudaStream,
     ) -> c_int;
-    pub fn naizi_e4m3_lossless_prepack(
-        w_fp8: *const u8,
-        n: c_int, k: c_int,
-        stream: CudaStream,
-    ) -> c_int;
     pub fn naizi_mxfp6_dspark_head_linear_f32(
         cublas: CublasHandle,
         x_bf16: *const c_void,
@@ -1718,15 +1683,6 @@ extern "C" {
         out_bf16: *mut c_void,
         num_elems: c_int,
         limit: c_float,
-        stream: CudaStream,
-    ) -> c_int;
-    pub fn naizi_exl3_reconstruct_f16(
-        trellis: *const u16,
-        out_f16: *mut c_void,
-        k: c_int,
-        n: c_int,
-        rate_x2: c_int,
-        codebook: c_int,
         stream: CudaStream,
     ) -> c_int;
     pub fn naizi_exl3_head_int3_init(
@@ -1811,23 +1767,6 @@ extern "C" {
         scale: c_float,
         stream: CudaStream,
     ) -> c_int;
-    pub fn naizi_exl3_linear_bf16(
-        x_bf16: *const c_void,
-        trellis: *const u16,
-        suh_f16: *const c_void,
-        svh_f16: *const c_void,
-        y_out: *mut c_void,
-        a_had_scratch_f16: *mut c_void,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-        rate_x2: c_int,
-        codebook: c_int,
-        out_f32: c_int,
-        accum_f32: c_int,
-        scale: c_float,
-        stream: CudaStream,
-    ) -> c_int;
     pub fn naizi_exl3_fused_qkv_bf16(
         x_bf16: *const c_void,
         wqa_trellis: *const u16, wqa_suh: *const c_void, wqa_svh: *const c_void, n_qa: c_int, rate_qa: c_int,
@@ -1891,23 +1830,6 @@ extern "C" {
         y_accum_f32: *mut c_float,
         m: c_int, topk: c_int,
         hidden: c_int, exp_start: c_int, exp_count: c_int,
-        stream: CudaStream,
-    ) -> c_int;
-    pub fn naizi_exl3_moe_ep2_batched_forward(
-        x_bf16: *const c_void,
-        topk_ids: *const i32,
-        topk_weights: *const c_float,
-        w1_t: *const *const u16, w1_suh: *const *const c_void, w1_svh: *const *const c_void,
-        w3_t: *const *const u16, w3_suh: *const *const c_void, w3_svh: *const *const c_void,
-        w2_t: *const *const u16, w2_suh: *const *const c_void, w2_svh: *const *const c_void,
-        y_accum_f32: *mut c_float,
-        gate_tmp_bf16: *mut c_void,
-        up_tmp_bf16: *mut c_void,
-        m: c_int, topk: c_int,
-        hidden: c_int, inter: c_int,
-        exp_start: c_int, exp_count: c_int,
-        rate_x2: c_int, codebook: c_int,
-        swiglu_limit: c_float,
         stream: CudaStream,
     ) -> c_int;
     pub fn naizi_exl3_shared_mlp_to_f32_ex(
@@ -1982,31 +1904,7 @@ extern "C" {
         hidden: c_int,
         stream: CudaStream,
     ) -> c_int;
-    pub fn naizi_exl3_shared_mlp_to_f32(
-        x_bf16: *const c_void,
-        w1_trellis: *const u16, w1_suh: *const c_void, w1_svh: *const c_void,
-        w3_trellis: *const u16, w3_suh: *const c_void, w3_svh: *const c_void,
-        w2_trellis: *const u16, w2_suh: *const c_void, w2_svh: *const c_void,
-        y_f32_out: *mut f32,
-        gate_tmp_bf16: *mut c_void,
-        up_tmp_bf16: *mut c_void,
-        splitk_f32_scratch: *mut f32,
-        m: i32, hidden: i32, inter: i32,
-        rate_x2: i32, codebook: i32,
-        swiglu_limit: f32,
-        stream: CudaStream,
-    ) -> i32;
-    pub fn naizi_exl3_blackwell_prefill_mode() -> c_int;
     pub fn naizi_exl3_blackwell_prewarm_tp2(stream: CudaStream) -> c_int;
-    pub fn naizi_exl3_blackwell_grouped_wo_a_prequant(
-        woa_packed_nvf4: *const c_void,
-        trellis_ptrs: *const *const u16,
-        svh_ptrs: *const *const c_void,
-        wo_mid_bf16: *mut c_void,
-        m: c_int, g: c_int, k_slice: c_int, n_slice: c_int,
-        rate_x2: c_int, codebook: c_int,
-        stream: CudaStream,
-    ) -> c_int;
     pub fn naizi_exl3_blackwell_grouped_wo_a_prequant_mxfp8(
         woa_packed_mxfp8: *const c_void,
         trellis_ptrs: *const *const u16,
@@ -2037,16 +1935,6 @@ extern "C" {
         wo_mid_bf16: *mut c_void,
         a_had_scratch_f16: *mut c_void,
         splitk_f32_scratch: *mut c_float,
-        m: c_int, g: c_int, k_slice: c_int, n_slice: c_int,
-        rate_x2: c_int, codebook: c_int,
-        stream: CudaStream,
-    ) -> c_int;
-    pub fn naizi_exl3_grouped_wo_a_bf16(
-        attn_out_bf16: *const c_void,
-        trellis_ptrs: *const *const u16,
-        suh_ptrs: *const *const c_void,
-        svh_ptrs: *const *const c_void,
-        wo_mid_bf16: *mut c_void,
         m: c_int, g: c_int, k_slice: c_int, n_slice: c_int,
         rate_x2: c_int, codebook: c_int,
         stream: CudaStream,
@@ -2134,7 +2022,6 @@ pub unsafe fn naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(_stream: CudaStream) -
     pub unsafe fn naizi_rmsnorm_bf16(_x_bf16: *const c_void, _w_bf16: *const c_void, _y_bf16: *mut c_void, _m: c_int, _d: c_int, _eps: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_expand_embed_mhc4_bf16(_emb_bf16: *const c_void, _out_h4_bf16: *mut c_void, _out_pre_mix: *mut c_float, _m: c_int, _h: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_prepack_hc_fn_bf16(_hc_fn_f32: *const c_float, _h: c_int, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_prepack_router_pack12_bf16(_gate_w_bf16: *const c_void, _num_experts: c_int, _h: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mhc_sinkhorn20_bf16(_cublas: CublasHandle, _h4_bf16: *const c_void, _hc_fn_f32: *const c_float, _hc_scale_f32: *const c_float, _hc_base_f32: *const c_float, _scratch_mix_25: *mut c_float, _out_pre: *mut c_float, _out_post: *mut c_float, _out_comb: *mut c_float, _m: c_int, _h: c_int, _rms_eps: c_float, _hc_eps: c_float, _iters: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mhc_pre_collapse_rmsnorm_bf16(_h4_bf16: *const c_void, _pre_mix: *const c_float, _norm_w_bf16: *const c_void, _out_bf16: *mut c_void, _m: c_int, _h: c_int, _eps: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mhc_sinkhorn20_pre_rmsnorm_bf16(_cublas: CublasHandle, _h4_bf16: *const c_void, _hc_fn_f32: *const c_float, _hc_scale_f32: *const c_float, _hc_base_f32: *const c_float, _scratch_mix_25: *mut c_float, _out_pre_next: *mut c_float, _out_post: *mut c_float, _out_comb: *mut c_float, _in_pre_cur: *const c_float, _norm_w_bf16: *const c_void, _out_x_norm_bf16: *mut c_void, _m: c_int, _h: c_int, _rms_eps: c_float, _hc_eps: c_float, _iters: c_int, _stream: CudaStream) -> c_int { -99 }
@@ -2228,8 +2115,7 @@ pub unsafe fn naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(_stream: CudaStream) -
     pub unsafe fn naizi_mxfp8_quant_bf16_to_mxfp8_rowmajor(_x_bf16: *const c_void, _q8_out: *mut u8, _sf_out: *mut u8, _m: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_moe_prequant_mxfp8_to_bf16(_x_q8: *const u8, _x_sf: *const u8, _topk_ids: *const i32, _topk_weights: *const c_float, _w1_ptrs: *const *const u8, _s1_ptrs: *const *const u8, _w3_ptrs: *const *const u8, _s3_ptrs: *const *const u8, _w2_ptrs: *const *const u8, _s2_ptrs: *const *const u8, _y_bf16_out: *mut c_void, _moe_group_scratch: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_moe_prequant_mxfp8_w2_stage_split4(_my_x_q8: *const u8, _my_x_sf: *const u8, _rx_p0: *const c_void, _rx_p1: *const c_void, _rx_n0: *const c_void, _rx_n1: *const c_void, _rx_o0: *const c_void, _rx_o1: *const c_void, _ctrl_dev: *const c_void, _my_rank: c_int, _m_q: c_int, _sf_off: size_t, _slot_xor: c_int, _topk_ids: *const i32, _w1_ptrs: *const *const u8, _s1_ptrs: *const *const u8, _w3_ptrs: *const *const u8, _s3_ptrs: *const *const u8, _w2_ptrs: *const *const u8, _s2_ptrs: *const *const u8, _moe_group_scratch: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_mxfp4_moe_prequant_mxfp8_w2_banded_2half_rs_split4(_my_x_q8: *const u8, _my_x_sf: *const u8, _rx_p0: *const c_void, _rx_p1: *const c_void, _rx_n0: *const c_void, _rx_n1: *const c_void, _rx_o0: *const c_void, _rx_o1: *const c_void, _ag_ctrl_dev: *const c_void, _my_rank: c_int, _m_q: c_int, _sf_off: size_t, _slot_xor: c_int, _topk_ids: *const i32, _topk_weights: *const c_float, _w1_ptrs: *const *const u8, _s1_ptrs: *const *const u8, _w3_ptrs: *const *const u8, _s3_ptrs: *const *const u8, _w2_ptrs: *const *const u8, _s2_ptrs: *const *const u8, _moe_group_scratch: *mut c_void, _my_local_bf16: *mut c_void, _rs_tx_prev: *mut c_void, _rs_tx_next: *mut c_void, _rs_tx_opp: *mut c_void, _rs_ctrl_dev: *const c_void, _tx_half_bytes: size_t, _h0: c_int, _h1: c_int, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
-pub unsafe fn naizi_mxfp4_moe_prequant_mxfp8_w2_stage(_x_q8: *const u8, _x_sf: *const u8, _topk_ids: *const i32, _w1_ptrs: *const *const u8, _s1_ptrs: *const *const u8, _w3_ptrs: *const *const u8, _s3_ptrs: *const *const u8, _w2_ptrs: *const *const u8, _s2_ptrs: *const *const u8, _moe_group_scratch: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
+    pub unsafe fn naizi_mxfp4_moe_prequant_mxfp8_w2_stage(_x_q8: *const u8, _x_sf: *const u8, _topk_ids: *const i32, _w1_ptrs: *const *const u8, _s1_ptrs: *const *const u8, _w3_ptrs: *const *const u8, _s3_ptrs: *const *const u8, _w2_ptrs: *const *const u8, _s2_ptrs: *const *const u8, _moe_group_scratch: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_moe_gather_to_rs_mxfp8_slice(_moe_group_scratch: *const c_void, _topk_weights: *const c_float, _my_local_bf16: *mut c_void, _rs_tx_prev: *mut c_void, _rs_tx_next: *mut c_void, _rs_tx_opp: *mut c_void, _ctrl_dev: *const c_void, _tx_half_bytes: size_t, _rank: c_int, _m_q: c_int, _row_off: c_int, _rows: c_int, _topk: c_int, _hidden: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_moe_gather_to_rs_bf16_slice(_moe_group_scratch: *const c_void, _topk_weights: *const c_float, _my_local_bf16: *mut c_void, _rs_tx_prev: *mut c_void, _rs_tx_next: *mut c_void, _rs_tx_opp: *mut c_void, _ctrl_dev: *const c_void, _tx_half_bytes: size_t, _rank: c_int, _m_q: c_int, _row_off: c_int, _rows: c_int, _topk: c_int, _hidden: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_moe_ep_batched_forward(_x_bf16: *const c_void, _topk_ids: *const i32, _topk_weights: *const c_float, _w1_ptrs: *const *const u8, _s1_ptrs: *const *const u8, _w3_ptrs: *const *const u8, _s3_ptrs: *const *const u8, _w2_ptrs: *const *const u8, _s2_ptrs: *const *const u8, _y_accum_f32: *mut c_float, _gate_tmp_bf16: *mut c_void, _moe_group_scratch: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
@@ -2237,7 +2123,6 @@ pub unsafe fn naizi_mxfp4_moe_prequant_mxfp8_w2_stage(_x_q8: *const u8, _x_sf: *
     pub unsafe fn naizi_mxfp4_prepack_dspark_head(_w_bf16: *const c_void, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_prepack_dspark_dense(_w_fp8: *const u8, _s_fp8: *const u8, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_draft_linear_bf16(_x_bf16: *const c_void, _w_fp8: *const u8, _s_fp8: *const u8, _y_bf16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_e4m3_lossless_prepack(_w_fp8: *const u8, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp6_dspark_head_linear_f32(_cublas: CublasHandle, _x_bf16: *const c_void, _w_bf16: *const c_void, _y_f32: *mut c_float, _m: c_int, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_mxfp4_dspark_head_linear_f32(_cublas: CublasHandle, _x_bf16: *const c_void, _w_bf16: *const c_void, _y_f32: *mut c_float, _m: c_int, _n: c_int, _k: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_cert_head_rescore_top64_bf16(_x_bf16: *const c_void, _w_bf16: *const c_void, _top64_pairs_8b: *const c_void, _stage_pairs_8b: *mut c_void, _out_local_pairs_8b: *mut c_void, _m: c_int, _v_local: c_int, _k: c_int, _vocab_off: c_int, _stream: CudaStream) -> c_int { -99 }
@@ -2246,33 +2131,26 @@ pub unsafe fn naizi_mxfp4_moe_prequant_mxfp8_w2_stage(_x_q8: *const u8, _x_sf: *
     pub unsafe fn naizi_csa2_flash_attn_tp2_exl3_woa_mxfp8(_q_bf16: *const c_void, _kv_win_cur: *const c_void, _win_ring_bf16: *const c_void, _kv_page_table: *const i32, _pool_ckv_q: *const u8, _pool_ckv_sf: *const u8, _topk_idxs: *const i32, _attn_sink: *const c_float, _slot_ids: *const i32, _positions: *const i32, _inv_freqs: *const c_float, _wo_a_suh_ptrs: *const *const c_void, _out_woa_mxfp8_packed: *mut c_void, _m: c_int, _layer_id: c_int, _num_layers: c_int, _kv_src_idx: c_int, _max_comp_len: c_int, _max_pages: c_int, _ratio: c_int, _index_topk: c_int, _swa_window: c_int, _swa_min_pos: c_int, _fuse_q_rope: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_qkv_half_unpack_norm_rope_bf16(_qkv_lo_bf16: *const c_void, _qkv_hi_bf16: *const c_void, _q_norm_bf16: *const c_void, _kv_norm_bf16: *const c_void, _positions: *const i32, _freqs32: *const c_float, _qr_out_bf16: *mut c_void, _kv_out_bf16: *mut c_void, _m: c_int, _n_qa: c_int, _eps: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_clamped_swiglu_bf16(_gate_bf16: *const c_void, _up_bf16: *const c_void, _out_bf16: *mut c_void, _num_elems: c_int, _limit: c_float, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_exl3_reconstruct_f16(_trellis: *const u16, _out_f16: *mut c_void, _k: c_int, _n: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_head_int3_init(_trellis: *const u16, _svh_f16: *const c_void, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_head_int3_linear(_x_bf16: *const c_void, _trellis: *const u16, _suh_f16: *const c_void, _svh_f16: *const c_void, _logits_f32_out: *mut c_float, _a_had_scratch_f16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_head_cert2_linear(_x_bf16: *const c_void, _trellis: *const u16, _suh_f16: *const c_void, _svh_f16: *const c_void, _logits_f32_out: *mut c_float, _a_had_scratch_f16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _top_k_mode: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_rmsnorm_pre_hadamard_bf16_to_f16(_x_bf16: *const c_void, _norm_w_bf16: *const c_void, _suh_f16: *const c_void, _out_f16: *mut c_void, _m: c_int, _k: c_int, _eps: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_linear_prehad_ex(_a_had_f16: *const c_void, _trellis: *const u16, _svh_f16: *const c_void, _y_out: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _out_f32: c_int, _accum_f32: c_int, _scale: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_linear_bf16_ex(_x_bf16: *const c_void, _trellis: *const u16, _suh_f16: *const c_void, _svh_f16: *const c_void, _y_out: *mut c_void, _a_had_scratch_f16: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _out_f32: c_int, _accum_f32: c_int, _scale: c_float, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_exl3_linear_bf16(_x_bf16: *const c_void, _trellis: *const u16, _suh_f16: *const c_void, _svh_f16: *const c_void, _y_out: *mut c_void, _a_had_scratch_f16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _out_f32: c_int, _accum_f32: c_int, _scale: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_fused_qkv_bf16(_x_bf16: *const c_void, _wqa_trellis: *const u16, _wqa_suh: *const c_void, _wqa_svh: *const c_void, _n_qa: c_int, _rate_qa: c_int, _wkv_trellis: *const u16, _wkv_suh: *const c_void, _wkv_svh: *const c_void, _n_kv: c_int, _rate_kv: c_int, _qr_out_bf16: *mut c_void, _kv_out_bf16: *mut c_void, _a_had_scratch_f16: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _k: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_fused_qkv_half_bf16(_x_bf16: *const c_void, _wqa_trellis: *const u16, _wqa_suh: *const c_void, _wqa_svh: *const c_void, _n_qa: c_int, _rate_qa: c_int, _wkv_trellis: *const u16, _wkv_suh: *const c_void, _wkv_svh: *const c_void, _n_kv: c_int, _rate_kv: c_int, _packed_half_out_bf16: *mut c_void, _a_had_scratch_f16: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _k: c_int, _codebook: c_int, _half_id: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_moe_ep2_batched_forward_v2(_x_bf16: *const c_void, _topk_ids: *const i32, _topk_weights: *const c_float, _w1_t: *const *const u16, _w1_suh: *const *const c_void, _w1_svh: *const *const c_void, _w3_t: *const *const u16, _w3_suh: *const *const c_void, _w3_svh: *const *const c_void, _w2_t: *const *const u16, _w2_suh: *const *const c_void, _w2_svh: *const *const c_void, _y_accum_f32: *mut c_float, _gate_tmp_bf16: *mut c_void, _up_tmp_bf16: *mut c_void, _moe_group_scratch: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _rate_x2: c_int, _codebook: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_moe_ep2_batched_forward_v2_defer_det(_x_bf16: *const c_void, _topk_ids: *const i32, _topk_weights: *const c_float, _w1_t: *const *const u16, _w1_suh: *const *const c_void, _w1_svh: *const *const c_void, _w3_t: *const *const u16, _w3_suh: *const *const c_void, _w3_svh: *const *const c_void, _w2_t: *const *const u16, _w2_suh: *const *const c_void, _w2_svh: *const *const c_void, _y_accum_f32: *mut c_float, _gate_tmp_bf16: *mut c_void, _up_tmp_bf16: *mut c_void, _moe_group_scratch: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _rate_x2: c_int, _codebook: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_moe_w2_det_reduce(_topk_ids: *const i32, _y_accum_f32: *mut c_float, _m: c_int, _topk: c_int, _hidden: c_int, _exp_start: c_int, _exp_count: c_int, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_exl3_moe_ep2_batched_forward(_x_bf16: *const c_void, _topk_ids: *const i32, _topk_weights: *const c_float, _w1_t: *const *const u16, _w1_suh: *const *const c_void, _w1_svh: *const *const c_void, _w3_t: *const *const u16, _w3_suh: *const *const c_void, _w3_svh: *const *const c_void, _w2_t: *const *const u16, _w2_suh: *const *const c_void, _w2_svh: *const *const c_void, _y_accum_f32: *mut c_float, _gate_tmp_bf16: *mut c_void, _up_tmp_bf16: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _rate_x2: c_int, _codebook: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_shared_mlp_to_f32_ex(_x_bf16: *const c_void, _w1_trellis: *const u16, _w1_suh: *const c_void, _w1_svh: *const c_void, _w3_trellis: *const u16, _w3_suh: *const c_void, _w3_svh: *const c_void, _w2_trellis: *const u16, _w2_suh: *const c_void, _w2_svh: *const c_void, _y_f32_out: *mut f32, _gate_tmp_bf16: *mut c_void, _up_tmp_bf16: *mut c_void, _a_had_scratch_f16: *mut c_void, _splitk_f32_scratch: *mut f32, _m: i32, _hidden: i32, _inter: i32, _rate_x2: i32, _codebook: i32, _swiglu_limit: f32, _stream: CudaStream) -> i32 { -99 }
     pub unsafe fn naizi_exl3_shared_mlp_to_bf16_ex(_x_bf16: *const c_void, _w1_trellis: *const u16, _w1_suh: *const c_void, _w1_svh: *const c_void, _w3_trellis: *const u16, _w3_suh: *const c_void, _w3_svh: *const c_void, _w2_trellis: *const u16, _w2_suh: *const c_void, _w2_svh: *const c_void, _y_bf16_out: *mut c_void, _gate_tmp_bf16: *mut c_void, _up_tmp_bf16: *mut c_void, _m: i32, _hidden: i32, _inter: i32, _rate_x2: i32, _codebook: i32, _swiglu_limit: f32, _stream: CudaStream) -> i32 { -99 }
     pub unsafe fn naizi_exl3_moe_ep2_batched_forward_bf16(_x_bf16: *const c_void, _topk_ids: *const i32, _topk_weights: *const c_float, _w1_t: *const *const u16, _w1_suh: *const *const c_void, _w1_svh: *const *const c_void, _w3_t: *const *const u16, _w3_suh: *const *const c_void, _w3_svh: *const *const c_void, _w2_t: *const *const u16, _w2_suh: *const *const c_void, _w2_svh: *const *const c_void, _y_inout_bf16: *mut c_void, _gate_tmp_bf16: *mut c_void, _up_tmp_bf16: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _rate_x2: c_int, _codebook: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_moe_ep2_batched_forward_bf16_defer_gather(_x_bf16: *const c_void, _topk_ids: *const i32, _topk_weights: *const c_float, _w1_t: *const *const u16, _w1_suh: *const *const c_void, _w1_svh: *const *const c_void, _w3_t: *const *const u16, _w3_suh: *const *const c_void, _w3_svh: *const *const c_void, _w2_t: *const *const u16, _w2_suh: *const *const c_void, _w2_svh: *const *const c_void, _y_inout_bf16: *mut c_void, _gate_tmp_bf16: *mut c_void, _up_tmp_bf16: *mut c_void, _m: c_int, _topk: c_int, _hidden: c_int, _inter: c_int, _exp_start: c_int, _exp_count: c_int, _rate_x2: c_int, _codebook: c_int, _swiglu_limit: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_blackwell_moe_gather_bf16_range(_y_inout_bf16: *mut c_void, _topk_weights: *const c_float, _total_slots: c_int, _row_start: c_int, _row_count: c_int, _topk: c_int, _hidden: c_int, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_exl3_shared_mlp_to_f32(_x_bf16: *const c_void, _w1_trellis: *const u16, _w1_suh: *const c_void, _w1_svh: *const c_void, _w3_trellis: *const u16, _w3_suh: *const c_void, _w3_svh: *const c_void, _w2_trellis: *const u16, _w2_suh: *const c_void, _w2_svh: *const c_void, _y_f32_out: *mut f32, _gate_tmp_bf16: *mut c_void, _up_tmp_bf16: *mut c_void, _splitk_f32_scratch: *mut f32, _m: i32, _hidden: i32, _inter: i32, _rate_x2: i32, _codebook: i32, _swiglu_limit: f32, _stream: CudaStream) -> i32 { -99 }
-    pub unsafe fn naizi_exl3_blackwell_prefill_mode() -> c_int { -99 }
     pub unsafe fn naizi_exl3_blackwell_prewarm_tp2(_stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_exl3_blackwell_grouped_wo_a_prequant(_woa_packed_nvf4: *const c_void, _trellis_ptrs: *const *const u16, _svh_ptrs: *const *const c_void, _wo_mid_bf16: *mut c_void, _m: c_int, _g: c_int, _k_slice: c_int, _n_slice: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_blackwell_grouped_wo_a_prequant_mxfp8(_woa_packed_mxfp8: *const c_void, _trellis_ptrs: *const *const u16, _svh_ptrs: *const *const c_void, _wo_mid_bf16: *mut c_void, _m: c_int, _g: c_int, _k_slice: c_int, _n_slice: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_grouped_wo_a_to_wob_prehad_ex(_attn_out_bf16: *const c_void, _trellis_ptrs: *const *const u16, _suh_ptrs: *const *const c_void, _svh_ptrs: *const *const c_void, _wob_suh_f16: *const c_void, _wob_ahad_out_f16: *mut c_void, _a_had_scratch_f16: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _g: c_int, _k_slice: c_int, _n_slice: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_grouped_wo_a_bf16_ex(_attn_out_bf16: *const c_void, _trellis_ptrs: *const *const u16, _suh_ptrs: *const *const c_void, _svh_ptrs: *const *const c_void, _wo_mid_bf16: *mut c_void, _a_had_scratch_f16: *mut c_void, _splitk_f32_scratch: *mut c_float, _m: c_int, _g: c_int, _k_slice: c_int, _n_slice: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_exl3_grouped_wo_a_bf16(_attn_out_bf16: *const c_void, _trellis_ptrs: *const *const u16, _suh_ptrs: *const *const c_void, _svh_ptrs: *const *const c_void, _wo_mid_bf16: *mut c_void, _m: c_int, _g: c_int, _k_slice: c_int, _n_slice: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
 }
 
 #[cfg(any(not(target_os = "linux"), naizi_stub_ffi))]

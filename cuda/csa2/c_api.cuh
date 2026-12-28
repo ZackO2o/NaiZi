@@ -402,8 +402,9 @@ int naizi_csa2_flash_attn_qrope_bf16(
     const bool short_ctx = (fuse_q_rope & 4) != 0;
     fuse_q_rope &= 1;
     static const int g_strict_bf16_attn = []() {
+        // Default ON: pure BF16 FlashAttention (as_shipped unmodified precision); set NAIZI_STRICT_BF16_ATTN=0 to opt into FP8 prefill attn.
         const char* v = getenv("NAIZI_STRICT_BF16_ATTN");
-        return (v && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+        return (v && v[0] == '0') ? 0 : 1;
     }();
     if (g_strict_bf16_attn && M >= 32 && H_local == 64) {
         static bool smem_64h_bf16_cfg = false;
@@ -610,8 +611,9 @@ int naizi_csa2_flash_attn_sp4_mxfp8_woa(
     if (M <= 0) return 0;
     if (M < 128 || (M & 15) != 0) return cudaErrorInvalidValue;
     static const int g_strict_bf16_attn = []() {
+        // Default ON: pure BF16 FlashAttention (as_shipped unmodified precision); set NAIZI_STRICT_BF16_ATTN=0 to opt into FP8 prefill attn.
         const char* v = getenv("NAIZI_STRICT_BF16_ATTN");
-        return (v && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+        return (v && v[0] == '0') ? 0 : 1;
     }();
     if (g_strict_bf16_attn) {
         static bool smem_64h_bf16_woa_cfg = false;

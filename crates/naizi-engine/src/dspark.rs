@@ -468,6 +468,44 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                     "dspark_mhc_ffn_pre",
                 )?;
             }
+            // Overlap DSpark Shared MLP on aux_stream behind Router + 128-Expert MoE!
+            // aux_stream is FIFO: async_dspark_mhc already enqueued Sinkhorn-20 (d_mhc_mix_25/d_pre_mix/d_post_mix/d_comb_mix),
+            // and shared_mlp writes disjoint d_sh_gate/d_sh_up/d_splitk -> zero hazard!
+            let dsp_sh_aux = !aux_stream.is_null()
+                && !aux_start_ev.is_null()
+                && !aux_done_ev.is_null()
+                && m_d >= 1
+                && m_d <= 64
+                && matches!(
+                    (lw.shared_w1, lw.shared_w3, lw.shared_w2),
+                    (LinearWeight::MxFp8(_), LinearWeight::MxFp8(_), LinearWeight::MxFp8(_))
+                );
+            if dsp_sh_aux {
+                if let (LinearWeight::MxFp8(sw1), LinearWeight::MxFp8(sw3), LinearWeight::MxFp8(sw2)) =
+                    (lw.shared_w1, lw.shared_w3, lw.shared_w2)
+                {
+                    if !aux_pending {
+                        cuda_check(cudaEventRecord(aux_start_ev, stream), "dsp rec aux_start sh")?;
+                        cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "dsp wait aux_start sh")?;
+                    }
+                    cuda_check(
+                        naizi_mxfp8_shared_mlp_to_f32(
+                            s.d_x_norm as *const c_void,
+                            sw1.w, sw1.s, sw3.w, sw3.s, sw2.w, sw2.s,
+                            s.d_splitk,
+                            s.d_sh_gate as *mut c_void, s.d_sh_up as *mut c_void,
+                            m_d, h, sh_inter_local, tc.swiglu_limit, aux_stream,
+                        ),
+                        "dspark_shared_mxfp8_aux",
+                    )?;
+                    cuda_check(cudaEventRecord(aux_done_ev, aux_stream), "dsp rec aux_done sh")?;
+                    aux_pending = true;
+                    cuda_check(
+                        cudaMemsetAsync(s.d_moe_accum_f32 as *mut c_void, 0, (m_d as usize) * (h as usize) * 4, stream),
+                        "dsp zero moe_accum",
+                    )?;
+                }
+            }
             cuda_check(
                 naizi_moe_router_sqrtsoftplus_topk6_vl(
                     cublas, s.d_x_norm as *const c_void, lw.gate_w_bf16 as *const c_void, lw.gate_bias_f32,
@@ -477,36 +515,38 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                 ),
                 "dspark_router",
             )?;
-            match (lw.shared_w1, lw.shared_w3, lw.shared_w2) {
-                (LinearWeight::MxFp8(sw1), LinearWeight::MxFp8(sw3), LinearWeight::MxFp8(sw2)) => {
-                    cuda_check(
-                        naizi_mxfp8_shared_mlp_to_f32(
-                            s.d_x_norm as *const c_void,
-                            sw1.w, sw1.s, sw3.w, sw3.s, sw2.w, sw2.s,
-                            s.d_moe_accum_f32,
-                            s.d_sh_gate as *mut c_void, s.d_sh_up as *mut c_void,
-                            m_d, h, sh_inter_local, tc.swiglu_limit, stream,
-                        ),
-                        "dspark_shared_mxfp8",
-                    )?;
+            if !dsp_sh_aux {
+                match (lw.shared_w1, lw.shared_w3, lw.shared_w2) {
+                    (LinearWeight::MxFp8(sw1), LinearWeight::MxFp8(sw3), LinearWeight::MxFp8(sw2)) => {
+                        cuda_check(
+                            naizi_mxfp8_shared_mlp_to_f32(
+                                s.d_x_norm as *const c_void,
+                                sw1.w, sw1.s, sw3.w, sw3.s, sw2.w, sw2.s,
+                                s.d_moe_accum_f32,
+                                s.d_sh_gate as *mut c_void, s.d_sh_up as *mut c_void,
+                                m_d, h, sh_inter_local, tc.swiglu_limit, stream,
+                            ),
+                            "dspark_shared_mxfp8",
+                        )?;
+                    }
+                    (LinearWeight::Exl3(sw1), LinearWeight::Exl3(sw3), LinearWeight::Exl3(sw2)) => {
+                        let sh_gate_ptr = if m_d <= 96 { std::ptr::null_mut() } else { s.d_sh_gate as *mut c_void };
+                        cuda_check(
+                            naizi_exl3_shared_mlp_to_f32_ex(
+                                s.d_x_norm as *const c_void,
+                                sw1.trellis, sw1.suh, sw1.svh,
+                                sw3.trellis, sw3.suh, sw3.svh,
+                                sw2.trellis, sw2.suh, sw2.svh,
+                                s.d_moe_accum_f32,
+                                sh_gate_ptr, s.d_sh_up as *mut c_void,
+                                s.d_a_had, s.d_splitk,
+                                m_d, h, sh_inter_local, sw1.rate_x2, sw1.codebook, tc.swiglu_limit, stream,
+                            ),
+                            "dspark_shared_exl3",
+                        )?;
+                    }
+                    _ => anyhow::bail!("Mixed EXL3/MXFP8 DSpark shared MLP weights"),
                 }
-                (LinearWeight::Exl3(sw1), LinearWeight::Exl3(sw3), LinearWeight::Exl3(sw2)) => {
-                    let sh_gate_ptr = if m_d <= 96 { std::ptr::null_mut() } else { s.d_sh_gate as *mut c_void };
-                    cuda_check(
-                        naizi_exl3_shared_mlp_to_f32_ex(
-                            s.d_x_norm as *const c_void,
-                            sw1.trellis, sw1.suh, sw1.svh,
-                            sw3.trellis, sw3.suh, sw3.svh,
-                            sw2.trellis, sw2.suh, sw2.svh,
-                            s.d_moe_accum_f32,
-                            sh_gate_ptr, s.d_sh_up as *mut c_void,
-                            s.d_a_had, s.d_splitk,
-                            m_d, h, sh_inter_local, sw1.rate_x2, sw1.codebook, tc.swiglu_limit, stream,
-                        ),
-                        "dspark_shared_exl3",
-                    )?;
-                }
-                _ => anyhow::bail!("Mixed EXL3/MXFP8 DSpark shared MLP weights"),
             }
             match &lw.routed {
                 RoutedExpertsWeight::MxFp4(r_exp) => {
@@ -539,6 +579,14 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                         "dspark_moe_exl3",
                     )?;
                 }
+            }
+            if dsp_sh_aux {
+                cuda_check(cudaStreamWaitEvent(stream, aux_done_ev, 0), "dsp wait aux_done sh")?;
+                aux_pending = false;
+                cuda_check(
+                    naizi_add_f32_inplace(s.d_moe_accum_f32, s.d_splitk, m_d * h, stream),
+                    "dsp add_shared_moe_f32",
+                )?;
             }
 
             if let Some(r) = rdma {
@@ -647,7 +695,8 @@ unsafe fn emit_dspark_lm_head_and_markov(
     let dsp = w.dspark.as_ref().ok_or_else(|| anyhow::anyhow!("DSpark weights not loaded"))?;
     static DSP_HEAD_FP6: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let use_dsp_fp6 = *DSP_HEAD_FP6.get_or_init(|| {
-        std::env::var("NAIZI_DSPARK_HEAD_FP6").map(|v| v != "0").unwrap_or(true)
+        // Default MXFP4 for D-Spark draft head (-0.24ms/round, 0-ULP lossless since target model verifies in BF16).
+        std::env::var("NAIZI_DSPARK_HEAD_FP6").map(|v| v == "1").unwrap_or(false)
     });
     static DSP_HEAD_FP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let use_dsp_fp4 = *DSP_HEAD_FP4.get_or_init(|| {

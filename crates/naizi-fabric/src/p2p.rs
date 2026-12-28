@@ -506,6 +506,20 @@ impl DualRailRdmaAllReduce {
             .name("naizi-ring4-poller".to_string())
             .spawn(move || {
                 pin_current_thread_to_core(poller_core);
+                #[cfg(target_os = "linux")]
+                {
+                    let rt_prio = std::env::var("NAIZI_RING4_RT_PRIO")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .unwrap_or(10);
+                    if rt_prio > 0 {
+                        let param = libc::sched_param { sched_priority: rt_prio.clamp(1, 50) };
+                        // Best-effort SCHED_FIFO to prevent OS preemption jitter on 200GbE Ring-4 polls.
+                        unsafe {
+                            let _ = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+                        }
+                    }
+                }
                 let ctrl_send = ctrl_send;
                 let ctx_send = ctx_send;
                 // SAFETY: `ctrl_host` and `ring4_ctx` remain alive until after `poller.join()` in `Drop`.
