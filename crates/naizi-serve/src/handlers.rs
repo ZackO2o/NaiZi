@@ -901,7 +901,11 @@ pub(crate) async fn chat_completions_handler(
                 };
                 match ev {
                     TokenEvent::Token { text_delta, is_reasoning, logprob, .. } => {
-                        let lp_json = if want_logprobs { fmt_lp(&text_delta, logprob) } else { None };
+                        let lp_json = if want_logprobs && !is_reasoning && !text_delta.is_empty() {
+                            fmt_lp(&text_delta, logprob)
+                        } else {
+                            None
+                        };
                         if is_reasoning {
                             r_toks += 1;
                         }
@@ -1083,7 +1087,7 @@ pub(crate) async fn chat_completions_handler(
     while let Some(ev) = rx.recv().await {
         match ev {
             TokenEvent::Token { text_delta, is_reasoning, logprob, .. } => {
-                if want_logprobs {
+                if want_logprobs && !is_reasoning && !text_delta.is_empty() {
                     if let Some(lp) = logprob {
                         let top_arr: Vec<Value> = lp.top_logprobs.iter().map(|&(tid, lpv)| {
                             let ts = st_lp.tokenizer.decode(&[tid as u32], false).unwrap_or_default();
