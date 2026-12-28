@@ -531,18 +531,37 @@ pub(crate) fn push_tokenized_with_images(
     Ok(())
 }
 
+/// Parse a `NAIZI_DEFAULT_REASONING_EFFORT` string/int into DeepSeek-V4.1's `[1, 100]` effort scale.
+pub(crate) fn parse_reasoning_effort_str(s: &str, fallback: u8) -> u8 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => 50,
+        "medium" | "high" | "none" => 75,
+        "xhigh" | "max" => 100,
+        "" => fallback,
+        other => other.parse::<u64>().map(|v| v.clamp(1, 100) as u8).unwrap_or(fallback),
+    }
+}
+
+/// Default in-template `Reasoning Effort` `[1, 100]` when a request omits `reasoning_effort`
+/// (`NAIZI_DEFAULT_REASONING_EFFORT`, default `75`; set e.g. `50` to prevent open-ended overthinking).
+pub(crate) fn default_reasoning_effort_budget() -> u8 {
+    static DEFAULT_EFFORT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *DEFAULT_EFFORT.get_or_init(|| {
+        std::env::var("NAIZI_DEFAULT_REASONING_EFFORT")
+            .ok()
+            .map(|v| parse_reasoning_effort_str(&v, 75))
+            .unwrap_or(75)
+    })
+}
+
 /// Map DeepSeek-V4.1 `reasoning_effort` (string or int 1..=100) to the official upstream
 /// `encoding/encoding.py` in-template budget `[1, 100]` (`low -> 50`, `medium/high -> 75`, `max -> 100`).
 pub(crate) fn map_reasoning_effort_budget(effort: Option<&Value>) -> u8 {
+    let fallback = default_reasoning_effort_budget();
     match effort {
-        Some(Value::Number(n)) => n.as_u64().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
-        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "minimal" | "low" => 50,
-            "medium" | "high" | "none" | "" => 75,
-            "xhigh" | "max" => 100,
-            other => other.parse::<u64>().map(|v| v.clamp(1, 100) as u8).unwrap_or(75),
-        },
-        _ => 75,
+        Some(Value::Number(n)) => n.as_u64().map(|v| v.clamp(1, 100) as u8).unwrap_or(fallback),
+        Some(Value::String(s)) => parse_reasoning_effort_str(s, fallback),
+        _ => fallback,
     }
 }
 
@@ -569,7 +588,7 @@ pub(crate) fn format_deepseek_chat_tokens(
         tool_choice,
         response_format,
         enable_thinking,
-        75,
+        default_reasoning_effort_budget(),
     )
 }
 
@@ -999,7 +1018,10 @@ mod tests {
         assert_eq!(map_reasoning_effort_budget(Some(&json!("max"))), 100);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(25))), 25);
         assert_eq!(map_reasoning_effort_budget(Some(&json!(999))), 100);
-        assert_eq!(map_reasoning_effort_budget(None), 75);
+        assert_eq!(map_reasoning_effort_budget(None), default_reasoning_effort_budget());
+        assert_eq!(parse_reasoning_effort_str("50", 75), 50);
+        assert_eq!(parse_reasoning_effort_str("low", 75), 50);
+        assert_eq!(parse_reasoning_effort_str("", 50), 50);
     }
 
     #[test]

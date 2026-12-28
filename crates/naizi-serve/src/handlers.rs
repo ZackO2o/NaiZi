@@ -179,7 +179,7 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
     let workers_expected = st.workers_expected;
     let degraded = tripped || workers_alive < workers_expected;
     let status_code = if degraded { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
-    (status_code, Json(json!({
+    let mut body = json!({
         "status": if degraded { "degraded" } else { "ok" },
         "engine": concat!("NaiZi v", env!("CARGO_PKG_VERSION"), " (Pure Rust + CUDA sm_121a)"),
         "model": st.cfg.model_name,
@@ -227,7 +227,12 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
         "gpu_temp_c": read_thermal_zone_c("TGPU", 5),
         "uncore_temp_c": read_thermal_zone_c("TUNC", 6),
         "kv_store": kv_json,
-    })))
+    });
+    if let Some(map) = body.as_object_mut() {
+        map.insert("default_reasoning_effort".into(), json!(crate::template::default_reasoning_effort_budget()));
+        map.insert("default_thinking_budget".into(), json!(naizi_guard::ThinkingGuardConfig::default().default_budget));
+    }
+    (status_code, Json(body))
 }
 
 pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {

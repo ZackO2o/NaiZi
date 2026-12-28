@@ -1195,6 +1195,8 @@ fn filter_offered_tool_calls(parsed: Option<Value>, hints: &[ToolSchemaHint]) ->
 pub(crate) struct StreamToolParser {
     pub(crate) watch_fences: bool,
     pub(crate) buffering_tools: bool,
+    pub(crate) in_tool_section: bool,
+    pub(crate) emitted_visible_text: bool,
     pub(crate) pending: String,
     pub(crate) tool_buf: String,
     pub(crate) reasoning_pending: String,
@@ -1219,6 +1221,8 @@ impl StreamToolParser {
         Self {
             watch_fences,
             buffering_tools: false,
+            in_tool_section: false,
+            emitted_visible_text: false,
             pending: String::new(),
             tool_buf: String::new(),
             reasoning_pending: String::new(),
@@ -1275,6 +1279,7 @@ impl StreamToolParser {
         loop {
             let xml_open = self.tool_buf.find("<tool_call>");
             let dsml_open = find_earliest_in(&self.tool_buf, DSML_OPEN_WRAPPERS).map(|(p, _)| p);
+            let dsml_close = find_first_in_list(&self.tool_buf, DSML_CONTAINER_CLOSERS);
             let hybrid_open = find_first_in_list(&self.tool_buf, HYBRID_JSON_OPEN_TAGS);
             let fence_open = if self.watch_fences {
                 STREAM_TOOL_TAGS_FENCE
@@ -1286,7 +1291,7 @@ impl StreamToolParser {
             };
 
             #[derive(Copy, Clone, PartialEq, Eq)]
-            enum Winner { Xml, Dsml, Hybrid, Fence }
+            enum Winner { Xml, Dsml, DsmlClose, Hybrid, Fence }
             let mut winner: Option<(usize, Winner)> = None;
             let mut consider = |pos: usize, w: Winner| {
                 if winner.map_or(true, |(bp, _)| pos < bp) {
@@ -1295,48 +1300,79 @@ impl StreamToolParser {
             };
             if let Some(p) = xml_open { consider(p, Winner::Xml); }
             if let Some(p) = dsml_open { consider(p, Winner::Dsml); }
+            if let Some((p, _)) = dsml_close { consider(p, Winner::DsmlClose); }
             if let Some((p, _)) = hybrid_open { consider(p, Winner::Hybrid); }
             if let Some((p, _)) = fence_open { consider(p, Winner::Fence); }
+
+            let push_pre_text = |raw_pre: &str, in_tool_sec: bool, emitted_vis: &mut bool, out: &mut String| {
+                if raw_pre.is_empty() {
+                    return;
+                }
+                let cleaned = strip_dsml_wrapper_tags(raw_pre);
+                if cleaned.is_empty() {
+                    return;
+                }
+                if (in_tool_sec || !*emitted_vis) && cleaned.trim().is_empty() {
+                    return;
+                }
+                let piece = if in_tool_sec {
+                    cleaned.trim_start_matches(['\r', '\n'])
+                } else {
+                    cleaned.as_str()
+                };
+                if !piece.is_empty() {
+                    out.push_str(piece);
+                    if !piece.trim().is_empty() {
+                        *emitted_vis = true;
+                    }
+                }
+            };
 
             match winner.map(|(_, w)| w) {
                 Some(Winner::Xml) => {
                     let open_pos = xml_open.unwrap();
                     if let Some(close_off) = self.tool_buf[open_pos..].find("</tool_call>") {
                         let seg_end = open_pos + close_off + "</tool_call>".len();
-                        if open_pos > 0 {
-                            emit_text.push_str(&strip_dsml_wrapper_tags(&self.tool_buf[..open_pos]));
-                        }
+                        push_pre_text(&self.tool_buf[..open_pos], self.in_tool_section, &mut self.emitted_visible_text, emit_text);
                         let (clean, parsed) = parse_tool_calls_from_text_with_hints(&self.tool_buf[open_pos..seg_end], &self.hints);
                         if let Some(Value::Array(arr)) = parsed {
                             if !arr.is_empty() {
                                 if !clean.is_empty() {
                                     emit_text.push_str(&clean);
+                                    if !clean.trim().is_empty() {
+                                        self.emitted_visible_text = true;
+                                    }
                                 }
                                 let calls = self.convert_value_calls(&arr);
                                 emit_calls.extend(calls);
+                                self.in_tool_section = true;
                                 self.tool_buf.drain(..seg_end);
                                 continue;
                             }
                         }
                     }
                 }
+                Some(Winner::DsmlClose) => {
+                    let (close_pos, clen) = dsml_close.unwrap();
+                    push_pre_text(&self.tool_buf[..close_pos], self.in_tool_section, &mut self.emitted_visible_text, emit_text);
+                    self.in_tool_section = true;
+                    self.tool_buf.drain(..close_pos + clen);
+                    continue;
+                }
                 Some(Winner::Dsml) => {
                     let open_pos = dsml_open.unwrap();
                     if let Some(gt_rel) = self.tool_buf[open_pos..].find('>') {
                         let open_tag = &self.tool_buf[open_pos..=open_pos + gt_rel];
                         if open_tag.contains("function_calls") || open_tag.contains("calls") {
-                            if open_pos > 0 {
-                                emit_text.push_str(&strip_dsml_wrapper_tags(&self.tool_buf[..open_pos]));
-                            }
+                            push_pre_text(&self.tool_buf[..open_pos], self.in_tool_section, &mut self.emitted_visible_text, emit_text);
+                            self.in_tool_section = true;
                             self.tool_buf.drain(..open_pos + gt_rel + 1);
                             continue;
                         }
                         if open_tag.contains("invoke") && open_tag.contains("name=\"") {
                             match parse_one_scoped_dsml_invoke(&self.tool_buf, open_pos, false) {
                                 ScopedInvokeResult::Complete { fn_name, args_json, next_pos } => {
-                                    if open_pos > 0 {
-                                        emit_text.push_str(&strip_dsml_wrapper_tags(&self.tool_buf[..open_pos]));
-                                    }
+                                    push_pre_text(&self.tool_buf[..open_pos], self.in_tool_section, &mut self.emitted_visible_text, emit_text);
                                     let val = json!({
                                         "id": next_tool_call_id(self.ts),
                                         "type": "function",
@@ -1344,6 +1380,7 @@ impl StreamToolParser {
                                     });
                                     let calls = self.convert_value_calls(&[val]);
                                     emit_calls.extend(calls);
+                                    self.in_tool_section = true;
                                     self.tool_buf.drain(..next_pos);
                                     continue;
                                 }
@@ -1371,14 +1408,16 @@ impl StreamToolParser {
                         let (clean, parsed) = parse_tool_calls_from_text_with_hints(candidate, &self.hints);
                         if let Some(Value::Array(arr)) = parsed {
                             if !arr.is_empty() {
-                                if open_pos > 0 {
-                                    emit_text.push_str(&strip_dsml_wrapper_tags(&self.tool_buf[..open_pos]));
-                                }
+                                push_pre_text(&self.tool_buf[..open_pos], self.in_tool_section, &mut self.emitted_visible_text, emit_text);
                                 if !clean.is_empty() {
                                     emit_text.push_str(&clean);
+                                    if !clean.trim().is_empty() {
+                                        self.emitted_visible_text = true;
+                                    }
                                 }
                                 let calls = self.convert_value_calls(&arr);
                                 emit_calls.extend(calls);
+                                self.in_tool_section = true;
                                 let mut drain_to = jend;
                                 let tail_ws = self.tool_buf[drain_to..].len()
                                     - self.tool_buf[drain_to..].trim_start().len();
@@ -1433,38 +1472,32 @@ impl StreamToolParser {
                             i += 1;
                         }
                         if let Some(seg_end) = fence_end {
-                            if fence_start > 0 {
-                                emit_text.push_str(&strip_dsml_wrapper_tags(&self.tool_buf[..fence_start]));
-                            }
+                            push_pre_text(&self.tool_buf[..fence_start], self.in_tool_section, &mut self.emitted_visible_text, emit_text);
                             let (clean, parsed) = parse_tool_calls_from_text_with_hints(&self.tool_buf[fence_start..seg_end], &self.hints);
                             if let Some(Value::Array(arr)) = parsed {
                                 if !arr.is_empty() {
                                     if !clean.is_empty() {
                                         emit_text.push_str(&clean);
+                                        if !clean.trim().is_empty() {
+                                            self.emitted_visible_text = true;
+                                        }
                                     }
                                     let calls = self.convert_value_calls(&arr);
                                     emit_calls.extend(calls);
+                                    self.in_tool_section = true;
                                     self.tool_buf.drain(..seg_end);
                                     continue;
                                 }
                             }
                             emit_text.push_str(&self.tool_buf[fence_start..seg_end]);
+                            self.emitted_visible_text = true;
+                            self.in_tool_section = false;
                             self.tool_buf.drain(..seg_end);
                             continue;
                         }
                     }
                 }
-                None => {
-                    // Drain any trailing/orphan DSML closing container tag (`</｜DSML｜function_calls>`, etc.)
-                    // immediately so post-tool-call streamed prose never stalls waiting for EOF / 16 KiB!
-                    if let Some((cl_pos, cl_len)) = find_earliest_in(&self.tool_buf, DSML_CONTAINER_CLOSERS) {
-                        if cl_pos > 0 {
-                            emit_text.push_str(&strip_dsml_wrapper_tags(&self.tool_buf[..cl_pos]));
-                        }
-                        self.tool_buf.drain(..cl_pos + cl_len);
-                        continue;
-                    }
-                }
+                None => {}
             }
 
             const MAX_UNCLOSED_HEADER: usize = 16 * 1024;
@@ -1495,14 +1528,28 @@ impl StreamToolParser {
             && find_earliest_tool_trigger(&self.tool_buf, self.watch_fences).is_none()
             && longest_tool_trigger_suffix(&self.tool_buf, self.watch_fences) == 0
         {
-            if !self.tool_buf.is_empty() {
-                let cleaned = scrub_trailing_dsml_fragments(&self.tool_buf);
-                if !cleaned.is_empty() {
-                    emit_text.push_str(&cleaned);
+            if self.in_tool_section && self.tool_buf.trim().is_empty() {
+                // Keep inter-tag / trailing whitespace buffered while inside a tool-call section
+                // so streaming never emits stray `"\n\n\n\n"` content chunks around parallel calls.
+            } else {
+                if !self.tool_buf.is_empty() {
+                    let cleaned = scrub_trailing_dsml_fragments(&self.tool_buf);
+                    let to_emit = if self.in_tool_section {
+                        cleaned.trim_start_matches(['\r', '\n'])
+                    } else {
+                        cleaned.as_str()
+                    };
+                    if !to_emit.is_empty() {
+                        emit_text.push_str(to_emit);
+                        if !to_emit.trim().is_empty() {
+                            self.emitted_visible_text = true;
+                        }
+                        self.in_tool_section = false;
+                    }
+                    self.tool_buf.clear();
                 }
-                self.tool_buf.clear();
+                self.buffering_tools = false;
             }
-            self.buffering_tools = false;
         }
     }
 
@@ -1699,7 +1746,13 @@ impl StreamToolParser {
         if !self.buffering_tools {
             self.pending.push_str(delta);
             if let Some(pos) = find_earliest_tool_trigger(&self.pending, self.watch_fences) {
-                emit_text.push_str(&self.pending[..pos]);
+                let pre = &self.pending[..pos];
+                if !pre.is_empty() && (self.emitted_visible_text || !pre.trim().is_empty()) {
+                    emit_text.push_str(pre);
+                    if !pre.trim().is_empty() {
+                        self.emitted_visible_text = true;
+                    }
+                }
                 self.tool_buf.push_str(&self.pending[pos..]);
                 self.pending.clear();
                 self.buffering_tools = true;
@@ -1708,8 +1761,18 @@ impl StreamToolParser {
                 let keep = longest_tool_trigger_suffix(&self.pending, self.watch_fences);
                 let flush_len = self.pending.len().saturating_sub(keep);
                 if flush_len > 0 {
-                    emit_text.push_str(&self.pending[..flush_len]);
-                    self.pending.drain(..flush_len);
+                    let chunk = &self.pending[..flush_len];
+                    if !self.emitted_visible_text && flush_len <= 16 && chunk.trim().is_empty() {
+                        // Hold brief leading newlines immediately after `</think>` (even while a
+                        // partial tool-trigger prefix like `"<｜"` is accumulating) so streaming
+                        // never emits stray `"\n\n"` content deltas before tool calls.
+                    } else {
+                        emit_text.push_str(chunk);
+                        if !chunk.trim().is_empty() {
+                            self.emitted_visible_text = true;
+                        }
+                        self.pending.drain(..flush_len);
+                    }
                 }
             }
         } else {
@@ -2626,5 +2689,38 @@ mod tests {
         assert_eq!(args["content"], "xml: <parameter name=\"x\">unclosed");
         assert!(!p.buffering_tools, "closing </｜DSML｜function_calls> must not stall buffering_tools");
         assert!(t1.contains("Done!"), "post-tool prose stalled in tool_buf: {:?}", t1);
+    }
+
+    #[test]
+    fn stream_tool_parser_emits_zero_stray_whitespace_around_parallel_dsml() {
+        let raw = concat!(
+            "\n\n<｜DSML｜function_calls>\n",
+            "<｜DSML｜invoke name=\"get_cpu_load\">\n",
+            "<｜DSML｜parameter name=\"host\" string=\"true\">dgx13</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "<｜DSML｜invoke name=\"get_disk_usage\">\n",
+            "<｜DSML｜parameter name=\"path\" string=\"true\">/var/log</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"human_readable\" string=\"false\">true</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "</｜DSML｜function_calls>\n"
+        );
+        for step in [1usize, 2, 5, 13] {
+            let mut p = StreamToolParser::new(true);
+            let mut out_text = String::new();
+            let mut out_calls = Vec::new();
+            let chars: Vec<char> = raw.chars().collect();
+            for ch in chars.chunks(step) {
+                let s: String = ch.iter().collect();
+                let (t, c) = p.push_text(&s);
+                out_text.push_str(&t);
+                out_calls.extend(c);
+            }
+            let (t_end, c_end, err) = p.finish_with_mode(false);
+            assert!(err.is_none());
+            out_text.push_str(&t_end);
+            out_calls.extend(c_end);
+            assert_eq!(out_calls.len(), 2, "step={}", step);
+            assert_eq!(out_text, "", "stray whitespace leaked at step={}: {:?}", step, out_text);
+        }
     }
 }

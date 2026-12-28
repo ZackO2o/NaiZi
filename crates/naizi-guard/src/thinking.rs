@@ -62,6 +62,16 @@ fn env_thinking_max_pct() -> Option<usize> {
     })
 }
 
+fn env_default_thinking_budget() -> Option<usize> {
+    static BUDGET: OnceLock<Option<usize>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("NAIZI_DEFAULT_THINKING_BUDGET")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 64)
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ThinkingGuardConfig {
     pub default_budget: usize,
@@ -81,9 +91,10 @@ impl Default for ThinkingGuardConfig {
             // Effort-tiered thinking safety ceilings (always bounded by `max_tokens - answer_reserve`):
             // - minimal/low: 4096 (prevents low-effort agent turns from spiraling into 12K dumps)
             // - medium:      8192
-            // - high/default: 12288
+            // - high:        12288
+            // - default:     NAIZI_DEFAULT_THINKING_BUDGET (default 12288; e.g. 2048 for snappy default UX)
             // - max:         usize::MAX (bounded only by answer reserve)
-            default_budget: 12288,
+            default_budget: env_default_thinking_budget().unwrap_or(12288),
             low_budget: 4096,
             medium_budget: 8192,
             high_budget: 12288,
