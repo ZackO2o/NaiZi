@@ -741,32 +741,14 @@ impl SchedulerLoop {
             return;
         }
         // Zero-copy CoW fork shares all full pages via refcnt+=1 (<=4 new tail pages).
-        // If stale idle slots hold >85% of the KV pool, reclaim the oldest idle warm slots
-        // (demoting to L2 first) so warm replays & multi-turn agent checkpoints keep working!
+        // Preserve >=256 free pages (~52K logical tokens) of headroom for active decoding slots;
+        // if stale idle slots fill the pool, reclaim the oldest LRU idle warm slots first.
         let pool_total = self.engine.kv_pool_total_pages();
-        let target_used = pool_total.saturating_sub(64).min((pool_total * 85) / 100);
-        if pool_total > 64 && self.engine.kv_pool_used_pages() + 64 > pool_total {
-            let mut reclaimed = 0usize;
-            for fi in 0..self.free_slots.len() {
-                if self.engine.kv_pool_used_pages() <= target_used || reclaimed >= 4 {
-                    break;
-                }
-                let idle_sid = self.free_slots[fi];
-                let idx = idle_sid as usize;
-                if !self.slot_cache[idx].is_empty() {
-                    if self.slot_cache_salt[idx].is_none() && self.slot_image_sigs[idx].is_empty() {
-                        self.engine.kv_store_save_slot(
-                            idle_sid,
-                            &self.slot_cache[idx],
-                            self.slot_dspark_valid[idx],
-                        );
-                    }
-                    self.clear_slot_meta(idle_sid);
-                    self.engine.reset_slot(idle_sid);
-                    reclaimed += 1;
-                }
-            }
-            if self.engine.kv_pool_used_pages() + 16 > pool_total {
+        let min_headroom = 256usize.min(pool_total / 4);
+        let target_used = pool_total.saturating_sub(min_headroom).min((pool_total * 85) / 100);
+        if pool_total > min_headroom && self.engine.kv_pool_used_pages() + min_headroom > pool_total {
+            self.reclaim_idle_kv_pages_to(target_used);
+            if self.engine.kv_pool_used_pages() + 64 > pool_total {
                 return;
             }
         }
@@ -798,6 +780,51 @@ impl SchedulerLoop {
             self.engine.reset_slot(cache_sid);
         }
         self.free_slots.push_back(cache_sid);
+    }
+
+    /// Reclaim oldest LRU idle cached slots (demoting to L2 first when eligible) until
+    /// `kv_pool_used_pages() <= target_used`. Prevents active long decodes from EVER hitting
+    /// `Paged FP4 KV pool exhausted` while stale idle slots sit full of cached pages!
+    fn reclaim_idle_kv_pages_to(&mut self, target_used: usize) {
+        if self.engine.kv_pool_used_pages() <= target_used {
+            return;
+        }
+        let n = self.free_slots.len();
+        for fi in 0..n {
+            if self.engine.kv_pool_used_pages() <= target_used {
+                break;
+            }
+            let idle_sid = self.free_slots[fi];
+            let idx = idle_sid as usize;
+            if !self.slot_cache[idx].is_empty() {
+                if self.slot_cache_salt[idx].is_none() && self.slot_image_sigs[idx].is_empty() {
+                    self.engine.kv_store_save_slot(
+                        idle_sid,
+                        &self.slot_cache[idx],
+                        self.slot_dspark_valid[idx],
+                    );
+                }
+                self.clear_slot_meta(idle_sid);
+                self.engine.reset_slot(idle_sid);
+            }
+        }
+        self.kv_pool_used_pages.store(self.engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
+    }
+
+    /// O(1) fast-path guard called before every prefill/decode step: if free KV pages drop below
+    /// `low_watermark`, proactively reclaim oldest idle cached slots up to `high_watermark` free.
+    #[inline]
+    fn ensure_active_kv_headroom(&mut self) {
+        let total = self.engine.kv_pool_total_pages();
+        if total < 128 {
+            return;
+        }
+        let low_free = 96usize.min(total / 8);
+        let used = self.engine.kv_pool_used_pages();
+        if used + low_free > total {
+            let target_free = 256usize.min(total / 4);
+            self.reclaim_idle_kv_pages_to(total.saturating_sub(target_free));
+        }
     }
 
     fn execute_lora_cmd(&mut self, cmd: LoraCmd) {
@@ -1013,6 +1040,7 @@ impl SchedulerLoop {
             if self.active.is_empty() {
                 continue;
             }
+            self.ensure_active_kv_headroom();
             if self.run_prefill_phase() {
                 continue;
             }

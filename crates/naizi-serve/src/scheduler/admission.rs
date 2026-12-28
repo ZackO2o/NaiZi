@@ -503,7 +503,7 @@ impl SchedulerLoop {
                     };
 
                     //Ensure Shared Paged FP4 Pool has ample pages for this request by reclaiming idle cached free_slots if needed!
-                    let need_toks = req.prompt_tokens.len().saturating_sub(prefill_start) + req.params.max_tokens.min(4096) + 2048;
+                    let need_toks = req.prompt_tokens.len().saturating_sub(prefill_start) + req.params.max_tokens.min(16384) + 4096;
                     if engine.kv_pool_free_tokens() < need_toks {
                         for &idle_sid in free_slots.iter() {
                             if engine.kv_pool_free_tokens() >= need_toks {
