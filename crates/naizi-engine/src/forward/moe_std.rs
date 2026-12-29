@@ -475,15 +475,31 @@ impl<'a> ForwardCtx<'a> {
                     && !(use_engram && cfg.engram_idx(next_lid).is_some() && w.layers[local_lid + 1].engram.is_some());
                 if lagged_mhc && self.l2_prefetch && (local_lid + 1) < w.layers.len() {
                     let lw_next = &w.layers[local_lid + 1];
-                    let lin_ptr_bytes = |lin: LinearWeight| -> (*const c_void, usize) {
+                    let lin_ptr_bytes = |lin: LinearWeight, split_tp4_rank: Option<usize>| -> (*const c_void, usize) {
                         match lin {
-                            LinearWeight::MxFp8(f) => (f.w as *const c_void, (f.k as usize) * (f.n as usize)),
+                            LinearWeight::MxFp8(f) => {
+                                if let Some(rk) = split_tp4_rank {
+                                    let q_bytes = ((f.n as usize) >> 2) * (f.k as usize);
+                                    (f.w.add(rk * q_bytes) as *const c_void, q_bytes)
+                                } else {
+                                    (f.w as *const c_void, (f.k as usize) * (f.n as usize))
+                                }
+                            }
                             LinearWeight::Exl3(e) => (e.trellis as *const c_void, ((e.k as usize) * (e.n as usize) * (e.rate_x2 as usize)) / 16),
                         }
                     };
-                    let (wqa_ptr, wqa_bytes) = lin_ptr_bytes(lw_next.wq_a);
-                    let (wkv_ptr, wkv_bytes) = lin_ptr_bytes(lw_next.wkv);
-                    let (wqb_ptr, wqb_raw) = lin_ptr_bytes(lw_next.wq_b);
+                    // Under TP4 split-QKV (`m <= 48`), each rank only reads its own quarter of wq_a + wkv
+                    // (2.30 MB instead of 9.17 MB — fixes 268 MB/step wasted DRAM reads + RDMA flight overrun!).
+                    let next_split_rk = if w.world_size == 4 && m <= 48
+                        && std::env::var("NAIZI_TP4_SPLIT_QKV").map(|v| v != "0").unwrap_or(true)
+                    {
+                        Some(w.rank)
+                    } else {
+                        None
+                    };
+                    let (wqa_ptr, wqa_bytes) = lin_ptr_bytes(lw_next.wq_a, next_split_rk);
+                    let (wkv_ptr, wkv_bytes) = lin_ptr_bytes(lw_next.wkv, next_split_rk);
+                    let (wqb_ptr, wqb_raw) = lin_ptr_bytes(lw_next.wq_b, None);
                     let wqb_bytes = wqb_raw.min(4 * 1024 * 1024);
                     cuda_check(cudaEventRecord(aux_start_ev, stream), "rec aux_start pf_attn")?;
                     cuda_check(cudaStreamWaitEvent(aux_stream, aux_start_ev, 0), "wait aux_start pf_attn")?;

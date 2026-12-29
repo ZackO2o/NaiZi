@@ -203,9 +203,9 @@ impl SchedulerLoop {
                             let c2_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                 c2_t0
                             } else if self.active[idx0].params.temperature <= 0.35 {
-                                (c2_t0 + 0.14f32).min(0.66f32)
+                                (c2_t0 + 0.06f32).min(0.56f32)
                             } else {
-                                (c2_t0 + 0.24f32).min(0.76f32)
+                                (c2_t0 + 0.10f32).min(0.60f32)
                             };
                             if chain2_on
                                 && k_tree == 5
@@ -269,7 +269,7 @@ impl SchedulerLoop {
                                 let c3_thresh = if self.active[idx0].params.temperature <= 0.01 {
                                     c3_t0
                                 } else {
-                                    (c3_t0 + 0.16f32).min(0.72f32)
+                                    (c3_t0 + 0.08f32).min(0.64f32)
                                 };
                                 let last_tok2 = *slot_drafts[0].last().unwrap_or(&-1);
                                 let rem_for_c3 = self.active[idx0]
@@ -563,7 +563,7 @@ impl SchedulerLoop {
                 std::env::var("NAIZI_C4_MAX_K")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(4)
+                    .unwrap_or(6)
                     .clamp(2, 7)
             });
             if b <= 4 {
@@ -681,7 +681,7 @@ impl SchedulerLoop {
                         surv *= (shaped * calib).min(0.995f32);
                     }
                     let last_tok = d1[k_draft - 1];
-                    let c2_th = if self.active[idx].params.temperature <= 0.01 { 0.36f32 } else { 0.54f32 };
+                    let c2_th = if self.active[idx].params.temperature <= 0.01 { 0.36f32 } else { 0.42f32 };
                     if last_tok != eos && last_tok != TOK_EOT && surv >= c2_th {
                         want_chain2 = true;
                     }
@@ -855,7 +855,7 @@ impl SchedulerLoop {
                 std::env::var("NAIZI_C4_MAX_K")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(4)
+                    .unwrap_or(6)
                     .clamp(2, 7)
             })
         };

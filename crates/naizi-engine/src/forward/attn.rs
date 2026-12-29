@@ -261,8 +261,8 @@ impl<'a> ForwardCtx<'a> {
             let sp4_direct_q_fp8 = {
                 static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *ON.get_or_init(|| {
-                    // Pure BF16 FlashAttention (default ON) consumes BF16 Q; only emit MXFP8 Q when BF16 attn is explicitly disabled.
-                    let bf16_attn = std::env::var("NAIZI_STRICT_BF16_ATTN").map(|v| v != "0").unwrap_or(true);
+                    // Default FP8 prefill attention (20.0/20 Fidelity, +1K tok/s); set NAIZI_STRICT_BF16_ATTN=1 (or --strict) for pure BF16 attn.
+                    let bf16_attn = std::env::var("NAIZI_STRICT_BF16_ATTN").map(|v| v == "1").unwrap_or(false);
                     !bf16_attn && std::env::var("NAIZI_SP4_WQB_FP8").map(|v| v != "0").unwrap_or(true)
                 })
             } && m_q >= 128 && (m_q & 15) == 0 && tc.num_attention_heads == 64 && tc.o_groups == 8 && sp4.wq_b.n == 32768 && (sp4.wq_b.k & 63) == 0;
@@ -964,7 +964,7 @@ impl<'a> ForwardCtx<'a> {
                     let sp4_direct_q_fp8 = {
                         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         *ON.get_or_init(|| {
-                            let bf16_attn = std::env::var("NAIZI_STRICT_BF16_ATTN").map(|v| v != "0").unwrap_or(true);
+                            let bf16_attn = std::env::var("NAIZI_STRICT_BF16_ATTN").map(|v| v == "1").unwrap_or(false);
                             !bf16_attn && std::env::var("NAIZI_SP4_WQB_FP8").map(|v| v != "0").unwrap_or(true)
                         })
                     } && sp4.wq_b.n == 32768 && (sp4.wq_b.k & 63) == 0;

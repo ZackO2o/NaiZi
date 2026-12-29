@@ -475,13 +475,21 @@ impl NaiZiEngine {
         let t0 = Instant::now();
         let pad = self.cfg.pad_token_id;
         let warm_tok = if pad == 1 { 2 } else { 1 };
-        let ctx0_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 28, 32, 40, 48, 56, 64];
+        let ctx0_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 24, 28, 31, 32, 40, 48, 56, 64];
+        let top64_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16];
         for &m in &ctx0_ms {
             let slots = vec![0i32; m];
             let toks = vec![warm_tok; m];
             let pos: Vec<i32> = (0..m).map(|i| i as i32).collect();
             let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
             let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
+        }
+        for &m in &top64_ms {
+            let slots = vec![0i32; m];
+            let toks = vec![warm_tok; m];
+            let pos: Vec<i32> = (0..m).map(|i| i as i32).collect();
+            let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+            let _ = self.forward_all_rows_top64(&slots, &toks, &pos, &ctx4);
         }
         let has_lora = self.runner.weights.lora.is_some();
         if has_lora {
@@ -510,9 +518,9 @@ impl NaiZiEngine {
             // Pre-warm B=2, B=4, B=6 & B=8 D-Spark graphs so C2/C4/C8 ramps have zero cold captures
             for k in [4usize, 5, 6, 7, 8] {
                 let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 2], k, &[DsparkSampleParams::greedy(); 2]);
+                let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 4], k, &[DsparkSampleParams::greedy(); 4]);
             }
             for k in [4usize, 5, 6, 7] {
-                let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 4], k, &[DsparkSampleParams::greedy(); 4]);
                 let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 6], k, &[DsparkSampleParams::greedy(); 6]);
                 let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 8], k, &[DsparkSampleParams::greedy(); 8]);
             }
@@ -525,7 +533,7 @@ impl NaiZiEngine {
         let pf_pos: Vec<i32> = (0..pf_m).map(|i| i as i32).collect();
         let pf_ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; pf_m];
         if self.forward_prefill_chunk_yoco(&pf_slots, &pf_toks, &pf_pos, &pf_ctx4, false, None, -1, 0).is_ok() {
-            let ctx1_ms = [2usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48];
+            let ctx1_ms = [2usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 24, 28, 32, 40, 48, 56, 64];
             for &m in &ctx1_ms {
                 let slots = vec![0i32; m];
                 let toks = vec![warm_tok; m];
@@ -533,9 +541,16 @@ impl NaiZiEngine {
                 let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
                 let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
             }
+            for &m in &top64_ms {
+                let slots = vec![0i32; m];
+                let toks = vec![warm_tok; m];
+                let pos: Vec<i32> = (0..m).map(|i| 512 + i as i32).collect();
+                let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+                let _ = self.forward_all_rows_top64(&slots, &toks, &pos, &ctx4);
+            }
             let pf_pos2: Vec<i32> = (512..1024).map(|i| i as i32).collect();
             if self.forward_prefill_chunk_yoco(&pf_slots, &pf_toks, &pf_pos2, &pf_ctx4, false, None, -1, 0).is_ok() {
-                let ctx2_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48];
+                let ctx2_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 24, 28, 32, 40, 48, 56, 64];
                 for &m in &ctx2_ms {
                     let slots = vec![0i32; m];
                     let toks = vec![warm_tok; m];
@@ -543,14 +558,28 @@ impl NaiZiEngine {
                     let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
                     let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
                 }
+                for &m in &top64_ms {
+                    let slots = vec![0i32; m];
+                    let toks = vec![warm_tok; m];
+                    let pos: Vec<i32> = (0..m).map(|i| 1024 + i as i32).collect();
+                    let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+                    let _ = self.forward_all_rows_top64(&slots, &toks, &pos, &ctx4);
+                }
             }
-            let ctx3_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48];
+            let ctx3_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 24, 28, 32, 40, 48, 56, 64];
             for &m in &ctx3_ms {
                 let slots = vec![0i32; m];
                 let toks = vec![warm_tok; m];
                 let pos: Vec<i32> = (0..m).map(|i| 8192 + i as i32).collect();
                 let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
                 let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
+            }
+            for &m in &top64_ms {
+                let slots = vec![0i32; m];
+                let toks = vec![warm_tok; m];
+                let pos: Vec<i32> = (0..m).map(|i| 8192 + i as i32).collect();
+                let ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; m];
+                let _ = self.forward_all_rows_top64(&slots, &toks, &pos, &ctx4);
             }
         }
         self.reset_slot(0);
@@ -2488,7 +2517,8 @@ impl NaiZiEngine {
             use_split_dec,
         );
         self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 fused verify top64 RPC broadcast failed")?;
-        let mut r0_pairs = vec![ValIdPair::default(); m * 64];
+        let use_rdma_top64 = self.parallel_mode == ParallelMode::Tp4 && self.runner.rdma.is_some();
+        let mut r0_pairs = vec![ValIdPair::default(); if use_rdma_top64 { 4 * m * 64 } else { m * 64 }];
         let (engram_ms, gpu_ms) = if use_split_dec {
             let h = self.cfg.text_config.hidden_size;
             let vmax = (self.cfg.text_config.vocab_size - 1) as i32;
@@ -2530,6 +2560,21 @@ impl NaiZiEngine {
             self.recycle_engram(engram_full);
             (ems, g_ms)
         };
+        if use_rdma_top64 {
+            let merged: Vec<Vec<(i32, f32)>> = (0..m)
+                .map(|r| {
+                    let mut row = Vec::with_capacity(256);
+                    for rank in 0..4usize {
+                        let base = (rank * m + r) * 64;
+                        for p in &r0_pairs[base..base + 64] {
+                            row.push((p.id, p.val));
+                        }
+                    }
+                    row
+                })
+                .collect();
+            return Ok((merged, engram_ms, gpu_ms));
+        }
         let n_workers = self.workers.len();
         let mut merged: Vec<Vec<(i32, f32)>> = (0..m)
             .map(|r| {
@@ -2590,7 +2635,8 @@ impl NaiZiEngine {
                 use_split_dec,
             );
             self.workers.broadcast_raw(&self.rpc_tx_buf).context("TP4 top64 RPC broadcast failed")?;
-            let mut r0_pairs = vec![ValIdPair::default(); m * 64];
+            let use_rdma_top64 = self.parallel_mode == ParallelMode::Tp4 && self.runner.rdma.is_some();
+            let mut r0_pairs = vec![ValIdPair::default(); if use_rdma_top64 { 4 * m * 64 } else { m * 64 }];
             let (engram_ms, gpu_ms) = if use_split_dec {
                 let h = self.cfg.text_config.hidden_size;
                 let vmax = (self.cfg.text_config.vocab_size - 1) as i32;
@@ -2620,6 +2666,21 @@ impl NaiZiEngine {
                 self.recycle_engram(engram_full);
                 (ems, g_ms)
             };
+            if use_rdma_top64 {
+                let merged: Vec<Vec<(i32, f32)>> = (0..m)
+                    .map(|r| {
+                        let mut row = Vec::with_capacity(256);
+                        for rank in 0..4usize {
+                            let base = (rank * m + r) * 64;
+                            for p in &r0_pairs[base..base + 64] {
+                                row.push((p.id, p.val));
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                return Ok((merged, engram_ms, gpu_ms));
+            }
             let n_workers = self.workers.len();
             let mut merged: Vec<Vec<(i32, f32)>> = (0..m)
                 .map(|r| {

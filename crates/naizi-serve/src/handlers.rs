@@ -198,7 +198,7 @@ pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> impl Into
             ParallelMode::Pp2 => "2x NVIDIA DGX Spark GB10 Asymmetric PP2 (L0-19+Engram / L20-39+Head+DSpark) + Dual-Rail 200GbE CX-7 Pipeline",
         },
         "dspark_enabled": st.has_dspark && st.cfg.enable_dspark,
-        "strict_bf16": std::env::var("NAIZI_STRICT_BF16_ATTN").map(|v| v != "0").unwrap_or(true),
+        "strict_bf16": std::env::var("NAIZI_STRICT_BF16_ATTN").map(|v| v == "1").unwrap_or(false),
         "engram_uring_ready": st.engram_warm.load(Ordering::Relaxed),
         "vision_enabled": st.has_vision,
         "max_slots": st.max_slots,

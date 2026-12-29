@@ -11,8 +11,10 @@ const RPC_IO_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_IO_ABS_CAP: Duration = Duration::from_secs(300);
 const RPC_HEARTBEAT_ACK: u8 = 0xAC;
 
-fn configure_rpc_socket(stream: &TcpStream) {
+pub(crate) fn configure_rpc_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
@@ -43,24 +45,58 @@ fn configure_rpc_socket(stream: &TcpStream) {
     }
 }
 
+/// Buffered worker RPC channel: collapses 45-120 per-field `read()` syscalls per step into 1 `recv()`.
+pub(crate) struct BufferedRpc {
+    rx: std::io::BufReader<TcpStream>,
+    tx: TcpStream,
+}
+
+impl BufferedRpc {
+    pub(crate) fn new(stream: TcpStream) -> Result<Self> {
+        configure_rpc_socket(&stream);
+        let rx_stream = stream.try_clone()?;
+        Ok(Self {
+            rx: std::io::BufReader::with_capacity(65536, rx_stream),
+            tx: stream,
+        })
+    }
+}
+
+impl Read for BufferedRpc {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.rx.read(buf)
+    }
+}
+
+impl Write for BufferedRpc {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tx.write(buf)
+    }
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tx.flush()
+    }
+}
+
 /// Progress-based bounded TCP write (30s no-progress idle timeout, 300s absolute cap).
-pub(crate) fn write_all_bounded(stream: &mut TcpStream, mut buf: &[u8]) -> Result<()> {
+/// Relies on the 5s socket write timeout configured once in `configure_rpc_socket` (0 sockopt syscalls/call).
+pub(crate) fn write_all_bounded<W: Write>(stream: &mut W, mut buf: &[u8]) -> Result<()> {
     let start = Instant::now();
     let mut last_progress = start;
-    let prev_wt = stream.write_timeout().ok().flatten();
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let res = loop {
+    loop {
         if buf.is_empty() {
-            break Ok(());
+            return Ok(());
         }
         if start.elapsed() >= RPC_IO_ABS_CAP {
-            break Err(anyhow::anyhow!("RPC TCP write exceeded 300s absolute cap"));
+            bail!("RPC TCP write exceeded 300s absolute cap");
         }
         if last_progress.elapsed() >= RPC_IO_IDLE_TIMEOUT {
-            break Err(anyhow::anyhow!("RPC TCP write stalled with no progress for >30s"));
+            bail!("RPC TCP write stalled with no progress for >30s");
         }
         match stream.write(buf) {
-            Ok(0) => break Err(anyhow::anyhow!("RPC TCP write returned 0 bytes (peer closed)")),
+            Ok(0) => bail!("RPC TCP write returned 0 bytes (peer closed)"),
             Ok(n) => {
                 buf = &buf[n..];
                 last_progress = Instant::now();
@@ -72,31 +108,28 @@ pub(crate) fn write_all_bounded(stream: &mut TcpStream, mut buf: &[u8]) -> Resul
             {
                 continue;
             }
-            Err(e) => break Err(e.into()),
+            Err(e) => return Err(e.into()),
         }
-    };
-    let _ = stream.set_write_timeout(prev_wt);
-    res
+    }
 }
 
 /// Progress-based bounded TCP read (30s no-progress idle timeout, 300s absolute cap).
-pub(crate) fn read_exact_bounded(stream: &mut TcpStream, mut buf: &mut [u8]) -> Result<()> {
+/// Relies on the 5s socket read timeout configured once in `configure_rpc_socket` (0 sockopt syscalls/call).
+pub(crate) fn read_exact_bounded<R: Read>(stream: &mut R, mut buf: &mut [u8]) -> Result<()> {
     let start = Instant::now();
     let mut last_progress = start;
-    let prev_rt = stream.read_timeout().ok().flatten();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let res = loop {
+    loop {
         if buf.is_empty() {
-            break Ok(());
+            return Ok(());
         }
         if start.elapsed() >= RPC_IO_ABS_CAP {
-            break Err(anyhow::anyhow!("RPC TCP read exceeded 300s absolute cap"));
+            bail!("RPC TCP read exceeded 300s absolute cap");
         }
         if last_progress.elapsed() >= RPC_IO_IDLE_TIMEOUT {
-            break Err(anyhow::anyhow!("RPC TCP read stalled with no progress for >30s"));
+            bail!("RPC TCP read stalled with no progress for >30s");
         }
         match stream.read(buf) {
-            Ok(0) => break Err(anyhow::anyhow!("RPC TCP unexpected EOF (peer closed)")),
+            Ok(0) => bail!("RPC TCP unexpected EOF (peer closed)"),
             Ok(n) => {
                 buf = &mut buf[n..];
                 last_progress = Instant::now();
@@ -108,11 +141,9 @@ pub(crate) fn read_exact_bounded(stream: &mut TcpStream, mut buf: &mut [u8]) -> 
             {
                 continue;
             }
-            Err(e) => break Err(e.into()),
+            Err(e) => return Err(e.into()),
         }
-    };
-    let _ = stream.set_read_timeout(prev_rt);
-    res
+    }
 }
 
 /// Non-blocking peer socket liveness probe tolerating TCP half-close FIN (secondary POLLOUT + SO_ERROR check).
@@ -330,10 +361,22 @@ impl WorkerRpcPool {
 
     /// Broadcast a pre-framed RPC payload byte slice to ALL connected workers (`1..world_size`).
     pub fn broadcast_raw(&mut self, payload: &[u8]) -> Result<()> {
-        for s in &mut self.streams {
-            write_all_bounded(s, payload)?;
+        if self.streams.len() <= 1 || payload.len() < 4096 {
+            for s in &mut self.streams {
+                write_all_bounded(s, payload)?;
+            }
+            return Ok(());
         }
-        Ok(())
+        std::thread::scope(|sc| -> Result<()> {
+            let mut handles = Vec::with_capacity(self.streams.len());
+            for s in &mut self.streams {
+                handles.push(sc.spawn(move || write_all_bounded(s, payload)));
+            }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("worker broadcast thread panicked"))??;
+            }
+            Ok(())
+        })
     }
 
     /// Send distinct per-worker payloads (`payloads[rank - 1]`) to ALL connected workers in parallel!
@@ -436,32 +479,53 @@ pub(crate) fn push_u16_slice(buf: &mut Vec<u8>, s: &[u16]) {
     buf.extend_from_slice(raw);
 }
 
+/// Idle-safe top-level RPC tag read for workers: blocks indefinitely across 5s `WouldBlock`/`TimedOut`
+/// slices while the cluster is idle (dead peers are still detected by TCP keepalive + EOF).
 #[inline]
-pub(crate) fn read_u8(stream: &mut TcpStream) -> Result<u8> {
+pub(crate) fn read_rpc_tag<R: Read>(stream: &mut R) -> Result<u8> {
     let mut b = [0u8; 1];
-    stream.read_exact(&mut b)?;
+    loop {
+        match stream.read(&mut b) {
+            Ok(0) => bail!("RPC TCP unexpected EOF waiting for tag (peer closed)"),
+            Ok(_) => return Ok(b[0]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn read_u8<R: Read>(stream: &mut R) -> Result<u8> {
+    let mut b = [0u8; 1];
+    read_exact_bounded(stream, &mut b)?;
     Ok(b[0])
 }
 #[inline]
-pub(crate) fn read_u32(stream: &mut TcpStream) -> Result<u32> {
+pub(crate) fn read_u32<R: Read>(stream: &mut R) -> Result<u32> {
     let mut b = [0u8; 4];
     read_exact_bounded(stream, &mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 #[inline]
-pub(crate) fn read_i32(stream: &mut TcpStream) -> Result<i32> {
+pub(crate) fn read_i32<R: Read>(stream: &mut R) -> Result<i32> {
     let mut b = [0u8; 4];
     read_exact_bounded(stream, &mut b)?;
     Ok(i32::from_le_bytes(b))
 }
 #[inline]
-pub(crate) fn read_u64(stream: &mut TcpStream) -> Result<u64> {
+pub(crate) fn read_u64<R: Read>(stream: &mut R) -> Result<u64> {
     let mut b = [0u8; 8];
     read_exact_bounded(stream, &mut b)?;
     Ok(u64::from_le_bytes(b))
 }
 #[inline]
-pub(crate) fn read_i32_vec(stream: &mut TcpStream, dst: &mut Vec<i32>, count: usize) -> Result<()> {
+pub(crate) fn read_i32_vec<R: Read>(stream: &mut R, dst: &mut Vec<i32>, count: usize) -> Result<()> {
     dst.resize(count, 0);
     // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
     let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, count * 4) };
@@ -469,7 +533,7 @@ pub(crate) fn read_i32_vec(stream: &mut TcpStream, dst: &mut Vec<i32>, count: us
     Ok(())
 }
 #[inline]
-pub(crate) fn read_u16_vec(stream: &mut TcpStream, dst: &mut Vec<u16>, count: usize) -> Result<()> {
+pub(crate) fn read_u16_vec<R: Read>(stream: &mut R, dst: &mut Vec<u16>, count: usize) -> Result<()> {
     dst.resize(count, 0);
     // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
     let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, count * 2) };
@@ -1179,17 +1243,17 @@ pub(crate) fn send_rpc_pp2_kv_evict(stream: &mut TcpStream, tx: &mut Vec<u8>, ke
     Ok(())
 }
 
-pub(crate) fn write_i32_slice(stream: &mut TcpStream, data: &[i32]) -> Result<()> {
+pub(crate) fn write_i32_slice<W: Write>(stream: &mut W, data: &[i32]) -> Result<()> {
     // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
     let raw = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
     stream.write_all(raw)?;
     Ok(())
 }
 
-pub(crate) fn read_i32_slice_exact(stream: &mut TcpStream, dst: &mut [i32]) -> Result<()> {
+pub(crate) fn read_i32_slice_exact<R: Read>(stream: &mut R, dst: &mut [i32]) -> Result<()> {
     // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
     let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
-    stream.read_exact(raw)?;
+    read_exact_bounded(stream, raw)?;
     Ok(())
 }
 
@@ -1229,7 +1293,7 @@ pub(crate) fn send_rpc_swap_lora(stream: &mut TcpStream, tx: &mut Vec<u8>, path:
     Ok(())
 }
 
-pub(crate) fn write_f32_slice(stream: &mut TcpStream, data: &[f32]) -> Result<()> {
+pub(crate) fn write_f32_slice<W: Write>(stream: &mut W, data: &[f32]) -> Result<()> {
     // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
     let raw = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
     stream.write_all(&(raw.len() as u64).to_le_bytes())?;
@@ -1237,16 +1301,16 @@ pub(crate) fn write_f32_slice(stream: &mut TcpStream, data: &[f32]) -> Result<()
     Ok(())
 }
 
-pub(crate) fn read_f32_slice(stream: &mut TcpStream, dst: &mut [f32]) -> Result<()> {
+pub(crate) fn read_f32_slice<R: Read>(stream: &mut R, dst: &mut [f32]) -> Result<()> {
     let mut lb = [0u8; 8];
-    stream.read_exact(&mut lb)?;
+    read_exact_bounded(stream, &mut lb)?;
     let nbytes = u64::from_le_bytes(lb) as usize;
     if nbytes != dst.len() * 4 {
         bail!("RPC f32 slice size mismatch: got {} B, expected {} B", nbytes, dst.len() * 4);
     }
     // SAFETY: Source/destination pointers are valid, non-overlapping, aligned POD buffers within allocated bounds.
     let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, nbytes) };
-    stream.read_exact(raw)?;
+    read_exact_bounded(stream, raw)?;
     Ok(())
 }
 

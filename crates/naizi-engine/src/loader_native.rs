@@ -685,8 +685,16 @@ pub fn load_native_mxfp_range(
 
     let mut store = SafetensorsIndex::open_lazy(model_dir)?;
 
-    // 1. Load host BF16 embeddings [129280, 5120] (~1.26 GiB), preferring reclaimable file-mmap on Linux
-    let embed_host = if let Some(mapped) = store.open_tensor_mmap_bf16("embed.weight")? {
+    // 1. Load host BF16 embeddings [129280, 5120] (~1.26 GiB):
+    //    On TP4 (world_size >= 4, 20+ GiB free UMA/node), keep embed.weight resident in RAM to eliminate
+    //    320-950 ms/chunk synchronous 64 KB NVMe page faults during cold prefill & unseen decode tokens!
+    let prefer_mmap = match std::env::var("NAIZI_EMBED_MMAP").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => world_size < 4,
+    };
+    let mapped_opt = if prefer_mmap { store.open_tensor_mmap_bf16("embed.weight")? } else { None };
+    let embed_host = if let Some(mapped) = mapped_opt {
         mapped
     } else {
         let (raw, meta) = store.get_bytes("embed.weight")?;

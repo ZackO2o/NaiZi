@@ -653,11 +653,12 @@ impl SchedulerLoop {
                             self.waiting_count.store(self.waiting.len() as u64, Ordering::Relaxed);
                             self.kv_pool_used_pages.store(self.engine.kv_pool_used_pages() as u64, Ordering::Relaxed);
                         }
-                        //If NO other slots are decoding yet, OR another short prompt (<=1024 toks) is waiting
-                        //to enter decode together, finish draining short prefills immediately!
+                        // Yield to decode as soon as ANY slot is decoding (including the slot that just finished
+                        // prefilling above!), preventing an immediate 1+ second freeze behind the next prefill slot.
+                        let now_has_decoders = self.active.iter().any(|x| !x.is_prefilling());
                         let more_short_prefills = rem_tokens <= 1024
                             && self.active.iter().any(|x| x.is_prefilling() && x.prompt_len.saturating_sub(x.prefill_pos) <= 1024);
-                        if !has_decoders || more_short_prefills || (chunk_len < 64 && !is_final_chunk) {
+                        if !now_has_decoders || more_short_prefills || (chunk_len < 64 && !is_final_chunk) {
                             return true;
                         }
         false

@@ -309,7 +309,7 @@ fn load_worker_weights(
     Ok((cfg, weights, None, None))
 }
 
-fn handle_worker_swap_lora_bytes(rpc: &mut TcpStream, runner: &mut LocalGpuRunner, rank: usize) -> Result<()> {
+fn handle_worker_swap_lora_bytes(rpc: &mut BufferedRpc, runner: &mut LocalGpuRunner, rank: usize) -> Result<()> {
     let name_len = read_u32(rpc)? as usize;
     let mut name_buf = vec![0u8; name_len];
     rpc.read_exact(&mut name_buf)?;
@@ -377,7 +377,7 @@ pub fn run_worker_with_options(
             }
         }
         let s = conn.ok_or_else(|| anyhow::anyhow!("Worker {} connect exhausted retries", rank))?;
-        s.set_nodelay(true)?;
+        configure_rpc_socket(&s);
         s
     };
 
@@ -385,6 +385,7 @@ pub fn run_worker_with_options(
         rank, world_size, ctrl_master_addr, model_dir, engram_dir,
         engram_cache_mib, load_dspark, is_pp2_stage1, &mut rpc,
     )?;
+    let mut rpc = BufferedRpc::new(rpc)?;
     let is_pp2 = weights.layer_start > 0;
     let h = cfg.text_config.hidden_size;
     let v_local = weights.vocab_local;
@@ -479,7 +480,7 @@ pub fn run_worker_with_options(
     let mut draft_out_buf = vec![0i32; MAX_HEAD_ROWS * 8];
 
     loop {
-        match read_u8(&mut rpc)? {
+        match read_rpc_tag(&mut rpc)? {
             RPC_TAG_STEP => {
                 let m = read_u32(&mut rpc)? as usize;
                 let flags = read_u8(&mut rpc)?;
@@ -967,7 +968,7 @@ pub fn run_worker_with_options(
 }
 
 fn handle_worker_kv_import_staging(
-    rpc: &mut TcpStream,
+    rpc: &mut BufferedRpc,
     runner: &mut LocalGpuRunner,
     kv_rdma: Option<&KvRdmaTransport>,
 ) -> Result<()> {
@@ -980,7 +981,7 @@ fn handle_worker_kv_import_staging(
 }
 
 fn handle_worker_kv_import_local_pages(
-    rpc: &mut TcpStream,
+    rpc: &mut BufferedRpc,
     runner: &mut LocalGpuRunner,
     kv_rdma: Option<&KvRdmaTransport>,
 ) -> Result<()> {
@@ -1000,7 +1001,7 @@ fn handle_worker_kv_import_local_pages(
 }
 
 fn handle_worker_warm_engram_l1(
-    rpc: &mut TcpStream,
+    rpc: &mut BufferedRpc,
     local_engram: Option<&AsyncEngramWorker>,
     ctx4_flat_rx: &mut Vec<i32>,
 ) -> Result<()> {
@@ -1022,7 +1023,7 @@ fn handle_worker_draft_dspark_local(
     h: usize,
     vmax: i32,
     noise_tok: i32,
-    rpc: &mut TcpStream,
+    rpc: &mut BufferedRpc,
     runner: &mut LocalGpuRunner,
     local_embed_host: Option<&[u16]>,
     slot_ids: &mut Vec<i32>,
@@ -1078,7 +1079,7 @@ fn handle_worker_draft_dspark_local(
 fn handle_worker_verify_spec_step(
     h: usize,
     vmax: i32,
-    rpc: &mut TcpStream,
+    rpc: &mut BufferedRpc,
     runner: &mut LocalGpuRunner,
     local_embed_host: Option<&[u16]>,
     local_engram: &mut Option<AsyncEngramWorker>,
@@ -1146,6 +1147,15 @@ fn handle_worker_verify_spec_step(
         embed_bf16.resize(m * h, 0);
         gather_embed_local(&mut embed_bf16[..m * h], emb_host, h, vmax, &token_ids_rx[..m]);
         let eng_bufs = match head_mode {
+            HeadMode::AllRowsTop64 if runner.weights.world_size == 4 && runner.rdma.is_some() => {
+                // TP4 Ring-4 RDMA AllGather delivers all 4 ranks' Top64 straight to Rank 0 GPU — zero worker D2H/TCP!
+                let (bufs, _, _) = runner.exec_step_split_engram(
+                    slot_ids, positions, embed_bf16.as_ptr(), use_cuda_graph,
+                    HeadMode::AllRowsTop64, None, None,
+                    || eng.recv_split_layer(),
+                )?;
+                bufs
+            }
             HeadMode::AllRowsTop64 => {
                 let mut t64 = vec![ValIdPair::default(); m * 64];
                 let (bufs, _, _) = runner.exec_step_split_engram(
@@ -1194,11 +1204,15 @@ fn handle_worker_verify_spec_step(
         engram_bf16
     };
     if head_mode == HeadMode::AllRowsTop64 {
-        let mut t64 = vec![ValIdPair::default(); m * 64];
-        runner.exec_step_top64(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, &mut t64)?;
-        // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
-        let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
-        rpc.write_all(raw)?;
+        if runner.weights.world_size == 4 && runner.rdma.is_some() {
+            runner.exec_step(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, HeadMode::AllRowsTop64, -1, 0, None, None)?;
+        } else {
+            let mut t64 = vec![ValIdPair::default(); m * 64];
+            runner.exec_step_top64(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, &mut t64)?;
+            // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+            let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
+            rpc.write_all(raw)?;
+        }
     } else {
         runner.exec_step(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, head_mode, -1, 0, None, None)?;
     }
@@ -1213,7 +1227,7 @@ fn handle_worker_step_tokens(
     h: usize,
     v_local: usize,
     vmax: i32,
-    rpc: &mut TcpStream,
+    rpc: &mut BufferedRpc,
     runner: &mut LocalGpuRunner,
     local_embed_host: Option<&[u16]>,
     local_engram: &mut Option<AsyncEngramWorker>,
@@ -1281,6 +1295,15 @@ fn handle_worker_step_tokens(
         embed_bf16.resize(m * h, 0);
         gather_embed_local(&mut embed_bf16[..m * h], emb_host, h, vmax, &token_ids_rx[..m]);
         let eng_bufs = match head_mode {
+            HeadMode::AllRowsTop64 if runner.weights.world_size == 4 && runner.rdma.is_some() => {
+                // TP4 Ring-4 RDMA AllGather delivers all 4 ranks' Top64 straight to Rank 0 GPU — zero worker D2H/TCP!
+                let (bufs, _, _) = runner.exec_step_split_engram(
+                    slot_ids, positions, embed_bf16.as_ptr(), use_cuda_graph,
+                    HeadMode::AllRowsTop64, None, None,
+                    || eng.recv_split_layer(),
+                )?;
+                bufs
+            }
             HeadMode::AllRowsTop64 => {
                 let mut t64 = vec![ValIdPair::default(); m * 64];
                 let (bufs, _, _) = runner.exec_step_split_engram(
@@ -1359,11 +1382,15 @@ fn handle_worker_step_tokens(
             if sp4_staged || m * h > embed_bf16.len() {
                 bail!("AllRowsTop64 invalid staging (sp4_staged={}, m={}, embed_len={})", sp4_staged, m, embed_bf16.len());
             }
-            let mut t64 = vec![ValIdPair::default(); m * 64];
-            runner.exec_step_top64(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, &mut t64)?;
-            // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
-            let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
-            rpc.write_all(raw)?;
+            if runner.weights.world_size == 4 && runner.rdma.is_some() {
+                runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, HeadMode::AllRowsTop64, yoco_keep, yoco_swa_min_pos, false, None, None)?;
+            } else {
+                let mut t64 = vec![ValIdPair::default(); m * 64];
+                runner.exec_step_top64(slot_ids, positions, &embed_bf16[..m * h], engram_ref, use_engram, use_cuda_graph, &mut t64)?;
+                // SAFETY: `ValIdPair` is `#[repr(C)]` POD.
+                let raw = unsafe { std::slice::from_raw_parts(t64.as_ptr() as *const u8, t64.len() * std::mem::size_of::<ValIdPair>()) };
+                rpc.write_all(raw)?;
+            }
         }
         HeadMode::AllRowsArgmax | HeadMode::PrefillOnly => {
             runner.exec_step_ptrs(slot_ids, positions, embed_bf16.as_ptr(), eng0_ptr, eng1_ptr, use_engram, use_cuda_graph, head_mode, yoco_keep, yoco_swa_min_pos, sp4_staged, None, None)?;
@@ -1380,7 +1407,7 @@ fn handle_worker_step_tokens_compact(
     h: usize,
     v_local: usize,
     vmax: i32,
-    rpc: &mut TcpStream,
+    rpc: &mut BufferedRpc,
     runner: &mut LocalGpuRunner,
     local_embed_host: Option<&[u16]>,
     local_engram: &mut Option<AsyncEngramWorker>,
@@ -1430,13 +1457,7 @@ fn handle_worker_step_tokens_compact(
         positions.push(start_pos + i as i32);
     }
 
-    let t_emb = std::time::Instant::now();
-    let emb_host = local_embed_host
-        .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS_COMPACT requires local embed_host on worker"))?;
-    embed_bf16.resize(stage_rows * h, 0);
-    gather_embed_local(&mut embed_bf16[..stage_rows * h], emb_host, h, vmax, &token_ids_rx[..stage_rows]);
-    let emb_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
-
+    // Kick off SplitL1L14 Engram NVMe fetch FIRST (matching Rank 0) so NVMe overlaps gather_embed_local + L0!
     if split_l0_engram && use_engram {
         let eng = local_engram
             .as_mut()
@@ -1452,6 +1473,13 @@ fn handle_worker_step_tokens_compact(
             h1 = t;
         }
         eng.start_split_l1_l14(my_ctx4);
+        let t_emb = std::time::Instant::now();
+        let emb_host = local_embed_host
+            .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS_COMPACT requires local embed_host on worker"))?;
+        embed_bf16.resize(stage_rows * h, 0);
+        gather_embed_local(&mut embed_bf16[..stage_rows * h], emb_host, h, vmax, &token_ids_rx[..stage_rows]);
+        let _emb_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
+        let _ = rx_ms;
         runner.exec_split_l0_start(slot_ids, positions, embed_bf16.as_ptr(), yoco_keep, yoco_swa_min_pos, true)?;
         let e0 = eng.recv_split_layer()?;
         runner.exec_split_l0_mid(m, e0.as_ptr(), yoco_keep, yoco_swa_min_pos, true)?;
@@ -1484,6 +1512,13 @@ fn handle_worker_step_tokens_compact(
         eng.recycle([e0, e1]);
         return Ok(());
     }
+
+    let t_emb = std::time::Instant::now();
+    let emb_host = local_embed_host
+        .ok_or_else(|| anyhow::anyhow!("RPC_TAG_STEP_TOKENS_COMPACT requires local embed_host on worker"))?;
+    embed_bf16.resize(stage_rows * h, 0);
+    gather_embed_local(&mut embed_bf16[..stage_rows * h], emb_host, h, vmax, &token_ids_rx[..stage_rows]);
+    let emb_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
 
     let t_eng = std::time::Instant::now();
     let mut local_eng_opt: Option<[Vec<u16>; 2]> = None;

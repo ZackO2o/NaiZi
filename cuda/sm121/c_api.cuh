@@ -810,16 +810,16 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
         ? g_mx.moe_w2_slot_bf16 : nullptr;
 
     // Zero-Loss Native MoE Dispatch (100% pure BF16/FP16x2 + 8-bit MXFP8 e4m3 x e2m1):
-    //   - M = 1..9:      Tier-1 single-pass HFMA2 (zero quant overhead, PDL)
-    //   - M = 10..39:    Hybrid (hot >= 3 -> dec16_kw2 TC MMA, cold -> HFMA2)
-    //   - M = 40..1536:  dec16_kw2 BM=16 MXFP8 e4m3 x e2m1 Tensor Core
+    //   - M = 1..11:     Tier-1 single-pass HFMA2 (zero quant overhead, PDL; fastest on Prose & C1!)
+    //   - M = 12..71:    Hybrid (hot >= 3 -> dec16_kw2 TC MMA, cold 1..2 -> zero-SMEM HFMA2; fastest on Code/C2/C4/C8!)
+    //   - M = 72..1536:  dec16_kw2 BM=16 MXFP8 e4m3 x e2m1 Tensor Core
     //   - M > 1536:      Tier-3 BM=128 MXFP8 e4m3 x e2m1 Prefill Tensor Core
     const size_t need_q8_x  = static_cast<size_t>(M) * hidden;
     const size_t need_sf_x  = static_cast<size_t>(M) * (hidden >> 5);
     const size_t need_q8_g  = max_slots * inter;
     const size_t need_sf_g  = max_slots * (inter >> 5);
-    constexpr int kDecMinM = 40;
-    constexpr int kHybridMinM = 10;
+    constexpr int kDecMinM = 72;
+    constexpr int kHybridMinM = 12;
     constexpr int kHybridHotMin = 3;
     constexpr int kShortPreMaxM = 1536;
     const bool in_hybrid_band = (M >= kHybridMinM && M < kDecMinM);
@@ -884,7 +884,7 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
                 bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), xh, rsc, M, hidden, 64.0f
                 );
-                const int pers_y_c = min(max_cold, 32);
+                const int pers_y_c = min(max_cold, 48);
                 dim3 g13_c4((inter + 3) / 4, pers_y_c);
                 launch_pdl(g13_c4, dim3(128), 0, stream, mxfp4_moe_w13_swiglu_decode_h2_kernel<4>,
                     plan, sorted_tok, xh, rsc,

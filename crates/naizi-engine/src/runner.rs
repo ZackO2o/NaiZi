@@ -107,7 +107,7 @@ impl LocalGpuRunner {
                 scratch.num_kv_pages, max_toks, pool_mib, scratch.max_comp_len
             );
         }
-        let default_graph_cap = if weights.world_size >= 4 && weights.is_native_mxfp() { 192 } else { 48 };
+        let default_graph_cap = if weights.world_size >= 4 && weights.is_native_mxfp() { 256 } else { 48 };
         Ok(Self {
             cfg,
             weights,
@@ -934,11 +934,16 @@ impl LocalGpuRunner {
                 HeadMode::PrefillOnly => {}
                 HeadMode::AllRowsTop64 => {
                     if let Some(dst) = out_top64_local {
+                        let (src, count) = if self.weights.world_size == 4 && self.rdma.is_some() && dst.len() >= 4 * mu * 64 {
+                            (s.d_logits_local as *const c_void, 4 * mu * 64)
+                        } else {
+                            (s.d_argmax_part as *const c_void, mu * 64)
+                        };
                         cuda_check(
                             cudaMemcpyAsync(
                                 dst.as_mut_ptr() as *mut c_void,
-                                s.d_argmax_part as *const c_void,
-                                mu * 64 * std::mem::size_of::<ValIdPair>(),
+                                src,
+                                count * std::mem::size_of::<ValIdPair>(),
                                 CUDA_MEMCPY_DEVICE_TO_HOST,
                                 self.stream,
                             ),
@@ -1171,11 +1176,16 @@ impl LocalGpuRunner {
             match head_mode {
                 HeadMode::AllRowsTop64 => {
                     if let Some(dst) = out_top64_local {
+                        let (src, count) = if self.weights.world_size == 4 && self.rdma.is_some() && dst.len() >= 4 * mu * 64 {
+                            (self.scratch.d_logits_local as *const c_void, 4 * mu * 64)
+                        } else {
+                            (self.scratch.d_argmax_part as *const c_void, mu * 64)
+                        };
                         cuda_check(
                             cudaMemcpyAsync(
                                 dst.as_mut_ptr() as *mut c_void,
-                                self.scratch.d_argmax_part as *const c_void,
-                                mu * 64 * std::mem::size_of::<ValIdPair>(),
+                                src,
+                                count * std::mem::size_of::<ValIdPair>(),
                                 CUDA_MEMCPY_DEVICE_TO_HOST,
                                 self.stream,
                             ),

@@ -1712,7 +1712,7 @@ int naizi_mhc_sinkhorn20_bf16(
     }
     const __nv_bfloat16* hc_fn_bf16 = ((H4 & 7) == 0) ? get_flat_hc_fn_bf16(hc_fn_f32, H4, stream) : nullptr;
     if (hc_fn_bf16 != nullptr && (H4 & 511) == 0) {
-        // Unified 0-ULP m16n8k16 Tensor Core Split-K=4 across ALL M=1..192!
+        // Unified 0-ULP m16n8k16 Tensor Core Split-K across ALL M=1..192 (4 CTAs on aux_stream so main-stream SMs stay uncontended).
         constexpr int k_tc_splits = 4;
         dim3 grid(k_tc_splits, (M + 15) / 16);
         naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_tc_splitk_bf16_kernel,
@@ -1946,8 +1946,8 @@ struct Top64ValIdPair {
     int32_t id;
 };
 
-//Exact GPU Top-64 per-row logit extractor (512x smaller D2H/TCP & 1000x faster T>0 stochastic verify!)
-__global__ __launch_bounds__(256)
+//Exact GPU Top-64 per-row logit extractor (float4 16B vectorized loads, 512 threads!)
+__global__ __launch_bounds__(512)
 void top64_rows_f32_kernel(
     const float* __restrict__ logits_f32,
     Top64ValIdPair* __restrict__ out_pairs,
@@ -1959,8 +1959,10 @@ void top64_rows_f32_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const float* row = logits_f32 + static_cast<size_t>(m) * V_local;
+    const int v4 = V_local >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
 
-    __shared__ float s_wmax[8];
+    __shared__ float s_wmax[16];
     __shared__ float s_max_v;
     __shared__ uint32_t s_hist[256];
     __shared__ int s_cutoff_bin;
@@ -1969,9 +1971,13 @@ void top64_rows_f32_kernel(
     __shared__ Top64ValIdPair s_out[64];
     __shared__ Top64ValIdPair s_tie[512];
 
-    //Pass 1: exact row max
+    //Pass 1: exact row max (16B float4 vectorized)
     float vmax = -1e38f;
-    for (int i = tid; i < V_local; i += 256) {
+    for (int i = tid; i < v4; i += 512) {
+        float4 q = __ldg(row4 + i);
+        vmax = fmaxf(vmax, fmaxf(fmaxf(q.x, q.y), fmaxf(q.z, q.w)));
+    }
+    for (int i = (v4 << 2) + tid; i < V_local; i += 512) {
         float v = __ldg(row + i);
         if (v > vmax) vmax = v;
     }
@@ -1980,12 +1986,12 @@ void top64_rows_f32_kernel(
         vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFu, vmax, off));
     }
     if (lane == 0) s_wmax[wid] = vmax;
-    s_hist[tid] = 0u;
+    if (tid < 256) s_hist[tid] = 0u;
     __syncthreads();
     if (wid == 0) {
-        float bm = (lane < 8) ? s_wmax[lane] : -1e38f;
+        float bm = (lane < 16) ? s_wmax[lane] : -1e38f;
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
+        for (int off = 8; off > 0; off >>= 1) {
             bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, off));
         }
         if (lane == 0) s_max_v = bm;
@@ -1993,13 +1999,19 @@ void top64_rows_f32_kernel(
     __syncthreads();
     const float row_max = s_max_v;
 
-    // Pass 2: 256-bin histogram over [row_max, row_max - 25.5] (0.1 logit resolution)
-    for (int i = tid; i < V_local; i += 256) {
-        float v = __ldg(row + i);
-        if (isnan(v)) continue;
+    // Pass 2: 256-bin histogram over [row_max, row_max - 25.5] (16B float4 vectorized)
+    auto hist_one = [&](float v) {
+        if (isnan(v)) return;
         float d = (row_max - v) * 10.0f;
         int b = (d <= 0.0f) ? 0 : ((d >= 255.0f) ? 255 : static_cast<int>(d));
         atomicAdd(&s_hist[b], 1u);
+    };
+    for (int i = tid; i < v4; i += 512) {
+        float4 q = __ldg(row4 + i);
+        hist_one(q.x); hist_one(q.y); hist_one(q.z); hist_one(q.w);
+    }
+    for (int i = (v4 << 2) + tid; i < V_local; i += 512) {
+        hist_one(__ldg(row + i));
     }
     __syncthreads();
     if (tid == 0) {
@@ -2016,28 +2028,29 @@ void top64_rows_f32_kernel(
     __syncthreads();
     const int cutoff_bin = s_cutoff_bin;
 
-    // Pass 3: collect all strict (< cutoff_bin) into s_out and boundary (== cutoff_bin) into s_tie
-    const bool can_discard_logits = ((V_local & 31) == 0);
-    for (int i = tid; i < V_local; i += 256) {
-        float v = __ldg(row + i);
-        if (isnan(v)) continue;
+    // Pass 3: collect strict (< cutoff_bin) and boundary (== cutoff_bin) (16B float4 vectorized)
+    auto collect_one = [&](float v, int idx) {
+        if (isnan(v)) return;
         float d = (row_max - v) * 10.0f;
         int b = (d <= 0.0f) ? 0 : ((d >= 255.0f) ? 255 : static_cast<int>(d));
         if (b < cutoff_bin) {
             uint32_t pos = atomicAdd(&s_strict_cur, 1u);
-            if (pos < 64u) s_out[pos] = Top64ValIdPair{v, vocab_off + i};
+            if (pos < 64u) s_out[pos] = Top64ValIdPair{v, vocab_off + idx};
         } else if (b == cutoff_bin) {
             uint32_t pos = atomicAdd(&s_tie_cur, 1u);
-            if (pos < 512u) s_tie[pos] = Top64ValIdPair{v, vocab_off + i};
+            if (pos < 512u) s_tie[pos] = Top64ValIdPair{v, vocab_off + idx};
         }
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-        if (can_discard_logits) {
-            __syncwarp();
-            if (lane == 0 && (i + 31) < V_local) {
-                asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(row + i) : "memory");
-            }
-        }
-#endif
+    };
+    for (int i = tid; i < v4; i += 512) {
+        float4 q = __ldg(row4 + i);
+        const int base = i << 2;
+        collect_one(q.x, base + 0);
+        collect_one(q.y, base + 1);
+        collect_one(q.z, base + 2);
+        collect_one(q.w, base + 3);
+    }
+    for (int i = (v4 << 2) + tid; i < V_local; i += 512) {
+        collect_one(__ldg(row + i), i);
     }
     __syncthreads();
 
@@ -2081,7 +2094,7 @@ int naizi_top64_rows_f32(
     int M, int V_local, int vocab_off, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    top64_rows_f32_kernel<<<M, 256, 0, stream>>>(
+    top64_rows_f32_kernel<<<M, 512, 0, stream>>>(
         logits_f32, reinterpret_cast<Top64ValIdPair*>(out_pairs_8b), M, V_local, vocab_off
     );
     return (int)cudaGetLastError();

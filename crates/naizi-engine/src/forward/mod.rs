@@ -903,6 +903,18 @@ impl<'a> ForwardCtx<'a> {
                         )?;
                     }
                 }
+                if w.world_size == 4 {
+                    if let Some(r) = rdma {
+                        // Gather all 4 ranks' [m * 64] ValIdPair (m * 512 B = m * 256 bf16s) into s.d_logits_local over Ring-4 800GbE RDMA!
+                        // Eliminates 3 sequential management-LAN TCP round-trips + worker D2H syncs on every T > 0 verify step.
+                        r.allgather_bf16_4rank(
+                            s.d_argmax_part as *const c_void,
+                            s.d_logits_local as *mut c_void,
+                            (m * 256) as u32,
+                            stream,
+                        )?;
+                    }
+                }
             }
         }
         Ok(())
