@@ -124,58 +124,6 @@ impl<'a> ForwardCtx<'a> {
                 prof_mark!(prof, stream, p_rope_q);
                 return Ok(());
             }
-            let tp2_split_qkv = {
-                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *ON.get_or_init(|| std::env::var("NAIZI_SPLIT_QKV").map(|v| v == "1").unwrap_or(false))
-            } && w.world_size == 2 && rdma.is_some() && m >= 1 && m <= 64 && (wqa.n & 255) == 0 && wkv_e.n == 512;
-            if tp2_split_qkv {
-                let r = rdma.ok_or_else(|| anyhow!("RDMA fabric required"))?;
-                let half_stride = ((wqa.n >> 1) + (wkv_e.n >> 1)) as usize;
-                let chunk_elems = (m as usize) * half_stride;
-                let my_half_buf = s.d_sub_out.add(w.rank * chunk_elems);
-                let peer_half_buf = s.d_sub_out.add((1 - w.rank) * chunk_elems);
-                cuda_check(
-                    naizi_exl3_fused_qkv_half_bf16(
-                        s.d_x_norm as *const c_void,
-                        wqa.trellis, wqa.suh, wqa.svh, wqa.n, wqa.rate_x2,
-                        wkv_e.trellis, wkv_e.suh, wkv_e.svh, wkv_e.n, wkv_e.rate_x2,
-                        my_half_buf as *mut c_void, s.d_a_had, s.d_splitk,
-                        m, wqa.k, wqa.codebook, w.rank as i32, stream,
-                    ),
-                    "fused_qkv_exl3_tp2_half",
-                )?;
-                prof_mark!(prof, stream, p_qkv_gemm);
-                r.allgather_bf16(my_half_buf as *const c_void, peer_half_buf as *mut c_void, chunk_elems as u32, stream)?;
-                cuda_check(
-                    naizi_qkv_half_unpack_norm_rope_bf16(
-                        s.d_sub_out as *const c_void,
-                        s.d_sub_out.add(chunk_elems) as *const c_void,
-                        lw.q_norm as *const c_void, lw.kv_norm as *const c_void,
-                        s.d_positions, freqs,
-                        s.d_qr as *mut c_void, s.d_kv_win as *mut c_void,
-                        m, wqa.n, tc.rms_norm_eps, stream,
-                    ),
-                    "qkv_half_unpack_norm_rope",
-                )?;
-                prof_mark!(prof, stream, p_qkv_ag);
-                cuda_check(
-                    naizi_exl3_linear_bf16_ex(
-                        s.d_qr as *const c_void, wqb.trellis, wqb.suh, wqb.svh,
-                        s.d_q as *mut c_void, s.d_a_had, s.d_splitk,
-                        m, wqb.n, wqb.k, wqb.rate_x2, wqb.codebook, 0, 0, 1.0, stream,
-                    ),
-                    "wq_b_exl3_split",
-                )?;
-                prof_mark!(prof, stream, p_wqb);
-                if !fuse_q_rope_attn {
-                    cuda_check(
-                        naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
-                        "rope_q_exl3_split",
-                    )?;
-                }
-                prof_mark!(prof, stream, p_rope_q);
-                return Ok(());
-            }
             cuda_check(
                 naizi_exl3_fused_qkv_bf16(
                     s.d_x_norm as *const c_void,
@@ -439,79 +387,6 @@ impl<'a> ForwardCtx<'a> {
                 m, wqa.n, tc.rms_norm_eps, stream,
             )?;
             prof_mark!(prof, stream, p_qkv_ag);
-            // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b for non-KV-source indexer layers!
-            // Zero shared scratch with lagged_mhc (which writes d_mhc_mix_25/d_attn_pre/d_post_mix/d_comb_mix
-            // earlier on the same FIFO aux_stream); waiting aux_done_ev before CSA2 attention drains BOTH!
-            let overlap_idx_wqb = {
-                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *ON.get_or_init(|| std::env::var("NAIZI_OVERLAP_IDX_WQB").map(|v| v != "0").unwrap_or(true))
-            } && !self.aux_stream.is_null()
-                && !self.aux_start_ev.is_null()
-                && !self.aux_done_ev.is_null()
-                && !prof.on
-                && m >= 1
-                && m <= 32
-                && cfg.is_index_src(lid)
-                && !cfg.is_kv_src(lid);
-            if overlap_idx_wqb {
-                let ratio = tc.compress_ratios[lid] as i32;
-                let kv_src_idx = cfg.kv_src_idx(lid);
-                let skip_idx = if ratio <= 0 {
-                    true
-                } else if self.max_batch_pos >= 0 {
-                    (((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize)) <= tc.index_topk
-                } else if self.max_batch_pos == -4 {
-                    true
-                } else if self.max_batch_pos == -5 {
-                    ratio >= 2
-                } else {
-                    false
-                };
-                if !skip_idx {
-                    let score_stride: usize = if self.max_batch_pos >= 0 {
-                        let cl = ((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize);
-                        ((cl.clamp(64, s.max_comp_len) + 63) & !63).min(s.max_comp_len)
-                    } else if self.max_batch_pos == -5 {
-                        1024usize.min(s.max_comp_len)
-                    } else if self.max_batch_pos == -6 {
-                        (8_192usize / (ratio.max(1) as usize)).min(s.max_comp_len)
-                    } else if self.max_batch_pos == -7 {
-                        (24_576usize / (ratio.max(1) as usize)).min(s.max_comp_len)
-                    } else if self.max_batch_pos == -2 {
-                        65_536usize.min(s.max_comp_len)
-                    } else if self.max_batch_pos == -3 {
-                        262_144usize.min(s.max_comp_len)
-                    } else {
-                        s.max_comp_len
-                    };
-                    let idx_sub_m = (IDX_SCORES_MAX_FLOATS / score_stride.max(1)).clamp(1, 512) as i32;
-                    if m <= idx_sub_m {
-                        if let Some(ref idx_w) = lw.indexer {
-                            Self::emit_indexer_overlap_aux(
-                                self.w, s, self.cublas, tc, idx_w, stream, self.aux_start_ev, self.aux_stream, self.aux_done_ev,
-                                m, self.h, lid, kv_src_idx, score_stride, ratio, rope_dim,
-                            )?;
-                            self.idx_overlapped_pending = true;
-                        }
-                    }
-                }
-            }
-            cuda_check(
-                naizi_mxfp8_linear_bf16_ex(
-                    s.d_qr as *const c_void, wqb.w, wqb.s,
-                    s.d_q as *mut c_void, m, wqb.n, wqb.k, 0, 0, stream,
-                ),
-                "wq_b_mxfp8",
-            )?;
-            prof_mark!(prof, stream, p_wqb);
-            let fuse_q_rope_attn = (h_local == 16 || h_local == 32) && head_dim == 512 && rope_dim == 64;
-            if !fuse_q_rope_attn {
-                cuda_check(
-                    naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
-                    "rope_q_mxfp8",
-                )?;
-            }
-            prof_mark!(prof, stream, p_rope_q);
         } else {
             cuda_check(
                 naizi_mxfp8_fused_qkv_bf16(
@@ -532,78 +407,75 @@ impl<'a> ForwardCtx<'a> {
                 "q_norm_mxfp8",
             )?;
             prof_mark!(prof, stream, p_qkv_ag);
-            // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b for non-KV-source indexer layers!
-            // Zero shared scratch with lagged_mhc (which writes d_mhc_mix_25/d_attn_pre/d_post_mix/d_comb_mix
-            // earlier on the same FIFO aux_stream); waiting aux_done_ev before CSA2 attention drains BOTH!
-            let overlap_idx_wqb = {
-                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *ON.get_or_init(|| std::env::var("NAIZI_OVERLAP_IDX_WQB").map(|v| v != "0").unwrap_or(true))
-            } && !self.aux_stream.is_null()
-                && !self.aux_start_ev.is_null()
-                && !self.aux_done_ev.is_null()
-                && !prof.on
-                && m >= 1
-                && m <= 32
-                && cfg.is_index_src(lid)
-                && !cfg.is_kv_src(lid);
-            if overlap_idx_wqb {
-                let ratio = tc.compress_ratios[lid] as i32;
-                let kv_src_idx = cfg.kv_src_idx(lid);
-                let skip_idx = if ratio <= 0 {
-                    true
-                } else if self.max_batch_pos >= 0 {
-                    (((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize)) <= tc.index_topk
-                } else if self.max_batch_pos == -4 {
-                    true
+        }
+        // Overlap CSA2 Indexer Top-K on aux_stream behind wq_b for non-KV-source indexer layers.
+        let overlap_idx_wqb = !self.aux_stream.is_null()
+            && !self.aux_start_ev.is_null()
+            && !self.aux_done_ev.is_null()
+            && !prof.on
+            && m >= 1
+            && m <= 32
+            && cfg.is_index_src(lid)
+            && !cfg.is_kv_src(lid);
+        if overlap_idx_wqb {
+            let ratio = tc.compress_ratios[lid] as i32;
+            let kv_src_idx = cfg.kv_src_idx(lid);
+            let skip_idx = if ratio <= 0 {
+                true
+            } else if self.max_batch_pos >= 0 {
+                (((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize)) <= tc.index_topk
+            } else if self.max_batch_pos == -4 {
+                true
+            } else if self.max_batch_pos == -5 {
+                ratio >= 2
+            } else {
+                false
+            };
+            if !skip_idx {
+                let score_stride: usize = if self.max_batch_pos >= 0 {
+                    let cl = ((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize);
+                    ((cl.clamp(64, s.max_comp_len) + 63) & !63).min(s.max_comp_len)
                 } else if self.max_batch_pos == -5 {
-                    ratio >= 2
+                    1024usize.min(s.max_comp_len)
+                } else if self.max_batch_pos == -6 {
+                    (8_192usize / (ratio.max(1) as usize)).min(s.max_comp_len)
+                } else if self.max_batch_pos == -7 {
+                    (24_576usize / (ratio.max(1) as usize)).min(s.max_comp_len)
+                } else if self.max_batch_pos == -2 {
+                    65_536usize.min(s.max_comp_len)
+                } else if self.max_batch_pos == -3 {
+                    262_144usize.min(s.max_comp_len)
                 } else {
-                    false
+                    s.max_comp_len
                 };
-                if !skip_idx {
-                    let score_stride: usize = if self.max_batch_pos >= 0 {
-                        let cl = ((self.max_batch_pos as usize) + 1) / (ratio.max(1) as usize);
-                        ((cl.clamp(64, s.max_comp_len) + 63) & !63).min(s.max_comp_len)
-                    } else if self.max_batch_pos == -5 {
-                        1024usize.min(s.max_comp_len)
-                    } else if self.max_batch_pos == -6 {
-                        (8_192usize / (ratio.max(1) as usize)).min(s.max_comp_len)
-                    } else if self.max_batch_pos == -7 {
-                        (24_576usize / (ratio.max(1) as usize)).min(s.max_comp_len)
-                    } else if self.max_batch_pos == -2 {
-                        65_536usize.min(s.max_comp_len)
-                    } else if self.max_batch_pos == -3 {
-                        262_144usize.min(s.max_comp_len)
-                    } else {
-                        s.max_comp_len
-                    };
-                    let idx_sub_m = (IDX_SCORES_MAX_FLOATS / score_stride.max(1)).clamp(1, 512) as i32;
-                    if m <= idx_sub_m {
-                        if let Some(ref idx_w) = lw.indexer {
-                            Self::emit_indexer_overlap_aux(
-                                self.w, s, self.cublas, tc, idx_w, stream, self.aux_start_ev, self.aux_stream, self.aux_done_ev,
-                                m, self.h, lid, kv_src_idx, score_stride, ratio, rope_dim,
-                            )?;
-                            self.idx_overlapped_pending = true;
-                        }
+                let idx_sub_m = (IDX_SCORES_MAX_FLOATS / score_stride.max(1)).clamp(1, 512) as i32;
+                if m <= idx_sub_m {
+                    if let Some(ref idx_w) = lw.indexer {
+                        Self::emit_indexer_overlap_aux(
+                            self.w, s, self.cublas, tc, idx_w, stream, self.aux_start_ev, self.aux_stream, self.aux_done_ev,
+                            m, self.h, lid, kv_src_idx, score_stride, ratio, rope_dim,
+                        )?;
+                        self.idx_overlapped_pending = true;
                     }
                 }
             }
+        }
+        cuda_check(
+            naizi_mxfp8_linear_bf16_ex(
+                s.d_qr as *const c_void, wqb.w, wqb.s,
+                s.d_q as *mut c_void, m, wqb.n, wqb.k, 0, 0, stream,
+            ),
+            "wq_b_mxfp8",
+        )?;
+        prof_mark!(prof, stream, p_wqb);
+        let fuse_q_rope_attn = (h_local == 16 || h_local == 32) && head_dim == 512 && rope_dim == 64;
+        if !fuse_q_rope_attn {
             cuda_check(
-                naizi_mxfp8_linear_bf16_ex(
-                    s.d_qr as *const c_void, wqb.w, wqb.s,
-                    s.d_q as *mut c_void, m, wqb.n, wqb.k, 0, 0, stream,
-                ),
-                "wq_b_mxfp8",
+                naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
+                "rope_q_mxfp8",
             )?;
-            prof_mark!(prof, stream, p_wqb);
-            let fuse_q_rope_attn = (h_local == 16 || h_local == 32) && head_dim == 512 && rope_dim == 64;
-            if !fuse_q_rope_attn {
-                cuda_check(
-                    naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
-                    "rope_q_mxfp8",
-                )?;
-            }
+        }
+        if !tp4_split_qkv {
             cuda_check(
                 naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
                     s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
@@ -612,8 +484,8 @@ impl<'a> ForwardCtx<'a> {
                 ),
                 "kv_norm_rope_fp8_mxfp8",
             )?;
-            prof_mark!(prof, stream, p_rope_q);
         }
+        prof_mark!(prof, stream, p_rope_q);
         Ok(())
     }
 

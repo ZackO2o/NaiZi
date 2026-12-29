@@ -582,19 +582,7 @@ int naizi_csa2_flash_attn_qrope_bf16(
         );
         return (int)cudaGetLastError();
     }
-    dim3 grid(H_local, M);
-    dim3 block(256);
-    csa2_flash_attn_kernel<<<grid, block, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(q_bf16),
-        reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
-        reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
-        kv_page_table, pool_ckv_q, pool_ckv_sf,
-        topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
-        reinterpret_cast<__nv_bfloat16*>(out_bf16),
-        (M <= 16) ? g_d_tree : nullptr,
-        M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_pages, ratio, index_topk, swa_window, swa_min_pos
-    );
-    return (int)cudaGetLastError();
+    return -1;
 }
 
 

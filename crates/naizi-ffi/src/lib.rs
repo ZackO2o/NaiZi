@@ -1670,13 +1670,6 @@ extern "C" {
         kv_src_idx: c_int, max_comp_len: c_int, max_pages: c_int, ratio: c_int, index_topk: c_int,
         swa_window: c_int, swa_min_pos: c_int, fuse_q_rope: c_int, stream: CudaStream,
     ) -> c_int;
-    pub fn naizi_qkv_half_unpack_norm_rope_bf16(
-        qkv_lo_bf16: *const c_void, qkv_hi_bf16: *const c_void,
-        q_norm_bf16: *const c_void, kv_norm_bf16: *const c_void,
-        positions: *const i32, freqs32: *const c_float,
-        qr_out_bf16: *mut c_void, kv_out_bf16: *mut c_void,
-        m: c_int, n_qa: c_int, eps: c_float, stream: CudaStream,
-    ) -> c_int;
     pub fn naizi_clamped_swiglu_bf16(
         gate_bf16: *const c_void,
         up_bf16: *const c_void,
@@ -2129,7 +2122,6 @@ pub unsafe fn naizi_fp8_block32_mxfp8_prewarm_prefill_sp4(_stream: CudaStream) -
     pub unsafe fn naizi_unpack_4rank_cols_bf16(_src_4rank_bf16: *const c_void, _dst_bf16: *mut c_void, _m: c_int, _n_q: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_lora_add_sm121(_x_bf16: *const c_void, _a_t_bf16: *const c_void, _b_t_bf16: *const c_void, _lora_rows: *const u8, _part_f32: *mut c_float, _out_buf: *mut c_void, _m: c_int, _k: c_int, _r: c_int, _n: c_int, _out_is_f32: c_int, _stream: CudaStream) -> c_int { 0 }
     pub unsafe fn naizi_csa2_flash_attn_tp2_exl3_woa_mxfp8(_q_bf16: *const c_void, _kv_win_cur: *const c_void, _win_ring_bf16: *const c_void, _kv_page_table: *const i32, _pool_ckv_q: *const u8, _pool_ckv_sf: *const u8, _topk_idxs: *const i32, _attn_sink: *const c_float, _slot_ids: *const i32, _positions: *const i32, _inv_freqs: *const c_float, _wo_a_suh_ptrs: *const *const c_void, _out_woa_mxfp8_packed: *mut c_void, _m: c_int, _layer_id: c_int, _num_layers: c_int, _kv_src_idx: c_int, _max_comp_len: c_int, _max_pages: c_int, _ratio: c_int, _index_topk: c_int, _swa_window: c_int, _swa_min_pos: c_int, _fuse_q_rope: c_int, _stream: CudaStream) -> c_int { -99 }
-    pub unsafe fn naizi_qkv_half_unpack_norm_rope_bf16(_qkv_lo_bf16: *const c_void, _qkv_hi_bf16: *const c_void, _q_norm_bf16: *const c_void, _kv_norm_bf16: *const c_void, _positions: *const i32, _freqs32: *const c_float, _qr_out_bf16: *mut c_void, _kv_out_bf16: *mut c_void, _m: c_int, _n_qa: c_int, _eps: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_clamped_swiglu_bf16(_gate_bf16: *const c_void, _up_bf16: *const c_void, _out_bf16: *mut c_void, _num_elems: c_int, _limit: c_float, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_head_int3_init(_trellis: *const u16, _svh_f16: *const c_void, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }
     pub unsafe fn naizi_exl3_head_int3_linear(_x_bf16: *const c_void, _trellis: *const u16, _suh_f16: *const c_void, _svh_f16: *const c_void, _logits_f32_out: *mut c_float, _a_had_scratch_f16: *mut c_void, _m: c_int, _n: c_int, _k: c_int, _rate_x2: c_int, _codebook: c_int, _stream: CudaStream) -> c_int { -99 }

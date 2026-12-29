@@ -633,16 +633,6 @@ pub fn run_worker_with_options(
                     runner.exec_snapshot_kv(sl, bp, cnt)?;
                 }
             }
-            RPC_TAG_ROLLBACK_KV_BATCH => {
-                let n = read_u32(&mut rpc)? as usize;
-                for _ in 0..n {
-                    let sl = read_i32(&mut rpc)?;
-                    let bp = read_i32(&mut rpc)?;
-                    let nl = read_i32(&mut rpc)?;
-                    let rc = read_i32(&mut rpc)?;
-                    runner.exec_rollback_kv(sl, bp, nl, rc)?;
-                }
-            }
             RPC_TAG_PP2_STAGE1 => {
                 let buf_slot = read_u8(&mut rpc)? as usize;
                 let m = read_u32(&mut rpc)? as usize;

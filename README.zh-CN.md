@@ -16,11 +16,11 @@
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
   <img src="https://img.shields.io/badge/正式版-v1.5.0-22d3ee?style=flat-square" alt="Release v1.5.0" />
   <img src="https://img.shields.io/badge/Quality-12%2F12_全通-10b981?style=flat-square" alt="Quality 12/12" />
-  <img src="https://img.shields.io/badge/结构化解码-288.7_tok%2Fs-10b981?style=flat-square" alt="288.7 tok/s Structured Decode" />
+  <img src="https://img.shields.io/badge/结构化解码-307.2_tok%2Fs-10b981?style=flat-square" alt="307.2 tok/s Structured Decode" />
   <img src="https://img.shields.io/badge/开源协议-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/精度契约-100%25_原生无损-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_锁频-2200_MHz-06b6d4?style=flat-square" alt="2200 MHz Locked" />
-  <img src="https://img.shields.io/badge/128K冷预填-16%2C100_tok%2Fs-06b6d4?style=flat-square" alt="16,100 tok/s Cold Prefill" />
+  <img src="https://img.shields.io/badge/128K冷预填-16%2C171_tok%2Fs-06b6d4?style=flat-square" alt="16,171 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/16并发吞吐-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K下短请求-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT" />
   <img src="https://img.shields.io/badge/SASS_零溢出-全算子_0--Spill-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
@@ -40,14 +40,14 @@
 
 | 核心能力 | 真机实测成绩 | 通俗换算（普通人一眼秒懂） | 专业测试口径与实证 |
 | :--- | :---: | :--- | :--- |
-| **单人实时打字速度 (`C=1`, `v1.5.0`)** | **`288.7 tok/s`** | 结构化 JSON 比人眼快 **`7 倍`**；代码 **`102.4`**、散文 **`71.4 tok/s`** | `v1.5.0` 原版无损（`KL = 0`，`15/15` 全通）：结构化 **`288.7`** · 代码 **`102.4`** · 散文 **`71.4`** · 交错 C4 **`15.96 s`**（间隙 **`1.28 s`**） |
-| **冷启动长文阅读 (`cached=0`, `v1.5.0`)** | **`16,100 tok/s`** | 从零读完一本 **2.5 万字中篇小说仅需 `2.14 秒`**（零缓存） | `v1.5.0` 默认纯 BF16 `ldmatrix.x4` + 预取：`32K` **`15,334`** · `64K` **`15,882`** · `128K` **`16,100`** · `256K` **`16,011 tok/s`** |
-| **多人高并发集群 (`C1 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`40+ tok/s`** | `v1.5.0` `C1/C2/C4/C8` **`92.4 / 144.4 / 196.9 / 277.8`** · 贪心 `C=8` **`404.1`** · `C=16` 峰 **`660.0`** · `C=24+RST` **`271.8`** |
-| **长上下文瞬时记忆复现** | **`8.66M tok/s`** | 再次读取 **`13.1万–26.2万` Token 超长文档只需 `26–30 ms`** | `32K` 热命中 **`22 ms`**（`1.46M tok/s`）· `128K` **`27 ms`**（`4.85M tok/s`）· `256K` **`30 ms`**（`8.66M tok/s`） |
-| **重载下绝不卡顿（短请求抢占）** | **`340.7 ms` P50** | 哪怕别人正在灌入 **36 万 Token 代码库**，你的短提问依然 **`0.34 秒` 秒回** | `361,879` Token 冷预填期间并发 `16/16` 短请求全通 · 交错 C4 最大可见间隙 **`1.28 s`** |
+| **单人实时打字速度 (`C=1`, `v1.5.0`)** | **`307.2 tok/s`** | 结构化 JSON 比人眼快 **`8 倍`**；代码 **`99.8`**、散文 **`79.8 tok/s`** | `v1.5.0` 原版无损（`KL = 0`，`15/15` 全通）：结构化 **`307.2`** · 代码 **`99.8`** · 散文 **`79.8`** · 交错 C4 **`16.00 s`**（间隙 **`1.27 s`**） |
+| **冷启动长文阅读 (`cached=0`, `v1.5.0`)** | **`16,171 tok/s`** | 从零读完一本 **2.5 万字中篇小说仅需 `2.15 秒`**（零缓存） | `v1.5.0` 默认纯 BF16 `ldmatrix.x4` + 预取：`32K` **`15,223`** · `64K` **`15,954`** · `128K` **`16,171`** · `256K` **`16,099 tok/s`** |
+| **多人高并发集群 (`C1 → C24`)** | **`660.0 tok/s`** | 4 台桌面机同时供 **8–16 位开发者写代码**，每人稳享 **`40+ tok/s`** | `v1.5.0` `C1/C2/C4/C8` **`90.8 / 142.3 / 198.0 / 282.5`** · 贪心 `C=8` **`404.1`** · `C=16` 峰 **`660.0`** · `C=24+RST` **`271.8`** |
+| **长上下文瞬时记忆复现** | **`7.68M tok/s`** | 再次读取 **`13.1万–26.2万` Token 超长文档只需 `26–34 ms`** | `32K` 热命中 **`23 ms`**（`1.40M tok/s`）· `128K` **`26 ms`**（`5.08M tok/s`）· `256K` **`34 ms`**（`7.68M tok/s`） |
+| **重载下绝不卡顿（短请求抢占）** | **`340.7 ms` P50** | 哪怕别人正在灌入 **36 万 Token 代码库**，你的短提问依然 **`0.34 秒` 秒回** | `361,879` Token 冷预填期间并发 `16/16` 短请求全通 · 交错 C4 最大可见间隙 **`1.27 s`** |
 | **原生 32 层 BF16 视觉理解** | **`95.4 ms` 二轮** | 同一张图多轮追问 **不到 `0.1 秒`** 响应（提速 **`4.8×`**），跨图零串扰 | 首轮冷启 `459.4 ms` → 二轮温命中 **`95.4 ms`**（`92.7%` KV 命中）· `0%` 跨图冲突 |
-| **质量、能力与多跳针测** | **`12/12` · `24/24`** | 编码、工具调用、推理、视觉与 `128K` 多跳检索 **100% 全通** | **`12/12`** 质量门禁（`15/15` 解码门禁全通）· **`24/24`** `16K–128K` 多跳针测（`57.0 s`）· **`6/6`** 全能力 |
-| **100% 原生无损 & 7×24 稳态** | **全算子 `0-Spill`** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | Prompt NLL **`0.87052`**（Short **`1.29685`** / 32K **`0.55139`**，`0` non-finite）· `1,149/1,149` `0`-Spill · `0 B` Swap · `0` Xid |
+| **质量、能力与多跳针测** | **`12/12` · `24/24`** | 编码、工具调用、推理、视觉与 `128K` 多跳检索 **100% 全通** | **`12/12`** 质量门禁（`15/15` 解码门禁全通）· **`24/24`** `16K–128K` 多跳针测（`54.7 s`）· **`6/6`** 全能力 |
+| **100% 原生无损 & 7×24 稳态** | **全算子 `0-Spill`** | 与官方原版权重 **零精度损失**，长期高压零内存泄漏、零网口丢包 | Prompt NLL **`0.87079`**（Short **`1.29641`** / 32K **`0.55220`**，`0` non-finite）· `1,065/1,065` `0`-Spill · `0 B` Swap · `0` Xid |
 
 ---
 

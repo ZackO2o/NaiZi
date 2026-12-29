@@ -212,7 +212,6 @@ impl LocalGpuRunner {
             cuda_check(unsafe { naizi_exl3_blackwell_prewarm_tp2(stream) }, "prewarm_exl3_tp2")?;
         }
         if let Some(ref dsp) = weights.dspark {
-            let dsp_fp4 = std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v == "1").unwrap_or(false);
             for lw in &dsp.layers {
                 cuda_check(unsafe { naizi_rdma_prepack_hc_fn_bf16(lw.hc_attn_fn, h_dim, stream) }, "prepack dsp rdma hc_attn")?;
                 cuda_check(unsafe { naizi_rdma_prepack_hc_fn_bf16(lw.hc_ffn_fn, h_dim, stream) }, "prepack dsp rdma hc_ffn")?;
@@ -232,36 +231,6 @@ impl LocalGpuRunner {
                         "prepack dsp s13_u32",
                     )?;
                 }
-                if dsp_fp4 {
-                    if let LinearWeight::MxFp8(f) = lw.wq_b {
-                        cuda_check(unsafe { naizi_mxfp4_prepack_dspark_dense(f.w, f.s, f.n, f.k, stream) }, "prepack dsp wq_b_fp4")?;
-                    }
-                    if let WoBWeight::NativeFp8(f) = lw.wo_b {
-                        cuda_check(unsafe { naizi_mxfp4_prepack_dspark_dense(f.w, f.s, f.n, f.k, stream) }, "prepack dsp wo_b_fp4")?;
-                    }
-                }
-            }
-            if dsp_fp4 {
-                if let LinearWeight::MxFp8(mp) = dsp.main_proj {
-                    if weights.world_size == 4 && (mp.n & 127) == 0 && (mp.k & 255) == 0 {
-                        let n_q = (mp.n >> 2) as usize;
-                        let k_u = mp.k as usize;
-                        // SAFETY: Rank's row-slice lies strictly inside `dsp.main_proj` allocation.
-                        unsafe {
-                            let w_sub = mp.w.add(weights.rank * n_q * k_u);
-                            let s_sub = mp.s.add(weights.rank * (n_q >> 5) * (k_u >> 5));
-                            cuda_check(
-                                naizi_mxfp4_prepack_dspark_dense(w_sub, s_sub, n_q as i32, mp.k, stream),
-                                "prepack dsp main_proj_tp4_fp4",
-                            )?;
-                        }
-                    } else {
-                        cuda_check(
-                            unsafe { naizi_mxfp4_prepack_dspark_dense(mp.w, mp.s, mp.n, mp.k, stream) },
-                            "prepack dsp main_proj_fp4",
-                        )?;
-                    }
-                }
             }
             cuda_check(
                 unsafe { naizi_dspark_prealloc_bidir_tc(192, stream) },
@@ -274,7 +243,7 @@ impl LocalGpuRunner {
             if weights.world_size == 4 {
                 cuda_check(
                     unsafe { naizi_ring4_prepack_markov_head_fp4(dsp.markov_head as *const c_void, weights.vocab_local as i32, dsp.markov_rank, stream) },
-                    "prepack r4 dsp markov_head_fp4",
+                    "prepack r4 dsp markov_head_i8",
                 )?;
             }
         }
@@ -599,26 +568,10 @@ impl LocalGpuRunner {
         Ok(())
     }
 
-    pub(crate) fn exec_swap_lora(&mut self, dir: Option<&std::path::Path>) -> Result<Option<(String, usize, f32, usize, usize)>> {
-        // Synchronize stream and clear CUDA Graphs referencing old LoRA device pointers before freeing!
+    fn invalidate_lora_graphs(&mut self, tag: &str) -> Result<()> {
         // SAFETY: Stream and graphs are exclusively owned by `LocalGpuRunner`.
-        // Load & validate the new adapter BEFORE clearing the existing adapter so a failed load never leaves
-        // this rank without an adapter while peer ranks still hold the previous one.
-        let new_adapter = if let Some(p) = dir {
-            Some(crate::lora::load_peft_adapter(
-                p,
-                &self.cfg,
-                self.weights.rank,
-                self.weights.world_size,
-                self.weights.layer_start,
-                self.weights.layer_end,
-            )?)
-        } else {
-            None
-        };
-
         unsafe {
-            cuda_check(cudaStreamSynchronize(self.stream), "swap_lora sync")?;
+            cuda_check(cudaStreamSynchronize(self.stream), tag)?;
             self.graphs.retain(|k, ge| {
                 if k.5 {
                     let _ = cudaGraphExecDestroy(*ge);
@@ -642,6 +595,25 @@ impl LocalGpuRunner {
         self.split_graph_lru.retain(|k| !k.4);
         self.transient_graph_hits.retain(|k, _| !k.5);
         self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn exec_swap_lora(&mut self, dir: Option<&std::path::Path>) -> Result<Option<(String, usize, f32, usize, usize)>> {
+        // Load & validate the new adapter BEFORE clearing the existing adapter so a failed load never leaves
+        // this rank without an adapter while peer ranks still hold the previous one.
+        let new_adapter = if let Some(p) = dir {
+            Some(crate::lora::load_peft_adapter(
+                p,
+                &self.cfg,
+                self.weights.rank,
+                self.weights.world_size,
+                self.weights.layer_start,
+                self.weights.layer_end,
+            )?)
+        } else {
+            None
+        };
+        self.invalidate_lora_graphs("swap_lora sync")?;
         self.weights.lora = new_adapter;
 
         if let Some(ref adapter) = self.weights.lora {
@@ -690,32 +662,7 @@ impl LocalGpuRunner {
             self.weights.layer_start,
             self.weights.layer_end,
         )?;
-        // SAFETY: Stream and graphs are exclusively owned by `LocalGpuRunner`.
-        unsafe {
-            cuda_check(cudaStreamSynchronize(self.stream), "swap_lora_bytes sync")?;
-            self.graphs.retain(|k, ge| {
-                if k.5 {
-                    let _ = cudaGraphExecDestroy(*ge);
-                    false
-                } else {
-                    true
-                }
-            });
-            self.split_graphs.retain(|k, ges| {
-                if k.4 {
-                    for ge in ges.iter() {
-                        let _ = cudaGraphExecDestroy(*ge);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        self.graph_lru.retain(|k| !k.5);
-        self.split_graph_lru.retain(|k| !k.4);
-        self.transient_graph_hits.retain(|k, _| !k.5);
-        self.scratch.active_lora.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.invalidate_lora_graphs("swap_lora_bytes sync")?;
         let summary = (
             adapter.name.clone(),
             adapter.rank_r,
@@ -1415,6 +1362,108 @@ impl LocalGpuRunner {
         Ok(())
     }
 
+    unsafe fn emit_dspark_seed_from_taps(
+        weights: &FullModelGpuWeights,
+        s: &GpuScratch,
+        rdma: Option<&DualRailRdmaAllReduce>,
+        tc: &naizi_core::TextConfig,
+        tap_src: *const c_void,
+        count: i32,
+        stream: CudaStream,
+    ) -> Result<()> {
+        let dsp = weights.dspark.as_ref().ok_or_else(|| anyhow::anyhow!("DSpark weights not loaded"))?;
+        let cu = count as usize;
+        match dsp.main_proj {
+            LinearWeight::MxFp8(mp) => {
+                if weights.world_size == 4 && rdma.is_some() && (mp.n & 127) == 0 && (mp.k & 31) == 0 && (cu * mp.n as usize) <= (8 * 1024 * 1024) {
+                    let r = rdma.ok_or_else(|| anyhow::anyhow!("RDMA fabric required"))?;
+                    let n_q = (mp.n >> 2) as usize;
+                    let k_u = mp.k as usize;
+                    let w_sub = mp.w.add(weights.rank * n_q * k_u);
+                    let s_sub = mp.s.add(weights.rank * (n_q >> 5) * (k_u >> 5));
+                    let chunk_elems = cu * n_q;
+                    let my_out = s.d_sub_out.add(weights.rank * chunk_elems);
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
+                            tap_src, w_sub, s_sub,
+                            my_out as *mut c_void, count, n_q as i32, mp.k, 0, 0, stream,
+                        ),
+                        "dspark_seed_main_proj_tp4",
+                    )?;
+                    r.allgather_bf16_4rank(
+                        my_out as *const c_void,
+                        s.d_sub_out as *mut c_void,
+                        chunk_elems as u32,
+                        stream,
+                    )?;
+                    cuda_check(
+                        naizi_unpack_4rank_cols_bf16(
+                            s.d_sub_out as *const c_void,
+                            s.d_x_norm as *mut c_void,
+                            count, n_q as i32, stream,
+                        ),
+                        "dspark_seed_main_proj_unpack",
+                    )?;
+                } else {
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
+                            tap_src, mp.w, mp.s,
+                            s.d_x_norm as *mut c_void, count, mp.n, mp.k, 0, 0, stream,
+                        ),
+                        "dspark_seed_main_proj_mxfp8",
+                    )?;
+                }
+            }
+            LinearWeight::Exl3(mp) => {
+                cuda_check(
+                    naizi_exl3_linear_bf16_ex(
+                        tap_src, mp.trellis, mp.suh, mp.svh,
+                        s.d_x_norm as *mut c_void, s.d_a_had, s.d_splitk,
+                        count, mp.n, mp.k, mp.rate_x2, mp.codebook, 0, 0, 1.0, stream,
+                    ),
+                    "dspark_seed_main_proj_exl3",
+                )?;
+            }
+        }
+        cuda_check(
+            naizi_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, stream),
+            "dspark_seed_main_norm",
+        )?;
+        for (ml_idx, lw) in dsp.layers.iter().enumerate() {
+            match lw.wkv {
+                LinearWeight::MxFp8(wkv) => {
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
+                            s.d_x_norm as *const c_void, wkv.w, wkv.s,
+                            s.d_kv_win as *mut c_void, count, wkv.n, wkv.k, 0, 0, stream,
+                        ),
+                        "dspark_seed_wkv_mxfp8",
+                    )?;
+                }
+                LinearWeight::Exl3(wkv) => {
+                    cuda_check(
+                        naizi_exl3_linear_bf16_ex(
+                            s.d_x_norm as *const c_void, wkv.trellis, wkv.suh, wkv.svh,
+                            s.d_kv_win as *mut c_void, s.d_a_had, s.d_splitk,
+                            count, wkv.n, wkv.k, wkv.rate_x2, wkv.codebook, 0, 0, 1.0, stream,
+                        ),
+                        "dspark_seed_wkv_exl3",
+                    )?;
+                }
+            }
+            cuda_check(
+                naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
+                    s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
+                    s.d_positions, weights.inv_freqs_swa,
+                    s.d_slot_ids, s.dspark_win_kv[ml_idx] as *mut c_void,
+                    count, tc.rms_norm_eps, stream,
+                ),
+                "dspark_seed_scatter",
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn exec_seed_dspark_rows(&mut self, slot_ids: &[i32], positions: &[i32], row_ids: &[i32]) -> Result<()> {
         if self.weights.dspark.is_none() {
             return Ok(());
@@ -1430,10 +1479,8 @@ impl LocalGpuRunner {
                               rdma: Option<&DualRailRdmaAllReduce>,
                               stream: CudaStream|
          -> Result<()> {
-            let dsp = weights.dspark.as_ref().ok_or_else(|| anyhow::anyhow!("DSpark weights not loaded"))?;
             // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
             unsafe {
-                //Gather non-contiguous accepted tap rows [count, 3*H] into d_attn_out (512 MiB scratch) -> ONE main_proj read!
                 cuda_check(
                     naizi_gather_rows_bf16(
                         s.d_batch_taps as *const c_void, s.d_emit_cpos, s.d_attn_out as *mut c_void,
@@ -1441,110 +1488,8 @@ impl LocalGpuRunner {
                     ),
                     "dspark_seedb_gather",
                 )?;
-                match dsp.main_proj {
-                    LinearWeight::MxFp8(mp) => {
-                        if weights.world_size == 4 && rdma.is_some() && (mp.n & 127) == 0 && (mp.k & 31) == 0 && (cu * mp.n as usize) <= (8 * 1024 * 1024) {
-                            let r = rdma.ok_or_else(|| anyhow::anyhow!("RDMA fabric required"))?;
-                            let n_q = (mp.n >> 2) as usize;
-                            let k_u = mp.k as usize;
-                            let w_sub = mp.w.add(weights.rank * n_q * k_u);
-                            let s_sub = mp.s.add(weights.rank * (n_q >> 5) * (k_u >> 5));
-                            let chunk_elems = cu * n_q;
-                            let my_out = s.d_sub_out.add(weights.rank * chunk_elems);
-                            static DSP_FP4_SEED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                            let use_dsp_fp4 = *DSP_FP4_SEED.get_or_init(|| {
-                                std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v == "1").unwrap_or(false)
-                            });
-                            if use_dsp_fp4 {
-                                cuda_check(
-                                    naizi_mxfp4_draft_linear_bf16(
-                                        s.d_attn_out as *const c_void, w_sub, s_sub,
-                                        my_out as *mut c_void, count, n_q as i32, mp.k, stream,
-                                    ),
-                                    "dspark_seedb_main_proj_tp4_fp4",
-                                )?;
-                            } else {
-                                cuda_check(
-                                    naizi_mxfp8_linear_bf16_ex(
-                                        s.d_attn_out as *const c_void, w_sub, s_sub,
-                                        my_out as *mut c_void, count, n_q as i32, mp.k, 0, 0, stream,
-                                    ),
-                                    "dspark_seedb_main_proj_tp4",
-                                )?;
-                            }
-                            r.allgather_bf16_4rank(
-                                my_out as *const c_void,
-                                s.d_sub_out as *mut c_void,
-                                chunk_elems as u32,
-                                stream,
-                            )?;
-                            cuda_check(
-                                naizi_unpack_4rank_cols_bf16(
-                                    s.d_sub_out as *const c_void,
-                                    s.d_x_norm as *mut c_void,
-                                    count, n_q as i32, stream,
-                                ),
-                                "dspark_seedb_main_proj_unpack",
-                            )?;
-                        } else {
-                            cuda_check(
-                                naizi_mxfp8_linear_bf16_ex(
-                                    s.d_attn_out as *const c_void, mp.w, mp.s,
-                                    s.d_x_norm as *mut c_void, count, mp.n, mp.k, 0, 0, stream,
-                                ),
-                                "dspark_seedb_main_proj_mxfp8",
-                            )?;
-                        }
-                    }
-                    LinearWeight::Exl3(mp) => {
-                        cuda_check(
-                            naizi_exl3_linear_bf16_ex(
-                                s.d_attn_out as *const c_void, mp.trellis, mp.suh, mp.svh,
-                                s.d_x_norm as *mut c_void, s.d_a_had, s.d_splitk,
-                                count, mp.n, mp.k, mp.rate_x2, mp.codebook, 0, 0, 1.0, stream,
-                            ),
-                            "dspark_seedb_main_proj_exl3",
-                        )?;
-                    }
-                }
-                cuda_check(
-                    naizi_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, stream),
-                    "dspark_seedb_main_norm",
-                )?;
-                for (ml_idx, lw) in dsp.layers.iter().enumerate() {
-                    match lw.wkv {
-                        LinearWeight::MxFp8(wkv) => {
-                            cuda_check(
-                                naizi_mxfp8_linear_bf16_ex(
-                                    s.d_x_norm as *const c_void, wkv.w, wkv.s,
-                                    s.d_kv_win as *mut c_void, count, wkv.n, wkv.k, 0, 0, stream,
-                                ),
-                                "dspark_seedb_wkv_mxfp8",
-                            )?;
-                        }
-                        LinearWeight::Exl3(wkv) => {
-                            cuda_check(
-                                naizi_exl3_linear_bf16_ex(
-                                    s.d_x_norm as *const c_void, wkv.trellis, wkv.suh, wkv.svh,
-                                    s.d_kv_win as *mut c_void, s.d_a_had, s.d_splitk,
-                                    count, wkv.n, wkv.k, wkv.rate_x2, wkv.codebook, 0, 0, 1.0, stream,
-                                ),
-                                "dspark_seedb_wkv_exl3",
-                            )?;
-                        }
-                    }
-                    cuda_check(
-                        naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
-                            s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
-                            s.d_positions, weights.inv_freqs_swa,
-                            s.d_slot_ids, s.dspark_win_kv[ml_idx] as *mut c_void,
-                            count, tc.rms_norm_eps, stream,
-                        ),
-                        "dspark_seedb_scatter",
-                    )?;
-                }
+                Self::emit_dspark_seed_from_taps(weights, s, rdma, tc, s.d_attn_out as *const c_void, count, stream)
             }
-            Ok(())
         };
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         unsafe {
@@ -1582,10 +1527,9 @@ impl LocalGpuRunner {
     }
 
     pub(crate) fn exec_seed_dspark(&mut self, slot_ids: &[i32], positions: &[i32], start_row: usize) -> Result<()> {
-        let dsp = match &self.weights.dspark {
-            Some(d) => d,
-            None => return Ok(()),
-        };
+        if self.weights.dspark.is_none() {
+            return Ok(());
+        }
         let tc = &self.cfg.text_config;
         let count = positions.len() as i32;
         if count <= 0 {
@@ -1596,102 +1540,13 @@ impl LocalGpuRunner {
         if start_row.saturating_add(cu) > max_taps {
             return Ok(());
         }
-        let s = &self.scratch;
         // SAFETY: All device pointers, stream handles, and dimensions are validated for the active CUDA context.
         unsafe {
-            cuda_check(cudaMemcpyAsync(s.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seed slots")?;
-            cuda_check(cudaMemcpyAsync(s.d_positions as *mut c_void, positions.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seed pos")?;
-            let tap_src = s.d_batch_taps.add(start_row * 3 * tc.hidden_size);
-            match dsp.main_proj {
-                LinearWeight::MxFp8(mp) => {
-                    if self.weights.world_size == 4 && self.rdma.is_some() && (mp.n & 127) == 0 && (mp.k & 31) == 0 && (cu * mp.n as usize) <= (8 * 1024 * 1024) {
-                        let r = self.rdma.as_ref().ok_or_else(|| anyhow::anyhow!("RDMA fabric required"))?;
-                        let n_q = (mp.n >> 2) as usize;
-                        let k_u = mp.k as usize;
-                        let w_sub = mp.w.add(self.weights.rank * n_q * k_u);
-                        let s_sub = mp.s.add(self.weights.rank * (n_q >> 5) * (k_u >> 5));
-                        let chunk_elems = cu * n_q;
-                        let my_out = s.d_sub_out.add(self.weights.rank * chunk_elems);
-                        cuda_check(
-                            naizi_mxfp8_linear_bf16_ex(
-                                tap_src as *const c_void, w_sub, s_sub,
-                                my_out as *mut c_void, count, n_q as i32, mp.k, 0, 0, self.stream,
-                            ),
-                            "dspark_seed_main_proj_tp4",
-                        )?;
-                        r.allgather_bf16_4rank(
-                            my_out as *const c_void,
-                            s.d_sub_out as *mut c_void,
-                            chunk_elems as u32,
-                            self.stream,
-                        )?;
-                        cuda_check(
-                            naizi_unpack_4rank_cols_bf16(
-                                s.d_sub_out as *const c_void,
-                                s.d_x_norm as *mut c_void,
-                                count, n_q as i32, self.stream,
-                            ),
-                            "dspark_seed_main_proj_unpack",
-                        )?;
-                    } else {
-                        cuda_check(
-                            naizi_mxfp8_linear_bf16_ex(
-                                tap_src as *const c_void, mp.w, mp.s,
-                                s.d_x_norm as *mut c_void, count, mp.n, mp.k, 0, 0, self.stream,
-                            ),
-                            "dspark_seed_main_proj_mxfp8",
-                        )?;
-                    }
-                }
-                LinearWeight::Exl3(mp) => {
-                    cuda_check(
-                        naizi_exl3_linear_bf16_ex(
-                            tap_src as *const c_void, mp.trellis, mp.suh, mp.svh,
-                            s.d_x_norm as *mut c_void, s.d_a_had, s.d_splitk,
-                            count, mp.n, mp.k, mp.rate_x2, mp.codebook, 0, 0, 1.0, self.stream,
-                        ),
-                        "dspark_seed_main_proj_exl3",
-                    )?;
-                }
-            }
-            cuda_check(
-                naizi_rmsnorm_bf16(s.d_x_norm as *const c_void, dsp.main_norm as *const c_void, s.d_x_norm as *mut c_void, count, tc.hidden_size as i32, tc.rms_norm_eps, self.stream),
-                "dspark_seed_main_norm",
-            )?;
-            for (ml_idx, lw) in dsp.layers.iter().enumerate() {
-                match lw.wkv {
-                    LinearWeight::MxFp8(wkv) => {
-                        cuda_check(
-                            naizi_mxfp8_linear_bf16_ex(
-                                s.d_x_norm as *const c_void, wkv.w, wkv.s,
-                                s.d_kv_win as *mut c_void, count, wkv.n, wkv.k, 0, 0, self.stream,
-                            ),
-                            "dspark_seed_wkv_mxfp8",
-                        )?;
-                    }
-                    LinearWeight::Exl3(wkv) => {
-                        cuda_check(
-                            naizi_exl3_linear_bf16_ex(
-                                s.d_x_norm as *const c_void, wkv.trellis, wkv.suh, wkv.svh,
-                                s.d_kv_win as *mut c_void, s.d_a_had, s.d_splitk,
-                                count, wkv.n, wkv.k, wkv.rate_x2, wkv.codebook, 0, 0, 1.0, self.stream,
-                            ),
-                            "dspark_seed_wkv_exl3",
-                        )?;
-                    }
-                }
-                cuda_check(
-                    naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
-                        s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
-                        s.d_positions, self.weights.inv_freqs_swa,
-                        s.d_slot_ids, s.dspark_win_kv[ml_idx] as *mut c_void,
-                        count, tc.rms_norm_eps, self.stream,
-                    ),
-                    "dspark_seed_scatter",
-                )?;
-            }
+            cuda_check(cudaMemcpyAsync(self.scratch.d_slot_ids as *mut c_void, slot_ids.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seed slots")?;
+            cuda_check(cudaMemcpyAsync(self.scratch.d_positions as *mut c_void, positions.as_ptr() as *const c_void, cu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, self.stream), "h2d seed pos")?;
+            let tap_src = self.scratch.d_batch_taps.add(start_row * 3 * tc.hidden_size) as *const c_void;
+            Self::emit_dspark_seed_from_taps(&self.weights, &self.scratch, self.rdma.as_ref(), tc, tap_src, count, self.stream)
         }
-        Ok(())
     }
 
     pub(crate) fn exec_set_tree_spec(

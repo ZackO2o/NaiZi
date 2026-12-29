@@ -307,71 +307,16 @@ fn dspark_conf_pow() -> f32 {
     })
 }
 
-#[inline]
-fn c1_dual_cutoff_cfg() -> (bool, f32, f32, f32) {
-    static CFG: std::sync::OnceLock<(bool, f32, f32, f32)> = std::sync::OnceLock::new();
-    *CFG.get_or_init(|| {
-        let on = std::env::var("NAIZI_C1_DUAL_CUTOFF")
-            .ok()
-            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-            .unwrap_or(false);
-        let c_th = std::env::var("NAIZI_C1_DUAL_C")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            .unwrap_or(0.05f32);
-        let p_th = std::env::var("NAIZI_C1_DUAL_P")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            .unwrap_or(0.42f32);
-        // Accurate empirical GB10 marginal cost pricing for sibling fork rows (prevents over-forking prose).
-        let fork_ratio = std::env::var("NAIZI_C1_FORK_COST_RATIO")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && (0.15..=1.0).contains(v))
-            .unwrap_or(0.85f32);
-        (on, c_th, p_th, fork_ratio)
-    })
-}
-
-/// Strictly-causal (pre-target-only, 100% TVD=0 lossless) dual-confidence prefix cutoff.
-/// Computes cumulative survival `C_j = prod_{i=0..=j} c_i` along the primary chain and stops
-/// extending at the first `j >= 1` where BOTH `C_j < c_th` AND `c_j < p_th`.
-/// Depth 0 is always preserved; high-confidence code/JSON prefixes (`c_j >= p_th`) are never cut.
-pub(crate) fn naizi_dual_conf_prefix_limit(confs: &[f32], lim: usize, c_th: f32, p_th: f32) -> usize {
-    let n = lim.min(confs.len());
-    if n <= 1 {
-        return n;
-    }
-    for &c in &confs[..n] {
-        if !c.is_finite() || c < 0.0 {
-            return n;
-        }
-    }
-    let mut c_prod = confs[0].clamp(0.0, 1.0);
-    for j in 1..n {
-        let cj = confs[j].clamp(0.0, 1.0);
-        c_prod *= cj;
-        if c_prod < c_th && cj < p_th {
-            return j;
-        }
-    }
-    n
-}
-
 /// Original NaiZi MoE-Routing-Overlap Renewal-Rate Tree Planner (100% TVD=0 Lossless).
-/// Combines strictly-causal dual-confidence prefix cutoff with routing-overlap sibling fork pricing:
-/// sibling branches (B/C/D) reuse already-routed MoE experts at `fork_cost_ratio` (~0.42x primary cost),
+/// Prices sibling branches (B/C/D) using empirical GB10 MoE routing overlap (`fork_ratio = 0.85`),
 /// maximizing expected verified tokens per millisecond `E[emit] / T_eff(ka, kb, kc, kd)`.
 fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_cost_ms: F) -> (usize, usize, usize, usize, f32) {
-    let (dual_on, c_th, p_th, fork_ratio) = c1_dual_cutoff_cfg();
-    let raw_lim = inp.lim_a.min(19);
+    const FORK_RATIO: f32 = 0.85f32;
+    let fork_ratio = FORK_RATIO;
+    let lim_a = inp.lim_a.min(19);
     let cpow = dspark_conf_pow();
-    // Calibrate pre-target draft confidences BEFORE dual-confidence prefix cutoff so high-acceptance
-    // code/JSON chains are never prematurely pruned by uncalibrated raw head probabilities.
     let mut cal_confs = [0.0f32; 19];
-    for j in 0..raw_lim {
+    for j in 0..lim_a {
         let base = inp.slot_confs[j];
         cal_confs[j] = if base.is_finite() && base >= 0.0 {
             (base.clamp(0.0, 1.0).powf(cpow) * inp.calib).min(0.995f32)
@@ -379,11 +324,6 @@ fn select_b1_tree_horizon<F: Fn(usize) -> f32>(inp: &TreeHorizonInput<'_>, step_
             base
         };
     }
-    let lim_a = if dual_on {
-        naizi_dual_conf_prefix_limit(&cal_confs[..raw_lim], raw_lim, c_th, p_th)
-    } else {
-        raw_lim
-    };
     let mut gain_a = [0.0f32; 20];
     let mut surv_a = 1.0f32;
     for j in 0..lim_a {
@@ -624,25 +564,18 @@ struct SchedulerLoop {
     ver_ms_ema: [f32; 193],
     ver_ms_ema_greedy: [f32; 193],
     ver_ms_ema_b1: [f32; 33],
-    nospec_ms_ema: [f32; 33],
-    nospec_samples: [u32; 33],
     draft_ms_ema: [f32; 33],
-    spec_tps_ema: [[f32; 33]; 3],
-    spec_samples: [[u32; 33]; 3],
     trace_dec: bool,
     trace_step_cnt: u64,
     adaptive_on: bool,
     lookup_on: bool,
     chain2_on: bool,
-    narrow_dspark_on: bool,
     tree_dspark_on: bool,
     tree_b_wins_cnt: u64,
     tree_c_wins_cnt: u64,
     tree_d_wins_cnt: u64,
     tree_steps_cnt: u64,
     spec_mem: SpecMem,
-    dinkelbach_bypass_on: bool,
-    bypass_step_cnt: u64,
     interleave_decode_budget: usize,
     slice_ctrl: crate::pacer::NaiziSliceController,
 }
@@ -1072,62 +1005,7 @@ impl SchedulerLoop {
                 }
             }
             if !spec_indices.is_empty() && spec_indices.len() <= max_dspark_b {
-                // Exact Observed-Throughput Dinkelbach Auto-Bypass for B>=2 Sparse-MoE Continuous Batching:
-                // Compares REAL measured direct M=B throughput `b / ver_ms_ema[b]` against REAL measured
-                // speculative throughput `spec_tps_ema[b]` = `(b + sum(k_match)) / (d_ms + ver_ms + 0.55)`.
-                // Automatically bypasses DSpark + snapshot/rollback on low-acceptance Prose (+50..70% C=8/16!)
-                // while periodically probing (every 48 steps) to re-enable DSpark immediately on Code/Copy.
-                let b = spec_indices.len();
-                let mut bypass_spec = false;
-                if self.dinkelbach_bypass_on && b >= 2 && b <= max_dspark_b {
-                    let all_greedy_b = spec_indices.iter().all(|&idx| self.active[idx].params.temperature <= 0.01);
-                    let mean_temp: f32 = spec_indices.iter().map(|&idx| self.active[idx].params.temperature).sum::<f32>() / (b as f32);
-                    let mode_i = if all_greedy_b { 2usize } else if mean_temp < 0.45f32 { 1usize } else { 0usize };
-                    self.bypass_step_cnt = self.bypass_step_cnt.wrapping_add(1);
-                    let is_probe = (self.bypass_step_cnt % 48) == 0;
-                    let b_tier = if b <= 3 { 2 } else if b <= 7 { 4 } else if b <= 15 { 8 } else if b <= 23 { 16 } else { 32 };
-                    // Never bypass when ANY slot has a 4-gram Suffix/SpecMem hit (0-ms free draft!)
-                    let has_free_lk = self.lookup_on && {
-                        let mut found = false;
-                        for &idx in &spec_indices {
-                            let (lk_hit, tail4_opt) = {
-                                let sl = &mut self.active[idx];
-                                let (lk0, is4_0, _) = sl.lookup_draft(4, self.eos);
-                                if is4_0 && lk0.len() >= 3 {
-                                    (true, None)
-                                } else if sl.all_tokens.len() >= 4 {
-                                    let nt = sl.all_tokens.len();
-                                    (false, Some([sl.all_tokens[nt - 4], sl.all_tokens[nt - 3], sl.all_tokens[nt - 2], sl.all_tokens[nt - 1]]))
-                                } else {
-                                    (false, None)
-                                }
-                            };
-                            if lk_hit {
-                                found = true;
-                                break;
-                            } else if let (true, Some(tail4)) = (self.spec_mem.is_enabled(), tail4_opt) {
-                                let (sm_lk, _, sm_ord) = self.spec_mem.lookup_tiered(tail4, 4, self.eos);
-                                if sm_ord == 4 && sm_lk.len() >= 3 {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                        found
-                    };
-                    let stat_b = if self.spec_samples[mode_i][b] >= 3 { b } else { b_tier };
-                    let ns_b = if self.nospec_samples[b] >= 1 { b } else { b_tier };
-                    if !has_free_lk && self.spec_samples[mode_i][stat_b] >= 3 && !is_probe {
-                        let t_nospec = self.nospec_ms_ema[ns_b].max(16.0f32);
-                        // Compare normalized per-slot throughput (tok/ms/slot) so b vs b_tier fallback never inflates u_nospec.
-                        let u_nospec_per_slot = 1.0f32 / t_nospec;
-                        let spec_per_slot = self.spec_tps_ema[mode_i][stat_b] / (stat_b as f32);
-                        if u_nospec_per_slot >= spec_per_slot * 1.02f32 {
-                            bypass_spec = true;
-                        }
-                    }
-                }
-                if !bypass_spec {
+                if true {
                     if let Some(batch) = self.prepare_dspark_speculative_batch(&spec_indices) {
                         self.verify_and_commit_speculative(&spec_indices, batch);
                     }
@@ -1278,33 +1156,18 @@ pub(crate) fn spawn_scheduler_thread(
                 PRIOR[16] + 1.15f32 * ((q - 16) as f32)
             }
         }),
-        nospec_ms_ema: std::array::from_fn(|b| {
-            if b <= 1 {
-                18.0f32
-            } else if b <= 8 {
-                18.0f32 + 1.50f32 * ((b - 1) as f32)
-            } else {
-                28.5f32 + 0.35f32 * ((b - 8) as f32)
-            }
-        }),
-        nospec_samples: [0u32; 33],
         draft_ms_ema: std::array::from_fn(|b| 2.8f32 + 0.25f32 * (b as f32)),
-        spec_tps_ema: [[0.0f32; 33]; 3],
-        spec_samples: [[0u32; 33]; 3],
         trace_dec: std::env::var("NAIZI_TRACE_DEC").map(|v| v == "1").unwrap_or(false),
         trace_step_cnt: 0,
         adaptive_on: std::env::var("NAIZI_DSPARK_ADAPTIVE").map(|v| v != "0").unwrap_or(true),
         lookup_on: std::env::var("NAIZI_LOOKUP").map(|v| v != "0").unwrap_or(true),
         chain2_on: std::env::var("NAIZI_CHAIN2").map(|v| v != "0").unwrap_or(true),
-        narrow_dspark_on: std::env::var("NAIZI_NARROW_DSPARK").map(|v| v == "1").unwrap_or(false),
         tree_dspark_on: std::env::var("NAIZI_TREE_DSPARK").map(|v| v != "0").unwrap_or(true),
         tree_b_wins_cnt: 0,
         tree_c_wins_cnt: 0,
         tree_d_wins_cnt: 0,
         tree_steps_cnt: 0,
         spec_mem: SpecMem::new(std::env::var("NAIZI_SPEC_MEM").map(|v| v != "0").unwrap_or(true)),
-        dinkelbach_bypass_on: std::env::var("NAIZI_DINKELBACH_BYPASS").map(|v| v == "1").unwrap_or(false),
-        bypass_step_cnt: 0,
         interleave_decode_budget: 0,
         slice_ctrl: crate::pacer::NaiziSliceController::from_env(),
     };
@@ -1457,18 +1320,6 @@ mod tests {
         // Exact fit or big tail stays at chunk_cap (preserves full 20-layer YOCO non-final chunks)
         assert_eq!(balance_continuation_chunk_end(0, 16384, 16384), 16384);
         assert_eq!(balance_continuation_chunk_end(0, 20000, 16384), 16384);
-    }
-
-    #[test]
-    fn dual_conf_prefix_cutoff_prunes_prose_tail_and_preserves_high_conf_code() {
-        // High-confidence code prefix (all >= 0.75) is NEVER cut
-        assert_eq!(naizi_dual_conf_prefix_limit(&[0.95, 0.90, 0.85, 0.82, 0.80], 5, 0.20, 0.75), 5);
-        // Low-confidence prose collapses: c0=0.45, c1=0.40 -> cum=0.18 < 0.20 && c1=0.40 < 0.75 -> stops at depth 1
-        assert_eq!(naizi_dual_conf_prefix_limit(&[0.45, 0.40, 0.35, 0.30], 4, 0.20, 0.75), 1);
-        // Depth 0 is always preserved
-        assert_eq!(naizi_dual_conf_prefix_limit(&[0.10, 0.10], 2, 0.20, 0.75), 1);
-        // Non-finite fails safe to uncut
-        assert_eq!(naizi_dual_conf_prefix_limit(&[0.45, f32::NAN, 0.30], 3, 0.20, 0.75), 3);
     }
 
     #[test]

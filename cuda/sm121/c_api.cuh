@@ -107,22 +107,6 @@ extern "C" int naizi_mxfp8_quant_bf16_to_mxfp8_rowmajor(
     return static_cast<int>(cudaGetLastError());
 }
 
-static inline int get_mxfp8_m2_max_m() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = getenv("NAIZI_MXFP8_M2_8");
-        if (env && env[0]) {
-            int parsed = atoi(env);
-            if (parsed == 1)      cached = 16;
-            else if (parsed <= 0) cached = 0;
-            else                  cached = (parsed > 16) ? 16 : parsed;
-        } else {
-            cached = 0; // Fused BF16-in / Blackwell TC MMA default across M=1..48
-        }
-    }
-    return cached;
-}
-
 extern "C" int naizi_mxfp8_linear_bf16_ex(
     const void* x_bf16,
     const uint8_t* w_fp8,
@@ -133,68 +117,11 @@ extern "C" int naizi_mxfp8_linear_bf16_ex(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
-    const int m2_max = get_mxfp8_m2_max_m();
-    // Large-N small-K projections (wq_b: N=8192, K=1280) win on Blackwell TC MMA starting at M>=5 (-0.4 to -0.6ms!)
-    const int eff_m2_max = (N >= 8192 && K <= 1536 && m2_max > 4) ? 4 : m2_max;
-    if (eff_m2_max > 0 && M >= 1 && M <= eff_m2_max && (K & 31) == 0) {
-        auto x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
-        const bool use_h2 = mxfp8_hfma2_enabled() && g_mx.aq_dec != nullptr && g_mx.asf_dec != nullptr
-            && static_cast<size_t>(M) * K * 2ull <= g_mx.aq_dec_cap
-            && static_cast<size_t>(M) * sizeof(float) <= g_mx.asf_dec_cap;
-        if (use_h2) {
-            __half* xh = reinterpret_cast<__half*>(g_mx.aq_dec);
-            float* rsc = reinterpret_cast<float*>(g_mx.asf_dec);
-            bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(x, xh, rsc, M, K, 8.0f);
-            auto launch_h2 = [&](auto m_tag) {
-                constexpr int MM = decltype(m_tag)::value;
-                dim3 grid((M + MM - 1) / MM, (N + 7) / 8);
-                if (out_f32 && accum_f32) {
-                    launch_pdl(grid, dim3(256), 0, stream, mxfp8_smemx_gemm_m2_8_h2_kernel<MM, true, true>, xh, rsc, w_fp8, w_scale_blk32, y_out, M, N, K);
-                } else if (out_f32) {
-                    launch_pdl(grid, dim3(256), 0, stream, mxfp8_smemx_gemm_m2_8_h2_kernel<MM, true, false>, xh, rsc, w_fp8, w_scale_blk32, y_out, M, N, K);
-                } else {
-                    launch_pdl(grid, dim3(256), 0, stream, mxfp8_smemx_gemm_m2_8_h2_kernel<MM, false, false>, xh, rsc, w_fp8, w_scale_blk32, y_out, M, N, K);
-                }
-            };
-            if (M == 1)      launch_h2(std::integral_constant<int, 1>{});
-            else if (M <= 4) launch_h2(std::integral_constant<int, 4>{});
-            else if (M <= 6) launch_h2(std::integral_constant<int, 6>{});
-            else             launch_h2(std::integral_constant<int, 8>{});
-            return static_cast<int>(cudaGetLastError());
-        }
-        auto launch_m = [&](auto m_tag) {
-            constexpr int MM = decltype(m_tag)::value;
-            dim3 grid((M + MM - 1) / MM, (N + 7) / 8);
-            if (out_f32 && accum_f32) {
-                launch_pdl(grid, dim3(256), 0, stream, mxfp8_smemx_gemm_m2_8_kernel<MM, true, true>, x, w_fp8, w_scale_blk32, y_out, M, N, K);
-            } else if (out_f32) {
-                launch_pdl(grid, dim3(256), 0, stream, mxfp8_smemx_gemm_m2_8_kernel<MM, true, false>, x, w_fp8, w_scale_blk32, y_out, M, N, K);
-            } else {
-                launch_pdl(grid, dim3(256), 0, stream, mxfp8_smemx_gemm_m2_8_kernel<MM, false, false>, x, w_fp8, w_scale_blk32, y_out, M, N, K);
-            }
-        };
-        if (M == 1)      launch_m(std::integral_constant<int, 1>{});
-        else if (M <= 4) launch_m(std::integral_constant<int, 4>{});
-        else if (M <= 6) launch_m(std::integral_constant<int, 6>{});
-        else             launch_m(std::integral_constant<int, 8>{});
-        return static_cast<int>(cudaGetLastError());
-    }
     if (M > 192 && !out_f32 && !accum_f32 && (N & 127) == 0 && (K & 127) == 0) {
         int rc = naizi_fp8_block32_mxfp8_linear_bf16(x_bf16, w_fp8, w_scale_blk32, y_out, M, N, K, stream);
         if (rc == 0) return 0;
     }
     return run_mxfp8_mma_gemm(x_bf16, w_fp8, w_scale_blk32, y_out, M, N, K, N, out_f32, accum_f32, stream);
-}
-
-static inline int get_small_n_h2_max_m() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = getenv("NAIZI_SMALL_N_H2_MAX_M");
-        cached = (env && env[0]) ? atoi(env) : 8;
-        if (cached < 0) cached = 0;
-        if (cached > 16) cached = 16;
-    }
-    return cached;
 }
 
 extern "C" int naizi_mxfp8_fused_qkv_bf16(
@@ -206,89 +133,27 @@ extern "C" int naizi_mxfp8_fused_qkv_bf16(
     cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    const int n_tot_chk = n_qa + n_kv;
-    const int qkv_h2_lim = (n_tot_chk <= 512) ? max(get_mxfp8_m2_max_m(), get_small_n_h2_max_m()) : get_mxfp8_m2_max_m();
-    if (qkv_h2_lim > 0 && M >= 1 && M <= qkv_h2_lim && (K & 31) == 0) {
-        auto x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
-        const int n_tot = n_qa + n_kv;
-        const bool use_h2 = mxfp8_hfma2_enabled() && g_mx.aq_dec != nullptr && g_mx.asf_dec != nullptr
-            && static_cast<size_t>(M) * K * 2ull <= g_mx.aq_dec_cap
-            && static_cast<size_t>(M) * sizeof(float) <= g_mx.asf_dec_cap;
-        if (use_h2) {
-            __half* xh = reinterpret_cast<__half*>(g_mx.aq_dec);
-            float* rsc = reinterpret_cast<float*>(g_mx.asf_dec);
-            bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(x, xh, rsc, M, K, 8.0f);
-            auto go_n4 = [&](auto m_tag) {
-                constexpr int MM = decltype(m_tag)::value;
-                dim3 grid((M + MM - 1) / MM, (n_tot + 3) / 4);
-                launch_pdl(grid, dim3(128), 0, stream, mxfp8_fused_qkv_m2_8_n4_h2_kernel<MM>,
-                    xh, rsc, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                    reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-            };
-            auto go_n8 = [&](auto m_tag) {
-                constexpr int MM = decltype(m_tag)::value;
-                dim3 grid((M + MM - 1) / MM, (n_tot + 7) / 8);
-                launch_pdl(grid, dim3(256), 0, stream, mxfp8_fused_qkv_m2_8_h2_kernel<MM>,
-                    xh, rsc, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                    reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-            };
-            if (n_tot <= 512) {
-                if (M == 1)      go_n4(std::integral_constant<int, 1>{});
-                else if (M <= 4) go_n4(std::integral_constant<int, 4>{});
-                else if (M <= 6) go_n4(std::integral_constant<int, 6>{});
-                else             go_n4(std::integral_constant<int, 8>{});
-            } else {
-                if (M == 1)      go_n8(std::integral_constant<int, 1>{});
-                else if (M <= 4) go_n8(std::integral_constant<int, 4>{});
-                else if (M <= 6) go_n8(std::integral_constant<int, 6>{});
-                else             go_n8(std::integral_constant<int, 8>{});
-            }
-            return static_cast<int>(cudaGetLastError());
-        }
-        if (n_tot <= 512) {
-            // 4 rows/CTA (128t, 128 CTAs on 48 SMs for TP4 split-QKV N=512 -> 95%+ occupancy!)
-            if (M == 1) {
-                dim3 grid(1, (n_tot + 3) / 4);
-                launch_pdl(grid, dim3(128), 0, stream, mxfp8_fused_qkv_m2_8_n4_kernel<1>,
-                    x, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                    reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-            } else if (M <= 4) {
-                dim3 grid(1, (n_tot + 3) / 4);
-                launch_pdl(grid, dim3(128), 0, stream, mxfp8_fused_qkv_m2_8_n4_kernel<4>,
-                    x, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                    reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-            } else if (M <= 6) {
-                dim3 grid(1, (n_tot + 3) / 4);
-                launch_pdl(grid, dim3(128), 0, stream, mxfp8_fused_qkv_m2_8_n4_kernel<6>,
-                    x, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                    reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-            } else {
-                dim3 grid((M + 7) / 8, (n_tot + 3) / 4);
-                launch_pdl(grid, dim3(128), 0, stream, mxfp8_fused_qkv_m2_8_n4_kernel<8>,
-                    x, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                    reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-            }
-        } else if (M == 1) {
-            dim3 grid(1, (n_tot + 7) / 8);
-            launch_pdl(grid, dim3(256), 0, stream, mxfp8_fused_qkv_m2_8_kernel<1>,
-                x, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
+    const int n_tot = n_qa + n_kv;
+    if (n_tot <= 512 && M >= 1 && M <= 8 && (K & 31) == 0
+        && g_mx.aq_dec != nullptr && g_mx.asf_dec != nullptr
+        && static_cast<size_t>(M) * K * 2ull <= g_mx.aq_dec_cap
+        && static_cast<size_t>(M) * sizeof(float) <= g_mx.asf_dec_cap) {
+        __half* xh = reinterpret_cast<__half*>(g_mx.aq_dec);
+        float* rsc = reinterpret_cast<float*>(g_mx.asf_dec);
+        bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), xh, rsc, M, K, 8.0f
+        );
+        auto go_n4 = [&](auto m_tag) {
+            constexpr int MM = decltype(m_tag)::value;
+            dim3 grid((M + MM - 1) / MM, (n_tot + 3) / 4);
+            launch_pdl(grid, dim3(128), 0, stream, mxfp8_fused_qkv_m2_8_n4_h2_kernel<MM>,
+                xh, rsc, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
                 reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-        } else if (M <= 4) {
-            dim3 grid(1, (n_tot + 7) / 8);
-            launch_pdl(grid, dim3(256), 0, stream, mxfp8_fused_qkv_m2_8_kernel<4>,
-                x, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-        } else if (M <= 6) {
-            dim3 grid(1, (n_tot + 7) / 8);
-            launch_pdl(grid, dim3(256), 0, stream, mxfp8_fused_qkv_m2_8_kernel<6>,
-                x, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-        } else {
-            dim3 grid((M + 7) / 8, (n_tot + 7) / 8);
-            launch_pdl(grid, dim3(256), 0, stream, mxfp8_fused_qkv_m2_8_kernel<8>,
-                x, wqa_fp8, wqa_sc, n_qa, wkv_fp8, wkv_sc, n_kv,
-                reinterpret_cast<__nv_bfloat16*>(out_qa_bf16), reinterpret_cast<__nv_bfloat16*>(out_kv_bf16), M, K);
-        }
+        };
+        if (M == 1)      go_n4(std::integral_constant<int, 1>{});
+        else if (M <= 4) go_n4(std::integral_constant<int, 4>{});
+        else if (M <= 6) go_n4(std::integral_constant<int, 6>{});
+        else             go_n4(std::integral_constant<int, 8>{});
         return static_cast<int>(cudaGetLastError());
     }
     if (M > 192 && (M & 15) == 0 && (n_qa & 127) == 0 && (n_kv & 127) == 0 && (K & 127) == 0) {
@@ -397,62 +262,32 @@ extern "C" int naizi_mxfp8_grouped_wo_a_bf16(
     cudaStream_t stream
 ) {
     if (M <= 0 || G <= 0) return 0;
-    const int woa_h2_lim = (G * N_g <= 1024) ? max(get_mxfp8_m2_max_m(), get_small_n_h2_max_m()) : get_mxfp8_m2_max_m();
-    if (woa_h2_lim > 0 && M >= 1 && M <= woa_h2_lim && (K_g & 31) == 0) {
-        const int K_tot_h2 = G * K_g;
-        const bool use_h2 = mxfp8_hfma2_enabled() && g_mx.aq_dec != nullptr && g_mx.asf_dec != nullptr
-            && static_cast<size_t>(M) * K_tot_h2 * 2ull <= g_mx.aq_dec_cap
-            && static_cast<size_t>(M) * sizeof(float) <= g_mx.asf_dec_cap;
-        if (use_h2) {
-            __half* xh = reinterpret_cast<__half*>(g_mx.aq_dec);
-            float* rsc = reinterpret_cast<float*>(g_mx.asf_dec);
-            bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16), xh, rsc, M, K_tot_h2, 8.0f
-            );
-            auto go = [&](auto m_tag) {
-                constexpr int MM = decltype(m_tag)::value;
-                dim3 grid((M + MM - 1) / MM, G * ((N_g + 7) / 8));
-                launch_pdl(grid, dim3(256), 0, stream, mxfp8_grouped_wo_a_m2_8_h2_kernel<MM>,
-                    xh, rsc, w_fp8, w_scale_blk32, reinterpret_cast<__nv_bfloat16*>(y_bf16), M, G, K_g, N_g);
-            };
-            if (M == 1)      go(std::integral_constant<int, 1>{});
-            else if (M <= 4) go(std::integral_constant<int, 4>{});
-            else if (M <= 6) go(std::integral_constant<int, 6>{});
-            else             go(std::integral_constant<int, 8>{});
-            return static_cast<int>(cudaGetLastError());
-        }
-        if (M == 1) {
-            dim3 grid(1, G * ((N_g + 7) / 8));
-            launch_pdl(grid, dim3(256), 0, stream, mxfp8_grouped_wo_a_m2_8_kernel<1>,
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16), w_fp8, w_scale_blk32,
-                reinterpret_cast<__nv_bfloat16*>(y_bf16), M, G, K_g, N_g
-            );
-        } else if (M <= 4) {
-            dim3 grid(1, G * ((N_g + 7) / 8));
-            launch_pdl(grid, dim3(256), 0, stream, mxfp8_grouped_wo_a_m2_8_kernel<4>,
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16), w_fp8, w_scale_blk32,
-                reinterpret_cast<__nv_bfloat16*>(y_bf16), M, G, K_g, N_g
-            );
-        } else if (M <= 6) {
-            dim3 grid(1, G * ((N_g + 7) / 8));
-            launch_pdl(grid, dim3(256), 0, stream, mxfp8_grouped_wo_a_m2_8_kernel<6>,
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16), w_fp8, w_scale_blk32,
-                reinterpret_cast<__nv_bfloat16*>(y_bf16), M, G, K_g, N_g
-            );
-        } else {
-            dim3 grid((M + 7) / 8, G * ((N_g + 7) / 8));
-            launch_pdl(grid, dim3(256), 0, stream, mxfp8_grouped_wo_a_m2_8_kernel<8>,
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16), w_fp8, w_scale_blk32,
-                reinterpret_cast<__nv_bfloat16*>(y_bf16), M, G, K_g, N_g
-            );
-        }
+    const int K_tot = G * K_g;
+    if (G * N_g <= 1024 && M >= 1 && M <= 8 && (K_g & 31) == 0
+        && g_mx.aq_dec != nullptr && g_mx.asf_dec != nullptr
+        && static_cast<size_t>(M) * K_tot * 2ull <= g_mx.aq_dec_cap
+        && static_cast<size_t>(M) * sizeof(float) <= g_mx.asf_dec_cap) {
+        __half* xh = reinterpret_cast<__half*>(g_mx.aq_dec);
+        float* rsc = reinterpret_cast<float*>(g_mx.asf_dec);
+        bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), xh, rsc, M, K_tot, 8.0f
+        );
+        auto go = [&](auto m_tag) {
+            constexpr int MM = decltype(m_tag)::value;
+            dim3 grid((M + MM - 1) / MM, G * ((N_g + 7) / 8));
+            launch_pdl(grid, dim3(256), 0, stream, mxfp8_grouped_wo_a_m2_8_h2_kernel<MM>,
+                xh, rsc, w_fp8, w_scale_blk32, reinterpret_cast<__nv_bfloat16*>(y_bf16), M, G, K_g, N_g);
+        };
+        if (M == 1)      go(std::integral_constant<int, 1>{});
+        else if (M <= 4) go(std::integral_constant<int, 4>{});
+        else if (M <= 6) go(std::integral_constant<int, 6>{});
+        else             go(std::integral_constant<int, 8>{});
         return static_cast<int>(cudaGetLastError());
     }
     if (M > 192 && (M & 15) == 0 && (N_g & 127) == 0 && (K_g & 127) == 0) {
         int rc = naizi_fp8_block32_mxfp8_grouped_wo_a_bf16(x_bf16, w_fp8, w_scale_blk32, y_bf16, M, G, K_g, N_g, stream);
         if (rc == 0) return 0;
     }
-    const int K_tot = G * K_g;
     uint8_t *aq = nullptr, *asf = nullptr;
     cudaError_t err = get_mxfp8_act_bufs(static_cast<size_t>(M) * K_tot, static_cast<size_t>(M) * (K_tot >> 5), aq, asf);
     if (err != cudaSuccess) return err;
@@ -508,42 +343,6 @@ extern "C" int naizi_mxfp8_shared_mlp_to_f32(
     cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    if (get_mxfp8_m2_max_m() > 0 && M >= 1 && M <= get_mxfp8_m2_max_m() && (hidden & 31) == 0 && (inter & 31) == 0) {
-        if (M == 1) {
-            dim3 g13(1, (inter + 7) / 8);
-            mxfp8_shared_w13_swiglu_m2_8_kernel<1><<<g13, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                w1_fp8, s1_blk32, w3_fp8, s3_blk32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
-                M, inter, hidden, swiglu_limit
-            );
-        } else if (M <= 4) {
-            dim3 g13(1, (inter + 7) / 8);
-            mxfp8_shared_w13_swiglu_m2_8_kernel<4><<<g13, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                w1_fp8, s1_blk32, w3_fp8, s3_blk32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
-                M, inter, hidden, swiglu_limit
-            );
-        } else if (M <= 6) {
-            dim3 g13(1, (inter + 7) / 8);
-            mxfp8_shared_w13_swiglu_m2_8_kernel<6><<<g13, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                w1_fp8, s1_blk32, w3_fp8, s3_blk32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
-                M, inter, hidden, swiglu_limit
-            );
-        } else {
-            dim3 g13((M + 7) / 8, (inter + 7) / 8);
-            mxfp8_shared_w13_swiglu_m2_8_kernel<8><<<g13, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                w1_fp8, s1_blk32, w3_fp8, s3_blk32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
-                M, inter, hidden, swiglu_limit
-            );
-        }
-        return naizi_mxfp8_linear_bf16_ex(gate_tmp_bf16, w2_fp8, s2_blk32, y_f32_out, M, hidden, inter, 1, 0, stream);
-    }
     uint8_t *aq = nullptr, *asf = nullptr;
     cudaError_t err = get_mxfp8_act_bufs(static_cast<size_t>(M) * hidden, static_cast<size_t>(M) * (hidden >> 5), aq, asf);
     if (err != cudaSuccess) return err;
@@ -571,22 +370,6 @@ extern "C" int naizi_mxfp8_shared_mlp_to_f32(
             }
             disp_sh(std::integral_constant<int, 64>{});
         }
-        const int sq_blocks = static_cast<int>(((static_cast<size_t>(M) * (inter >> 5)) * 8 + 255) / 256);
-        quant_bf16_to_mxfp8_rowmajor_kernel<<<sq_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16), aq, asf, M, inter
-        );
-    } else if (M <= 192 && inter <= 1280 && (inter & 15) == 0 && (hidden & 127) == 0) {
-        auto disp_sh1 = [&](auto bm_tag) {
-            constexpr int BM = decltype(bm_tag)::value;
-            constexpr size_t SMEM = 2 * (BM + 32) * 132;
-            dim3 g13((M + BM - 1) / BM, (inter + 15) >> 4);
-            mxfp8_shared_w13_swiglu_1pass_kernel<BM, 16><<<g13, 256, SMEM, stream>>>(
-                aq, asf, w1_fp8, s1_blk32, w3_fp8, s3_blk32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16), M, inter, hidden, swiglu_limit
-            );
-        };
-        if (M <= 128) disp_sh1(std::integral_constant<int, 128>{});
-        else          disp_sh1(std::integral_constant<int, 192>{});
         const int sq_blocks = static_cast<int>(((static_cast<size_t>(M) * (inter >> 5)) * 8 + 255) / 256);
         quant_bf16_to_mxfp8_rowmajor_kernel<<<sq_blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16), aq, asf, M, inter
@@ -646,26 +429,6 @@ extern "C" int naizi_mxfp8_shared_mlp_to_bf16(
             return naizi_fp8_block32_mxfp8_linear_bf16(gate_tmp_bf16, w2_fp8, s2_blk32, y_bf16_out, M, hidden, inter, stream);
         }
     }
-    if (get_mxfp8_m2_max_m() > 0 && M >= 1 && M <= get_mxfp8_m2_max_m() && (hidden & 31) == 0 && (inter & 31) == 0) {
-        if (M <= 4) {
-            dim3 g13(1, (inter + 7) / 8);
-            mxfp8_shared_w13_swiglu_m2_8_kernel<4><<<g13, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                w1_fp8, s1_blk32, w3_fp8, s3_blk32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
-                M, inter, hidden, swiglu_limit
-            );
-        } else {
-            dim3 g13((M + 7) / 8, (inter + 7) / 8);
-            mxfp8_shared_w13_swiglu_m2_8_kernel<8><<<g13, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                w1_fp8, s1_blk32, w3_fp8, s3_blk32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
-                M, inter, hidden, swiglu_limit
-            );
-        }
-        return naizi_mxfp8_linear_bf16_ex(gate_tmp_bf16, w2_fp8, s2_blk32, y_bf16_out, M, hidden, inter, 0, 0, stream);
-    }
     uint8_t *aq = nullptr, *asf = nullptr;
     cudaError_t err = get_mxfp8_act_bufs(static_cast<size_t>(M) * hidden, static_cast<size_t>(M) * (hidden >> 5), aq, asf);
     if (err != cudaSuccess) return err;
@@ -693,22 +456,6 @@ extern "C" int naizi_mxfp8_shared_mlp_to_bf16(
             }
             disp_sh(std::integral_constant<int, 64>{});
         }
-        const int sq_blocks = static_cast<int>(((static_cast<size_t>(M) * (inter >> 5)) * 8 + 255) / 256);
-        quant_bf16_to_mxfp8_rowmajor_kernel<<<sq_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16), aq, asf, M, inter
-        );
-    } else if (M <= 192 && inter <= 1280 && (inter & 15) == 0 && (hidden & 127) == 0) {
-        auto disp_sh1 = [&](auto bm_tag) {
-            constexpr int BM = decltype(bm_tag)::value;
-            constexpr size_t SMEM = 2 * (BM + 32) * 132;
-            dim3 g13((M + BM - 1) / BM, (inter + 15) >> 4);
-            mxfp8_shared_w13_swiglu_1pass_kernel<BM, 16><<<g13, 256, SMEM, stream>>>(
-                aq, asf, w1_fp8, s1_blk32, w3_fp8, s3_blk32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16), M, inter, hidden, swiglu_limit
-            );
-        };
-        if (M <= 128) disp_sh1(std::integral_constant<int, 128>{});
-        else          disp_sh1(std::integral_constant<int, 192>{});
         const int sq_blocks = static_cast<int>(((static_cast<size_t>(M) * (inter >> 5)) * 8 + 255) / 256);
         quant_bf16_to_mxfp8_rowmajor_kernel<<<sq_blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16), aq, asf, M, inter
@@ -1062,54 +809,22 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
     __nv_bfloat16* det_slot_bf16 = (use_det_slot && g_mx.moe_w2_slot_bf16 != nullptr && need_slot_bf16 <= g_mx.moe_w2_slot_bf16_cap && (hidden & 7) == 0)
         ? g_mx.moe_w2_slot_bf16 : nullptr;
 
-    // Zero-Loss Native Decode Dispatch (100% pure BF16 + 8-bit MXFP8 e4m3 x e2m1, 0% FP4 activations):
-    //   - M < dec_min_m_cfg (default 4): Pure BF16 Tier-1 + direct L2-hot FP32 accumulation
-    //   - M = dec_min_m_cfg..48: Zero-Idle-Warp BM=16 KW=2 8-bit MXFP8 e4m3 x e2m1 Tensor Core
-    //   - M = 49..192: BM=32 8-bit MXFP8 e4m3 x e2m1 Tensor Core
+    // Zero-Loss Native MoE Dispatch (100% pure BF16/FP16x2 + 8-bit MXFP8 e4m3 x e2m1):
+    //   - M = 1..9:      Tier-1 single-pass HFMA2 (zero quant overhead, PDL)
+    //   - M = 10..39:    Hybrid (hot >= 3 -> dec16_kw2 TC MMA, cold -> HFMA2)
+    //   - M = 40..1536:  dec16_kw2 BM=16 MXFP8 e4m3 x e2m1 Tensor Core
+    //   - M > 1536:      Tier-3 BM=128 MXFP8 e4m3 x e2m1 Prefill Tensor Core
     const size_t need_q8_x  = static_cast<size_t>(M) * hidden;
     const size_t need_sf_x  = static_cast<size_t>(M) * (hidden >> 5);
     const size_t need_q8_g  = max_slots * inter;
     const size_t need_sf_g  = max_slots * (inter >> 5);
-    static int dec_min_m_cfg = -1;
-    static int hot_min_cached = -1;
-    static int dec16_max_m_cfg = -1;
-    static int dec16_lo_cfg = -1;
-    static int dec16_hi_cfg = -1;
-    static int hybrid_min_m_cfg = -1;
-    static int hybrid_hot_min_cfg = -1;
-    static int short_pre_max_m_cfg = -1;
-    static int short_pre_dec16_max_cfg = -1;
-    if (dec_min_m_cfg < 0) {
-        const char* env_m = getenv("NAIZI_MOE_DEC_MIN_M");
-        // Verified on 4x GB10 @ 2200 MHz: Tier-1 single-pass HFMA2 M<12, Hybrid (hot_min=3) M=12..39, dec16 TC MMA M>=40!
-        dec_min_m_cfg = (env_m && env_m[0]) ? atoi(env_m) : 40;
-        const char* env_h = getenv("NAIZI_MOE_HOT_MIN");
-        hot_min_cached = (env_h && env_h[0]) ? atoi(env_h) : 1;
-        if (hot_min_cached < 1) hot_min_cached = 1;
-        if (hot_min_cached > 16) hot_min_cached = 16;
-        const char* env_d16 = getenv("NAIZI_MOE_DEC16_MAX_M");
-        dec16_max_m_cfg = (env_d16 && env_d16[0]) ? atoi(env_d16) : 192;
-        const char* env_lo = getenv("NAIZI_MOE_DEC16_LO");
-        dec16_lo_cfg = (env_lo && env_lo[0]) ? atoi(env_lo) : 99;
-        const char* env_hi = getenv("NAIZI_MOE_DEC16_HI");
-        dec16_hi_cfg = (env_hi && env_hi[0]) ? atoi(env_hi) : 11;
-        const char* env_hm = getenv("NAIZI_MOE_HYBRID_MIN_M");
-        // Verified on 4x GB10 @ 2200 MHz (384 experts/rank TP4): engaging LPT+PDL dec16 TC MMA for hot
-        // experts at M>=10 saves -4.51 ms/step at M=10 and -4.04 ms/step at M=16!
-        hybrid_min_m_cfg = (env_hm && env_hm[0]) ? atoi(env_hm) : 10;
-        const char* env_hh = getenv("NAIZI_MOE_HYBRID_HOT_MIN");
-        hybrid_hot_min_cfg = (env_hh && env_hh[0]) ? atoi(env_hh) : 3;
-        if (hybrid_hot_min_cfg < 2) hybrid_hot_min_cfg = 2;
-        if (hybrid_hot_min_cfg > 8) hybrid_hot_min_cfg = 8;
-        const char* env_sp = getenv("NAIZI_MOE_SHORT_PRE_MAX_M");
-        short_pre_max_m_cfg = (env_sp && env_sp[0]) ? atoi(env_sp) : 1536;
-        const char* env_sp16 = getenv("NAIZI_MOE_SHORT_PRE_DEC16_MAX");
-        short_pre_dec16_max_cfg = (env_sp16 && env_sp16[0]) ? atoi(env_sp16) : 1536;
-    }
-    const bool in_dec16_band = (M >= dec16_lo_cfg && M <= dec16_hi_cfg);
-    const bool in_hybrid_band = (hybrid_min_m_cfg > 0 && M >= hybrid_min_m_cfg && M < dec_min_m_cfg);
-    const bool in_short_pre = (M > 192 && M <= short_pre_max_m_cfg);
-    if ((in_dec16_band || in_hybrid_band || (M >= dec_min_m_cfg && M <= 192) || in_short_pre)
+    constexpr int kDecMinM = 40;
+    constexpr int kHybridMinM = 10;
+    constexpr int kHybridHotMin = 3;
+    constexpr int kShortPreMaxM = 1536;
+    const bool in_hybrid_band = (M >= kHybridMinM && M < kDecMinM);
+    const bool in_short_pre = (M > 192 && M <= kShortPreMaxM);
+    if ((in_hybrid_band || (M >= kDecMinM && M <= 192) || in_short_pre)
         && (hidden & 511) == 0 && (inter & 63) == 0 && (inter >> 5) <= 72) {
         uint8_t *aq_buf = nullptr, *asf_buf = nullptr, *gq_buf = nullptr, *gsf_buf = nullptr;
         bool bufs_ok = false;
@@ -1129,28 +844,23 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
             bufs_ok = true;
         }
         if (bufs_ok) {
-        const bool use_dec16 = in_short_pre
-            ? (M <= short_pre_dec16_max_cfg)
-            : (in_dec16_band || in_hybrid_band || (M <= dec16_max_m_cfg));
-        const int hot_min = in_short_pre ? 1 : (in_hybrid_band ? hybrid_hot_min_cfg : hot_min_cached);
-        const int hot_bm = use_dec16 ? 16 : 32;
-        mxfp4_moe_build_plan_split_kernel<<<1, 256, 0, stream>>>(
-            topk_ids, plan, sorted_tok, sorted_slot, det_slot_bf16 ? tok_to_sorted : nullptr,
-            M, topk, exp_start, exp_count, hot_min, hot_bm
-        );
-        const int q_blocks = static_cast<int>(((static_cast<size_t>(M) * (hidden >> 5)) * 8 + 255) / 256);
-        quant_bf16_to_mxfp8_rowmajor_kernel<<<q_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16), aq_buf, asf_buf, M, hidden
-        );
-        const int max_hot = (hot_min == 1)
-            ? min(kMxMaxHotTiles, min(static_cast<int>(max_slots), exp_count + static_cast<int>((max_slots + hot_bm - 1) / hot_bm)))
-            : min(kMxMaxHotTiles, static_cast<int>(max_slots / hot_min) + 1);
-        if (max_hot >= 1) {
-            const int pers_cap = in_short_pre ? 192 : 48;
-            const int pers_y = min(max_hot, pers_cap);
-            dim3 g2_h((hidden + 63) >> 6, pers_y);
-            dim3 g13_h((inter + 31) >> 5, pers_y);
-            if (use_dec16) {
+            const int hot_min = in_hybrid_band ? kHybridHotMin : 1;
+            constexpr int hot_bm = 16;
+            mxfp4_moe_build_plan_split_kernel<<<1, 256, 0, stream>>>(
+                topk_ids, plan, sorted_tok, sorted_slot, det_slot_bf16 ? tok_to_sorted : nullptr,
+                M, topk, exp_start, exp_count, hot_min, hot_bm
+            );
+            const int q_blocks = static_cast<int>(((static_cast<size_t>(M) * (hidden >> 5)) * 8 + 255) / 256);
+            quant_bf16_to_mxfp8_rowmajor_kernel<<<q_blocks, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x_bf16), aq_buf, asf_buf, M, hidden
+            );
+            const int max_hot = (hot_min == 1)
+                ? min(kMxMaxHotTiles, min(static_cast<int>(max_slots), exp_count + static_cast<int>((max_slots + hot_bm - 1) / hot_bm)))
+                : min(kMxMaxHotTiles, static_cast<int>(max_slots / hot_min) + 1);
+            if (max_hot >= 1) {
+                const int pers_y = min(max_hot, in_short_pre ? 192 : 48);
+                dim3 g2_h((hidden + 63) >> 6, pers_y);
+                dim3 g13_h((inter + 31) >> 5, pers_y);
                 launch_pdl(g13_h, dim3(128), 0, stream, mxfp4_moe_w13_dec16_kw2_e4m3_kernel,
                     static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
                     static_cast<const uint8_t*>(aq_buf), static_cast<const uint8_t*>(asf_buf),
@@ -1164,31 +874,11 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
                     static_cast<const uint8_t*>(gq_buf), static_cast<const uint8_t*>(gsf_buf),
                     w2_ptrs, s2_ptrs, s2_u64_h, y_accum_f32, det_slot_bf16, hidden, inter
                 );
-            } else {
-                launch_pdl(g13_h, dim3(128), 0, stream, mxfp4_moe_w13_dec32_e4m3_kernel,
-                    static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
-                    static_cast<const uint8_t*>(aq_buf), static_cast<const uint8_t*>(asf_buf),
-                    w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
-                    gq_buf, gsf_buf, inter, hidden, swiglu_limit
-                );
-                launch_pdl(g2_h, dim3(128), 0, stream, mxfp4_moe_w2_dec32_e4m3_kernel,
-                    static_cast<const MxMoeGroupPlan*>(plan), static_cast<const int32_t*>(sorted_tok),
-                    static_cast<const int32_t*>(sorted_slot), topk_weights,
-                    static_cast<const uint8_t*>(gq_buf), static_cast<const uint8_t*>(gsf_buf),
-                    w2_ptrs, s2_ptrs, y_accum_f32, det_slot_bf16, hidden, inter
-                );
             }
-        }
-        const int max_cold = min(kMxMaxTiles, min(static_cast<int>(max_slots), exp_count));
-        if (hot_min > 1 && max_cold >= 1) {
-            const uint32_t* const* s13_u32 = lookup_packed_s13_u32(s1_ptrs, hidden);
-            const uint64_t* const* s2_u64 = lookup_packed_s2_u64(s2_ptrs, inter);
-            const bool use_cold_h2 = !in_short_pre && tier1_hfma2_enabled()
-                && g_mx.moe_aq_dec != nullptr && g_mx.moe_asf_dec != nullptr
-                && (hidden & 7) == 0
-                && static_cast<size_t>(M) * hidden * 2ull <= g_mx.moe_aq_dec_cap
-                && static_cast<size_t>(M) * sizeof(float) <= g_mx.moe_asf_dec_cap;
-            if (use_cold_h2) {
+            const int max_cold = min(kMxMaxTiles, min(static_cast<int>(max_slots), exp_count));
+            if (hot_min > 1 && max_cold >= 1) {
+                const uint32_t* const* s13_u32 = lookup_packed_s13_u32(s1_ptrs, hidden);
+                const uint64_t* const* s2_u64 = lookup_packed_s2_u64(s2_ptrs, inter);
                 __half* xh = reinterpret_cast<__half*>(g_mx.moe_aq_dec);
                 float* rsc = reinterpret_cast<float*>(g_mx.moe_asf_dec);
                 bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(
@@ -1217,35 +907,19 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
                         w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
                     );
                 }
-            } else {
-                dim3 g13_c((inter + 7) / 8, max_cold);
-                mxfp4_moe_w13_swiglu_decode_kernel<<<g13_c, 256, 0, stream>>>(
-                    plan, sorted_tok, reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-                    w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, s13_u32,
-                    reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
-                    inter, hidden, swiglu_limit
-                );
-                dim3 g2_c((hidden + 31) / 32, max_cold);
-                mxfp4_moe_w2_accum_decode_kernel<8><<<g2_c, 256, 0, stream>>>(
-                    plan, sorted_tok, sorted_slot, topk_weights,
-                    reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16),
-                    w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
+            }
+            if (det_slot_bf16) {
+                dim3 g_red(((hidden >> 3) + 127) / 128, M);
+                launch_pdl(g_red, dim3(128), 0, stream, mxfp4_moe_reduce_sorted_bf16_kernel,
+                    det_slot_bf16, tok_to_sorted, y_accum_f32, M, topk, hidden
                 );
             }
-        }
-        if (det_slot_bf16) {
-            dim3 g_red(((hidden >> 3) + 127) / 128, M);
-            launch_pdl(g_red, dim3(128), 0, stream, mxfp4_moe_reduce_sorted_bf16_kernel,
-                det_slot_bf16, tok_to_sorted, y_accum_f32, M, topk, hidden
-            );
-        }
-        return static_cast<int>(cudaGetLastError());
+            return static_cast<int>(cudaGetLastError());
         }
     }
 
-    // Tier 1: Ultra-Fast Hoisted Decode (M < 10 -> 0 quant overhead, PDL, 100% 0-ULP atomic-free BINV=1!)
-    const int mma_min_m = get_mxfp4_mma_min_m();
-    if (M < mma_min_m) {
+    // Tier 1: Ultra-Fast HFMA2 Decode (M < 10 -> 0 quant overhead, PDL, 48-SM persistent cap)
+    if (M <= 192) {
         constexpr int DEC_BM = 8;
         mxfp4_moe_build_plan_kernel<<<1, 256, 0, stream>>>(
             topk_ids, plan, sorted_tok, sorted_slot, det_slot_bf16 ? tok_to_sorted : nullptr,
@@ -1253,98 +927,61 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
         );
         int max_tiles = min(kMxMaxTiles, min(static_cast<int>(max_slots), exp_count + static_cast<int>((max_slots + DEC_BM - 1) / DEC_BM)));
         if (max_tiles < 1) max_tiles = 1;
-        dim3 g13((inter + 7) / 8, max_tiles);
         const uint32_t* const* s13_u32 = lookup_packed_s13_u32(s1_ptrs, hidden);
-        const bool use_t1_h2 = tier1_hfma2_enabled() && g_mx.moe_aq_dec != nullptr && g_mx.moe_asf_dec != nullptr
-            && (hidden & 7) == 0 && static_cast<size_t>(M) * hidden * 2ull <= g_mx.moe_aq_dec_cap
-            && static_cast<size_t>(M) * sizeof(float) <= g_mx.moe_asf_dec_cap;
-        if (use_t1_h2) {
-            __half* xh = reinterpret_cast<__half*>(g_mx.moe_aq_dec);
-            float* rsc = reinterpret_cast<float*>(g_mx.moe_asf_dec);
-            bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x_bf16), xh, rsc, M, hidden, 64.0f
-            );
-            // Avoid 2nd-wave straggler tails when num_tiles=33..96 on 48 GB10 SMs (M=6..16)
-            const int pers_y_t1 = min(max_tiles, 96);
-            if (M <= 16) {
-                dim3 g13_4w((inter + 3) / 4, pers_y_t1);
-                launch_pdl(g13_4w, dim3(128), 0, stream, mxfp4_moe_w13_swiglu_decode_h2_kernel<4>,
-                    plan, sorted_tok, xh, rsc,
-                    w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, s13_u32,
-                    reinterpret_cast<__half*>(gate_tmp_bf16),
-                    inter, hidden, swiglu_limit
-                );
-            } else {
-                dim3 g13_8w((inter + 7) / 8, pers_y_t1);
-                launch_pdl(g13_8w, dim3(256), 0, stream, mxfp4_moe_w13_swiglu_decode_h2_kernel<8>,
-                    plan, sorted_tok, xh, rsc,
-                    w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, s13_u32,
-                    reinterpret_cast<__half*>(gate_tmp_bf16),
-                    inter, hidden, swiglu_limit
-                );
-            }
-            if ((inter >> 5) <= 24) {
-                const uint64_t* const* s2_u64 = lookup_packed_s2_u64(s2_ptrs, inter);
-                if (inter == 576 && (hidden & 31) == 0) {
-                    dim3 g2((hidden + 31) / 32, pers_y_t1);
-                    launch_pdl(g2, dim3(256), 0, stream, mxfp4_moe_w2_accum_decode_h2_coal18_kernel,
-                        plan, sorted_tok, sorted_slot, topk_weights,
-                        reinterpret_cast<const __half*>(gate_tmp_bf16),
-                        w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
-                    );
-                } else {
-                    dim3 g2((hidden + 31) / 32, max_tiles);
-                    mxfp4_moe_w2_accum_decode_h2_kernel<8><<<g2, 256, 0, stream>>>(
-                        plan, sorted_tok, sorted_slot, topk_weights,
-                        reinterpret_cast<const __half*>(gate_tmp_bf16),
-                        w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
-                    );
-                }
-            } else if ((inter >> 5) <= 48) {
-                dim3 g2((hidden + 15) / 16, max_tiles);
-                mxfp4_moe_w2_accum_decode_h2_kernel<16><<<g2, 256, 0, stream>>>(
-                    plan, sorted_tok, sorted_slot, topk_weights,
-                    reinterpret_cast<const __half*>(gate_tmp_bf16),
-                    w2_ptrs, s2_ptrs, nullptr, y_accum_f32, det_slot_bf16, hidden, inter
-                );
-            } else {
-                dim3 g2((hidden + 7) / 8, max_tiles);
-                mxfp4_moe_w2_accum_decode_h2_kernel<32><<<g2, 256, 0, stream>>>(
-                    plan, sorted_tok, sorted_slot, topk_weights,
-                    reinterpret_cast<const __half*>(gate_tmp_bf16),
-                    w2_ptrs, s2_ptrs, nullptr, y_accum_f32, det_slot_bf16, hidden, inter
-                );
-            }
-        } else {
-            mxfp4_moe_w13_swiglu_decode_kernel<<<g13, 256, 0, stream>>>(
-                plan, sorted_tok, reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        __half* xh = reinterpret_cast<__half*>(g_mx.moe_aq_dec);
+        float* rsc = reinterpret_cast<float*>(g_mx.moe_asf_dec);
+        bf16_to_scaled_fp16_rows_kernel<<<M, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), xh, rsc, M, hidden, 64.0f
+        );
+        const int pers_y_t1 = min(max_tiles, 48);
+        if (M <= 16) {
+            dim3 g13_4w((inter + 3) / 4, pers_y_t1);
+            launch_pdl(g13_4w, dim3(128), 0, stream, mxfp4_moe_w13_swiglu_decode_h2_kernel<4>,
+                plan, sorted_tok, xh, rsc,
                 w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, s13_u32,
-                reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16),
+                reinterpret_cast<__half*>(gate_tmp_bf16),
                 inter, hidden, swiglu_limit
             );
-            if ((inter >> 5) <= 24) {
-                dim3 g2((hidden + 31) / 32, max_tiles);
-                const uint64_t* const* s2_u64 = lookup_packed_s2_u64(s2_ptrs, inter);
-                mxfp4_moe_w2_accum_decode_kernel<8><<<g2, 256, 0, stream>>>(
+        } else {
+            dim3 g13_8w((inter + 7) / 8, pers_y_t1);
+            launch_pdl(g13_8w, dim3(256), 0, stream, mxfp4_moe_w13_swiglu_decode_h2_kernel<8>,
+                plan, sorted_tok, xh, rsc,
+                w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, s13_u32,
+                reinterpret_cast<__half*>(gate_tmp_bf16),
+                inter, hidden, swiglu_limit
+            );
+        }
+        if ((inter >> 5) <= 24) {
+            const uint64_t* const* s2_u64 = lookup_packed_s2_u64(s2_ptrs, inter);
+            if (inter == 576 && (hidden & 31) == 0) {
+                dim3 g2((hidden + 31) / 32, pers_y_t1);
+                launch_pdl(g2, dim3(256), 0, stream, mxfp4_moe_w2_accum_decode_h2_coal18_kernel,
                     plan, sorted_tok, sorted_slot, topk_weights,
-                    reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16),
+                    reinterpret_cast<const __half*>(gate_tmp_bf16),
                     w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
                 );
-            } else if ((inter >> 5) <= 48) {
-                dim3 g2((hidden + 15) / 16, max_tiles);
-                mxfp4_moe_w2_accum_decode_kernel<16><<<g2, 256, 0, stream>>>(
-                    plan, sorted_tok, sorted_slot, topk_weights,
-                    reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16),
-                    w2_ptrs, s2_ptrs, nullptr, y_accum_f32, det_slot_bf16, hidden, inter
-                );
             } else {
-                dim3 g2((hidden + 7) / 8, max_tiles);
-                mxfp4_moe_w2_accum_decode_kernel<32><<<g2, 256, 0, stream>>>(
+                dim3 g2((hidden + 31) / 32, max_tiles);
+                mxfp4_moe_w2_accum_decode_h2_kernel<8><<<g2, 256, 0, stream>>>(
                     plan, sorted_tok, sorted_slot, topk_weights,
-                    reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16),
-                    w2_ptrs, s2_ptrs, nullptr, y_accum_f32, det_slot_bf16, hidden, inter
+                    reinterpret_cast<const __half*>(gate_tmp_bf16),
+                    w2_ptrs, s2_ptrs, s2_u64, y_accum_f32, det_slot_bf16, hidden, inter
                 );
             }
+        } else if ((inter >> 5) <= 48) {
+            dim3 g2((hidden + 15) / 16, max_tiles);
+            mxfp4_moe_w2_accum_decode_h2_kernel<16><<<g2, 256, 0, stream>>>(
+                plan, sorted_tok, sorted_slot, topk_weights,
+                reinterpret_cast<const __half*>(gate_tmp_bf16),
+                w2_ptrs, s2_ptrs, nullptr, y_accum_f32, det_slot_bf16, hidden, inter
+            );
+        } else {
+            dim3 g2((hidden + 7) / 8, max_tiles);
+            mxfp4_moe_w2_accum_decode_h2_kernel<32><<<g2, 256, 0, stream>>>(
+                plan, sorted_tok, sorted_slot, topk_weights,
+                reinterpret_cast<const __half*>(gate_tmp_bf16),
+                w2_ptrs, s2_ptrs, nullptr, y_accum_f32, det_slot_bf16, hidden, inter
+            );
         }
         if (det_slot_bf16) {
             dim3 g_red(((hidden >> 3) + 127) / 128, M);
@@ -1355,89 +992,22 @@ extern "C" int naizi_mxfp4_moe_ep_batched_forward(
         return static_cast<int>(cudaGetLastError());
     }
 
-    // Tier 3: Zero-Loss Native 8-bit MXFP8 (e4m3) x 4-bit MXFP4 (e2m1) BM=128 Fused Prefill MoE (M >= 193)
-    if (M >= 193 && (hidden & 511) == 0 && (inter & 63) == 0 && (inter >> 5) <= 72) {
-        cudaError_t err = g_mx.ensure(g_mx.aq, g_mx.aq_cap, static_cast<size_t>(M) * hidden);
-        if (err != cudaSuccess) return err;
-        err = g_mx.ensure(g_mx.asf, g_mx.asf_cap, static_cast<size_t>(M) * (hidden >> 5));
-        if (err != cudaSuccess) return err;
-        int rc = naizi_mxfp8_quant_bf16_to_mxfp8_rowmajor(x_bf16, g_mx.aq, g_mx.asf, M, hidden, stream);
-        if (rc != 0) return rc;
-        rc = naizi_mxfp4_moe_prequant_mxfp8_w2_stage(
-            g_mx.aq, g_mx.asf, topk_ids,
-            w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, w2_ptrs, s2_ptrs,
-            moe_group_scratch, M, topk, hidden, inter, exp_start, exp_count, swiglu_limit, stream
-        );
-        if (rc != 0) return rc;
-        mxf_moe_gather_weighted_fp8_kernel<false><<<M, 256, 0, stream>>>(
-            g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, tok_to_sorted, topk_weights, y_accum_f32, M, topk, hidden
-        );
-        return static_cast<int>(cudaGetLastError());
-    }
-
-    // Tier 2: CUDA-Graph-Safe Mid-Batch Decode (M = 16..255) 鈥?Full 8-bit MXFP8 x 4-bit MXFP4 (ZERO quant_x_sorted!)
-    const size_t need_aq  = static_cast<size_t>(M) * hidden;
-    const size_t need_asf = static_cast<size_t>(M) * (hidden >> 5);
-    const size_t need_gq  = max_slots * inter;
-    const size_t need_gsf = max_slots * (inter >> 5);
-    const size_t need_up  = max_slots * inter * 2;
-
-    uint8_t *aq = nullptr, *asf = nullptr, *gq = nullptr, *gsf = nullptr;
-    __nv_bfloat16* up_buf = nullptr;
-    const bool use_static = (need_aq  <= g_mx.moe_aq_dec_cap)
-                         && (need_asf <= g_mx.moe_asf_dec_cap)
-                         && (need_gq  <= g_mx.moe_gq_dec_cap)
-                         && (need_gsf <= g_mx.moe_gsf_dec_cap)
-                         && (need_up  <= g_mx.moe_up_dec_cap);
-    if (use_static) {
-        aq = g_mx.moe_aq_dec; asf = g_mx.moe_asf_dec;
-        gq = g_mx.moe_gq_dec; gsf = g_mx.moe_gsf_dec; up_buf = g_mx.moe_up_dec;
-    } else {
-        cudaError_t err;
-        err = g_mx.ensure(g_mx.aq, g_mx.aq_cap, need_aq); if (err != cudaSuccess) return err;
-        err = g_mx.ensure(g_mx.asf, g_mx.asf_cap, need_asf); if (err != cudaSuccess) return err;
-        err = g_mx.ensure(g_mx.gq, g_mx.gq_cap, need_gq); if (err != cudaSuccess) return err;
-        err = g_mx.ensure(g_mx.gsf, g_mx.gsf_cap, need_gsf); if (err != cudaSuccess) return err;
-        err = g_mx.ensure_bf16(g_mx.up_tmp, g_mx.up_cap, need_up); if (err != cudaSuccess) return err;
-        aq = g_mx.aq; asf = g_mx.asf; gq = g_mx.gq; gsf = g_mx.gsf; up_buf = g_mx.up_tmp;
-    }
-
-    constexpr int DEC_MMA_BM = 16;
-    mxfp4_moe_build_plan_kernel<<<1, 256, 0, stream>>>(
-        topk_ids, plan, sorted_tok, sorted_slot, nullptr, M, topk, exp_start, exp_count, DEC_MMA_BM
+    // Tier 3: Zero-Loss Native 8-bit MXFP8 (e4m3) x 4-bit MXFP4 (e2m1) BM=128 Fused Prefill MoE (M > 192)
+    cudaError_t err = g_mx.ensure(g_mx.aq, g_mx.aq_cap, static_cast<size_t>(M) * hidden);
+    if (err != cudaSuccess) return err;
+    err = g_mx.ensure(g_mx.asf, g_mx.asf_cap, static_cast<size_t>(M) * (hidden >> 5));
+    if (err != cudaSuccess) return err;
+    int rc = naizi_mxfp8_quant_bf16_to_mxfp8_rowmajor(x_bf16, g_mx.aq, g_mx.asf, M, hidden, stream);
+    if (rc != 0) return rc;
+    rc = naizi_mxfp4_moe_prequant_mxfp8_w2_stage(
+        g_mx.aq, g_mx.asf, topk_ids,
+        w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs, w2_ptrs, s2_ptrs,
+        moe_group_scratch, M, topk, hidden, inter, exp_start, exp_count, swiglu_limit, stream
     );
-    // Quantize X ONCE ([M, hidden], NOT M*6!) 鈥?6x less work!
-    {
-        int q_blks = static_cast<int>((static_cast<size_t>(M) * (hidden >> 5) * 8 + 255) / 256);
-        quant_bf16_to_mxfp8_rowmajor_kernel<<<q_blks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16), aq, asf, M, hidden
-        );
-    }
-    int max_tiles = min(kMxMaxTiles, min(static_cast<int>(max_slots), exp_count + static_cast<int>((max_slots + DEC_MMA_BM - 1) / DEC_MMA_BM)));
-    if (max_tiles < 1) max_tiles = 1;
-    {
-        dim3 grid(((inter + 63) >> 6) * 2, max_tiles);
-        mxfp4_moe_mma_e4m3xe2m1_dec16_kernel<false><<<grid, 256, 0, stream>>>(
-            plan, sorted_tok, sorted_slot, topk_weights,
-            aq, asf, w1_ptrs, s1_ptrs, w3_ptrs, s3_ptrs,
-            reinterpret_cast<__nv_bfloat16*>(gate_tmp_bf16), up_buf, y_accum_f32, inter, hidden
-        );
-    }
-    {
-        int sq_blks = static_cast<int>((max_slots * (inter >> 5) * 8 + 255) / 256);
-        mxf_moe_swiglu_quant_mxfp8_kernel<<<sq_blks, 256, 0, stream>>>(
-            plan, reinterpret_cast<const __nv_bfloat16*>(gate_tmp_bf16), up_buf,
-            gq, gsf, inter, exp_count, swiglu_limit
-        );
-    }
-    {
-        dim3 grid((hidden + 63) >> 6, max_tiles);
-        mxfp4_moe_mma_e4m3xe2m1_dec16_kernel<true><<<grid, 256, 0, stream>>>(
-            plan, sorted_tok, sorted_slot, topk_weights,
-            gq, gsf, w2_ptrs, s2_ptrs, w2_ptrs, s2_ptrs,
-            nullptr, nullptr, y_accum_f32, hidden, inter
-        );
-    }
+    if (rc != 0) return rc;
+    mxf_moe_gather_weighted_fp8_kernel<false><<<M, 256, 0, stream>>>(
+        g_mx.w2_sorted_q8, g_mx.w2_sorted_sf, tok_to_sorted, topk_weights, y_accum_f32, M, topk, hidden
+    );
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -1475,20 +1045,6 @@ extern "C" int naizi_bf16_mma_binv_linear(
         else if (M <= 32)  disp_sk8(std::integral_constant<int, 32>{});
         else if (M <= 64)  disp_sk8(std::integral_constant<int, 64>{});
         else               disp_sk8(std::integral_constant<int, 96>{});
-        return static_cast<int>(cudaGetLastError());
-    }
-    if (N <= 1024 && (K & 127) == 0) {
-        // 256-Thread KW=4 Split-K BF16 Linear (deterministic fixed-K order)
-        auto disp_sk = [&](auto bm_tag) {
-            constexpr int BM = decltype(bm_tag)::value;
-            constexpr size_t SMEM = 2 * (BM + 16) * 256;
-            dim3 grid((M + BM - 1) / BM, (N + 15) >> 4);
-            if (out_bf16) bf16_mma_binv_splitk_kernel<BM, true><<<grid, 256, SMEM, stream>>>(x, w, y_out, M, N, K);
-            else          bf16_mma_binv_splitk_kernel<BM, false><<<grid, 256, SMEM, stream>>>(x, w, y_out, M, N, K);
-        };
-        if (M <= 16)       disp_sk(std::integral_constant<int, 16>{});
-        else if (M <= 32)  disp_sk(std::integral_constant<int, 32>{});
-        else               disp_sk(std::integral_constant<int, 64>{});
         return static_cast<int>(cudaGetLastError());
     }
     if (N <= 1024) {

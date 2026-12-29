@@ -115,97 +115,6 @@ static const __nv_bfloat16* get_flat_hc_fn_bf16(const float* hc_fn, int H4, cuda
     return dev_buf;
 }
 
-template <int MAX_M>
-__global__ __launch_bounds__(256, 4)
-void mhc_proj_splitk_v2_bf16_kernel(
-    const __nv_bfloat16* __restrict__ h4,      //[M, H4]
-    const __nv_bfloat16* __restrict__ hc_fn,   //[24, H4] BF16 (2x less DRAM than FP32!)
-    float* __restrict__ scratch_partials,      //[k_splits, M, 25]
-    int M, int H4, int k_splits
-) {
-    const int sp  = blockIdx.x;
-    const int row = blockIdx.y;
-    const int m0  = blockIdx.z * MAX_M;
-    const int rem = min(MAX_M, M - m0);
-    if (rem <= 0 || row >= 24) return;
-    naizi_pdl_wait();
-
-    const int n8 = H4 >> 3;
-    const int base_c = n8 / k_splits;
-    const int rem_c  = n8 - base_c * k_splits;
-    const int start  = sp * base_c + (sp < rem_c ? sp : rem_c);
-    const int end    = start + base_c + (sp < rem_c ? 1 : 0);
-
-    const uint4* fn_row = reinterpret_cast<const uint4*>(hc_fn + static_cast<size_t>(row) * H4);
-    const bool do_sq = (row == 0);
-    const uint64_t l2_pol = naizi_l2_evict_first_policy();
-
-    float dot[MAX_M];
-    float sq[MAX_M];
-    #pragma unroll
-    for (int c = 0; c < MAX_M; ++c) { dot[c] = 0.0f; sq[c] = 0.0f; }
-
-    for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
-        const uint4 wv = naizi_ld_evict_first_u4(fn_row + i, l2_pol);
-        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
-        const float2 wf0 = __bfloat1622float2(wp[0]);
-        const float2 wf1 = __bfloat1622float2(wp[1]);
-        const float2 wf2 = __bfloat1622float2(wp[2]);
-        const float2 wf3 = __bfloat1622float2(wp[3]);
-        #pragma unroll
-        for (int c = 0; c < MAX_M; ++c) {
-            if (MAX_M == 1 || c < rem) {
-                const float4 xv = __ldg(reinterpret_cast<const float4*>(h4 + static_cast<size_t>(m0 + c) * H4) + i);
-                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                const float2 f0 = __bfloat1622float2(xp[0]);
-                const float2 f1 = __bfloat1622float2(xp[1]);
-                const float2 f2 = __bfloat1622float2(xp[2]);
-                const float2 f3 = __bfloat1622float2(xp[3]);
-                dot[c] = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, dot[c]));
-                dot[c] = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, dot[c]));
-                dot[c] = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, dot[c]));
-                dot[c] = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, dot[c]));
-                if (do_sq) {
-                    sq[c] = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sq[c]));
-                    sq[c] = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq[c]));
-                    sq[c] = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, sq[c]));
-                    sq[c] = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sq[c]));
-                }
-            }
-        }
-    }
-
-    __shared__ float sm_d[MAX_M][8];
-    __shared__ float sm_s[MAX_M][8];
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    #pragma unroll
-    for (int c = 0; c < MAX_M; ++c) {
-        if (MAX_M == 1 || c < rem) {
-            float wd = warp_reduce_sum(dot[c]);
-            float ws = do_sq ? warp_reduce_sum(sq[c]) : 0.0f;
-            if (lane == 0) {
-                sm_d[c][wid] = wd;
-                if (do_sq) sm_s[c][wid] = ws;
-            }
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x < rem) {
-        const int c = threadIdx.x;
-        float tot_d = 0.0f, tot_s = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            tot_d += sm_d[c][w];
-            if (do_sq) tot_s += sm_s[c][w];
-        }
-        const size_t base = (static_cast<size_t>(sp) * M + (m0 + c)) * 25u;
-        scratch_partials[base + row] = tot_d;
-        if (do_sq) scratch_partials[base + 24u] = tot_s;
-    }
-    naizi_pdl_launch_dependents();
-}
-
 //============================================================================
 //1. RMSNorm (BF16 -> BF16, FP32 variance, eps=1e-20)
 //============================================================================
@@ -242,104 +151,6 @@ __global__ void rmsnorm_bf16_kernel(
         float v = __bfloat162float(xm[d]) * inv_rms * __bfloat162float(w[d]);
         ym[d] = __float2bfloat16(v);
     }
-}
-
-//============================================================================
-//2. Zero-Memset, Zero-Atomic, 128-bit Vectorized Multi-SM mHC Sinkhorn-20
-//   192 CTAs (exact 4.00 x 48 GB10 SMs!) -> 230+ GB/s on FP32 hc_fn!
-//============================================================================
-template <int MAX_M>
-__global__ __launch_bounds__(256, 4)
-void mhc_proj_splitk_v2_kernel(
-    const __nv_bfloat16* __restrict__ h4,    //[M, H4]
-    const float* __restrict__ hc_fn,         //[24, H4]
-    float* __restrict__ scratch_partials,    //[k_splits, M, 25]
-    int M, int H4, int k_splits
-) {
-    const int sp  = blockIdx.x; //0 .. k_splits-1
-    const int row = blockIdx.y; //0 .. 23
-    const int m0  = blockIdx.z * MAX_M;
-    const int rem = min(MAX_M, M - m0);
-    if (rem <= 0 || row >= 24) return;
-    naizi_pdl_wait();
-
-    const int n8 = H4 >> 3; //H4 / 8 (2560 float4 of bf16 = 5120 float4 of f32!)
-    const int base_c = n8 / k_splits;
-    const int rem_c  = n8 - base_c * k_splits;
-    const int start  = sp * base_c + (sp < rem_c ? sp : rem_c);
-    const int end    = start + base_c + (sp < rem_c ? 1 : 0);
-
-    const float4* fn_row = reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(row) * H4);
-    const bool do_sq = (row == 0);
-
-    float dot[MAX_M];
-    float sq[MAX_M];
-    #pragma unroll
-    for (int c = 0; c < MAX_M; ++c) { dot[c] = 0.0f; sq[c] = 0.0f; }
-
-    for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
-        float4 w0 = __ldg(fn_row + 2 * i);
-        float4 w1 = __ldg(fn_row + 2 * i + 1);
-        #pragma unroll
-        for (int c = 0; c < MAX_M; ++c) {
-            if (MAX_M == 1 || c < rem) {
-                float4 xv = __ldg(reinterpret_cast<const float4*>(h4 + static_cast<size_t>(m0 + c) * H4) + i);
-                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                float2 f0 = __bfloat1622float2(xp[0]);
-                float2 f1 = __bfloat1622float2(xp[1]);
-                float2 f2 = __bfloat1622float2(xp[2]);
-                float2 f3 = __bfloat1622float2(xp[3]);
-                dot[c] = fmaf(w0.x, f0.x, dot[c]);
-                dot[c] = fmaf(w0.y, f0.y, dot[c]);
-                dot[c] = fmaf(w0.z, f1.x, dot[c]);
-                dot[c] = fmaf(w0.w, f1.y, dot[c]);
-                dot[c] = fmaf(w1.x, f2.x, dot[c]);
-                dot[c] = fmaf(w1.y, f2.y, dot[c]);
-                dot[c] = fmaf(w1.z, f3.x, dot[c]);
-                dot[c] = fmaf(w1.w, f3.y, dot[c]);
-                if (do_sq) {
-                    sq[c] = fmaf(f0.x, f0.x, sq[c]);
-                    sq[c] = fmaf(f0.y, f0.y, sq[c]);
-                    sq[c] = fmaf(f1.x, f1.x, sq[c]);
-                    sq[c] = fmaf(f1.y, f1.y, sq[c]);
-                    sq[c] = fmaf(f2.x, f2.x, sq[c]);
-                    sq[c] = fmaf(f2.y, f2.y, sq[c]);
-                    sq[c] = fmaf(f3.x, f3.x, sq[c]);
-                    sq[c] = fmaf(f3.y, f3.y, sq[c]);
-                }
-            }
-        }
-    }
-
-    __shared__ float sm_d[MAX_M][8];
-    __shared__ float sm_s[MAX_M][8];
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    #pragma unroll
-    for (int c = 0; c < MAX_M; ++c) {
-        if (MAX_M == 1 || c < rem) {
-            float wd = warp_reduce_sum(dot[c]);
-            float ws = do_sq ? warp_reduce_sum(sq[c]) : 0.0f;
-            if (lane == 0) {
-                sm_d[c][wid] = wd;
-                if (do_sq) sm_s[c][wid] = ws;
-            }
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x < rem) {
-        int c = threadIdx.x;
-        float td = 0.0f, ts = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            td += sm_d[c][w];
-            if (do_sq) ts += sm_s[c][w];
-        }
-        size_t base = (static_cast<size_t>(sp) * M + (m0 + c)) * 25;
-        scratch_partials[base + row] = td;
-        if (do_sq) scratch_partials[base + 24] = ts;
-    }
-    naizi_pdl_launch_dependents();
 }
 
 __global__ void mhc_sinkhorn20_finish_v2_kernel(
@@ -1900,13 +1711,8 @@ int naizi_mhc_sinkhorn20_bf16(
         return (int)cudaGetLastError();
     }
     const __nv_bfloat16* hc_fn_bf16 = ((H4 & 7) == 0) ? get_flat_hc_fn_bf16(hc_fn_f32, H4, stream) : nullptr;
-    static const int mhc_tc_on = []() {
-        const char* v = getenv("NAIZI_MHC_TC");
-        return (v && v[0] == '0') ? 0 : 1;
-    }();
-    if (mhc_tc_on && hc_fn_bf16 != nullptr && (H4 & 511) == 0) {
+    if (hc_fn_bf16 != nullptr && (H4 & 511) == 0) {
         // Unified 0-ULP m16n8k16 Tensor Core Split-K=4 across ALL M=1..192!
-        // 48 CTAs @ M=192, 1x h4 DRAM read (0.63 GB/step -> 2.8 ms total across 80L on aux_stream = 0 ms stall!)
         constexpr int k_tc_splits = 4;
         dim3 grid(k_tc_splits, (M + 15) / 16);
         naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_tc_splitk_bf16_kernel,
@@ -1919,62 +1725,10 @@ int naizi_mhc_sinkhorn20_bf16(
         );
         return (int)cudaGetLastError();
     }
-    // fallback: Fixed k_splits=1 across ALL M=1..192 -> 100% 0-ULP BINV=1!
-    static const int mhc_ksplits_binv = []() {
-        const char* v = getenv("NAIZI_MHC_KSPLITS");
-        if (v && v[0] >= '1' && v[0] <= '8') return atoi(v);
-        return 1;
-    }();
-    const int k_splits = mhc_ksplits_binv;
-    if (M == 1) {
-        dim3 grid(k_splits, 24, 1);
-        if (hc_fn_bf16) {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<1>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
-        } else {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<1>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
-        }
-    } else if (M == 2) {
-        dim3 grid(k_splits, 24, 1);
-        if (hc_fn_bf16) {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<2>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
-        } else {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<2>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
-        }
-    } else if (M <= 4) {
-        dim3 grid(k_splits, 24, 1);
-        if (hc_fn_bf16) {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<4>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
-        } else {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<4>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
-        }
-    } else if (M <= 6) {
-        dim3 grid(k_splits, 24, 1);
-        if (hc_fn_bf16) {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<6>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
-        } else {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<6>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
-        }
-    } else if (M <= 8) {
-        dim3 grid(k_splits, 24, 1);
-        if (hc_fn_bf16) {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<8>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
-        } else {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<8>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
-        }
-    } else {
-        const int m_tiles = (M + 15) / 16;
-        dim3 grid(k_splits, 24, m_tiles);
-        if (hc_fn_bf16) {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_bf16_kernel<16>, h4, hc_fn_bf16, scratch_mix_25, M, H4, k_splits);
-        } else {
-            naizi_launch_pdl(grid, dim3(256), 0, stream, mhc_proj_splitk_v2_kernel<16>, h4, hc_fn_f32, scratch_mix_25, M, H4, k_splits);
-        }
-    }
-    naizi_launch_pdl(
-        dim3(M), dim3(32), 0, stream,
-        mhc_sinkhorn20_finish_v2_kernel,
-        scratch_mix_25, hc_scale_f32, hc_base_f32,
-        out_pre, out_post, out_comb, M, H4, k_splits, rms_eps, hc_eps, iters
+    mhc_proj_sinkhorn20_bm16_kernel<<<(M + 15) / 16, 256, 0, stream>>>(
+        h4, hc_fn_f32, hc_scale_f32, hc_base_f32,
+        out_pre, out_post, out_comb,
+        M, H4, rms_eps, hc_eps, iters
     );
     return (int)cudaGetLastError();
 }

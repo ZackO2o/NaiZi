@@ -16,11 +16,11 @@
   <a href="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml"><img src="https://github.com/ZackO2o/NaiZi/actions/workflows/ci.yml/badge.svg" alt="CI Quality Gate" /></a>
   <img src="https://img.shields.io/badge/release-v1.5.0-22d3ee?style=flat-square" alt="Release v1.5.0" />
   <img src="https://img.shields.io/badge/Quality-12%2F12_FULL_PASS-10b981?style=flat-square" alt="Quality 12/12 Full Pass" />
-  <img src="https://img.shields.io/badge/Structured_Decode-288.7_tok%2Fs-10b981?style=flat-square" alt="288.7 tok/s Structured Decode" />
+  <img src="https://img.shields.io/badge/Structured_Decode-307.2_tok%2Fs-10b981?style=flat-square" alt="307.2 tok/s Structured Decode" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-a855f7?style=flat-square" alt="MITNC-1.0 License" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Zero--Loss-10b981?style=flat-square" alt="100% Native Zero-Loss" />
   <img src="https://img.shields.io/badge/GPU_Clock-2200_MHz_Locked-06b6d4?style=flat-square" alt="2200 MHz Locked" />
-  <img src="https://img.shields.io/badge/Cold_Prefill_128K-16%2C100_tok%2Fs-06b6d4?style=flat-square" alt="16,100 tok/s Cold Prefill" />
+  <img src="https://img.shields.io/badge/Cold_Prefill_128K-16%2C171_tok%2Fs-06b6d4?style=flat-square" alt="16,171 tok/s Cold Prefill" />
   <img src="https://img.shields.io/badge/Swarm_C16-660.0_tok%2Fs-f59e0b?style=flat-square" alt="660.0 tok/s C16 Swarm" />
   <img src="https://img.shields.io/badge/362K_Short_TTFT-340.7_ms-10b981?style=flat-square" alt="340.7 ms Short TTFT" />
   <img src="https://img.shields.io/badge/SASS_Audit-0--Spill_Verified-f59e0b?style=flat-square" alt="0-Spill SASS Verified" />
@@ -39,14 +39,14 @@
 
 | 項目 | 実機計測値 | わかりやすい体感換算 | 計測条件・エビデンス |
 | :--- | :---: | :--- | :--- |
-| **単一ユーザ生成速度 (`C=1`, `v1.5.0`)** | **`288.7 tok/s`** | 構造化 JSON で人間の読書速度の **`7 倍`**、Code **`102.4`**・Prose **`71.4 tok/s`** | `v1.5.0` 無損失（`KL = 0`, `15/15`）：Structured **`288.7`** · Code **`102.4`** · Prose **`71.4`** · Staggered C4 **`15.96 s`**（gap **`1.28 s`**） |
-| **コールド長文読込 (`cached=0`, `v1.5.0`)** | **`16,100 tok/s`** | **2.5 万語の書籍 1 冊をゼロから `2.14 秒`** で読了 | `v1.5.0` デフォルト純 BF16 `ldmatrix.x4`：`32K` **`15,334`**・`64K` **`15,882`**・`128K` **`16,100`**・`256K` **`16,011 tok/s`** |
-| **同時多人数処理 (`C=1 → C=24`)** | **`660.0 tok/s`** | 4 台の小型機で **8–16 名が同時コーディング**（1 名あたり **`40+ tok/s`**） | `v1.5.0` `C1/C2/C4/C8` **`92.4 / 144.4 / 196.9 / 277.8`** · 貪欲 `C=8` **`404.1`** · `C=16` 最大 **`660.0`** · `C=24+RST` **`271.8`** |
-| **長文キャッシュ即時再生** | **`8.66M tok/s`** | **`13.1万–26.2万` トークンを `26–30 ms`** で完全一致リプレイ | `32K` ウォーム **`22 ms`** (`1.46M tok/s`) · `128K` **`27 ms`** (`4.85M tok/s`) · `256K` **`30 ms`** (`8.66M tok/s`) |
-| **高負荷時の低遅延プリエンプション** | **`340.7 ms` P50** | 他ユーザが **36 万トークン** を読込中でも短文チャットは **`0.34 秒`** で即答 | `361,879` トークン読込中の並列短文 `16/16` 全完走 · Staggered C4 最大ギャップ **`1.28 s`** |
+| **単一ユーザ生成速度 (`C=1`, `v1.5.0`)** | **`307.2 tok/s`** | 構造化 JSON で人間の読書速度の **`8 倍`**、Code **`99.8`**・Prose **`79.8 tok/s`** | `v1.5.0` 無損失（`KL = 0`, `15/15`）：Structured **`307.2`** · Code **`99.8`** · Prose **`79.8`** · Staggered C4 **`16.00 s`**（gap **`1.27 s`**） |
+| **コールド長文読込 (`cached=0`, `v1.5.0`)** | **`16,171 tok/s`** | **2.5 万語の書籍 1 冊をゼロから `2.15 秒`** で読了 | `v1.5.0` デフォルト純 BF16 `ldmatrix.x4`：`32K` **`15,223`**・`64K` **`15,954`**・`128K` **`16,171`**・`256K` **`16,099 tok/s`** |
+| **同時多人数処理 (`C=1 → C=24`)** | **`660.0 tok/s`** | 4 台の小型機で **8–16 名が同時コーディング**（1 名あたり **`40+ tok/s`**） | `v1.5.0` `C1/C2/C4/C8` **`90.8 / 142.3 / 198.0 / 282.5`** · 貪欲 `C=8` **`404.1`** · `C=16` 最大 **`660.0`** · `C=24+RST` **`271.8`** |
+| **長文キャッシュ即時再生** | **`7.68M tok/s`** | **`13.1万–26.2万` トークンを `26–34 ms`** で完全一致リプレイ | `32K` ウォーム **`23 ms`** (`1.40M tok/s`) · `128K` **`26 ms`** (`5.08M tok/s`) · `256K` **`34 ms`** (`7.68M tok/s`) |
+| **高負荷時の低遅延プリエンプション** | **`340.7 ms` P50** | 他ユーザが **36 万トークン** を読込中でも短文チャットは **`0.34 秒`** で即答 | `361,879` トークン読込中の並列短文 `16/16` 全完走 · Staggered C4 最大ギャップ **`1.27 s`** |
 | **ネイティブ 32 層 BF16 視覚** | **`95.4 ms` Warm** | 画像の追加質問は **`0.1 秒未満`**（**`4.8×`** 高速化）、画像間混線ゼロ | 初回 `459.4 ms` → 2 ターン目 **`95.4 ms`**（`92.7%` KV ヒット）· 衝突率 `0%` |
-| **品質・機能・マルチホップ検索** | **`12/12` · `24/24`** | コーディング・ツール呼出・推論・視覚・`128K` 検索 **100% 合格** | **`12/12`** 品質ゲート（`15/15` ゲート合格）· **`24/24`** `16K–128K` 針測（`57.0 s`）· **`6/6`** 機能 |
-| **無損失精度・24/7 連続稼働品質** | **全カーネル 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | Prompt NLL **`0.87052`**（Short **`1.29685`** / 32K **`0.55139`**, `0` non-finite）· `1,149/1,149` `0`-Spill · `0 B` Swap · `0` Xid |
+| **品質・機能・マルチホップ検索** | **`12/12` · `24/24`** | コーディング・ツール呼出・推論・視覚・`128K` 検索 **100% 合格** | **`12/12`** 品質ゲート（`15/15` ゲート合格）· **`24/24`** `16K–128K` 針測（`54.7 s`）· **`6/6`** 機能 |
+| **無損失精度・24/7 連続稼働品質** | **全カーネル 0-Spill** | 公式ウェイト比 **精度劣化ゼロ**、メモリリーク・RDMA パケット落ちゼロ | Prompt NLL **`0.87079`**（Short **`1.29641`** / 32K **`0.55220`**, `0` non-finite）· `1,065/1,065` `0`-Spill · `0 B` Swap · `0` Xid |
 
 ---
 

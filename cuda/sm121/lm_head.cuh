@@ -11,113 +11,6 @@
 // Both BM=16 (1x4 warps) and BM=32 (2x2 warps) execute the exact same BK=32 m16n8k16 K-loop -> bit-identical M=1..192!
 // 256-Thread BK=64 (128B Full Cache-Line Coalesced!) BM=16/32/64 BF16 MMA (LM-Head 2x fewer reads @ M=192 + 240 GB/s @ M=6!)
 
-// Multi-BM 256-Thread Intra-CTA Split-K BF16 MMA (BM=16/32/64, BN=16, KW=4 -> 4x fewer Router B reads @ M=192, 100% 0-ULP!)
-template <int BM, bool OUT_BF16>
-__global__ __launch_bounds__(256, (BM <= 16) ? 3 : 2)
-void bf16_mma_binv_splitk_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ w,
-    void* __restrict__ y_out,
-    int M, int N, int K
-) {
-    constexpr int MI_CNT = BM >> 4;
-    constexpr int BN = 16, KW = 4, BK_TOT = 128;
-    const int bm = blockIdx.x * BM;
-    const int bn = blockIdx.y * BN;
-    if (bm >= M || bn >= N) return;
-
-    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    const int kw = warp >> 1, wn = warp & 1;
-    const int group = lane >> 2, tid = lane & 3;
-    const int k_iters = (K + BK_TOT - 1) / BK_TOT;
-
-    extern __shared__ uint4 dyn_smem_u4[];
-    __nv_bfloat16* dyn_bf16 = reinterpret_cast<__nv_bfloat16*>(dyn_smem_u4);
-    __nv_bfloat16 (*sm_a)[BM][BK_TOT] = reinterpret_cast<__nv_bfloat16 (*)[BM][BK_TOT]>(dyn_bf16);
-    __nv_bfloat16 (*sm_b)[BN][BK_TOT] = reinterpret_cast<__nv_bfloat16 (*)[BN][BK_TOT]>(dyn_bf16 + 2 * BM * BK_TOT);
-
-    auto issue = [&](int st, int ki) {
-        const int k0 = ki * BK_TOT;
-        constexpr int A_PASSES = (BM * 16) / 256;
-        #pragma unroll
-        for (int p = 0; p < A_PASSES; ++p) {
-            const int idx = t + p * 256;
-            const int ar = idx >> 4, ac8 = (idx & 15) << 3, asc = ac8 ^ ((ar & 3) << 3);
-            if (bm + ar < M && k0 + ac8 < K) cp_async16(&sm_a[st][ar][asc], x + static_cast<size_t>(bm + ar) * K + k0 + ac8);
-            else *reinterpret_cast<uint4*>(&sm_a[st][ar][asc]) = make_uint4(0u, 0u, 0u, 0u);
-        }
-        {
-            const int br = t >> 4, bc8 = (t & 15) << 3, bsc = bc8 ^ ((br & 3) << 3);
-            if (bn + br < N && k0 + bc8 < K) {
-                const __nv_bfloat16* wp = w + static_cast<size_t>(bn + br) * K + k0 + bc8;
-                cp_async16(&sm_b[st][br][bsc], wp);
-            } else {
-                *reinterpret_cast<uint4*>(&sm_b[st][br][bsc]) = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
-        asm volatile("cp.async.commit_group;\n");
-    };
-
-    float acc[MI_CNT][4];
-    #pragma unroll
-    for (int mi = 0; mi < MI_CNT; ++mi) {
-        acc[mi][0] = 0.0f; acc[mi][1] = 0.0f; acc[mi][2] = 0.0f; acc[mi][3] = 0.0f;
-    }
-    issue(0, 0);
-    for (int ki = 0; ki < k_iters; ++ki) {
-        const int st = ki & 1;
-        if (ki + 1 < k_iters) { issue(st ^ 1, ki + 1); asm volatile("cp.async.wait_group 1;\n"); }
-        else                  { asm volatile("cp.async.wait_group 0;\n"); }
-        __syncthreads();
-        #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int koff = (kw << 5) + (ks << 4);
-            const int c0 = wn * 8 + group, swb = (c0 & 3) << 3;
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][(koff ^ swb) + tid * 2]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm_b[st][c0][((koff + 8) ^ swb) + tid * 2]);
-            #pragma unroll
-            for (int mi = 0; mi < MI_CNT; ++mi) {
-                const int r0 = mi * 16 + group, r1 = r0 + 8;
-                const int sw0 = (r0 & 3) << 3, sw1 = (r1 & 3) << 3;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r0][(koff ^ sw0) + tid * 2]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r1][(koff ^ sw1) + tid * 2]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r0][((koff + 8) ^ sw0) + tid * 2]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_a[st][r1][((koff + 8) ^ sw1) + tid * 2]);
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                    : "+f"(acc[mi][0]), "+f"(acc[mi][1]), "+f"(acc[mi][2]), "+f"(acc[mi][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-                );
-            }
-        }
-        __syncthreads();
-    }
-
-    float (*s_red)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(&sm_a[0][0][0]);
-    const int lc = wn * 8 + tid * 2;
-    #pragma unroll
-    for (int mi = 0; mi < MI_CNT; ++mi) {
-        const int r0 = mi * 16 + group;
-        s_red[kw][r0][lc + 0]     = acc[mi][0];
-        s_red[kw][r0][lc + 1]     = acc[mi][1];
-        s_red[kw][r0 + 8][lc + 0] = acc[mi][2];
-        s_red[kw][r0 + 8][lc + 1] = acc[mi][3];
-    }
-    __syncthreads();
-    for (int idx = t; idx < BM * BN; idx += 256) {
-        const int r = idx >> 4, c = idx & 15;
-        if (bm + r < M && bn + c < N) {
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < KW; ++k) sum += s_red[k][r][c];
-            const size_t off = static_cast<size_t>(bm + r) * N + bn + c;
-            if constexpr (OUT_BF16) reinterpret_cast<__nv_bfloat16*>(y_out)[off] = __float2bfloat16(sum);
-            else                    reinterpret_cast<float*>(y_out)[off] = sum;
-        }
-    }
-}
-
 // 48-CTA 128-Thread BN=8 KW=4 Intra-CTA Split-K BF16 MMA (100% 48-SM Saturation on Router N=384 @ M=1..192, 0-ULP!)
 template <int BM, bool OUT_BF16>
 __global__ __launch_bounds__(128, (BM <= 32) ? 4 : ((BM <= 64) ? 2 : 1))
@@ -904,7 +797,6 @@ static void init_1pass_smem_attrs() {
     reg(bf16_mma_binv_splitk_bn8_kernel<96, true>,         2 * (96 + 8)  * 256);
     reg(mxfp8_fused_qkv_1pass_kernel<192>,                 2 * (192 + 32) * 132);
     reg(mxfp8_grouped_wo_a_1pass_kernel<192>,              2 * (192 + 32) * 132);
-    reg(mxfp8_shared_w13_swiglu_1pass_kernel<192, 16>,     2 * (192 + 32) * 132);
     reg(bf16_mma_binv_1pass_kernel<192, 8,  false>,        2 * (192 + 8)  * 128);
     reg(bf16_mma_binv_1pass_kernel<192, 8,  true>,         2 * (192 + 8)  * 128);
     reg(bf16_mma_binv_1pass_kernel<192, 64, false>,        2 * (192 + 64) * 128);

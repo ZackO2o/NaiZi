@@ -257,16 +257,6 @@ int naizi_capture_mhc_mean_tap_bf16(
     int M, int tap_idx, int H, cudaStream_t stream
 );
 
-int naizi_qkv_half_unpack_norm_rope_bf16(
-    const void* qkv_lo_bf16, const void* qkv_hi_bf16,
-    const void* q_norm_bf16, const void* kv_norm_bf16,
-    const int32_t* positions, const float* freqs32,
-    void* qr_out_bf16, void* kv_out_bf16,
-    int M, int n_qa, float eps, cudaStream_t stream
-);
-
-
-
 int naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
     void* kv_bf16, const void* kv_norm_bf16,
     const int32_t* positions, const float* freqs32,

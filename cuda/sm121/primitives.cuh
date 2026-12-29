@@ -214,52 +214,6 @@ __device__ __forceinline__ void decode32_e2m1_to_h2(uint4 w, uint32_t out[16]) {
 #endif
 }
 
-__device__ __forceinline__ float dot32_h2_bf162(const uint32_t w[16], const __nv_bfloat162* x2) {
-    // 2-chain FP32 accumulation from compact half2 weights (16 regs -> 0 STACK spills, ZERO FP16 overflow!)
-    const __half2* wh = reinterpret_cast<const __half2*>(w);
-    float sa = 0.0f, sb = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        uint4 xv = __ldg(reinterpret_cast<const uint4*>(x2) + i);
-        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 wf = __half22float2(wh[i * 4 + j]);
-            float2 xf = __bfloat1622float2(p[j]);
-            sa = fmaf(wf.x, xf.x, sa);
-            sb = fmaf(wf.y, xf.y, sb);
-        }
-    }
-    return sa + sb;
-}
-
-// Fused W1+W3 activation-shared dot product: loads x2 & converts bf16->f32 ONCE for both W1 and W3 (0 spills!)
-__device__ __forceinline__ void dot32_h2_bf162_pair(
-    const uint32_t w1[16], const uint32_t w3[16], const __nv_bfloat162* x2,
-    float& out1, float& out3
-) {
-    const __half2* wh1 = reinterpret_cast<const __half2*>(w1);
-    const __half2* wh3 = reinterpret_cast<const __half2*>(w3);
-    float s1a = 0.0f, s1b = 0.0f, s3a = 0.0f, s3b = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        uint4 xv = __ldg(reinterpret_cast<const uint4*>(x2) + i);
-        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 xf = __bfloat1622float2(p[j]);
-            float2 w1f = __half22float2(wh1[i * 4 + j]);
-            float2 w3f = __half22float2(wh3[i * 4 + j]);
-            s1a = fmaf(w1f.x, xf.x, s1a);
-            s1b = fmaf(w1f.y, xf.y, s1b);
-            s3a = fmaf(w3f.x, xf.x, s3a);
-            s3b = fmaf(w3f.y, xf.y, s3b);
-        }
-    }
-    out1 = s1a + s1b;
-    out3 = s3a + s3b;
-}
-
 
 __device__ __forceinline__ float pow2_ceil_scale(float ratio) {
     uint32_t bits = __float_as_uint(ratio);
@@ -373,23 +327,6 @@ __device__ __forceinline__ float dot16_h2_h2_u4(const __half2 w[8], uint4 x0, ui
     return df.x + df.y;
 }
 
-static inline bool tier1_hfma2_enabled() {
-    static int on = -1;
-    if (on < 0) {
-        const char* e = getenv("NAIZI_TIER1_HFMA2");
-        on = (e && e[0] == '0') ? 0 : 1;
-    }
-    return on != 0;
-}
-
-static inline bool mxfp8_hfma2_enabled() {
-    static int on = -1;
-    if (on < 0) {
-        const char* e = getenv("NAIZI_MXFP8_HFMA2");
-        on = (e && e[0] == '0') ? 0 : 1;
-    }
-    return on != 0;
-}
 
 // Hardware sm_89+/sm_121a: 16 bytes (16x e4m3) -> __half2[8] (8 regs, 0 spills!)
 __device__ __forceinline__ void decode_fp8_u4_to_h2(uint4 w, __half2 out[8]) {
@@ -408,22 +345,6 @@ __device__ __forceinline__ void decode_fp8_u4_to_h2(uint4 w, __half2 out[8]) {
     dec2(w.w, out + 6);
 }
 
-__device__ __forceinline__ float dot32_h2_bf162_reg(const uint32_t w[16], const uint4 xv[4]) {
-    const __half2* wh = reinterpret_cast<const __half2*>(w);
-    float sa = 0.0f, sb = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv[i]);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 wf = __half22float2(wh[i * 4 + j]);
-            float2 xf = __bfloat1622float2(p[j]);
-            sa = fmaf(wf.x, xf.x, sa);
-            sb = fmaf(wf.y, xf.y, sb);
-        }
-    }
-    return sa + sb;
-}
 
 
 
@@ -602,18 +523,6 @@ __device__ __forceinline__ uint32_t cvt_8f32_to_e2m1x8(
 #endif
 }
 
-__device__ __forceinline__ uint8_t cvt_2f32_to_e2m1x2(float v0, float v1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    uint16_t out16;
-    asm volatile(
-        "{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, q}; }"
-        : "=h"(out16) : "f"(v0), "f"(v1)
-    );
-    return static_cast<uint8_t>(out16 & 0xFFu);
-#else
-    return static_cast<uint8_t>(cvt_8f32_to_e2m1x8(v0, v1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) & 0xFFu);
-#endif
-}
 
 // Compute OCP ue8m0 exponent byte for max_abs with target max representable value (6.0 for e2m1, 448.0 for e4m3)
 __device__ __forceinline__ uint8_t compute_ue8m0(float max_abs, float fmt_max) {
@@ -639,7 +548,6 @@ struct MxScratch {
     uint8_t* moe_asf_dec = nullptr; size_t moe_asf_dec_cap = 0;
     uint8_t* moe_gq_dec = nullptr;  size_t moe_gq_dec_cap = 0;
     uint8_t* moe_gsf_dec = nullptr; size_t moe_gsf_dec_cap = 0;
-    __nv_bfloat16* moe_up_dec = nullptr; size_t moe_up_dec_cap = 0;
     __nv_bfloat16* moe_w2_slot_bf16 = nullptr; size_t moe_w2_slot_bf16_cap = 0;
 
     // Dynamic prefill buffers (only touched when M > 128, outside CUDA Graph capture)
@@ -647,7 +555,6 @@ struct MxScratch {
     uint8_t* asf = nullptr;         size_t asf_cap = 0;
     uint8_t* gq = nullptr;          size_t gq_cap = 0;
     uint8_t* gsf = nullptr;         size_t gsf_cap = 0;
-    __nv_bfloat16* up_tmp = nullptr; size_t up_cap = 0;
     uint8_t* w2_sorted_q8 = nullptr; size_t w2_sorted_q8_cap = 0;
     uint8_t* w2_sorted_sf = nullptr; size_t w2_sorted_sf_cap = 0;
 
@@ -686,16 +593,6 @@ struct MxScratch {
     }
 };
 static MxScratch g_mx;
-
-static int get_mxfp4_mma_min_m() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = getenv("NAIZI_MXFP4_MMA_MIN_M");
-        cached = (env && env[0]) ? atoi(env) : 145;
-        if (cached < 2) cached = 2;
-    }
-    return cached;
-}
 
 
 

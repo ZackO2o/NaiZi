@@ -507,14 +507,13 @@ impl NaiZiEngine {
             let _ = self.draft_dspark_batch_chain2(&[(0, warm_tok, 15, 20)], &[DsparkSampleParams::greedy()]);
             let _ = self.draft_dspark_batch_chain_round(&[(0, warm_tok, 15, 25)], &[DsparkSampleParams::greedy()], 3);
             let _ = self.draft_dspark_batch_chain_round(&[(0, warm_tok, 15, 30)], &[DsparkSampleParams::greedy()], 4);
-            // Pre-warm B=2, B=4 & B=8 D-Spark graphs so C2/C4/C8 ramps have zero cold captures
+            // Pre-warm B=2, B=4, B=6 & B=8 D-Spark graphs so C2/C4/C8 ramps have zero cold captures
             for k in [4usize, 5, 6, 7, 8] {
                 let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 2], k, &[DsparkSampleParams::greedy(); 2]);
             }
             for k in [4usize, 5, 6, 7] {
                 let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 4], k, &[DsparkSampleParams::greedy(); 4]);
-            }
-            for k in [4usize, 5, 6, 7] {
+                let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 6], k, &[DsparkSampleParams::greedy(); 6]);
                 let _ = self.draft_dspark_batch_k_sampled(&[(0, warm_tok, 15); 8], k, &[DsparkSampleParams::greedy(); 8]);
             }
         }
@@ -526,7 +525,7 @@ impl NaiZiEngine {
         let pf_pos: Vec<i32> = (0..pf_m).map(|i| i as i32).collect();
         let pf_ctx4 = vec![[warm_tok, warm_tok, warm_tok, warm_tok]; pf_m];
         if self.forward_prefill_chunk_yoco(&pf_slots, &pf_toks, &pf_pos, &pf_ctx4, false, None, -1, 0).is_ok() {
-            let ctx1_ms = [2usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20];
+            let ctx1_ms = [2usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48];
             for &m in &ctx1_ms {
                 let slots = vec![0i32; m];
                 let toks = vec![warm_tok; m];
@@ -536,7 +535,7 @@ impl NaiZiEngine {
             }
             let pf_pos2: Vec<i32> = (512..1024).map(|i| i as i32).collect();
             if self.forward_prefill_chunk_yoco(&pf_slots, &pf_toks, &pf_pos2, &pf_ctx4, false, None, -1, 0).is_ok() {
-                let ctx2_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24];
+                let ctx2_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48];
                 for &m in &ctx2_ms {
                     let slots = vec![0i32; m];
                     let toks = vec![warm_tok; m];
@@ -545,7 +544,7 @@ impl NaiZiEngine {
                     let _ = self.forward_all_rows_argmax(&slots, &toks, &pos, &ctx4);
                 }
             }
-            let ctx3_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24];
+            let ctx3_ms = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48];
             for &m in &ctx3_ms {
                 let slots = vec![0i32; m];
                 let toks = vec![warm_tok; m];
@@ -3224,58 +3223,6 @@ impl NaiZiEngine {
                 self.watchdog.inspect_and_trip_if_fatal(&format!("snapshot_kv_batch exec failed: {}", e));
             }
         }
-    }
-
-    pub fn rollback_kv_batch(&mut self, items: Vec<(i32, i32, i32, i32)>) {
-        if items.is_empty() {
-            return;
-        }
-        if items.len() == 1 {
-            let (sl, bp, nl, rc) = items[0];
-            self.rollback_kv(sl, bp, nl, rc);
-            return;
-        }
-        for s in self.workers.iter_mut() {
-            if let Err(e) = send_rpc_rollback_kv_batch(s, &mut self.rpc_tx_buf, &items) {
-                self.watchdog.inspect_and_trip_if_fatal(&format!("rollback_kv_batch rpc failed: {}", e));
-            }
-        }
-        for (sl, base_pos, new_len, restore_cnt) in items {
-            if let Err(e) = self.runner.exec_rollback_kv(sl, base_pos, new_len, restore_cnt) {
-                self.watchdog.inspect_and_trip_if_fatal(&format!("rollback_kv_batch exec failed: {}", e));
-            }
-        }
-    }
-
-    pub fn seed_dspark_batch(&mut self, items: Vec<(i32, usize, Vec<i32>)>) {
-        if items.is_empty() || !self.has_dspark {
-            return;
-        }
-        if items.len() == 1 || self.parallel_mode == ParallelMode::Pp2 {
-            for (sl, start_row, positions) in items {
-                self.seed_dspark_from_last_batch(sl, start_row, &positions);
-            }
-            return;
-        }
-        //+: 1-RPC Batched DSpark Seeding! Reads main_proj + 3x wkv ONCE instead of 16x (-495 MB/step on C=16!)
-        let mut sids: Vec<i32> = Vec::with_capacity(96);
-        let mut poss: Vec<i32> = Vec::with_capacity(96);
-        let mut rows: Vec<i32> = Vec::with_capacity(96);
-        for (sl, start_row, positions) in items {
-            let adj = start_row.saturating_sub(self.last_yoco_tail_offset);
-            for (j, p) in positions.into_iter().enumerate() {
-                sids.push(sl);
-                poss.push(p);
-                rows.push((adj + j) as i32);
-            }
-        }
-        if sids.is_empty() {
-            return;
-        }
-        for s in self.workers.iter_mut() {
-            let _ = send_rpc_seed_dspark_batch(s, &mut self.rpc_tx_buf, &sids, &poss, &rows);
-        }
-        let _ = self.runner.exec_seed_dspark_rows(&sids, &poss, &rows);
     }
 
     pub fn generate_greedy(&mut self, prompt_tokens: &[i32], max_new_tokens: usize) -> Result<(Vec<i32>, f64, f64, f64, f64)> {

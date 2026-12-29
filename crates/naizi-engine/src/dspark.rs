@@ -36,11 +36,6 @@ pub(crate) fn emit_dspark_3layers_and_markov(
 
     let fuse_dspark = rdma.is_some() && m_d <= 192;
     let async_dspark_mhc = fuse_dspark && !aux_stream.is_null() && !aux_start_ev.is_null() && !aux_done_ev.is_null();
-    static DSP_DRAFT_FP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let use_draft_fp4 = *DSP_DRAFT_FP4.get_or_init(|| {
-        // Default exact native MXFP8 for D-Spark 3L drafter (verified +10-32% acceptance/tok/s vs 4-bit draft!)
-        std::env::var("NAIZI_DSPARK_DRAFT_FP4").map(|v| v == "1").unwrap_or(false)
-    });
     static PROF_DEC_DSP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let prof_on = w.rank == 0
         && *PROF_DEC_DSP.get_or_init(|| {
@@ -100,75 +95,21 @@ pub(crate) fn emit_dspark_3layers_and_markov(
             }
             attn_pre_done = false;
 
-            let dspark_split_qkv = {
-                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                // DSpark 3L QKV is tiny (2.3 MB -> 9 us DRAM); skipping 3x 2-hop Ring-4 barriers saves ~180 us/draft!
-                *ON.get_or_init(|| std::env::var("NAIZI_DSPARK_SPLIT_QKV").map(|v| v == "1").unwrap_or(false))
-            };
-            let dspark_split_max_m: i32 = {
-                static MAX_M: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-                *MAX_M.get_or_init(|| {
-                    std::env::var("NAIZI_TP4_SPLIT_QKV_MAX_M")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(12)
-                })
-            };
-            let use_split4_qkv = dspark_split_qkv
-                && w.world_size == 4
-                && rdma.is_some()
-                && m_d >= 1
-                && m_d <= dspark_split_max_m
-                && matches!(
-                    (lw.wq_a, lw.wkv, lw.wq_b),
-                    (LinearWeight::MxFp8(wqa), LinearWeight::MxFp8(wkv), LinearWeight::MxFp8(_))
-                        if (wqa.n & 127) == 0 && wkv.n == 512 && (wqa.k & 31) == 0
-                );
-            if use_split4_qkv {
-                let (LinearWeight::MxFp8(wqa), LinearWeight::MxFp8(wkv), LinearWeight::MxFp8(wqb)) =
-                    (lw.wq_a, lw.wkv, lw.wq_b)
-                else {
-                    anyhow::bail!("use_split4_qkv requires native MXFP8 weights");
-                };
-                let r = rdma.ok_or_else(|| anyhow::anyhow!("RDMA fabric required"))?;
-                let n_qa_q = (wqa.n >> 2) as usize;
-                let n_kv_q = (wkv.n >> 2) as usize;
-                let k_u = wqa.k as usize;
-                let wqa_sub = wqa.w.add(w.rank * n_qa_q * k_u);
-                let sqa_sub = wqa.s.add(w.rank * (n_qa_q >> 5) * (k_u >> 5));
-                let wkv_sub = wkv.w.add(w.rank * n_kv_q * k_u);
-                let skv_sub = wkv.s.add(w.rank * (n_kv_q >> 5) * (k_u >> 5));
-                let chunk_elems = (m_d as usize) * (n_qa_q + n_kv_q);
-                let my_base = s.d_sub_out.add(w.rank * chunk_elems);
-                let my_kv = my_base.add((m_d as usize) * n_qa_q);
-                cuda_check(
-                    naizi_mxfp8_fused_qkv_bf16(
-                        s.d_x_norm as *const c_void,
-                        wqa_sub, sqa_sub, n_qa_q as i32,
-                        wkv_sub, skv_sub, n_kv_q as i32,
-                        my_base as *mut c_void, my_kv as *mut c_void,
-                        m_d, wqa.k, stream,
-                    ),
-                    "dspark_fused_qkv_tp4_split",
-                )?;
-                r.allgather_qkv_unpack_norm_rope_4rank(
-                    my_base as *const c_void,
-                    lw.q_norm as *const c_void,
-                    lw.kv_norm as *const c_void,
-                    s.d_positions, freqs,
-                    s.d_qr as *mut c_void,
-                    s.d_kv_win as *mut c_void,
-                    m_d, wqa.n, tc.rms_norm_eps, stream,
-                )?;
-                if use_draft_fp4 {
+            match (lw.wq_a, lw.wkv, lw.wq_b) {
+                (LinearWeight::MxFp8(wqa), LinearWeight::MxFp8(wkv), LinearWeight::MxFp8(wqb)) => {
                     cuda_check(
-                        naizi_mxfp4_draft_linear_bf16(
-                            s.d_qr as *const c_void, wqb.w, wqb.s,
-                            s.d_q as *mut c_void, m_d, wqb.n, wqb.k, stream,
+                        naizi_mxfp8_fused_qkv_bf16(
+                            s.d_x_norm as *const c_void,
+                            wqa.w, wqa.s, wqa.n, wkv.w, wkv.s, wkv.n,
+                            s.d_qr as *mut c_void, s.d_kv_win as *mut c_void,
+                            m_d, wqa.k, stream,
                         ),
-                        "dspark_wq_b_mxfp4",
+                        "dspark_fused_qkv_mxfp8",
                     )?;
-                } else {
+                    cuda_check(
+                        naizi_rmsnorm_bf16(s.d_qr as *const c_void, lw.q_norm as *const c_void, s.d_qr as *mut c_void, m_d, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
+                        "dspark_q_norm_mxfp8",
+                    )?;
                     cuda_check(
                         naizi_mxfp8_linear_bf16_ex(
                             s.d_qr as *const c_void, wqb.w, wqb.s,
@@ -177,166 +118,87 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                         "dspark_wq_b_mxfp8",
                     )?;
                 }
-                cuda_check(
-                    naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m_d, h_local, head_dim, rope_dim, 0, stream),
-                    "dspark_rope_q",
-                )?;
-                let save_off_rows: Option<usize> = if (chain_mode == 0 || chain_mode == 2) && b <= 4 {
-                    Some(0)
-                } else if chain_mode == 1 && b == 1 {
-                    Some(blk as usize)
-                } else if chain_mode == 3 && b == 1 {
-                    Some((2 * blk) as usize)
-                } else {
-                    None
-                };
-                if let Some(off_r) = save_off_rows {
+                (LinearWeight::Exl3(wqa), LinearWeight::Exl3(wkv), LinearWeight::Exl3(wqb)) => {
                     cuda_check(
-                        cudaMemcpyAsync(
-                            s.dspark_chain1_kv[ml_idx].add(off_r * (head_dim as usize)) as *mut c_void,
-                            s.d_kv_win as *const c_void,
-                            (m_d as usize) * (head_dim as usize) * 2,
-                            CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                            stream,
+                        naizi_exl3_fused_qkv_bf16(
+                            s.d_x_norm as *const c_void,
+                            wqa.trellis, wqa.suh, wqa.svh, wqa.n, wqa.rate_x2,
+                            wkv.trellis, wkv.suh, wkv.svh, wkv.n, wkv.rate_x2,
+                            s.d_qr as *mut c_void, s.d_kv_win as *mut c_void,
+                            s.d_a_had, s.d_splitk, m_d, wqa.k, wqa.codebook, stream,
                         ),
-                        "dspark_save_chain1_kv",
+                        "dspark_fused_qkv_exl3",
+                    )?;
+                    cuda_check(
+                        naizi_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
+                            s.d_qr as *const c_void, lw.q_norm as *const c_void, wqb.suh,
+                            s.d_a_had, m_d, wqb.k, tc.rms_norm_eps, stream,
+                        ),
+                        "dspark_q_norm_prehad_exl3",
+                    )?;
+                    cuda_check(
+                        naizi_exl3_linear_prehad_ex(
+                            s.d_a_had, wqb.trellis, wqb.svh,
+                            s.d_q as *mut c_void, s.d_splitk,
+                            m_d, wqb.n, wqb.k, wqb.rate_x2, wqb.codebook, 0, 0, 1.0, stream,
+                        ),
+                        "dspark_wq_b_exl3",
                     )?;
                 }
-                let (chain1_ptr, h_local_enc) = if chain_mode == 1 && b <= 4 {
-                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | (blk << 16))
-                } else if chain_mode == 3 && b == 1 {
-                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((2 * blk) << 16))
-                } else if chain_mode == 4 && b == 1 {
-                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((3 * blk) << 16))
-                } else {
-                    (std::ptr::null(), h_local)
-                };
-                cuda_check(
-                    naizi_dspark_bidir_flash_attn_bf16(
-                        s.d_q as *const c_void, s.dspark_win_kv[ml_idx] as *const c_void,
-                        s.d_dspark_slot_ids, s.d_dspark_win_start, s.d_dspark_win_count,
-                        chain1_ptr,
-                        s.d_kv_win as *const c_void, lw.attn_sink, s.d_positions, freqs,
-                        s.d_attn_out as *mut c_void, b, blk, h_local_enc, stream,
-                    ),
-                    "dspark_bidir_attn",
-                )?;
+                _ => anyhow::bail!("Mixed EXL3/MXFP8 DSpark QKV weights"),
+            }
+            cuda_check(
+                naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m_d, h_local, head_dim, rope_dim, 0, stream),
+                "dspark_rope_q",
+            )?;
+            cuda_check(
+                naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
+                    s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
+                    s.d_positions, freqs, std::ptr::null(), std::ptr::null_mut(),
+                    m_d, tc.rms_norm_eps, stream,
+                ),
+                "dspark_kv_prep",
+            )?;
+            let save_off_rows: Option<usize> = if (chain_mode == 0 || chain_mode == 2) && b <= 4 {
+                Some(0)
+            } else if chain_mode == 1 && b == 1 {
+                Some(blk as usize)
+            } else if chain_mode == 3 && b == 1 {
+                Some((2 * blk) as usize)
             } else {
-                match (lw.wq_a, lw.wkv, lw.wq_b) {
-                    (LinearWeight::MxFp8(wqa), LinearWeight::MxFp8(wkv), LinearWeight::MxFp8(wqb)) => {
-                        cuda_check(
-                            naizi_mxfp8_fused_qkv_bf16(
-                                s.d_x_norm as *const c_void,
-                                wqa.w, wqa.s, wqa.n, wkv.w, wkv.s, wkv.n,
-                                s.d_qr as *mut c_void, s.d_kv_win as *mut c_void,
-                                m_d, wqa.k, stream,
-                            ),
-                            "dspark_fused_qkv_mxfp8",
-                        )?;
-                        cuda_check(
-                            naizi_rmsnorm_bf16(s.d_qr as *const c_void, lw.q_norm as *const c_void, s.d_qr as *mut c_void, m_d, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
-                            "dspark_q_norm_mxfp8",
-                        )?;
-                        if use_draft_fp4 {
-                            cuda_check(
-                                naizi_mxfp4_draft_linear_bf16(
-                                    s.d_qr as *const c_void, wqb.w, wqb.s,
-                                    s.d_q as *mut c_void, m_d, wqb.n, wqb.k, stream,
-                                ),
-                                "dspark_wq_b_mxfp4",
-                            )?;
-                        } else {
-                            cuda_check(
-                                naizi_mxfp8_linear_bf16_ex(
-                                    s.d_qr as *const c_void, wqb.w, wqb.s,
-                                    s.d_q as *mut c_void, m_d, wqb.n, wqb.k, 0, 0, stream,
-                                ),
-                                "dspark_wq_b_mxfp8",
-                            )?;
-                        }
-                    }
-                    (LinearWeight::Exl3(wqa), LinearWeight::Exl3(wkv), LinearWeight::Exl3(wqb)) => {
-                        cuda_check(
-                            naizi_exl3_fused_qkv_bf16(
-                                s.d_x_norm as *const c_void,
-                                wqa.trellis, wqa.suh, wqa.svh, wqa.n, wqa.rate_x2,
-                                wkv.trellis, wkv.suh, wkv.svh, wkv.n, wkv.rate_x2,
-                                s.d_qr as *mut c_void, s.d_kv_win as *mut c_void,
-                                s.d_a_had, s.d_splitk, m_d, wqa.k, wqa.codebook, stream,
-                            ),
-                            "dspark_fused_qkv_exl3",
-                        )?;
-                        cuda_check(
-                            naizi_exl3_rmsnorm_pre_hadamard_bf16_to_f16(
-                                s.d_qr as *const c_void, lw.q_norm as *const c_void, wqb.suh,
-                                s.d_a_had, m_d, wqb.k, tc.rms_norm_eps, stream,
-                            ),
-                            "dspark_q_norm_prehad_exl3",
-                        )?;
-                        cuda_check(
-                            naizi_exl3_linear_prehad_ex(
-                                s.d_a_had, wqb.trellis, wqb.svh,
-                                s.d_q as *mut c_void, s.d_splitk,
-                                m_d, wqb.n, wqb.k, wqb.rate_x2, wqb.codebook, 0, 0, 1.0, stream,
-                            ),
-                            "dspark_wq_b_exl3",
-                        )?;
-                    }
-                    _ => anyhow::bail!("Mixed EXL3/MXFP8 DSpark QKV weights"),
-                }
+                None
+            };
+            if let Some(off_r) = save_off_rows {
                 cuda_check(
-                    naizi_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m_d, h_local, head_dim, rope_dim, 0, stream),
-                    "dspark_rope_q",
-                )?;
-                cuda_check(
-                    naizi_dspark_kv_norm_rope_qdq_scatter_bf16(
-                        s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
-                        s.d_positions, freqs, std::ptr::null(), std::ptr::null_mut(),
-                        m_d, tc.rms_norm_eps, stream,
+                    cudaMemcpyAsync(
+                        s.dspark_chain1_kv[ml_idx].add(off_r * (head_dim as usize)) as *mut c_void,
+                        s.d_kv_win as *const c_void,
+                        (m_d as usize) * (head_dim as usize) * 2,
+                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
                     ),
-                    "dspark_kv_prep",
-                )?;
-                let save_off_rows: Option<usize> = if (chain_mode == 0 || chain_mode == 2) && b <= 4 {
-                    Some(0)
-                } else if chain_mode == 1 && b == 1 {
-                    Some(blk as usize)
-                } else if chain_mode == 3 && b == 1 {
-                    Some((2 * blk) as usize)
-                } else {
-                    None
-                };
-                if let Some(off_r) = save_off_rows {
-                    cuda_check(
-                        cudaMemcpyAsync(
-                            s.dspark_chain1_kv[ml_idx].add(off_r * (head_dim as usize)) as *mut c_void,
-                            s.d_kv_win as *const c_void,
-                            (m_d as usize) * (head_dim as usize) * 2,
-                            CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                            stream,
-                        ),
-                        "dspark_save_chain1_kv",
-                    )?;
-                }
-                let (chain1_ptr, h_local_enc) = if chain_mode == 1 && b <= 4 {
-                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | (blk << 16))
-                } else if chain_mode == 3 && b == 1 {
-                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((2 * blk) << 16))
-                } else if chain_mode == 4 && b == 1 {
-                    (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((3 * blk) << 16))
-                } else {
-                    (std::ptr::null(), h_local)
-                };
-                cuda_check(
-                    naizi_dspark_bidir_flash_attn_bf16(
-                        s.d_q as *const c_void, s.dspark_win_kv[ml_idx] as *const c_void,
-                        s.d_dspark_slot_ids, s.d_dspark_win_start, s.d_dspark_win_count,
-                        chain1_ptr,
-                        s.d_kv_win as *const c_void, lw.attn_sink, s.d_positions, freqs,
-                        s.d_attn_out as *mut c_void, b, blk, h_local_enc, stream,
-                    ),
-                    "dspark_bidir_attn",
+                    "dspark_save_chain1_kv",
                 )?;
             }
+            let (chain1_ptr, h_local_enc) = if chain_mode == 1 && b <= 4 {
+                (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | (blk << 16))
+            } else if chain_mode == 3 && b == 1 {
+                (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((2 * blk) << 16))
+            } else if chain_mode == 4 && b == 1 {
+                (s.dspark_chain1_kv[ml_idx] as *const c_void, h_local | ((3 * blk) << 16))
+            } else {
+                (std::ptr::null(), h_local)
+            };
+            cuda_check(
+                naizi_dspark_bidir_flash_attn_bf16(
+                    s.d_q as *const c_void, s.dspark_win_kv[ml_idx] as *const c_void,
+                    s.d_dspark_slot_ids, s.d_dspark_win_start, s.d_dspark_win_count,
+                    chain1_ptr,
+                    s.d_kv_win as *const c_void, lw.attn_sink, s.d_positions, freqs,
+                    s.d_attn_out as *mut c_void, b, blk, h_local_enc, stream,
+                ),
+                "dspark_bidir_attn",
+            )?;
 
             if let Some(woa) = lw.wo_a_mxfp8 {
                 cuda_check(
@@ -347,23 +209,13 @@ pub(crate) fn emit_dspark_3layers_and_markov(
                     "dspark_wo_a_mxfp8",
                 )?;
                 if let WoBWeight::NativeFp8(wob) = lw.wo_b {
-                    if use_draft_fp4 {
-                        cuda_check(
-                            naizi_mxfp4_draft_linear_bf16(
-                                s.d_wo_mid as *const c_void, wob.w, wob.s,
-                                s.d_attn_partial as *mut c_void, m_d, wob.n, wob.k, stream,
-                            ),
-                            "dspark_wo_b_mxfp4",
-                        )?;
-                    } else {
-                        cuda_check(
-                            naizi_mxfp8_linear_bf16_ex(
-                                s.d_wo_mid as *const c_void, wob.w, wob.s,
-                                s.d_attn_partial as *mut c_void, m_d, wob.n, wob.k, 0, 0, stream,
-                            ),
-                            "dspark_wo_b_mxfp8",
-                        )?;
-                    }
+                    cuda_check(
+                        naizi_mxfp8_linear_bf16_ex(
+                            s.d_wo_mid as *const c_void, wob.w, wob.s,
+                            s.d_attn_partial as *mut c_void, m_d, wob.n, wob.k, 0, 0, stream,
+                        ),
+                        "dspark_wo_b_mxfp8",
+                    )?;
                 }
             } else if let (Some(sl0), WoBWeight::Exl3(wb)) = (lw.wo_a_slices.first(), lw.wo_b) {
                 if m_d <= 64 {

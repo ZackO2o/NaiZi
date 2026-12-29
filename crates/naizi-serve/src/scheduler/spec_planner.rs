@@ -11,7 +11,6 @@ impl SchedulerLoop {
         let lookup_on = self.lookup_on;
         let adaptive_on = self.adaptive_on;
         let chain2_on = self.chain2_on;
-        let narrow_dspark_on = self.narrow_dspark_on;
         let tree_dspark_on = self.tree_dspark_on;
                     let b = dec_indices.len();
                     let all_greedy = dec_indices.iter().all(|&idx| self.active[idx].params.temperature <= 0.01);
@@ -185,9 +184,6 @@ impl SchedulerLoop {
                                 }
                                 surv *= mc;
                             }
-                            let (dual_on_c2, c_th_c2, p_th_c2, _) = c1_dual_cutoff_cfg();
-                            let prefix_unpruned = !dual_on_c2
-                                || naizi_dual_conf_prefix_limit(&cal5, 5, c_th_c2, p_th_c2) >= 5;
                             let last_tok = *slot_drafts[0].last().unwrap_or(&-1);
                             static CHAIN2_MIN_EMA: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
                             let chain2_min_ema = *CHAIN2_MIN_EMA.get_or_init(|| {
@@ -214,7 +210,6 @@ impl SchedulerLoop {
                             if chain2_on
                                 && k_tree == 5
                                 && self.active[idx0].accept_ema >= chain2_min_ema
-                                && prefix_unpruned
                                 && cal5[4] >= 0.62f32
                                 && last_tok != eos
                                 && last_tok != TOK_EOT
@@ -418,7 +413,6 @@ impl SchedulerLoop {
                             &lk_drafts,
                             k_spec,
                             wide_k,
-                            narrow_dspark_on,
                             lookup_on,
                             chain2_on,
                             all_greedy,
@@ -527,7 +521,6 @@ impl SchedulerLoop {
         lk_drafts: &[(Vec<i32>, bool, bool, usize)],
         k_spec: usize,
         wide_k: usize,
-        narrow_dspark_on: bool,
         lookup_on: bool,
         chain2_on: bool,
         all_greedy: bool,
@@ -547,37 +540,7 @@ impl SchedulerLoop {
                 (s.slot_id, s.root_tok, s.apos)
             })
             .collect();
-        let mut k_draft = if narrow_dspark_on
-            && matches!(self.engine.parallel_mode, naizi_engine::ParallelMode::Tp2 | naizi_engine::ParallelMode::Tp4)
-        {
-            if b == 1 {
-                static WIDTH_GUARD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let use_guard = *WIDTH_GUARD_ON.get_or_init(|| {
-                    std::env::var("NAIZI_DRAFT_WIDTH_GUARD").map(|v| v != "0").unwrap_or(true)
-                });
-                if use_guard {
-                    self.active[dec_indices[0]].draft_width_guard.current_k(k_spec)
-                } else {
-                    let ema = self.active[dec_indices[0]].accept_ema;
-                    if ema < 1.35f32 {
-                        2usize.min(k_spec)
-                    } else if ema < 2.05f32 {
-                        3usize.min(k_spec)
-                    } else {
-                        k_spec
-                    }
-                }
-            } else {
-                let mean_ema: f32 = dec_indices.iter().map(|&idx| self.active[idx].accept_ema).sum::<f32>() / (b as f32);
-                if mean_ema < 2.15f32 {
-                    3usize.min(k_spec)
-                } else {
-                    k_spec
-                }
-            }
-        } else {
-            k_spec
-        };
+        let mut k_draft = k_spec;
         if b >= 2 {
             static BATCH_MAX_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let batch_max_k = *BATCH_MAX_K.get_or_init(|| {
@@ -933,8 +896,6 @@ impl SchedulerLoop {
                     self.ver_ms_ema_b1[q]
                 } else if use_greedy_ema && q < self.ver_ms_ema_greedy.len() {
                     self.ver_ms_ema_greedy[q]
-                } else if q == b && b < self.nospec_ms_ema.len() {
-                    self.ver_ms_ema[q].max(self.nospec_ms_ema[b])
                 } else if q < self.ver_ms_ema.len() {
                     self.ver_ms_ema[q]
                 } else {
@@ -1719,9 +1680,6 @@ impl SchedulerLoop {
                             let ratio = ((k_match as f32) + 0.35f32) / (pred_gain_vec[bi] + 0.35f32);
                             s.conf_calib = (0.82f32 * s.conf_calib + 0.18f32 * (s.conf_calib * ratio.clamp(0.7, 1.45))).clamp(0.65f32, 1.42f32);
                             s.accept_ema = 0.78f32 * s.accept_ema + 0.22f32 * (k_match as f32);
-                            if b == 1 {
-                                s.draft_width_guard.observe_dspark(k_match, k_use_i, self.k_spec, &self.ver_ms_ema_b1);
-                            }
                         }
                         let is_slot_constrained = s.json_grammar.is_some()
                             || (s.params.repetition_penalty - 1.0).abs() > 1e-3;
@@ -1799,27 +1757,6 @@ impl SchedulerLoop {
                     // Tree-spec clear executes AFTER alt_commit inside the same RPC!
                     let _ = (&tree_mask_16, &tree_bidx_16);
                     self.engine.post_spec_commit(&rb_items, alt_commit, &seed_sids, &seed_poss, &seed_rows, tree_active);
-
-                    // Record EXACT observed speculative throughput (tok/ms) per (temp-bucket, concurrency-tier) for Dinkelbach Auto-Bypass!
-                    if b >= 2 && b <= 32 && !all_lookup_hit && ver_ms > 1.0 && ver_ms < 250.0 {
-                        let mean_temp: f32 = dec_indices.iter().map(|&idx| self.active[idx].params.temperature).sum::<f32>() / (b as f32);
-                        let mode_i = if all_greedy { 2usize } else if mean_temp < 0.45f32 { 1usize } else { 0usize };
-                        let b_tier = if b <= 3 { 2 } else if b <= 7 { 4 } else if b <= 15 { 8 } else if b <= 23 { 16 } else { 32 };
-                        let tot_emit: usize = per_slot_res.iter().map(|&(km, _, _, _)| 1 + km).sum();
-                        let step_ms = t_draft_est_ms + (ver_ms as f32) + 0.55f32;
-                        let obs_tps_per_slot = (tot_emit as f32) / (step_ms.max(1.0f32) * (b as f32));
-                        for &slot_b in &[b, b_tier] {
-                            let scaled_tps = obs_tps_per_slot * (slot_b as f32);
-                            let n = self.spec_samples[mode_i][slot_b];
-                            if n == 0 {
-                                self.spec_tps_ema[mode_i][slot_b] = scaled_tps;
-                            } else {
-                                let alpha = if n <= 4 { 0.45f32 } else { 0.35f32 };
-                                self.spec_tps_ema[mode_i][slot_b] = (1.0f32 - alpha) * self.spec_tps_ema[mode_i][slot_b] + alpha * scaled_tps;
-                            }
-                            self.spec_samples[mode_i][slot_b] = n.saturating_add(1);
-                        }
-                    }
 
                     let mut finished_active_indices: Vec<(usize, usize)> = Vec::new(); //(active_idx, exact_committed_len)
                     for (bi, &idx) in dec_indices.iter().enumerate() {

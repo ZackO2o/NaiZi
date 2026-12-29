@@ -48,7 +48,7 @@ impl SchedulerLoop {
                 try_step!(self, (), self.engine.set_lora_rows(&lora_rows), "decode_lora");
                 let all_no_rep = dec_indices.iter().all(|&idx| (self.active[idx].params.repetition_penalty - 1.0).abs() <= 1e-3);
                 let any_logprobs = dec_indices.iter().any(|&idx| self.active[idx].params.logprobs);
-                let (mut next_toks, mut next_lps, step_ver_ms): (Vec<i32>, Vec<Option<crate::types::TokenLogprob>>, f64) = if all_greedy && !any_logprobs {
+                let (mut next_toks, mut next_lps, _step_ver_ms): (Vec<i32>, Vec<Option<crate::types::TokenLogprob>>, f64) = if all_greedy && !any_logprobs {
                     let (ids, _, vms) = try_step!(self, (), self.engine.forward_all_rows_argmax(&slot_ids, &tok_ids, &positions, &ctx4), "decode_argmax");
                     (ids, vec![None; b], vms)
                 } else if all_no_rep && !any_logprobs {
@@ -78,25 +78,9 @@ impl SchedulerLoop {
                     }
                     (out, lps, vms)
                 };
-                if step_ver_ms > 1.0 && step_ver_ms < 200.0 && b < self.nospec_ms_ema.len() {
-                    let b_tier = if b <= 3 { 2 } else if b <= 7 { 4 } else if b <= 15 { 8 } else if b <= 23 { 16 } else { 32 };
-                    for &slot_b in &[b, b_tier] {
-                        let n = self.nospec_samples[slot_b];
-                        if n == 0 {
-                            self.nospec_ms_ema[slot_b] = step_ver_ms as f32;
-                        } else {
-                            let max_ok = (self.nospec_ms_ema[slot_b] * 1.65f32).min(180.0f32);
-                            if (step_ver_ms as f32) < max_ok {
-                                self.nospec_ms_ema[slot_b] = 0.78f32 * self.nospec_ms_ema[slot_b] + 0.22f32 * (step_ver_ms as f32);
-                            }
-                        }
-                        self.nospec_samples[slot_b] = n.saturating_add(1);
-                    }
-                }
 
-                // Keep DSpark SWA seeded in ONE batched RPC (~0.2ms) so Dinkelbach Auto-Bypass can seamlessly
-                // switch between direct M=B continuous batching (Prose) and DSpark speculative (Code/B=1),
-                // AND any unseeded slot self-heals once 128 contiguous tail tokens have been seeded!
+                // Keep DSpark SWA seeded in ONE batched RPC (~0.2ms) so unseeded slots self-heal
+                // once 128 contiguous tail tokens have been seeded.
                 if use_dspark {
                     let mut seed_sids = Vec::with_capacity(b);
                     let mut seed_poss = Vec::with_capacity(b);

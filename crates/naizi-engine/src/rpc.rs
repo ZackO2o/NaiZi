@@ -396,7 +396,6 @@ pub(crate) const RPC_TAG_PP2_KV_EVICT: u8 = 14;
 pub(crate) const RPC_TAG_STEP_RDMA: u8 = 15;
 pub(crate) const RPC_TAG_SEED_DSPARK_BATCH: u8 = 16;
 pub(crate) const RPC_TAG_SNAPSHOT_KV_BATCH: u8 = 17;
-pub(crate) const RPC_TAG_ROLLBACK_KV_BATCH: u8 = 18;
 pub(crate) const RPC_TAG_FORK_SLOT_KV: u8 = 19;
 pub(crate) const RPC_TAG_SET_TREE_SPEC: u8 = 20;
 pub(crate) const RPC_TAG_COMMIT_TREE_B: u8 = 21;
@@ -872,24 +871,6 @@ pub(crate) fn encode_rpc_snapshot_kv_batch(
         push_i32(tx, bp);
         push_i32(tx, cnt);
     }
-}
-
-pub(crate) fn send_rpc_rollback_kv_batch(
-    stream: &mut TcpStream,
-    tx: &mut Vec<u8>,
-    items: &[(i32, i32, i32, i32)],
-) -> Result<()> {
-    tx.clear();
-    tx.push(RPC_TAG_ROLLBACK_KV_BATCH);
-    push_u32(tx, items.len() as u32);
-    for &(sl, bp, nl, rc) in items {
-        push_i32(tx, sl);
-        push_i32(tx, bp);
-        push_i32(tx, nl);
-        push_i32(tx, rc);
-    }
-    stream.write_all(tx)?;
-    Ok(())
 }
 
 pub(crate) fn send_rpc_seed_dspark(

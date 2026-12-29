@@ -14,85 +14,6 @@ pub(crate) struct LoopBreakCounters {
     pub(crate) spiral: Arc<AtomicU64>,
 }
 
-/// Live closed-form throughput-optimal speculative draft-width controller (`NAIZI_DRAFT_WIDTH_GUARD`).
-///
-/// Tracks an unbiased geometric acceptance estimator strictly on D-Spark drafts (excluding Suffix
-/// Automaton / SpecMem copy hits) where fully accepted short drafts never add false rejections,
-/// and chooses `k` maximizing `(1 + p + ... + p^k) / verify_ms(k + 1)` with dwell hysteresis.
-#[derive(Debug, Clone)]
-pub(crate) struct NaiziDraftWidthGuard {
-    acc_w: f64,
-    rej_w: f64,
-    cur_k: usize,
-    dwell: u32,
-}
-
-impl NaiziDraftWidthGuard {
-    pub(crate) fn new(k_max: usize) -> Self {
-        Self {
-            acc_w: 0.0,
-            rej_w: 0.0,
-            cur_k: k_max.max(2),
-            dwell: 0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn expected_tokens(p: f64, k: usize) -> f64 {
-        let mut tot = 1.0f64;
-        let mut reach = 1.0f64;
-        for _ in 0..k {
-            reach *= p;
-            tot += reach;
-        }
-        tot
-    }
-
-    /// Observe one completed D-Spark verification round (`is_lookup_hit == false`).
-    pub(crate) fn observe_dspark(&mut self, accepted: usize, proposed: usize, k_max: usize, ver_ms_by_m: &[f32]) {
-        if proposed == 0 || k_max <= 2 {
-            return;
-        }
-        let acc = accepted.min(proposed);
-        self.acc_w = 0.93 * self.acc_w + (acc as f64);
-        // Unbiased geometric failure indicator: full acceptance on a short draft records ZERO rejection!
-        self.rej_w = 0.93 * self.rej_w + if acc < proposed { 1.0 } else { 0.0 };
-        self.dwell = self.dwell.saturating_add(1);
-        if self.dwell < 10 {
-            return;
-        }
-        let p = ((self.acc_w + 0.5) / (self.acc_w + self.rej_w + 1.0)).clamp(0.05, 0.98);
-        let rate_at = |k: usize| -> f64 {
-            let m = (k + 1).min(ver_ms_by_m.len().saturating_sub(1));
-            let ms = (ver_ms_by_m.get(m).copied().unwrap_or(20.0).max(4.0)) as f64;
-            Self::expected_tokens(p, k) / ms
-        };
-        let r_max = rate_at(k_max);
-        let k_mid = 3usize.min(k_max);
-        let k_short = 2usize.min(k_max);
-        let r_mid = rate_at(k_mid);
-        let r_short = rate_at(k_short);
-        let best_short_k = if r_short >= r_mid { k_short } else { k_mid };
-        let best_short_r = r_short.max(r_mid);
-        // Strict asymmetric guard: only narrow on sustained low-acceptance prose (p < 0.35 && >= 22% win)
-        // so structured/code/JSON streams never lose Chain-2 K=8 bursts!
-        let next_k = if p < 0.35 && best_short_r > 1.22 * r_max {
-            best_short_k
-        } else {
-            k_max
-        };
-        if next_k != self.cur_k {
-            self.cur_k = next_k;
-            self.dwell = 0;
-        }
-    }
-
-    #[inline]
-    pub(crate) fn current_k(&self, k_max: usize) -> usize {
-        self.cur_k.clamp(2.min(k_max), k_max)
-    }
-}
-
 pub(crate) struct ActiveSlot {
     pub(crate) slot_id: i32,
     pub(crate) all_tokens: Vec<i32>,
@@ -120,15 +41,10 @@ pub(crate) struct ActiveSlot {
     pub(crate) params: GenParams,
     pub(crate) rng_state: u64,
     pub(crate) conf_calib: f32,
-    // Incremental Suffix Automaton + Optional External Prediction Oracle + O(1) 4-gram/3-gram Lookup Index + TAGE-RAS
+    // Incremental Blumer Suffix Automaton + Optional External Prediction Oracle
     pub(crate) suffix_idx: crate::suffix_automaton::NaiziSuffixIndex,
-    pub(crate) tage_ras: crate::tage_ras::NaiziTageRas,
     pub(crate) prediction_oracle: Option<crate::suffix_automaton::NaiziPredictionOracle>,
-    pub(crate) ngram4: std::collections::HashMap<u64, usize>,
-    pub(crate) ngram3: std::collections::HashMap<u64, usize>,
-    pub(crate) ngram_indexed_len: usize,
     pub(crate) accept_ema: f32,
-    pub(crate) draft_width_guard: NaiziDraftWidthGuard,
     // Rejection-Posterior Feedback (`NAIZI_REJECT_FEEDBACK`): target tokens emitted past the last miss
     pub(crate) reject_hint_pos: i32,
     pub(crate) reject_hint_toks: [i32; 4],
@@ -140,21 +56,6 @@ pub(crate) struct ActiveSlot {
 impl ActiveSlot {
     pub(crate) fn is_prefilling(&self) -> bool {
         self.prefill_pos < self.prompt_len
-    }
-
-    #[inline]
-    pub(crate) fn hash_ngram4(a: i32, b: i32, c: i32, d: i32) -> u64 {
-        let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h = (h ^ (b as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h = (h ^ (c as u64)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        h ^ (d as u64)
-    }
-
-    #[inline]
-    pub(crate) fn hash_ngram3(a: i32, b: i32, c: i32) -> u64 {
-        let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h = (h ^ (b as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h ^ (c as u64)
     }
 
     /// Record up to 4 target tokens produced past a rejected draft position (`0` GPU cost).
@@ -217,19 +118,11 @@ impl ActiveSlot {
                 return (pred_ext, pred_mlen);
             }
         }
-        let (sam_ext, sam_mlen) = self.suffix_idx
-            .query_tail_continuation(&self.all_tokens, drafts, max_ext, eos, TOK_EOT);
-        if sam_mlen >= 3 && !sam_ext.is_empty() {
-            return (sam_ext, sam_mlen);
-        }
-        let (tage_ext, tage_ord) = self.tage_ras.extend_after_draft(&self.all_tokens, drafts, max_ext, eos, TOK_EOT);
-        if tage_ord >= 3 && !tage_ext.is_empty() {
-            return (tage_ext, tage_ord);
-        }
-        (sam_ext, sam_mlen)
+        self.suffix_idx
+            .query_tail_continuation(&self.all_tokens, drafts, max_ext, eos, TOK_EOT)
     }
 
-    /// Incremental Suffix Automaton + External Prediction Oracle + O(1) 4-gram/3-gram continuation lookup.
+    /// Incremental Blumer Suffix Automaton + External Prediction Oracle continuation lookup.
     /// Returns `(continuation_tokens, high_conf_flag, matched_prefix_len)`.
     pub(crate) fn lookup_draft(&mut self, max_len: usize, eos: i32) -> (Vec<i32>, bool, usize) {
         let n = self.all_tokens.len();
@@ -243,100 +136,10 @@ impl ActiveSlot {
                 return (pred_cont, true, pred_mlen.max(8));
             }
         }
-        // 1. Primary path: Exact Blumer Suffix Automaton (finds longest suffix up to 64 tokens, 0 collisions!)
+        // 1. Exact Blumer Suffix Automaton (finds longest suffix up to 64 tokens, 0 collisions, 0 HashMap allocs!)
         let (sam_cont, sam_mlen) = self.suffix_idx.query_continuation(&self.all_tokens, max_len, eos, TOK_EOT);
         if sam_mlen >= 4 && !sam_cont.is_empty() {
             return (sam_cont, true, sam_mlen);
-        }
-        // 2. Fallback: O(1) 3-gram/4-gram hash map (captures short 3-gram structural repeats)
-        // Index all positions up to n - 2 so a match p_hit strictly precedes the current tip (n - 1)!
-        let target_end = n - 1;
-        let start_i = self.ngram_indexed_len.max(2);
-        if start_i < target_end {
-            //Cap indexed history to last 65536 tokens to keep O(1) map tiny & cache-hot even on 1M prompts!
-            let lo = start_i.max(target_end.saturating_sub(65536));
-            for i in lo..target_end {
-                let k3 = Self::hash_ngram3(self.all_tokens[i - 2], self.all_tokens[i - 1], self.all_tokens[i]);
-                self.ngram3.insert(k3, i);
-                if i >= 3 {
-                    let k4 = Self::hash_ngram4(
-                        self.all_tokens[i - 3],
-                        self.all_tokens[i - 2],
-                        self.all_tokens[i - 1],
-                        self.all_tokens[i],
-                    );
-                    self.ngram4.insert(k4, i);
-                }
-            }
-            self.ngram_indexed_len = target_end;
-        }
-
-        let t0 = self.all_tokens[n - 4];
-        let t1 = self.all_tokens[n - 3];
-        let t2 = self.all_tokens[n - 2];
-        let t3 = self.all_tokens[n - 1];
-
-        let extract_cont = |p: usize, cap: usize| -> Vec<i32> {
-            let mut out = Vec::with_capacity(cap);
-            let lim = (p + 1 + cap).min(n - 1);
-            for j in (p + 1)..lim {
-                let tok = self.all_tokens[j];
-                if tok == eos || tok == TOK_EOT {
-                    break;
-                }
-                out.push(tok);
-            }
-            out
-        };
-
-        let mut hit4: Option<(usize, usize, Vec<i32>)> = None;
-        let k4 = Self::hash_ngram4(t0, t1, t2, t3);
-        if let Some(&p) = self.ngram4.get(&k4) {
-            if p >= 3 && p + 1 < n - 1
-                && self.all_tokens[p - 3] == t0
-                && self.all_tokens[p - 2] == t1
-                && self.all_tokens[p - 1] == t2
-                && self.all_tokens[p] == t3
-            {
-                // Walk backwards to measure exact suffix match length (up to 16 tokens)
-                let mut mlen = 4usize;
-                while mlen < 16 && p >= mlen && n >= mlen + 1 && self.all_tokens[p - mlen] == self.all_tokens[n - 1 - mlen] {
-                    mlen += 1;
-                }
-                let out4 = extract_cont(p, max_len);
-                if !out4.is_empty() {
-                    hit4 = Some((p, mlen, out4));
-                }
-            }
-        }
-        // Non-shadowing fallback: if 4-gram missed OR yielded a short (<4 tok) continuation near tail/EOS,
-        // also check 3-gram and pick it when it provides a strictly longer continuation.
-        let need_3gram = match &hit4 {
-            None => true,
-            Some((_, _, out4)) => out4.len() < 4 && max_len >= 4,
-        };
-        if need_3gram {
-            let k3 = Self::hash_ngram3(t1, t2, t3);
-            if let Some(&p3) = self.ngram3.get(&k3) {
-                if p3 >= 2 && p3 + 1 < n - 1
-                    && self.all_tokens[p3 - 2] == t1
-                    && self.all_tokens[p3 - 1] == t2
-                    && self.all_tokens[p3] == t3
-                {
-                    let out3 = extract_cont(p3, max_len.min(6));
-                    let beats_4 = match &hit4 {
-                        None => !out3.is_empty(),
-                        Some((_, _, out4)) => out3.len() > out4.len(),
-                    };
-                    if beats_4 {
-                        let high_conf = p3 >= self.prompt_len && out3.len() >= 5;
-                        return (out3, high_conf, 3);
-                    }
-                }
-            }
-        }
-        if let Some((_p, mlen, out4)) = hit4 {
-            return (out4, true, mlen);
         }
         (Vec::new(), false, 0)
     }
@@ -1295,9 +1098,6 @@ pub(crate) fn compute_token_logprob(logits: &[f32], chosen_id: i32, top_k: usize
         }
 
         if !delta.is_empty() {
-            if !self.in_thinking {
-                self.tage_ras.observe_piece(tok, &delta);
-            }
             self.append_stop_tail(&delta);
             let _ = self.tx.send(TokenEvent::Token {
                 _token_id: tok,
@@ -1507,13 +1307,8 @@ mod tests {
             rng_state: 7,
             conf_calib: 0.0,
             suffix_idx: crate::suffix_automaton::NaiziSuffixIndex::new(),
-            tage_ras: crate::tage_ras::NaiziTageRas::new(),
             prediction_oracle: None,
-            ngram4: std::collections::HashMap::new(),
-            ngram3: std::collections::HashMap::new(),
-            ngram_indexed_len: 0,
             accept_ema: 2.0,
-            draft_width_guard: NaiziDraftWidthGuard::new(5),
             reject_hint_pos: 0,
             reject_hint_toks: [-1; 4],
             reject_hint_len: 0,
@@ -1548,9 +1343,6 @@ mod tests {
     fn longest_suffix_lookup_measures_6plus_token_repeat() {
         let mut s = make_test_slot(0.0, 1.0);
         s.all_tokens = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 99, 10, 20, 30, 40, 50, 60];
-        s.ngram4.clear();
-        s.ngram3.clear();
-        s.ngram_indexed_len = 0;
         let (draft, is_4gram, mlen) = s.lookup_draft(5, 1);
         assert!(is_4gram);
         assert_eq!(mlen, 6);
@@ -1747,27 +1539,6 @@ mod tests {
         let mut b0_conf2 = 0.15f32;
         s.apply_rejection_posterior(20, &[888], &mut confs2, 101, &mut b0_conf2);
         assert!(b0_conf2 > 0.25f32);
-    }
-
-    #[test]
-    fn draft_width_guard_shrinks_on_low_prose_accept_and_recovers_on_code_burst() {
-        // Simulated GB10 verify curve: M=1..7 (19ms base + 2.2ms/token -> strong prose savings at K=2)
-        let ver_ms = [19.0f32, 19.0, 21.2, 23.4, 25.6, 27.8, 30.0, 32.2];
-        let mut g = NaiziDraftWidthGuard::new(5);
-        // Low-accept prose (0 accepted out of 5): stays wide for first 9 rounds, shrinks at round 10
-        for _ in 0..9 {
-            g.observe_dspark(0, 5, 5, &ver_ms);
-        }
-        assert_eq!(g.current_k(5), 5);
-        g.observe_dspark(0, 5, 5, &ver_ms);
-        assert!(g.current_k(5) <= 3);
-
-        // Full acceptance on short drafts records 0 rejections -> cleanly recovers back to K=5!
-        for _ in 0..32 {
-            let k = g.current_k(5);
-            g.observe_dspark(k, k, 5, &ver_ms);
-        }
-        assert_eq!(g.current_k(5), 5);
     }
 
     #[test]
